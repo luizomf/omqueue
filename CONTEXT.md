@@ -201,8 +201,8 @@ One UTF-8 NDJSON, or JSON Lines, object bounded to 2 MiB on the user-private Que
 _Avoid_: Binary protocol, multiplexed connection, pipelined request, pretty-printed frame, unbounded response
 
 **OMQueue CLI**:
-The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json` without TTY-dependent format switching. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
-_Avoid_: Database client, implicit output switching, log-scraping interface, model-only command
+The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json`, without TTY-dependent format switching or an automatic pager. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
+_Avoid_: Automatic pager, database client, implicit output switching, log-scraping interface, model-only command
 
 **Page cursor**:
 A server-issued opaque continuation bound to one list operation, filter set, and deterministic ordering, with pages defaulting to 50 and capped at 200 records. Every partial response exposes `hasMore`, `nextCursor`, and the exact next action; cursor-query mismatch fails explicitly rather than using offsets or unbounded lists.
