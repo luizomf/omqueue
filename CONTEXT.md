@@ -200,6 +200,10 @@ _Avoid_: Binary protocol, multiplexed connection, pipelined request, pretty-prin
 The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json` without TTY-dependent format switching. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
 _Avoid_: Database client, implicit output switching, log-scraping interface, model-only command
 
+**Page cursor**:
+A server-issued opaque continuation bound to one list operation, filter set, and deterministic ordering, with pages defaulting to 50 and capped at 200 records. Every partial response exposes `hasMore`, `nextCursor`, and the exact next action; cursor-query mismatch fails explicitly rather than using offsets or unbounded lists.
+_Avoid_: Client-constructed cursor, offset pagination, hidden truncation, unbounded list
+
 **Queue status**:
 The fast read-only operational summary of overall health, protocol and daemon versions, Scheduler heartbeat, storage and migration health, Queue depth by Job state, and active Attempt capacity. It reports unavailable or degraded dimensions with exact evidence and next actions rather than running exhaustive host probes.
 _Avoid_: Full readiness audit, liveness bit, platform service status, silent partial result
