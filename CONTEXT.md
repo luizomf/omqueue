@@ -188,6 +188,10 @@ _Avoid_: System service, multi-user service, clustered service, OS cron, workflo
 The exclusive way one Queue daemon is launched: `startup start` delegates background operation to an installed Startup adapter, while `daemon run` stays attached in the foreground for manual use and development. OMQueue never self-daemonizes, and an existing installation owner causes a second start to fail with identity and recovery diagnostics.
 _Avoid_: Duplicate daemon, hidden background process, manual process discovery, self-daemonization
 
+**Startup recovery**:
+The no-new-effects barrier that, after configuration and Database migration, finalizes pending terminal packets and reconnects or reconciles every prior Attempt before the Scheduler accounts for due Occurrences and the Dispatcher claims Jobs. Read-only status may report `recovering`, effectful protocol requests fail with `QUEUE_RECOVERING` and retry timing, and Startup adapter verification succeeds only after the barrier completes.
+_Avoid_: Catch-up before Attempt recovery, dispatch during recovery, hidden partial readiness
+
 **Startup adapter**:
 An optional user-level platform integration generated and owned by OMQueue to start the portable Queue daemon through launchd or systemd; its manifest is not public configuration and the core remains platform-neutral. Installation converges the user service and reports success only after Queue-protocol verification, with failures leaving the adapter inspectable and actionable diagnostics; checks report manifest drift, and removal refuses while Attempts are active before stopping the daemon and deleting the adapter without deleting durable Jobs.
 _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installation, forced teardown, hand-edited platform manifest
