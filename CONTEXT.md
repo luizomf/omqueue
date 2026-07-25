@@ -124,6 +124,10 @@ _Avoid_: Required result mode, parsed stdout, queue-generated business result, m
 The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts are excluded, cleanup runs without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
 _Avoid_: Active-artifact collection, broken file reference, permanent Queue archive, reboot-driven cleanup
 
+**Resource limits**:
+Host-wide configurable ceilings defaulting to 1 MiB of Trigger input, 64 MiB of combined Output per Attempt, and 16 MiB per Result artifact; a Job Definition may request only equal or lower limits. Oversized input is rejected before Job creation, while exceeded Output or Result limits fail explicitly without reporting silently truncated success.
+_Avoid_: Definition-raised ceiling, memory-buffered Output, silent truncation, unbounded payload
+
 **Retry policy**:
 A Job Definition's limit and backoff for additional Attempts. It defaults to one Attempt, must be explicitly enabled for automatic retries, and never automatically retries an unknown outcome. Manual retry adds an Attempt from the failed or unknown Job's immutable snapshot; retrying an unknown Job requires explicit acknowledgement that external effects may be repeated, while the unknown Attempt remains unchanged in history. A new Trigger creates a new Job from the current definition.
 _Avoid_: Runner decision, snapshot mutation, relabeled outcome, unconditional retry
