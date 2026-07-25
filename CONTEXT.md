@@ -76,6 +76,10 @@ _Avoid_: Duplicate Job, workflow step
 The independent single-Attempt process that owns its Runner process tree, control channel, output capture, and atomic terminal packet. It can outlive and reconnect to a restarted Queue daemon but never writes queue state directly.
 _Avoid_: Worker pool, Queue daemon, direct database writer
 
+**Terminal packet**:
+The private mechanical evidence atomically published by an Attempt supervisor after its process tree terminates, containing the fenced outcome and Output or Result artifact metadata needed for finalization. The Queue daemon idempotently converts it into one SQLite transition and Queue event before collection; a missing or corrupt packet yields explicit reconciliation rather than guessed state, and the packet is never a second durable-state authority.
+_Avoid_: Direct supervisor database write, mutable outcome, second source of truth, unfenced completion
+
 **Attempt lease**:
 A renewable fenced ownership claim bound to one Attempt supervisor. Expiry prompts reconciliation but never authorizes redelivery: a matching live supervisor remains running, a terminal packet is finalized, and missing execution evidence produces an unknown outcome requiring explicit recovery.
 _Avoid_: Retry timer, duplicate-execution permission, success evidence
