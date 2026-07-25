@@ -104,6 +104,10 @@ _Avoid_: Service result, buffered process output, silently truncated success, da
 An opaque service result that a wrapper may write atomically to the supervisor-provided result path and that the Job queue attaches when present. Absence is a normal null reference; the queue verifies only path ownership and resource bounds, never presence, schema, or service-specific meaning.
 _Avoid_: Required result mode, parsed stdout, queue-generated business result, model response contract
 
+**Artifact retention**:
+The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts are excluded, cleanup runs without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
+_Avoid_: Active-artifact collection, broken file reference, permanent Queue archive, reboot-driven cleanup
+
 **Retry policy**:
 A Job Definition's limit and backoff for additional Attempts. It defaults to one Attempt, must be explicitly enabled for automatic retries, and never automatically retries an unknown outcome. Manual retry adds an Attempt from the failed or unknown Job's immutable snapshot; retrying an unknown Job requires explicit acknowledgement that external effects may be repeated, while the unknown Attempt remains unchanged in history. A new Trigger creates a new Job from the current definition.
 _Avoid_: Runner decision, snapshot mutation, relabeled outcome, unconditional retry
