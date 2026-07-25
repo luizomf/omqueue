@@ -189,7 +189,7 @@ An optional user-level platform integration generated and owned by OMQueue to st
 _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installation, forced teardown, hand-edited platform manifest
 
 **Queue protocol**:
-The versioned structured local interface through which all clients manage and observe the Queue daemon, served exclusively through a user-private Unix domain socket; external gateways such as SSH forced commands may invoke a local client but never expose the daemon over TCP. CLI and model integrations are presentation adapters and never read the database or artifact files directly.
+The versioned structured local interface through which all clients manage and observe the Queue daemon, served exclusively through a user-private Unix domain socket; external gateways such as SSH forced commands may invoke a local client but never expose the daemon over TCP. The CLI and any external integrations are presentation adapters and never read the database or artifact files directly.
 _Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedded remote gateway
 
 **Local client authority**:
@@ -223,18 +223,6 @@ _Avoid_: Automatic repair, application configuration probe, fail-fast probe, raw
 **Queue event**:
 An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol. A configurable window defaulting to thirty days or 250,000 events, whichever limit is reached first, removes old events without deleting structured Job history; an older consumer cursor is rejected with the available sequence bounds, lost time interval, and an explicit resynchronization action rather than advancing silently.
 _Avoid_: Log line, conversational notification, unbounded event history, silent cursor reset
-
-**Agent adapter**:
-A model-specific Queue protocol client that owns its event cursor, target-session availability, delivery result, inbox behavior, and conversation wake-up without adding agent concepts to the Job queue. The Queue daemon records the scheduled Job and its mechanical outcome but does not keep a harness alive, launch a missing harness, or claim that a conversation received a message.
-_Avoid_: Queue daemon, shared model backend, harness supervisor, assumed delivery
-
-**Agent notification policy**:
-An adapter-owned per-submission choice for whether terminal Queue events wake the originating conversation. `failure`, the default, delivers final failure or unknown outcomes; `terminal` delivers every terminal outcome; and `none` keeps execution silent. A submission unrelated to a conversation has no origin target, while Queue events remain durable and observable regardless of notification policy.
-_Avoid_: Queue retry policy, mandatory wake-up, missing Queue event, assumed origin conversation
-
-**Deferred agent prompt**:
-An adapter-owned instruction captured durably as Trigger input and later delivered as a new user message to a target live conversation. It may be authored by the user or by a model acting within the user's granted authority, and its delivery envelope identifies the source request, Schedule, and exact due instant so compaction cannot erase the immediate task. Runner output can be referenced as untrusted evidence but never becomes or modifies an authorized prompt automatically.
-_Avoid_: Queue-owned agent instruction, reconstructed context, stdout as prompt, implicit authority escalation
 
 **Scheduler**:
 The Queue daemon component that turns due Occurrences into Jobs. It accepts explicit instants or calendar rules with an IANA time zone, never relative or natural-language dates.

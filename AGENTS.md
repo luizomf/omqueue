@@ -64,6 +64,8 @@ conflicts instead of silently overriding them.
   working directory, and delivers the complete validated Trigger input as
   canonical JSON on standard input. Wrappers own input transformation. Never
   construct or evaluate shell text.
+- The current delivery ships the Queue core, OMQueue CLI, and Command Runner.
+  Model and harness integrations remain external commands or protocol clients.
 - The current delivery accepts manual and Schedule-produced Triggers only. Do
   not infer Hooks, dependency edges, or cascade behavior.
 - The Queue daemon never inherits a submitting client's environment. It supplies
