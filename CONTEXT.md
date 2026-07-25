@@ -13,7 +13,7 @@ The durable execution boundary that records submitted Jobs, their eligibility fo
 _Avoid_: Workflow engine, orchestrator, agent coordinator
 
 **Job Definition**:
-A registered reusable Runner configuration and payload stored as a Queue-protocol-managed durable record that remains inert until a Trigger creates a Job from it. Each accepted edit creates an immutable numbered revision under the definition's stable identity; future Triggers use the current revision, each Job identifies its captured revision, and reverting creates another revision rather than rewriting history. Files may be applied or exported as documents but are never watched as live configuration or treated as a second source of truth. Disabling prevents new Triggers, while archiving removes the definition from normal discovery without deleting history or changing existing Jobs.
+A registered reusable Runner configuration and payload stored as a Queue-protocol-managed durable record that remains inert until a Trigger creates a Job from it. Each accepted edit creates an immutable numbered revision under the definition's stable identity; future Triggers use the current revision, each Job identifies its captured revision, and reverting creates another revision rather than rewriting history. Files may be applied or exported as documents but are never watched as live configuration or treated as a second source of truth. Disabling prevents future Jobs without cancelling or changing existing Jobs, including those queued, running, or waiting to Retry; archiving removes the definition from normal discovery without deleting history.
 _Avoid_: Job, running service, mutable revision, watched configuration file, inline Hook script, destructive deletion
 
 **Apply document**:
@@ -25,7 +25,7 @@ A computed host-specific diagnostic separate from a Job Definition's durable ide
 _Avoid_: Invalid stored schema, hidden missing dependency, permanent host binding, automatic definition edit
 
 **Definition reference**:
-A durable link from a Schedule to a stable Job Definition identity, requiring the Definition to be enabled with compatible Trigger input; each Occurrence uses the current Definition revision at firing and the resulting Job snapshots it. Administrative changes that would deterministically break enabled references fail atomically: disable or archive reports `DEFINITION_IN_USE`, while an incompatible Definition revision reports `SCHEDULE_INPUT_INCOMPATIBLE`; both list every blocking Schedule, validation path, and exact action needed.
+A durable link from a Schedule to a stable Job Definition identity; enabling the Schedule requires an enabled Definition with compatible Trigger input, and each firing uses the current Definition revision before the resulting Job snapshots it. Administrative changes that would deterministically break enabled references fail atomically: archive reports `DEFINITION_IN_USE`, while an incompatible Definition revision reports `SCHEDULE_INPUT_INCOMPATIBLE`; both list every blocking Schedule, validation path, and exact action needed.
 _Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, partial mutation, pinned Definition revision, silent dependency change
 
 **Job**:
@@ -261,7 +261,7 @@ A Schedule's explicit response when one or more due instants pass while the Queu
 _Avoid_: Silent late execution, one Job per missed recurrence, implicit backfill
 
 **Missed occurrence**:
-An Occurrence whose scheduled instant passed under a Schedule's `skip` Late policy, or an older due Occurrence coalesced by `fire_once`. It is retained as scheduling evidence and never becomes a pending Job.
+An Occurrence that creates no Job because its scheduled instant passed under a Schedule's `skip` Late policy, an older due Occurrence was coalesced by `fire_once`, or its Job Definition was disabled when due. It is retained with the exact reason, including `definition_disabled`, and never becomes a pending Job; recurring Schedules resume at future Occurrences after re-enabling, while a one-time Schedule is completed by the missed Occurrence.
 _Avoid_: Pending Job, invisible gap, catch-up work
 
 **Overlap-skipped occurrence**:
