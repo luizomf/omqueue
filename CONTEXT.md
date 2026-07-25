@@ -57,8 +57,8 @@ Opaque runner-specific input stored and delivered by the Job queue but interpret
 _Avoid_: Queue instruction, workflow definition, Trigger-time command rewrite, raw shell command
 
 **Job environment**:
-The explicit environment assembled for one Job from a small daemon baseline, declared non-secret values, named secret references provided by Secret resolvers, and an isolated per-Attempt temporary directory exposed through standard temporary-directory variables. It never inherits the submitting client's environment or loads `.env` automatically; sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
-_Avoid_: Client environment snapshot, shared temporary directory, automatic `.env`, logged secret
+The explicit environment assembled for one Job from a small daemon baseline, declared non-secret values, named secret references provided by Secret resolvers, and an isolated per-Attempt temporary directory exposed through standard temporary-directory variables. The Job snapshot and summary identify every variable source and injected secret reference without storing values; the environment never inherits from the submitting client or loads `.env` automatically, sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
+_Avoid_: Client environment snapshot, shared temporary directory, automatic `.env`, hidden secret injection, logged secret
 
 **Secret resolver**:
 A host-local mapping from a named secret reference to an executable and argument vector invoked without a shell at Attempt start. Portable Job Definitions may name references but cannot choose resolver commands; resolved values enter only the declared Job environment and are never written to durable state or diagnostics.
@@ -195,6 +195,10 @@ _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installat
 **Queue protocol**:
 The versioned structured local interface through which all clients manage and observe the Queue daemon, served exclusively through a user-private Unix domain socket; external gateways such as SSH forced commands may invoke a local client but never expose the daemon over TCP. CLI and model integrations are presentation adapters and never read the database or artifact files directly.
 _Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedded remote gateway
+
+**Local client authority**:
+The Queue authority granted to any process admitted by the owner-only Unix socket under the Queue installation's operating-system user, without a separate OMQueue credential. An external gateway owns its authentication and operation narrowing before invoking a local client; the Queue validates the resulting request but neither embeds the gateway nor interprets its security policy.
+_Avoid_: Application login, embedded SSH server, same-user API token, Queue-owned gateway policy
 
 **Protocol major**:
 The integer `protocolVersion` carried by every Queue-protocol request, with responses echoing the request identity. Evolution within one major is additive and preserves existing meaning, while an unsupported major is rejected before effects with supported versions and an upgrade action.
