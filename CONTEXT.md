@@ -61,8 +61,8 @@ The mechanical process environment containing `HOME`, `USER`, `LOGNAME`, a fixed
 _Avoid_: Client environment snapshot, Definition environment map, Secret resolver, automatic `.env`, Output redaction claim, sandbox claim
 
 **Host configuration**:
-The single versioned strict-JSON bootstrap document at `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, containing Queue installation settings and Path roots needed before the daemon can serve the Queue protocol. The OMQueue CLI atomically manages and checks it without live file watching, and reports explicitly when an applied change requires a daemon restart.
-_Avoid_: Client environment, live-watched configuration, platform-specific config path, platform manifest settings, SQLite bootstrap record, YAML or TOML config
+The single versioned strict-JSON bootstrap document at `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, containing Queue installation settings and Path roots needed before the daemon can serve the Queue protocol. The daemon reads it only at startup; the CLI validates and writes it atomically without restarting or live-reloading the daemon, while status exposes disk-versus-loaded drift and directs an installed daemon to an explicit `startup restart` or a foreground operator to restart `daemon run`.
+_Avoid_: Automatic restart, client environment, live-watched configuration, platform-specific config path, platform manifest settings, SQLite bootstrap record, YAML or TOML config
 
 **Path root**:
 A named host-local alias used by Job Definitions to resolve portable executable, working-directory, and input paths, with declared and normalized targets exposed by readiness diagnostics. It is not a sandbox: absolute paths, relative parent components, and symlink destinations remain valid, while OMQueue neither inspects command content nor claims path containment.
