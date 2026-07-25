@@ -141,8 +141,8 @@ The generic Runner that invokes one fixed structured executable with arguments a
 _Avoid_: Argument mapping engine, shell evaluator, stdout parser, model adapter, Docker adapter
 
 **Concurrency key**:
-A caller-declared resource identity that prevents Jobs with the same key from having active Attempts at the same time while unrelated Jobs remain eligible for parallel dispatch.
-_Avoid_: Runner identity, schedule slot, queue partition
+A Job Definition's optional fixed resource identity, captured in each Job snapshot, that permits at most one active Attempt across Jobs with that key while unrelated work remains eligible for FIFO dispatch. The first delivery supports one literal key per Definition with no Trigger override or dynamic mapping.
+_Avoid_: Runner identity, schedule slot, queue partition, Trigger-controlled key, multi-resource lock set
 
 **Queue installation**:
 One independent Job queue owned by one operating-system user on one host, including its local configuration, database, artifacts, socket, and Attempt supervisors. macOS and Linux installations do not replicate runtime identity or state; portable Job Definition and Schedule documents may be applied independently and become local revisions after host readiness validation.
