@@ -69,8 +69,8 @@ The single versioned strict-JSON bootstrap document at `${XDG_CONFIG_HOME:-~/.co
 _Avoid_: Client environment, live-watched configuration, platform-specific config path, platform manifest settings, SQLite bootstrap record, YAML or TOML config
 
 **Path root**:
-A named host-local mapping used by Job Definitions to resolve portable executable, working-directory, and input paths. Absolute paths remain valid but are reported as host-specific.
-_Avoid_: Embedded home directory, shell tilde expansion, hidden path rewrite
+A named host-local alias used by Job Definitions to resolve portable executable, working-directory, and input paths, with declared and normalized targets exposed by readiness diagnostics. It is not a sandbox: absolute paths, relative parent components, and symlink destinations remain valid, while OMQueue neither inspects command content nor claims path containment.
+_Avoid_: Command allowlist, embedded home directory, execution sandbox, hidden path rewrite, shell tilde expansion
 
 **Job submission**:
 The atomic durable acceptance of a Job that returns its identity and initial status without waiting for a Runner to start or finish.
