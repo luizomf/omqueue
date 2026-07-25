@@ -24,6 +24,10 @@ _Avoid_: Blind overwrite, duplicate identical revision, live configuration file,
 A computed host-specific diagnostic separate from a Job Definition's durable identity and revisions. Structural validation is mandatory for storage, while a structurally valid but host-unready definition may be stored disabled with all missing executable and Path root dependencies reported together. Enabling requires a successful readiness check at that instant; later host drift is reported without silently rewriting or disabling the definition.
 _Avoid_: Invalid stored schema, hidden missing dependency, permanent host binding, automatic definition edit
 
+**Definition status**:
+The administrative lifecycle value `enabled`, `disabled`, or `archived`. Restoring an archived Job Definition preserves its identity, revisions, and history but returns it as `disabled`, requiring a fresh readiness check and explicit enable before future Triggers.
+_Avoid_: Automatic re-enable, destructive deletion, Job state
+
 **Definition reference**:
 A durable link from a Schedule to a stable Job Definition identity; enabling the Schedule requires an enabled Definition with compatible Trigger input, and each firing uses the current Definition revision before the resulting Job snapshots it. Administrative changes that would deterministically break enabled references fail atomically: archive reports `DEFINITION_IN_USE`, while an incompatible Definition revision reports `SCHEDULE_INPUT_INCOMPATIBLE`; both list every blocking Schedule, validation path, and exact action needed.
 _Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, partial mutation, pinned Definition revision, silent dependency change
@@ -245,7 +249,7 @@ A durable one-time ISO 8601 instant or recurring five-field cron expression with
 _Avoid_: Job, mutable revision, overlapping execution, conjunctive day-field semantics, failure-driven auto-disable, relative date, sub-minute timer, custom recurrence language, destructive deletion, implicit catch-up
 
 **Schedule status**:
-The administrative lifecycle value `enabled`, `disabled`, `completed`, or `archived`. A one-time Schedule becomes `completed` after its sole due instant is durably accounted for as fired or missed; its summary links directly to the Occurrence and resulting Job when one exists. A recurring Schedule remains enabled after a late or terminal Job and keeps its original calendar cadence.
+The administrative lifecycle value `enabled`, `disabled`, `completed`, or `archived`. A one-time Schedule becomes `completed` after its sole due instant is durably accounted for as fired or missed; its summary links directly to the Occurrence and resulting Job when one exists. A recurring Schedule remains enabled after a late or terminal Job and keeps its original calendar cadence; restoring any archived Schedule preserves its identity, revisions, and history but returns it as `disabled`, requiring explicit enable before another Occurrence can fire.
 _Avoid_: Job state, hidden one-time history, recurrence shifted by downtime
 
 **Occurrence**:
