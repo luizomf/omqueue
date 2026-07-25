@@ -85,8 +85,8 @@ A Runner's normalized mechanical report of running state or terminal success, fa
 _Avoid_: Business-result interpretation, raw runner output, retry decision, operator-declared outcome
 
 **Queue error code**:
-A stable mechanical classification owned by the Job queue for its own validation, storage, lifecycle, resource, and Runner-control failures. Wrapper and service diagnostics remain opaque and are never promoted into provider-specific queue codes.
-_Avoid_: Provider error catalog, model interpretation, raw error text
+A stable self-describing mechanical classification owned by the Job queue for its own validation, storage, lifecycle, resource, and Runner-control failures. Every failure pairs it with a concise diagnostic, relevant references, and a next action, while wrapper and service diagnostics remain opaque rather than becoming provider-specific queue codes.
+_Avoid_: Opaque numeric code, provider error catalog, model interpretation, raw error text
 
 **Job state**:
 The public lifecycle value `queued`, `running`, `retry_wait`, `succeeded`, `failed`, `cancel_requested`, `cancelled`, or `unknown`. Claims and leases remain Attempt details; a Dead Letter is a failed Job with no automatic progress remaining, not a separate state.
@@ -147,6 +147,10 @@ _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installat
 **Queue protocol**:
 The versioned structured local interface through which all clients manage and observe the Queue daemon, served exclusively through a user-private Unix domain socket; external gateways such as SSH forced commands may invoke a local client but never expose the daemon over TCP. CLI and model integrations are presentation adapters and never read the database or artifact files directly.
 _Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedded remote gateway
+
+**OMQueue CLI**:
+The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json` without TTY-dependent format switching. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
+_Avoid_: Database client, implicit output switching, log-scraping interface, model-only command
 
 **Queue event**:
 An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol.
