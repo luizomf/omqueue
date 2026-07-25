@@ -89,8 +89,12 @@ The private mechanical evidence atomically published by an Attempt supervisor af
 _Avoid_: Direct supervisor database write, mutable outcome, second source of truth, unfenced completion
 
 **Attempt lease**:
-A renewable fenced ownership claim bound to one Attempt supervisor, heartbeated every five seconds and considered stale after twenty seconds by default, distinct from Schedule lateness and Execution timeout. Expiry starts a configurable reconciliation window of thirty seconds by default and never authorizes redelivery: the Job remains `running` and consumes capacity while a matching supervisor reconnects or a terminal packet finalizes it; absent evidence yields `unknown`, and later evidence is attached without rewriting that outcome.
+A renewable fenced ownership claim bound to one Attempt supervisor, heartbeated every five seconds and considered stale after twenty seconds by default, distinct from Schedule lateness and Execution timeout. Expiry starts a configurable reconciliation window of thirty seconds by default and never authorizes redelivery: the Job remains `running` and consumes capacity while a matching supervisor reconnects or a terminal packet finalizes it; absent evidence yields `unknown` with an Execution hold, and later evidence is attached without rewriting that outcome.
 _Avoid_: Retry timer, Schedule lateness, Execution timeout, duplicate-execution permission, success evidence
+
+**Execution hold**:
+A non-expiring uncertainty fence attached to a terminal `unknown` outcome when available evidence cannot prove that the original process tree ended. It reserves host capacity, Concurrency key, and Schedule overlap and excludes artifacts from garbage collection until late supervisor evidence confirms termination or an operator explicitly acknowledges possible duplicate effects and releases it; release never relabels the outcome and starts its artifact-retention clock.
+_Avoid_: Automatic expiry, Job state, outcome rewrite, silent capacity release
 
 **Attempt outcome**:
 A Runner's normalized mechanical report of running state or terminal success, failure, timeout, cancellation, or an unknown result, with process exit metadata, concise diagnostics, and Output or Result artifact references. It does not interpret service-specific content; the Job queue classifies only mechanical outcome for the Job's Retry policy, and every terminal outcome is immutable, so later evidence may be attached to an unknown Attempt but never relabels it as succeeded or failed.
@@ -121,7 +125,7 @@ An opaque service result that a wrapper may write atomically to the supervisor-p
 _Avoid_: Required result mode, parsed stdout, queue-generated business result, model response contract
 
 **Artifact retention**:
-The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts are excluded, cleanup runs hourly and at daemon startup without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
+The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant or an Execution hold's later release, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts and Execution holds are excluded, cleanup runs hourly and at daemon startup without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
 _Avoid_: Active-artifact collection, broken file reference, permanent Queue archive, reboot-driven cleanup
 
 **Structured history**:
@@ -141,7 +145,7 @@ A Job Definition's limit and monotonic backoff for additional Attempts, disabled
 _Avoid_: Runner decision, diagnostic interpretation, snapshot mutation, relabeled outcome, unconditional retry
 
 **Job recovery**:
-The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, unknown outcomes require duplicate-effect acknowledgement, and succeeded or cancelled Jobs direct the operator to a new Trigger; retrying a Schedule-originated Job also rejects while another nonterminal Job from that Schedule exists and identifies the blocker, preserving the Schedule's overlap rule.
+The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, atomically releases an unknown Job's Execution hold only with duplicate-effect acknowledgement, and directs succeeded or cancelled Jobs to a new Trigger; retrying a Schedule-originated Job also rejects while another Job from that Schedule is nonterminal or holds unresolved execution and identifies the blocker.
 _Avoid_: Generic rerun, hidden new Job, reconcile-as-retry, terminal outcome rewrite
 
 **Execution timeout**:
@@ -165,7 +169,7 @@ The generic Runner that invokes one fixed structured executable with arguments a
 _Avoid_: Argument mapping engine, execution sandbox, interactive Queue session, shell evaluator, stdout parser, model adapter, Docker adapter
 
 **Concurrency key**:
-A Job Definition's optional fixed resource identity, captured in each Job snapshot, that permits at most one active Attempt across Jobs with that key while unrelated work remains eligible for FIFO dispatch. The first delivery supports one literal key per Definition with no Trigger override or dynamic mapping.
+A Job Definition's optional fixed resource identity, captured in each Job snapshot, that permits at most one active Attempt or unresolved Execution hold across Jobs with that key while unrelated work remains eligible for FIFO dispatch. The first delivery supports one literal key per Definition with no Trigger override or dynamic mapping.
 _Avoid_: Runner identity, schedule slot, queue partition, Trigger-controlled key, multi-resource lock set
 
 **Queue installation**:
@@ -237,7 +241,7 @@ The canonical five-field numeric recurrence syntax for a Schedule, supporting `*
 _Avoid_: Named field, natural language, nonstandard alias, seconds field
 
 **Schedule**:
-A durable one-time ISO 8601 instant or recurring five-field cron expression with one-minute resolution and traditional day-of-month/day-of-week OR semantics that produces Occurrences for one Job Definition in an explicit IANA time zone. It has a stable identity and immutable numbered revisions: editing its rule, target, Trigger input, or Late policy creates a revision used only by future Occurrences, while recorded Occurrences identify the revision that planned them. Each terminal Job leaves future recurrence unchanged; the Schedule permits at most one nonterminal Job at a time, disabling or archiving affects only future Occurrences, a nonexistent daylight-saving minute produces nothing, and a repeated local minute produces at most one Occurrence.
+A durable one-time ISO 8601 instant or recurring five-field cron expression with one-minute resolution and traditional day-of-month/day-of-week OR semantics that produces Occurrences for one Job Definition in an explicit IANA time zone. It has a stable identity and immutable numbered revisions: editing its rule, target, Trigger input, or Late policy creates a revision used only by future Occurrences, while recorded Occurrences identify the revision that planned them. Each terminal Job leaves future recurrence unchanged; the Schedule permits at most one nonterminal Job or unresolved Execution hold at a time, disabling or archiving affects only future Occurrences, a nonexistent daylight-saving minute produces nothing, and a repeated local minute produces at most one Occurrence.
 _Avoid_: Job, mutable revision, overlapping execution, conjunctive day-field semantics, failure-driven auto-disable, relative date, sub-minute timer, custom recurrence language, destructive deletion, implicit catch-up
 
 **Schedule status**:
@@ -257,11 +261,11 @@ An Occurrence that creates no Job because its scheduled instant passed under a S
 _Avoid_: Pending Job, invisible gap, catch-up work
 
 **Overlap-skipped occurrence**:
-An Occurrence that does not create a Job because the same Schedule already has a nonterminal Job. It is retained as scheduling evidence rather than queued for later.
+An Occurrence that does not create a Job because the same Schedule already has a nonterminal Job or unresolved Execution hold. It is retained as scheduling evidence rather than queued for later.
 _Avoid_: Pending Job, concurrency-key wait
 
 **Dispatcher**:
-The Queue daemon component that claims executable Jobs in deterministic FIFO order by eligibility and identity, then invokes their selected Runners up to a host-wide active-Attempt limit that defaults to two. It neither prioritizes nor preempts Jobs; changing the limit does not terminate active work, and the limit is a configurable resource-exhaustion fuse rather than submission or scheduling capacity.
+The Queue daemon component that claims executable Jobs in deterministic FIFO order by eligibility and identity, then invokes their selected Runners while active Attempts plus Execution holds remain within a host-wide capacity limit that defaults to two. It neither prioritizes nor preempts Jobs; changing the limit does not terminate active work, and the limit is a configurable resource-exhaustion fuse rather than submission or scheduling capacity.
 _Avoid_: Scheduler, workflow coordinator, priority scheduler, schedule slot allocator
 
 **Workflow**:
