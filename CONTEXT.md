@@ -81,8 +81,8 @@ The private mechanical evidence atomically published by an Attempt supervisor af
 _Avoid_: Direct supervisor database write, mutable outcome, second source of truth, unfenced completion
 
 **Attempt lease**:
-A renewable fenced ownership claim bound to one Attempt supervisor. Expiry prompts reconciliation but never authorizes redelivery: a matching live supervisor remains running, a terminal packet is finalized, and missing execution evidence produces an unknown outcome requiring explicit recovery.
-_Avoid_: Retry timer, duplicate-execution permission, success evidence
+A renewable fenced ownership claim bound to one Attempt supervisor, distinct from Schedule lateness and Execution timeout. Expiry starts a bounded reconciliation window and never authorizes redelivery: the Job remains `running` and consumes capacity while a matching supervisor reconnects or a terminal packet finalizes it; absent evidence yields `unknown`, and later evidence is attached without rewriting that outcome.
+_Avoid_: Retry timer, Schedule lateness, Execution timeout, duplicate-execution permission, success evidence
 
 **Attempt outcome**:
 A Runner's normalized mechanical report of running state or terminal success, failure, timeout, cancellation, or an unknown result, with process exit metadata, concise diagnostics, and Output or Result artifact references. It does not interpret service-specific content; a Runner may suggest whether a failure is recoverable, but the Job queue applies the Job's Retry policy. A terminal outcome is immutable: an unknown result cannot be manually relabeled as success or failure without mechanical evidence.
