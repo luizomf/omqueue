@@ -165,8 +165,8 @@ The comprehensive read-only diagnostic that consolidates every finding from Host
 _Avoid_: Automatic repair, fail-fast probe, raw platform diagnostics, secret display
 
 **Queue event**:
-An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol. A consumer cursor older than retained events is rejected with the available sequence bounds, lost time interval, and an explicit resynchronization action rather than advancing silently.
-_Avoid_: Log line, conversational notification, silent cursor reset
+An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol. A window bounded by both age and event count removes old events without deleting structured Job history; an older consumer cursor is rejected with the available sequence bounds, lost time interval, and an explicit resynchronization action rather than advancing silently.
+_Avoid_: Log line, conversational notification, unbounded event history, silent cursor reset
 
 **Agent adapter**:
 A model-specific Queue protocol client that owns its event cursor, target-session availability, delivery result, inbox behavior, and conversation wake-up without adding agent concepts to the Job queue. The Queue daemon records the scheduled Job and its mechanical outcome but does not keep a harness alive, launch a missing harness, or claim that a conversation received a message.
