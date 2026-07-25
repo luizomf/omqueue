@@ -168,6 +168,10 @@ _Avoid_: Runner identity, schedule slot, queue partition, Trigger-controlled key
 One independent Job queue owned by one operating-system user on one host, including its local configuration, database, artifacts, socket, and Attempt supervisors. macOS and Linux installations do not replicate runtime identity or state; portable Job Definition and Schedule documents may be applied independently and become local revisions after host readiness validation.
 _Avoid_: Cluster member, replicated queue, copied runtime directory, shared supervisor
 
+**Queue state root**:
+The private durable directory at `${XDG_STATE_HOME:-~/.local/state}/omqueue` containing SQLite, artifacts, and pending Attempt evidence, separate from Host configuration. Ephemeral sockets and locks use `${XDG_RUNTIME_DIR}/omqueue` when available or a private `run` directory under the state root; directories use mode `0700`, sensitive entries and sockets use `0600`, and stale ownership is removed only after the installation lock proves the prior daemon identity dead.
+_Avoid_: Configuration directory, copied runtime state, shared-user directory, unverified stale-socket deletion
+
 **Queue daemon**:
 The single long-lived local process that hosts the Scheduler and Dispatcher for one Queue installation while durable state remains outside the process. Stopping or restarting it preserves active Attempt supervisors by default; terminating work always requires explicit Cancellation.
 _Avoid_: System service, multi-user service, clustered service, OS cron, workflow daemon, separate scheduler service
