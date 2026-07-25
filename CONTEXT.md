@@ -25,8 +25,8 @@ A computed host-specific diagnostic separate from a Job Definition's durable ide
 _Avoid_: Invalid stored schema, hidden missing dependency, permanent host binding, automatic definition edit
 
 **Definition reference**:
-A durable link from a Schedule to its target Job Definition, requiring the Definition to be enabled when the Schedule is enabled. Administrative changes that would deterministically break enabled references fail atomically: disable or archive reports `DEFINITION_IN_USE`, while a Definition revision that invalidates stored Trigger input reports `SCHEDULE_INPUT_INCOMPATIBLE`; both list every blocking Schedule, validation path, and exact action needed.
-_Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, partial mutation, silent dependency change
+A durable link from a Schedule to a stable Job Definition identity, requiring the Definition to be enabled with compatible Trigger input; each Occurrence uses the current Definition revision at firing and the resulting Job snapshots it. Administrative changes that would deterministically break enabled references fail atomically: disable or archive reports `DEFINITION_IN_USE`, while an incompatible Definition revision reports `SCHEDULE_INPUT_INCOMPATIBLE`; both list every blocking Schedule, validation path, and exact action needed.
+_Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, partial mutation, pinned Definition revision, silent dependency change
 
 **Job**:
 One execution created from a Job Definition and tracked by the Job queue under a stable identity. It owns an immutable snapshot of the definition accepted by its Trigger, so later definition edits affect only future Jobs.
