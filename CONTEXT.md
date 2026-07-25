@@ -157,8 +157,8 @@ A failed Job that has no automatic Attempts remaining and stays inspectable unti
 _Avoid_: Deleted failure, automatic retry queue
 
 **Cancellation**:
-A durable request that atomically prevents a waiting Job from starting or directs an active Attempt supervisor to terminate its controlled local process tree with a graceful signal, a configurable grace period defaulting to ten seconds, and a forced signal when needed. Natural terminal evidence observed before any cancellation signal preserves the actual outcome and records the request as late; a delivered cancellation signal yields `cancelled` only after confirmed termination, Execution timeout yields `timed_out`, and impossible confirmation yields `unknown`, without claiming rollback of completed or external effects.
-_Avoid_: Abandonment, intent-overwrites-outcome, rollback, fire-and-forget kill, name-based process kill, assumed remote cleanup
+A durable request that atomically prevents a waiting Job from starting or directs an active Attempt supervisor to terminate its controlled local process tree with a graceful signal, a configurable grace period defaulting to ten seconds, and a forced signal when needed. A Job in `queued` or `retry_wait` moves directly and idempotently to `cancelled`, while `cancel_requested` exists only after an Attempt claim; natural terminal evidence observed before any cancellation signal preserves the actual outcome and records the request as late, a delivered signal yields `cancelled` only after confirmed termination, Execution timeout yields `timed_out`, and impossible confirmation yields `unknown`, without claiming rollback of completed or external effects.
+_Avoid_: Abandonment, intent-overwrites-outcome, rollback, waiting Job stuck in cancel_requested, fire-and-forget kill, name-based process kill, assumed remote cleanup
 
 **Runner**:
 An execution adapter selected by a Job that interprets its runner-specific payload. Each active Attempt receives its own Runner instance, which handles only that Job.
