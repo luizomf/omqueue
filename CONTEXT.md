@@ -93,7 +93,7 @@ The private mechanical evidence atomically published by an Attempt supervisor af
 _Avoid_: Direct supervisor database write, mutable outcome, second source of truth, unfenced completion
 
 **Attempt lease**:
-A renewable fenced ownership claim bound to one Attempt supervisor, distinct from Schedule lateness and Execution timeout. Expiry starts a bounded reconciliation window and never authorizes redelivery: the Job remains `running` and consumes capacity while a matching supervisor reconnects or a terminal packet finalizes it; absent evidence yields `unknown`, and later evidence is attached without rewriting that outcome.
+A renewable fenced ownership claim bound to one Attempt supervisor, heartbeated every five seconds and considered stale after twenty seconds by default, distinct from Schedule lateness and Execution timeout. Expiry starts a configurable reconciliation window of thirty seconds by default and never authorizes redelivery: the Job remains `running` and consumes capacity while a matching supervisor reconnects or a terminal packet finalizes it; absent evidence yields `unknown`, and later evidence is attached without rewriting that outcome.
 _Avoid_: Retry timer, Schedule lateness, Execution timeout, duplicate-execution permission, success evidence
 
 **Attempt outcome**:
@@ -121,7 +121,7 @@ An opaque service result that a wrapper may write atomically to the supervisor-p
 _Avoid_: Required result mode, parsed stdout, queue-generated business result, model response contract
 
 **Artifact retention**:
-The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts are excluded, cleanup runs without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
+The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts are excluded, cleanup runs hourly and at daemon startup without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
 _Avoid_: Active-artifact collection, broken file reference, permanent Queue archive, reboot-driven cleanup
 
 **Resource limits**:
@@ -145,7 +145,7 @@ A failed Job that has no automatic Attempts remaining and stays inspectable unti
 _Avoid_: Deleted failure, automatic retry queue
 
 **Cancellation**:
-A durable request that atomically prevents a waiting Job from starting or directs an active Attempt supervisor to terminate its controlled local process tree with a graceful signal, configurable grace period, and forced signal when needed. Natural terminal evidence observed before any cancellation signal preserves the actual outcome and records the request as late; a delivered cancellation signal yields `cancelled` only after confirmed termination, Execution timeout yields `timed_out`, and impossible confirmation yields `unknown`, without claiming rollback of completed or external effects.
+A durable request that atomically prevents a waiting Job from starting or directs an active Attempt supervisor to terminate its controlled local process tree with a graceful signal, a configurable grace period defaulting to ten seconds, and a forced signal when needed. Natural terminal evidence observed before any cancellation signal preserves the actual outcome and records the request as late; a delivered cancellation signal yields `cancelled` only after confirmed termination, Execution timeout yields `timed_out`, and impossible confirmation yields `unknown`, without claiming rollback of completed or external effects.
 _Avoid_: Abandonment, intent-overwrites-outcome, rollback, fire-and-forget kill, name-based process kill, assumed remote cleanup
 
 **Runner**:

@@ -67,6 +67,8 @@ conflicts instead of silently overriding them.
 - The Queue daemon never inherits a submitting client's environment.
 - Keep model-facing feedback concise and structured, with stable codes, exact
   timestamps, bounded Output, and direct references.
+- Use monotonic time for durations, leases, backoff, and grace periods; use UTC
+  instants for durable audit timestamps and convert only at presentation edges.
 - Do not turn deferred possibilities into permanent product rejections.
 
 ## Security
