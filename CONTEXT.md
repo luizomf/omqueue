@@ -148,6 +148,10 @@ _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installat
 The versioned structured local interface through which all clients manage and observe the Queue daemon, served exclusively through a user-private Unix domain socket; external gateways such as SSH forced commands may invoke a local client but never expose the daemon over TCP. CLI and model integrations are presentation adapters and never read the database or artifact files directly.
 _Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedded remote gateway
 
+**Protocol major**:
+The integer `protocolVersion` carried by every Queue-protocol request, with responses echoing the request identity. Evolution within one major is additive and preserves existing meaning, while an unsupported major is rejected before effects with supported versions and an upgrade action.
+_Avoid_: Package-version lockstep, prefixed version string, best-effort incompatible request, repurposed field
+
 **OMQueue CLI**:
 The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json` without TTY-dependent format switching. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
 _Avoid_: Database client, implicit output switching, log-scraping interface, model-only command
