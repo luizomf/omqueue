@@ -29,7 +29,7 @@ The administrative lifecycle value `enabled`, `disabled`, or `archived`. Restori
 _Avoid_: Automatic re-enable, destructive deletion, Job state
 
 **Definition reference**:
-A durable link from a Schedule to a stable Job Definition identity; enabling the Schedule requires an enabled Definition with compatible Trigger input, and each firing uses the current Definition revision before the resulting Job snapshots it. Administrative changes that would deterministically break enabled references fail atomically: archive reports `DEFINITION_IN_USE`, while an incompatible Definition revision reports `SCHEDULE_INPUT_INCOMPATIBLE`; both list every blocking Schedule, validation path, and exact action needed.
+A durable link from a Schedule to a stable Job Definition identity; enabling the Schedule requires an enabled Definition with compatible Trigger input, and each firing uses the current Definition revision before the resulting Job snapshots it. Administrative changes that would deterministically break enabled references fail atomically: archive reports `DEFINITION_IN_USE`, while an incompatible Definition revision reports `SCHEDULE_INPUT_INCOMPATIBLE`; both expose every blocking Schedule, validation path, and exact action through Diagnostic pages.
 _Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, partial mutation, pinned Definition revision, silent dependency change
 
 **Job**:
@@ -45,7 +45,7 @@ A JSON value strictly validated against the Job Definition's declared schema wit
 _Avoid_: Coerced value, Definition edit, expired Retry input, argument mapping DSL, mutated input, partial interpolation, shell template, unvalidated form field
 
 **Trigger input schema**:
-A self-contained JSON Schema Draft 2020-12 document stored in a Job Definition and validated when that Definition is applied. It permits only internal `$ref` targets, returns all invalid input paths together, and never fetches schemas from a URL or host file.
+A self-contained JSON Schema Draft 2020-12 document stored in a Job Definition and validated when that Definition is applied. It permits only internal `$ref` targets, exposes every invalid input path through Diagnostic pages, and never fetches schemas from a URL or host file.
 _Avoid_: External schema registry, filesystem reference, network reference, partial validation error
 
 **Job payload**:
@@ -133,7 +133,7 @@ A forward-only schema upgrade performed automatically under the installation loc
 _Avoid_: Automatic downgrade, migration after serving requests, nontransactional schema edit, overwritten newer schema, unbounded backup history
 
 **Resource limits**:
-Host-wide configurable ceilings defaulting to 1 MiB of Trigger input, 64 MiB of combined Output per Attempt, and 16 MiB per Result artifact; a Job Definition may request only equal or lower limits. Oversized input is rejected before Job creation, while exceeded Output or Result limits fail explicitly without reporting silently truncated success.
+Host-wide configurable ceilings defaulting to 1 MiB of Trigger input measured as canonical UTF-8 JSON bytes, 64 MiB of combined Output per Attempt, and 16 MiB per Result artifact; a Job Definition may request only equal or lower limits. Oversized input is rejected before Job creation, while exceeded Output or Result limits fail explicitly without reporting silently truncated success.
 _Avoid_: Definition-raised ceiling, memory-buffered Output, silent truncation, unbounded payload
 
 **Retry policy**:
@@ -212,12 +212,16 @@ _Avoid_: Automatic pager, database client, implicit output switching, log-scrapi
 A server-issued opaque continuation bound to one list operation, filter set, and deterministic ordering, with pages defaulting to 50 and capped at 200 records. Every partial response exposes `hasMore`, `nextCursor`, and the exact next action; cursor-query mismatch fails explicitly rather than using offsets or unbounded lists.
 _Avoid_: Client-constructed cursor, offset pagination, hidden truncation, unbounded list
 
+**Diagnostic page**:
+A model- and human-readable collection headed by concise counts by stable code and severity, followed by self-contained findings containing identity, evidence, path, and next action without raw application data. A page stops at the first of 50 findings or 64 KiB by default and never exceeds 200 findings or 1 MiB; partial results expose `hasMore`, `nextCursor`, and exact continuation, while changed source state makes the cursor explicitly stale rather than mixing evaluations.
+_Avoid_: Entire input value in finding, hidden truncation, repeated raw context, unbounded error response
+
 **Queue status**:
 The fast read-only operational summary of overall health, protocol and daemon versions, Scheduler heartbeat, storage and migration health, Queue depth by Job state, and active Attempt capacity. It reports unavailable or degraded dimensions with exact evidence and next actions rather than running exhaustive host probes.
 _Avoid_: Full readiness audit, liveness bit, platform service status, silent partial result
 
 **Queue check**:
-The comprehensive read-only diagnostic that consolidates every finding from Host configuration, Startup adapter, socket permissions, storage, Path roots, and Definition readiness without stopping at the first failure. It never repairs state or inspects application-owned configuration, and returns stable codes, relevant references, and concrete next actions.
+The comprehensive read-only diagnostic that evaluates Host configuration, Startup adapter, socket permissions, storage, Path roots, and Definition readiness without stopping at the first failure, then exposes its summary and findings through Diagnostic pages. It never repairs state or inspects application-owned configuration, and returns stable codes, relevant references, and concrete next actions.
 _Avoid_: Automatic repair, application configuration probe, fail-fast probe, raw platform diagnostics
 
 **Queue event**:
