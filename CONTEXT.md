@@ -72,6 +72,10 @@ _Avoid_: Job completion, synchronous execution
 A required caller-chosen identity unique across one Queue installation for every externally initiated Trigger, generated once per invocation by ordinary local clients and preserved across retries by external gateways. Its first use atomically binds the canonical Definition identity and Trigger input to the resulting Job for as long as that Job's structured history exists; reuse with the same request returns that original Job despite later Definition revisions, reuse with a different request is a conflict, and an intentional new execution uses a new key.
 _Avoid_: Job ID, input hash, payload-based deduplication, released terminal key, timestamp deduplication
 
+**Recovery idempotency key**:
+A required caller-chosen identity for one manual Retry operation, in a namespace separate from Trigger Idempotency keys. Its first use atomically binds the target Job and resulting Attempt; reuse returns that Attempt, while reuse for a different recovery conflicts.
+_Avoid_: Trigger identity, new key after lost response, duplicate manual Attempt
+
 **Attempt**:
 One execution of a Job. A Job may have multiple Attempts while retaining its identity and history.
 _Avoid_: Duplicate Job, workflow step
@@ -141,8 +145,12 @@ Host-wide configurable ceilings defaulting to 1 MiB of Trigger input measured as
 _Avoid_: Definition-raised ceiling, memory-buffered Output, silent truncation, unbounded payload
 
 **Retry policy**:
-A Job Definition's limit and monotonic backoff for additional Attempts, disabled by the default `maxAttempts: 1`. When enabled, ordinary process failure or Execution timeout retries after 5 seconds and then doubles up to 5 minutes without jitter unless configured otherwise; Cancellation, `unknown`, and deterministic validation or resource-limit failures never retry automatically, and exit codes or diagnostics receive no service-specific interpretation. Manual retry adds an Attempt from the failed or unknown Job's immutable snapshot; retrying an unknown Job requires explicit acknowledgement that external effects may be repeated, while the unknown Attempt remains unchanged in history. A new Trigger creates a new Job from the current definition.
-_Avoid_: Runner decision, diagnostic interpretation, snapshot mutation, relabeled outcome, unconditional retry
+A Job Definition's automatic-Attempt limit and backoff, disabled by the default `maxAttempts: 1`. When enabled, ordinary process failure or Execution timeout persists both its UTC eligibility instant and monotonic delay, starting at 5 seconds and doubling to 5 minutes without jitter unless configured otherwise; restart preserves the remaining wait or makes an elapsed Retry immediately eligible, while Cancellation, `unknown`, and deterministic validation or resource-limit failures never retry automatically.
+_Avoid_: Runner decision, diagnostic interpretation, restarted backoff, snapshot mutation, relabeled outcome, unconditional retry
+
+**Manual Retry**:
+An operator-requested recovery that uses a Recovery idempotency key to add exactly one Attempt beyond the automatic limit without resetting its budget, using the failed or unknown Job's immutable snapshot. Retrying an unknown Job requires explicit acknowledgement that external effects may be repeated while leaving its prior Attempt unchanged; intentionally using the current Definition instead creates a new Job through a new Trigger.
+_Avoid_: Automatic-budget reset, duplicate recovery Attempt, hidden new Job, outcome rewrite
 
 **Job recovery**:
 The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, atomically releases an unknown Job's Execution hold only with duplicate-effect acknowledgement, and directs succeeded or cancelled Jobs to a new Trigger; retrying a Schedule-originated Job also rejects while another Job from that Schedule is nonterminal or holds unresolved execution and identifies the blocker.
