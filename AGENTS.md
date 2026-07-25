@@ -42,9 +42,10 @@ conflicts instead of silently overriding them.
 
 - The Queue protocol is the only client interface. SQLite, artifacts, logs, and
   process state are not client APIs.
-- The Command Runner accepts a structured executable, argument vector, standard
-  input, working directory, and Job environment. Never construct or evaluate
-  shell text.
+- The Command Runner uses a fixed structured executable, argument vector, and
+  working directory, and delivers the complete validated Trigger input as
+  canonical JSON on standard input. Wrappers own input transformation. Never
+  construct or evaluate shell text.
 - The Queue daemon never inherits a submitting client's environment.
 - Keep model-facing feedback concise and structured, with stable codes, exact
   timestamps, bounded Output, and direct references.

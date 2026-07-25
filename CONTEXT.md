@@ -29,8 +29,8 @@ A durable request that creates a Job from a Job Definition. A Trigger may be man
 _Avoid_: Job, inline execution, workflow transition
 
 **Trigger input**:
-A JSON value validated against the Job Definition's declared schema and captured in the Job snapshot. Command mappings may pass complete input values as argument or standard-input values but never evaluate shell or textual templates.
-_Avoid_: Definition edit, shell interpolation, unvalidated form field
+A JSON value validated against the Job Definition's declared schema and captured in the Job snapshot. The Command Runner delivers it whole as canonical JSON on standard input, while wrappers own all interpretation and transformation.
+_Avoid_: Definition edit, argument mapping DSL, partial interpolation, shell template, unvalidated form field
 
 **Hook**:
 A registered reaction to a terminal Job event that durably Triggers another Job Definition without changing or waiting on the source Job's outcome.
@@ -41,8 +41,8 @@ A causal sequence of Hook-triggered Jobs bounded by a configurable depth fuse. T
 _Avoid_: Dependency graph, cycle detection, Schedule
 
 **Job payload**:
-Opaque runner-specific input stored and delivered by the Job queue but interpreted only by the selected Runner. A command payload uses a structured executable, argument vector, working directory, and optional standard input rather than implicit shell text.
-_Avoid_: Queue instruction, workflow definition, raw shell command
+Opaque runner-specific input stored and delivered by the Job queue but interpreted only by the selected Runner. A command payload fixes a structured executable, argument vector, and working directory, while Trigger input remains separate and cannot rewrite that configuration.
+_Avoid_: Queue instruction, workflow definition, Trigger-time command rewrite, raw shell command
 
 **Job environment**:
 The explicit environment assembled for one Job from a small daemon baseline, declared non-secret values, named secret references provided by Secret resolvers, and an isolated per-Attempt temporary directory exposed through standard temporary-directory variables. It never inherits the submitting client's environment or loads `.env` automatically; sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
@@ -129,8 +129,8 @@ An execution adapter selected by a Job that interprets its runner-specific paylo
 _Avoid_: Shared job processor, queue backend, workflow engine
 
 **Command Runner**:
-The generic Runner that invokes one structured executable with arguments, working directory, standard input, Job environment, and an optional supervisor-provided result path while treating nested tools and services as opaque. Harness and container integrations belong behind invoked wrappers, and a command remains responsible for result validation and cleaning up external resources it creates.
-_Avoid_: Shell evaluator, stdout parser, model adapter, Docker adapter
+The generic Runner that invokes one fixed structured executable with arguments and working directory, delivers the complete Trigger input as canonical JSON on standard input, supplies the Job environment and optional result path, and treats nested tools and services as opaque. Harness and container integrations belong behind invoked wrappers, and a command remains responsible for input interpretation, result validation, and cleaning up external resources it creates.
+_Avoid_: Argument mapping engine, shell evaluator, stdout parser, model adapter, Docker adapter
 
 **Concurrency key**:
 A caller-declared resource identity that prevents Jobs with the same key from having active Attempts at the same time while unrelated Jobs remain eligible for parallel dispatch.
