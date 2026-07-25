@@ -61,8 +61,8 @@ A host-local mapping from a named secret reference to an executable and argument
 _Avoid_: Definition-owned resolver, inherited secret, persisted secret, sourced shell file
 
 **Host configuration**:
-The single versioned host-local bootstrap document containing Queue installation settings, Path roots, and Secret resolvers needed before the daemon can serve the Queue protocol. The OMQueue CLI atomically manages and checks it without live file watching, and reports explicitly when an applied change requires a daemon restart.
-_Avoid_: Client environment, live-watched configuration, platform manifest settings, SQLite bootstrap record
+The single versioned strict-JSON bootstrap document at `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, containing Queue installation settings, Path roots, and Secret resolvers needed before the daemon can serve the Queue protocol. The OMQueue CLI atomically manages and checks it without live file watching, and reports explicitly when an applied change requires a daemon restart.
+_Avoid_: Client environment, live-watched configuration, platform-specific config path, platform manifest settings, SQLite bootstrap record, YAML or TOML config
 
 **Path root**:
 A named host-local mapping used by Job Definitions to resolve portable executable, working-directory, and input paths. Absolute paths remain valid but are reported as host-specific.
