@@ -101,7 +101,7 @@ A renewable fenced ownership claim bound to one Attempt supervisor, heartbeated 
 _Avoid_: Retry timer, Schedule lateness, Execution timeout, duplicate-execution permission, success evidence
 
 **Attempt outcome**:
-A Runner's normalized mechanical report of running state or terminal success, failure, timeout, cancellation, or an unknown result, with process exit metadata, concise diagnostics, and Output or Result artifact references. It does not interpret service-specific content; a Runner may suggest whether a failure is recoverable, but the Job queue applies the Job's Retry policy, and every terminal outcome is immutable, so later evidence may be attached to an unknown Attempt but never relabels it as succeeded or failed.
+A Runner's normalized mechanical report of running state or terminal success, failure, timeout, cancellation, or an unknown result, with process exit metadata, concise diagnostics, and Output or Result artifact references. It does not interpret service-specific content; the Job queue classifies only mechanical outcome for the Job's Retry policy, and every terminal outcome is immutable, so later evidence may be attached to an unknown Attempt but never relabels it as succeeded or failed.
 _Avoid_: Business-result interpretation, raw runner output, retry decision, operator-declared outcome
 
 **Queue error code**:
@@ -141,8 +141,8 @@ Host-wide configurable ceilings defaulting to 1 MiB of Trigger input, 64 MiB of 
 _Avoid_: Definition-raised ceiling, memory-buffered Output, silent truncation, unbounded payload
 
 **Retry policy**:
-A Job Definition's limit and backoff for additional Attempts. It defaults to one Attempt, must be explicitly enabled for automatic retries, and never automatically retries an unknown outcome. Manual retry adds an Attempt from the failed or unknown Job's immutable snapshot; retrying an unknown Job requires explicit acknowledgement that external effects may be repeated, while the unknown Attempt remains unchanged in history. A new Trigger creates a new Job from the current definition.
-_Avoid_: Runner decision, snapshot mutation, relabeled outcome, unconditional retry
+A Job Definition's limit and monotonic backoff for additional Attempts, disabled by the default `maxAttempts: 1`. When enabled, ordinary process failure or Execution timeout retries after 5 seconds and then doubles up to 5 minutes without jitter unless configured otherwise; Cancellation, `unknown`, and deterministic validation or resource-limit failures never retry automatically, and exit codes or diagnostics receive no service-specific interpretation. Manual retry adds an Attempt from the failed or unknown Job's immutable snapshot; retrying an unknown Job requires explicit acknowledgement that external effects may be repeated, while the unknown Attempt remains unchanged in history. A new Trigger creates a new Job from the current definition.
+_Avoid_: Runner decision, diagnostic interpretation, snapshot mutation, relabeled outcome, unconditional retry
 
 **Job recovery**:
 The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, unknown outcomes require duplicate-effect acknowledgement, and succeeded or cancelled Jobs direct the operator to a new Trigger.
