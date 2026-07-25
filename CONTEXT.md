@@ -24,6 +24,10 @@ _Avoid_: Blind overwrite, duplicate identical revision, live configuration file,
 A computed host-specific diagnostic separate from a Job Definition's durable identity and revisions. Structural validation is mandatory for storage, while a structurally valid but host-unready definition may be stored disabled with all missing executable, Path root, and secret references reported together. Enabling requires a successful readiness check at that instant; later host drift is reported without silently rewriting or disabling the definition.
 _Avoid_: Invalid stored schema, hidden missing dependency, permanent host binding, automatic definition edit
 
+**Definition reference**:
+A durable link from a Schedule to its target Job Definition, requiring the Definition to be enabled when the Schedule is enabled. Disabling or archiving a referenced Definition fails without cascade under `DEFINITION_IN_USE`, listing every blocking Schedule identity and the exact actions needed to proceed.
+_Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, silent dependency change
+
 **Job**:
 One execution created from a Job Definition and tracked by the Job queue under a stable identity. It owns an immutable snapshot of the definition accepted by its Trigger, so later definition edits affect only future Jobs.
 _Avoid_: Job Definition, mutable execution plan, Workflow, pipeline, step
