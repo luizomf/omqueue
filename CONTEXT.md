@@ -21,8 +21,8 @@ A portable Job Definition or Schedule document used to create a durable identity
 _Avoid_: Blind overwrite, duplicate identical revision, live configuration file, second source of truth
 
 **Definition readiness**:
-A computed host-specific diagnostic separate from a Job Definition's durable identity and revisions. Structural validation is mandatory for storage, while a structurally valid but host-unready definition may be stored disabled with all missing executable and Path root dependencies reported together. Enabling requires a successful readiness check at that instant; later host drift is reported without silently rewriting or disabling the definition.
-_Avoid_: Invalid stored schema, hidden missing dependency, permanent host binding, automatic definition edit
+A computed host-specific diagnostic separate from a Job Definition's durable identity and revisions. A structurally valid but host-unready revision may be stored only for a new or already disabled Definition; updating an enabled Definition requires successful readiness and compatibility checks atomically, with failure preserving its current revision and status. Enabling also requires readiness at that instant, while later host drift is reported without silently rewriting or disabling the Definition.
+_Avoid_: Enabled host-unready revision, hidden missing dependency, implicit disable during apply, invalid stored schema, permanent host binding, automatic definition edit
 
 **Definition status**:
 The administrative lifecycle value `enabled`, `disabled`, or `archived`. Restoring an archived Job Definition preserves its identity, revisions, and history but returns it as `disabled`, requiring a fresh readiness check and explicit enable before future Triggers.
