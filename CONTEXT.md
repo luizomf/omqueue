@@ -128,6 +128,10 @@ _Avoid_: Active-artifact collection, broken file reference, permanent Queue arch
 A Job Definition's limit and backoff for additional Attempts. It defaults to one Attempt, must be explicitly enabled for automatic retries, and never automatically retries an unknown outcome. Manual retry adds an Attempt from the failed or unknown Job's immutable snapshot; retrying an unknown Job requires explicit acknowledgement that external effects may be repeated, while the unknown Attempt remains unchanged in history. A new Trigger creates a new Job from the current definition.
 _Avoid_: Runner decision, snapshot mutation, relabeled outcome, unconditional retry
 
+**Job recovery**:
+The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, unknown outcomes require duplicate-effect acknowledgement, and succeeded or cancelled Jobs direct the operator to a new Trigger.
+_Avoid_: Generic rerun, hidden new Job, reconcile-as-retry, terminal outcome rewrite
+
 **Execution timeout**:
 An optional Job Definition limit that initiates Cancellation and records a timed-out Attempt when exceeded. Jobs have no mandatory or inferred timeout because valid execution duration is workload-dependent.
 _Avoid_: Global deadline, duration guess, queue-stall prevention
