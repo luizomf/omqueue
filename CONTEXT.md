@@ -124,6 +124,10 @@ _Avoid_: Service result, buffered process output, silently truncated success, da
 The bounded Queue-protocol presentation of each Output stream, showing the first 2 KiB, last 6 KiB, omitted and total byte counts, expiry state, and a direct artifact reference. Full reads use byte cursors with chunks capped at 64 KiB and identify each chunk as UTF-8 when valid or Base64 otherwise; the CLI writes exact bytes only under explicit `output read --raw`, while Queue events announce available offsets rather than embedding Output bytes.
 _Avoid_: Automatic binary terminal output, entire log in Job summary, Output bytes in Queue event, hidden omission, line-number cursor, lossy decoding
 
+**Output limit breach**:
+The mechanical failure raised at the first byte beyond an Attempt's combined Output limit, preserving every byte already captured plus any valid Result reference before initiating the standard graceful-then-forced termination of its process group. The supervisor drains but does not persist later bytes to avoid pipe deadlock, and records `OUTPUT_LIMIT_EXCEEDED` regardless of a subsequent zero exit without retrying automatically or rolling back external effects.
+_Avoid_: Deleted captured Output, ignored process, silently truncated success, unbounded grace-period storage
+
 **Result artifact**:
 An opaque service result that a wrapper may write atomically to the supervisor-provided result path and that the Job queue attaches when present. Absence is a normal null reference; the queue verifies only path ownership and resource bounds, never presence, schema, or service-specific meaning.
 _Avoid_: Required result mode, parsed stdout, queue-generated business result, model response contract
