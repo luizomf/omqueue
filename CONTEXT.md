@@ -57,8 +57,8 @@ The atomic durable acceptance of a Job that returns its identity and initial sta
 _Avoid_: Job completion, synchronous execution
 
 **Idempotency key**:
-A caller-chosen identity for retrying one uncertain Job submission. Reusing it with the same payload returns the original Job; reusing it with a different payload is a conflict.
-_Avoid_: Job ID, timestamp deduplication
+A required caller-chosen identity for every externally initiated Trigger, generated once per invocation by ordinary local clients and preserved across retries by external gateways. Its first use atomically binds the canonical Trigger request to the resulting Job; reuse with the same request returns that Job, while reuse with a different request is a conflict.
+_Avoid_: Job ID, input hash, payload-based deduplication, timestamp deduplication
 
 **Attempt**:
 One execution of a Job. A Job may have multiple Attempts while retaining its identity and history.
