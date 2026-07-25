@@ -1,0 +1,101 @@
+# Project Guidelines
+
+## Repository Context
+
+OMQueue is a private project for a durable, per-user, per-host local Job queue
+and Scheduler on macOS and Linux. The runtime targets TypeScript on Node.js 24,
+and models are primary operators of its structured local interface.
+
+## Sources of Truth
+
+- `docs/spec.md` defines observable product behavior when it exists.
+- `CONTEXT.md` defines canonical domain language.
+- `docs/adr/` records durable architecture decisions.
+- GitHub Issues hold specs and executable units of work.
+
+Read the applicable sources before changing behavior or architecture. Surface
+conflicts instead of silently overriding them.
+
+## Working Agreements
+
+- Keep changes small, explicit, complete, and easy to inspect.
+- Prefer one package initially and modules separated by real responsibility.
+- Use small interfaces, explicit names, strict types at boundaries, and validate
+  all external input.
+- Add dependencies and abstractions only for a current need.
+- Do not introduce a generic storage abstraction without a second durable
+  backend with observable differences; follow ADR 0001.
+- Use the canonical terms from `CONTEXT.md` in code, tests, issues, and docs.
+- Use the user's language in chat. Use English for code, comments, repository
+  documentation, issues, and commits.
+- Ask only when ambiguity materially changes behavior, safety, scope, or
+  required authority.
+
+## Product Boundaries
+
+- The Queue protocol is the only client interface. SQLite, artifacts, logs, and
+  process state are not client APIs.
+- The Command Runner accepts a structured executable, argument vector, standard
+  input, working directory, and Job environment. Never construct or evaluate
+  shell text.
+- The Queue daemon never inherits a submitting client's environment.
+- Keep model-facing feedback concise and structured, with stable codes, exact
+  timestamps, bounded Output, and direct references.
+- Do not turn deferred possibilities into permanent product rejections.
+
+## Security
+
+- Never commit secrets, `.env` files, credentials, Pi sessions, conversations,
+  runtime databases or artifacts, real logs, PIDs, or sockets.
+- Redact sensitive Output and diagnostics.
+- Preserve unrelated work and never force-push or use destructive Git commands
+  without explicit approval.
+
+## Verification
+
+- Exercise domain behavior against real temporary SQLite databases.
+- Use a controlled clock and deterministic fixture executables for output,
+  signals, descendants, Cancellation, Result artifacts, and resource limits.
+- Test through the production Queue protocol interface and cover versioned
+  migrations.
+- Keep the regular suite hermetic: no real models, Docker, SSH, TTS, credentials,
+  or user data. Real integrations are opt-in smoke tests.
+- Assert observable behavior and invariants, not provider names or incidental
+  configuration values.
+- Run the relevant formatter, type checker, and tests. State clearly what was
+  inspected but not executed.
+
+## Agent skills
+
+### Issue tracker
+
+Specs and issues are tracked in this repository's private GitHub Issues. See
+`docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the standard omskills category and state labels. See
+`docs/agents/triage-labels.md`.
+
+### Domain docs
+
+This is a single-context repository with `CONTEXT.md` at the root and durable
+architecture decisions under `docs/adr/`. See `docs/agents/domain.md`.
+
+## Git as Project Memory
+
+Use Git as the durable backup, checkpoint system, and memory for this project:
+
+- Inspect Git status, recent history, and relevant diffs before resuming work.
+- Treat every coherent repository edit as checkpoint-worthy: verify it, commit
+  it, and push it unless the owner explicitly says not to or the push is blocked.
+- Create a checkpoint before risky experiments or broad changes.
+- Use conventional commits and explain non-obvious intent in commit bodies or
+  project docs.
+- Keep the working tree understandable and do not mix unrelated changes.
+- Never use Git to store secrets, raw conversations, or generated runtime state.
+
+Keep the GitHub repository private. Use issues and short-lived branches for
+substantial features. Tiny workflow or documentation adjustments may be
+committed directly when requested. Release and version changes require explicit
+authorization.
