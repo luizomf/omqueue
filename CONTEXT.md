@@ -192,6 +192,10 @@ _Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedde
 The integer `protocolVersion` carried by every Queue-protocol request, with responses echoing the request identity. Evolution within one major is additive and preserves existing meaning, while an unsupported major is rejected before effects with supported versions and an upgrade action.
 _Avoid_: Package-version lockstep, prefixed version string, best-effort incompatible request, repurposed field
 
+**Protocol frame**:
+One UTF-8 NDJSON, or JSON Lines, object bounded to 2 MiB on the user-private Queue-protocol socket. Ordinary connections carry one request and response, while `watch` owns a dedicated acknowledged stream of event and heartbeat frames; Output uses bounded chunk reads rather than oversized frames.
+_Avoid_: Binary protocol, multiplexed connection, pipelined request, pretty-printed frame, unbounded response
+
 **OMQueue CLI**:
 The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json` without TTY-dependent format switching. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
 _Avoid_: Database client, implicit output switching, log-scraping interface, model-only command
