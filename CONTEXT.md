@@ -161,8 +161,8 @@ An execution adapter selected by a Job that interprets its runner-specific paylo
 _Avoid_: Shared job processor, queue backend, workflow engine
 
 **Command Runner**:
-The generic Runner that invokes one fixed structured executable with arguments and working directory, delivers the complete Trigger input as canonical JSON on standard input, supplies the Command environment and optional result path, and treats nested tools and services as opaque. Harness and container integrations belong behind invoked wrappers, and a command remains responsible for input interpretation, result validation, security, credentials, and cleaning up external resources it creates.
-_Avoid_: Argument mapping engine, shell evaluator, stdout parser, model adapter, Docker adapter
+The generic Runner that invokes one fixed structured executable with arguments and working directory, delivers the complete Trigger input as canonical JSON and then closes standard input, supplies the Command environment and optional result path, and captures standard output and error without providing a PTY, interactive session, or socket proxy. The command remains free to create its own subprocesses, PTYs, sockets, network access, and filesystem effects while owning input interpretation, orchestration, security, credentials, result validation, and cleanup of external resources.
+_Avoid_: Argument mapping engine, execution sandbox, interactive Queue session, shell evaluator, stdout parser, model adapter, Docker adapter
 
 **Concurrency key**:
 A Job Definition's optional fixed resource identity, captured in each Job snapshot, that permits at most one active Attempt across Jobs with that key while unrelated work remains eligible for FIFO dispatch. The first delivery supports one literal key per Definition with no Trigger override or dynamic mapping.

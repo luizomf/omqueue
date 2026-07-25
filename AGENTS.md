@@ -73,6 +73,8 @@ conflicts instead of silently overriding them.
 - OMQueue protects Queue integrity, not the host from an authorized Job. The
   invoked command or wrapper owns credentials, application security, and remote
   access; do not add Secret management or application policy to the Queue.
+- The Command Runner does not provide an interactive session, PTY, or socket
+  proxy, but it never blocks the command from creating or using those itself.
 - Keep model-facing feedback concise and structured, with stable codes, exact
   timestamps, bounded Output, and direct references.
 - Use monotonic time for durations, leases, backoff, and grace periods; use UTC
