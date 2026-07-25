@@ -152,6 +152,14 @@ _Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedde
 The human and model presentation adapter for the Queue protocol, with concise readable output by default and stable structured output under `--json` without TTY-dependent format switching. Both modes carry the same identities, codes, exact timestamps, relevant evidence, direct references, and next actions so operators do not need to correlate host files.
 _Avoid_: Database client, implicit output switching, log-scraping interface, model-only command
 
+**Queue status**:
+The fast read-only operational summary of overall health, protocol and daemon versions, Scheduler heartbeat, storage and migration health, Queue depth by Job state, and active Attempt capacity. It reports unavailable or degraded dimensions with exact evidence and next actions rather than running exhaustive host probes.
+_Avoid_: Full readiness audit, liveness bit, platform service status, silent partial result
+
+**Queue check**:
+The comprehensive read-only diagnostic that consolidates every finding from Host configuration, Startup adapter, socket permissions, storage, Path roots, Secret resolvers, and Definition readiness without stopping at the first failure. It never repairs state or reveals secret values, and returns stable codes, relevant references, and concrete next actions.
+_Avoid_: Automatic repair, fail-fast probe, raw platform diagnostics, secret display
+
 **Queue event**:
 An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol.
 _Avoid_: Log line, conversational notification
