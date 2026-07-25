@@ -21,7 +21,7 @@ A portable Job Definition or Schedule document used to create a durable identity
 _Avoid_: Blind overwrite, duplicate identical revision, live configuration file, second source of truth
 
 **Definition readiness**:
-A computed host-specific diagnostic separate from a Job Definition's durable identity and revisions. Structural validation is mandatory for storage, while a structurally valid but host-unready definition may be stored disabled with all missing executable, Path root, and secret references reported together. Enabling requires a successful readiness check at that instant; later host drift is reported without silently rewriting or disabling the definition.
+A computed host-specific diagnostic separate from a Job Definition's durable identity and revisions. Structural validation is mandatory for storage, while a structurally valid but host-unready definition may be stored disabled with all missing executable and Path root dependencies reported together. Enabling requires a successful readiness check at that instant; later host drift is reported without silently rewriting or disabling the definition.
 _Avoid_: Invalid stored schema, hidden missing dependency, permanent host binding, automatic definition edit
 
 **Definition reference**:
@@ -56,16 +56,12 @@ _Avoid_: Dependency graph, cycle detection, Schedule
 Opaque runner-specific input stored and delivered by the Job queue but interpreted only by the selected Runner. A command payload fixes a structured executable, argument vector, and working directory, while Trigger input remains separate and cannot rewrite that configuration.
 _Avoid_: Queue instruction, workflow definition, Trigger-time command rewrite, raw shell command
 
-**Job environment**:
-The explicit environment assembled from `HOME`, `USER`, `LOGNAME`, a fixed `PATH=/usr/bin:/bin`, protected `OMQUEUE_*` values, declared non-secret values, named references provided by Secret resolvers, and isolated per-Attempt temporary-directory variables. The Job snapshot and summary identify every variable source and injected secret reference without storing values; the environment never inherits from the submitting client or loads `.env` automatically, sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
-_Avoid_: Client environment snapshot, shared temporary directory, automatic `.env`, hidden secret injection, logged secret, sandbox claim
-
-**Secret resolver**:
-A host-local mapping from a named secret reference to an executable and argument vector invoked without a shell at Attempt start. Portable Job Definitions may name references but cannot choose resolver commands; resolved values enter only the declared Job environment and are never written to durable state or diagnostics.
-_Avoid_: Definition-owned resolver, inherited secret, persisted secret, sourced shell file
+**Command environment**:
+The mechanical process environment containing `HOME`, `USER`, `LOGNAME`, a fixed `PATH=/usr/bin:/bin`, protected `OMQUEUE_*` values, and isolated per-Attempt temporary-directory variables. OMQueue offers no custom environment or Secret injection, never inherits from the submitting client, and does not load, inspect, or redact application configuration; the invoked command owns any `.env`, credential store, file, or remote access it chooses to use.
+_Avoid_: Client environment snapshot, Definition environment map, Secret resolver, automatic `.env`, Output redaction claim, sandbox claim
 
 **Host configuration**:
-The single versioned strict-JSON bootstrap document at `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, containing Queue installation settings, Path roots, and Secret resolvers needed before the daemon can serve the Queue protocol. The OMQueue CLI atomically manages and checks it without live file watching, and reports explicitly when an applied change requires a daemon restart.
+The single versioned strict-JSON bootstrap document at `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, containing Queue installation settings and Path roots needed before the daemon can serve the Queue protocol. The OMQueue CLI atomically manages and checks it without live file watching, and reports explicitly when an applied change requires a daemon restart.
 _Avoid_: Client environment, live-watched configuration, platform-specific config path, platform manifest settings, SQLite bootstrap record, YAML or TOML config
 
 **Path root**:
@@ -165,7 +161,7 @@ An execution adapter selected by a Job that interprets its runner-specific paylo
 _Avoid_: Shared job processor, queue backend, workflow engine
 
 **Command Runner**:
-The generic Runner that invokes one fixed structured executable with arguments and working directory, delivers the complete Trigger input as canonical JSON on standard input, supplies the Job environment and optional result path, and treats nested tools and services as opaque. Harness and container integrations belong behind invoked wrappers, and a command remains responsible for input interpretation, result validation, and cleaning up external resources it creates.
+The generic Runner that invokes one fixed structured executable with arguments and working directory, delivers the complete Trigger input as canonical JSON on standard input, supplies the Command environment and optional result path, and treats nested tools and services as opaque. Harness and container integrations belong behind invoked wrappers, and a command remains responsible for input interpretation, result validation, security, credentials, and cleaning up external resources it creates.
 _Avoid_: Argument mapping engine, shell evaluator, stdout parser, model adapter, Docker adapter
 
 **Concurrency key**:
@@ -221,8 +217,8 @@ The fast read-only operational summary of overall health, protocol and daemon ve
 _Avoid_: Full readiness audit, liveness bit, platform service status, silent partial result
 
 **Queue check**:
-The comprehensive read-only diagnostic that consolidates every finding from Host configuration, Startup adapter, socket permissions, storage, Path roots, Secret resolvers, and Definition readiness without stopping at the first failure. It never repairs state or reveals secret values, and returns stable codes, relevant references, and concrete next actions.
-_Avoid_: Automatic repair, fail-fast probe, raw platform diagnostics, secret display
+The comprehensive read-only diagnostic that consolidates every finding from Host configuration, Startup adapter, socket permissions, storage, Path roots, and Definition readiness without stopping at the first failure. It never repairs state or inspects application-owned configuration, and returns stable codes, relevant references, and concrete next actions.
+_Avoid_: Automatic repair, application configuration probe, fail-fast probe, raw platform diagnostics
 
 **Queue event**:
 An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol. A configurable window defaulting to thirty days or 250,000 events, whichever limit is reached first, removes old events without deleting structured Job history; an older consumer cursor is rejected with the available sequence bounds, lost time interval, and an explicit resynchronization action rather than advancing silently.

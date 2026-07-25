@@ -64,9 +64,13 @@ conflicts instead of silently overriding them.
   working directory, and delivers the complete validated Trigger input as
   canonical JSON on standard input. Wrappers own input transformation. Never
   construct or evaluate shell text.
-- The Queue daemon never inherits a submitting client's environment.
+- The Queue daemon never inherits a submitting client's environment. It supplies
+  only the canonical Command environment defined in `CONTEXT.md`.
 - Path roots are portability aliases, not a sandbox. Do not inspect, allowlist,
   or reinterpret the behavior of an authorized command.
+- OMQueue protects Queue integrity, not the host from an authorized Job. The
+  invoked command or wrapper owns credentials, application security, and remote
+  access; do not add Secret management or application policy to the Queue.
 - Keep model-facing feedback concise and structured, with stable codes, exact
   timestamps, bounded Output, and direct references.
 - Use monotonic time for durations, leases, backoff, and grace periods; use UTC
@@ -77,7 +81,8 @@ conflicts instead of silently overriding them.
 
 - Never commit secrets, `.env` files, credentials, Pi sessions, conversations,
   runtime databases or artifacts, real logs, PIDs, or sockets.
-- Redact sensitive Output and diagnostics.
+- Treat command Output as opaque bytes and do not claim secret detection or
+  redaction. Queue-owned diagnostics must not copy environment or file contents.
 - Preserve unrelated work and never force-push or use destructive Git commands
   without explicit approval.
 
