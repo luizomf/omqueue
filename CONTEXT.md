@@ -133,7 +133,7 @@ A Job Definition's limit and monotonic backoff for additional Attempts, disabled
 _Avoid_: Runner decision, diagnostic interpretation, snapshot mutation, relabeled outcome, unconditional retry
 
 **Job recovery**:
-The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, unknown outcomes require duplicate-effect acknowledgement, and succeeded or cancelled Jobs direct the operator to a new Trigger.
+The explicit choice to retry an eligible failed or unknown Job from its immutable snapshot, Trigger a new Job from the current Definition, or reconcile execution evidence without starting work. Retry rejects active or automatically progressing Jobs, unknown outcomes require duplicate-effect acknowledgement, and succeeded or cancelled Jobs direct the operator to a new Trigger; retrying a Schedule-originated Job also rejects while another nonterminal Job from that Schedule exists and identifies the blocker, preserving the Schedule's overlap rule.
 _Avoid_: Generic rerun, hidden new Job, reconcile-as-retry, terminal outcome rewrite
 
 **Execution timeout**:
