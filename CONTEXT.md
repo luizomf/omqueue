@@ -69,7 +69,7 @@ The atomic durable acceptance of a Job that returns its identity and initial sta
 _Avoid_: Job completion, synchronous execution
 
 **Idempotency key**:
-A required caller-chosen identity for every externally initiated Trigger, generated once per invocation by ordinary local clients and preserved across retries by external gateways. Its first use atomically binds the canonical Trigger request to the resulting Job for as long as that Job's structured history exists; reuse with the same request returns that Job, reuse with a different request is a conflict, and an intentional new execution uses a new key.
+A required caller-chosen identity unique across one Queue installation for every externally initiated Trigger, generated once per invocation by ordinary local clients and preserved across retries by external gateways. Its first use atomically binds the canonical Definition identity and Trigger input to the resulting Job for as long as that Job's structured history exists; reuse with the same request returns that original Job despite later Definition revisions, reuse with a different request is a conflict, and an intentional new execution uses a new key.
 _Avoid_: Job ID, input hash, payload-based deduplication, released terminal key, timestamp deduplication
 
 **Attempt**:
