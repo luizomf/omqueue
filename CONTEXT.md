@@ -137,8 +137,8 @@ An optional user-level platform integration that starts the portable Queue daemo
 _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installation
 
 **Queue protocol**:
-The versioned structured local interface through which all clients manage and observe the Queue daemon. CLI and model integrations are presentation adapters and never read the database or artifact files directly.
-_Avoid_: SQLite API, log scraping, model-specific backend
+The versioned structured local interface through which all clients manage and observe the Queue daemon, served exclusively through a user-private Unix domain socket; external gateways such as SSH forced commands may invoke a local client but never expose the daemon over TCP. CLI and model integrations are presentation adapters and never read the database or artifact files directly.
+_Avoid_: SQLite API, log scraping, model-specific backend, TCP listener, embedded remote gateway
 
 **Queue event**:
 An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol.
