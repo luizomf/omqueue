@@ -38,6 +38,21 @@ conflicts instead of silently overriding them.
 - Ask only when ambiguity materially changes behavior, safety, scope, or
   required authority.
 
+## Delivery Convergence
+
+- Freeze the approved spec or issue before implementation. Implementation-era
+  documentation may clarify delivery but does not create new acceptance criteria.
+- Use one accountable implementation pass, one independent whole-diff review as
+  evidence, and one consolidated correction pass. A targeted re-review is
+  justified only when corrections materially change behavior, durable data,
+  security, or acceptance evidence.
+- Review findings must identify a reachable failure, regression, security issue,
+  or violation of the approved contract. If work does not converge, simplify,
+  split, or stop instead of launching autonomous writer/reviewer loops.
+- Treat the queue in `luizomf/ompi-old` as Pi-specific historical evidence, not
+  the initial implementation baseline. Port individual invariants and test
+  scenarios only after validating them against the current OMQueue contract.
+
 ## Product Boundaries
 
 - The Queue protocol is the only client interface. SQLite, artifacts, logs, and
