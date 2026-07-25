@@ -172,6 +172,10 @@ _Avoid_: Cluster member, replicated queue, copied runtime directory, shared supe
 The single long-lived local process that hosts the Scheduler and Dispatcher for one Queue installation while durable state remains outside the process. Stopping or restarting it preserves active Attempt supervisors by default; terminating work always requires explicit Cancellation.
 _Avoid_: System service, multi-user service, clustered service, OS cron, workflow daemon, separate scheduler service
 
+**Daemon start mode**:
+The exclusive way one Queue daemon is launched: `startup start` delegates background operation to an installed Startup adapter, while `daemon run` stays attached in the foreground for manual use and development. OMQueue never self-daemonizes, and an existing installation owner causes a second start to fail with identity and recovery diagnostics.
+_Avoid_: Duplicate daemon, hidden background process, manual process discovery, self-daemonization
+
 **Startup adapter**:
 An optional user-level platform integration generated and owned by OMQueue to start the portable Queue daemon through launchd or systemd; its manifest is not public configuration and the core remains platform-neutral. Installation converges the user service and reports success only after Queue-protocol verification, with failures leaving the adapter inspectable and actionable diagnostics; checks report manifest drift, and removal refuses while Attempts are active before stopping the daemon and deleting the adapter without deleting durable Jobs.
 _Avoid_: Queue daemon, mandatory installer, root service, adapter-only installation, forced teardown, hand-edited platform manifest
