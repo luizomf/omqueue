@@ -196,6 +196,10 @@ _Avoid_: Queue-owned agent instruction, reconstructed context, stdout as prompt,
 The Queue daemon component that turns due Occurrences into Jobs. It accepts explicit instants or calendar rules with an IANA time zone, never relative or natural-language dates.
 _Avoid_: Dispatcher, workflow coordinator, natural-language date parser
 
+**Cron rule**:
+The canonical five-field numeric recurrence syntax for a Schedule, supporting `*`, lists, ranges, and steps with Sunday accepted as `0` or `7` and normalized to `0`. It excludes seconds, day or month names, and nonstandard aliases such as `@daily` and `@reboot`.
+_Avoid_: Named field, natural language, nonstandard alias, seconds field
+
 **Schedule**:
 A durable one-time ISO 8601 instant or recurring five-field cron expression with one-minute resolution and traditional day-of-month/day-of-week OR semantics that produces Occurrences for one Job Definition in an explicit IANA time zone. It has a stable identity and immutable numbered revisions: editing its rule, target, Trigger input, or Late policy creates a revision used only by future Occurrences, while recorded Occurrences identify the revision that planned them. Each terminal Job leaves future recurrence unchanged; the Schedule permits at most one nonterminal Job at a time, disabling or archiving affects only future Occurrences, a nonexistent daylight-saving minute produces nothing, and a repeated local minute produces at most one Occurrence.
 _Avoid_: Job, mutable revision, overlapping execution, conjunctive day-field semantics, failure-driven auto-disable, relative date, sub-minute timer, custom recurrence language, destructive deletion, implicit catch-up
