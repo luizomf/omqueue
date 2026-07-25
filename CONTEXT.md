@@ -193,7 +193,7 @@ The comprehensive read-only diagnostic that consolidates every finding from Host
 _Avoid_: Automatic repair, fail-fast probe, raw platform diagnostics, secret display
 
 **Queue event**:
-An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol. A window bounded by both age and event count removes old events without deleting structured Job history; an older consumer cursor is rejected with the available sequence bounds, lost time interval, and an explicit resynchronization action rather than advancing silently.
+An append-only structured lifecycle record with a durable sequence, available for catch-up and live subscription through the Queue protocol. A configurable window defaulting to thirty days or 250,000 events, whichever limit is reached first, removes old events without deleting structured Job history; an older consumer cursor is rejected with the available sequence bounds, lost time interval, and an explicit resynchronization action rather than advancing silently.
 _Avoid_: Log line, conversational notification, unbounded event history, silent cursor reset
 
 **Agent adapter**:
