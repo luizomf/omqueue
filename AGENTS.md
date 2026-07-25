@@ -8,10 +8,17 @@ and models are primary operators of its structured local interface.
 
 ## Sources of Truth
 
-- `docs/spec.md` defines observable product behavior when it exists.
+- `docs/spec.md` defines the current observable product contract when it exists.
 - `CONTEXT.md` defines canonical domain language.
 - `docs/adr/` records durable architecture decisions.
 - GitHub Issues hold specs and executable units of work.
+
+Development is spec-driven: when implementation and the approved spec conflict,
+the spec controls until an explicit product decision revises it. Update the spec
+before or with an observable behavior change; code and tests must not silently
+redefine the product. Keep the contract evolvable by describing delivered
+capabilities and genuine invariants without turning deferred possibilities into
+permanent rejections.
 
 Read the applicable sources before changing behavior or architecture. Surface
 conflicts instead of silently overriding them.
