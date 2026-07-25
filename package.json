@@ -1,0 +1,25 @@
+{
+  "name": "omqueue",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Durable per-user, per-host local Job queue and Scheduler",
+  "type": "module",
+  "bin": {
+    "omqueue": "dist/src/bin.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" package.json tsconfig.json README.md docs/host-configuration.md",
+    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\" package.json tsconfig.json README.md docs/host-configuration.md",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "prettier": "^3.5.0",
+    "typescript": "^5.9.0"
+  }
+}

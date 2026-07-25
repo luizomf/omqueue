@@ -1,0 +1,110 @@
+# Host configuration
+
+OMQueue has one bootstrap Host configuration at
+`${XDG_CONFIG_HOME:-$HOME/.config}/omqueue/config.json`. The document is strict,
+versioned JSON. The CLI is currently the only supported writer:
+
+```sh
+omqueue config validate ./host.json
+omqueue config apply ./host.json
+```
+
+Add `--json` to either command for stable structured output. `apply` validates the
+whole input before writing a temporary private file and atomically replacing
+`config.json`. Reapplying byte-identical canonical content does not replace the
+existing file. A successful apply only changes disk configuration; it does not
+start, stop, signal, restart, or live-reload a daemon. A running daemon must be
+restarted explicitly when daemon capabilities are available.
+
+## Version 1 shape
+
+Every shown field is required. Unknown fields are rejected. Durations are
+positive integer milliseconds and byte limits are positive integer bytes. The
+numeric values are the version 1 defaults from the Queue contract; the
+`workspace` Path root is an illustrative operator declaration:
+
+```json
+{
+  "configVersion": 1,
+  "pathRoots": {
+    "workspace": "/srv/example/workspace"
+  },
+  "dispatcher": {
+    "capacity": 2
+  },
+  "supervision": {
+    "leaseHeartbeatMs": 5000,
+    "leaseStaleAfterMs": 20000,
+    "reconciliationWindowMs": 30000,
+    "cancellationGraceMs": 10000
+  },
+  "resources": {
+    "triggerInputBytes": 1048576,
+    "attemptOutputBytes": 67108864,
+    "resultArtifactBytes": 16777216
+  },
+  "retention": {
+    "artifactMs": 604800000,
+    "eventMs": 2592000000,
+    "eventCount": 250000
+  }
+}
+```
+
+`dispatcher.capacity` bounds active Attempts plus unresolved Execution holds.
+The `supervision` values configure supervisor heartbeat, stale detection,
+reconciliation, and Cancellation grace periods. `resources` contains host-wide
+ceilings that later Job Definition behavior may only lower. `retention`
+contains the artifact lifetime and both Queue-event retention bounds.
+
+`pathRoots` maps non-empty names to non-empty declared path strings. Values are
+stored exactly as declared: OMQueue performs no shell-variable or tilde
+expansion. Absolute paths, relative paths, `..` components, and symlink targets
+are allowed. A Path root is a portability alias, not a sandbox or containment
+rule. Later readiness diagnostics may separately expose normalized or resolved
+targets without changing the declared value.
+
+## Private XDG roots
+
+OMQueue keeps these roots distinct:
+
+| Purpose                   | Root                                            |
+| ------------------------- | ----------------------------------------------- |
+| Host configuration        | `${XDG_CONFIG_HOME:-$HOME/.config}/omqueue`     |
+| Durable Queue state       | `${XDG_STATE_HOME:-$HOME/.local/state}/omqueue` |
+| Ephemeral runtime entries | `${XDG_RUNTIME_DIR}/omqueue`, when safe         |
+| Runtime fallback          | `<state-root>/run`                              |
+
+Relative or empty XDG configuration/state overrides are ignored according to
+XDG path rules. `HOME` must be absolute. Configuration and state roots must not
+resolve to the same or nested directories.
+
+OMQueue uses `XDG_RUNTIME_DIR` only when it already exists as a real directory,
+is owned by the installation user, has mode `0700`, and is writable and
+searchable by that user. Otherwise OMQueue uses the private state-root fallback.
+It never changes the permissions of an arbitrary XDG parent directory.
+
+OMQueue-owned configuration, state, and runtime directories have mode `0700`.
+The Host configuration and temporary replacement files have mode `0600`.
+Existing owned entries with a different owner, type, or mode fail with
+`PRIVATE_PATH_UNSAFE`; the diagnostic includes the path, evidence, and an exact
+repair action. OMQueue does not repair an unsafe existing entry automatically.
+
+## Stable configuration diagnostics
+
+The configuration commands return a stable Queue code, concise evidence, and a
+`nextAction`. Current codes are:
+
+- `HOST_CONFIG_MALFORMED`: invalid UTF-8, JSON syntax, or duplicate fields;
+- `HOST_CONFIG_VERSION_UNSUPPORTED`: unsupported `configVersion`;
+- `HOST_CONFIG_INVALID`: missing, unknown, or invalid fields;
+- `HOST_CONFIG_READ_FAILED`: the input document cannot be read;
+- `HOST_CONFIG_REPLACE_FAILED`: atomic replacement failed;
+- `PRIVATE_PATH_UNSAFE`: an existing OMQueue-owned entry is not private;
+- `PRIVATE_PATH_CREATE_FAILED`: a private root cannot be created, with the failing path and filesystem reason;
+- `XDG_HOME_INVALID`: `HOME` is absent or not absolute;
+- `XDG_ROOTS_NOT_DISTINCT`: configuration and state roots overlap;
+- `HOST_PLATFORM_UNSUPPORTED`: per-user ownership checks are unavailable.
+
+A failed validation never changes `config.json`. A failed atomic replacement
+removes its temporary file and preserves the prior `config.json`.
