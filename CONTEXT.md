@@ -52,6 +52,10 @@ _Avoid_: Client environment snapshot, shared temporary directory, automatic `.en
 A host-local mapping from a named secret reference to an executable and argument vector invoked without a shell at Attempt start. Portable Job Definitions may name references but cannot choose resolver commands; resolved values enter only the declared Job environment and are never written to durable state or diagnostics.
 _Avoid_: Definition-owned resolver, inherited secret, persisted secret, sourced shell file
 
+**Host configuration**:
+The single versioned host-local bootstrap document containing Queue installation settings, Path roots, and Secret resolvers needed before the daemon can serve the Queue protocol. The OMQueue CLI atomically manages and checks it without live file watching, and reports explicitly when an applied change requires a daemon restart.
+_Avoid_: Client environment, live-watched configuration, platform manifest settings, SQLite bootstrap record
+
 **Path root**:
 A named host-local mapping used by Job Definitions to resolve portable executable, working-directory, and input paths. Absolute paths remain valid but are reported as host-specific.
 _Avoid_: Embedded home directory, shell tilde expansion, hidden path rewrite
