@@ -45,8 +45,12 @@ Opaque runner-specific input stored and delivered by the Job queue but interpret
 _Avoid_: Queue instruction, workflow definition, raw shell command
 
 **Job environment**:
-The explicit environment assembled for one Job from a small daemon baseline, declared non-secret values, named secret references, and an isolated per-Attempt temporary directory exposed through standard temporary-directory variables. It never inherits the submitting client's environment or loads `.env` automatically; sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
+The explicit environment assembled for one Job from a small daemon baseline, declared non-secret values, named secret references provided by Secret resolvers, and an isolated per-Attempt temporary directory exposed through standard temporary-directory variables. It never inherits the submitting client's environment or loads `.env` automatically; sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
 _Avoid_: Client environment snapshot, shared temporary directory, automatic `.env`, logged secret
+
+**Secret resolver**:
+A host-local mapping from a named secret reference to an executable and argument vector invoked without a shell at Attempt start. Portable Job Definitions may name references but cannot choose resolver commands; resolved values enter only the declared Job environment and are never written to durable state or diagnostics.
+_Avoid_: Definition-owned resolver, inherited secret, persisted secret, sourced shell file
 
 **Path root**:
 A named host-local mapping used by Job Definitions to resolve portable executable, working-directory, and input paths. Absolute paths remain valid but are reported as host-specific.
