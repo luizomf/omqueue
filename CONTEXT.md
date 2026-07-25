@@ -217,5 +217,5 @@ The Queue daemon component that claims executable Jobs in deterministic FIFO ord
 _Avoid_: Scheduler, workflow coordinator, priority scheduler, schedule slot allocator
 
 **Workflow**:
-Coordination logic contained within a Job or its invoked program and therefore opaque to the Job queue.
-_Avoid_: Queue lifecycle, retry policy
+Coordination logic and internal progress contained within a Job or its invoked program and therefore opaque to the Job queue. The Queue observes Job and Attempt lifecycle plus Output rather than interpreting service stages.
+_Avoid_: Queue lifecycle, retry policy, structured Queue step
