@@ -85,7 +85,7 @@ A renewable fenced ownership claim bound to one Attempt supervisor, distinct fro
 _Avoid_: Retry timer, Schedule lateness, Execution timeout, duplicate-execution permission, success evidence
 
 **Attempt outcome**:
-A Runner's normalized mechanical report of running state or terminal success, failure, timeout, cancellation, or an unknown result, with process exit metadata, concise diagnostics, and Output or Result artifact references. It does not interpret service-specific content; a Runner may suggest whether a failure is recoverable, but the Job queue applies the Job's Retry policy. A terminal outcome is immutable: an unknown result cannot be manually relabeled as success or failure without mechanical evidence.
+A Runner's normalized mechanical report of running state or terminal success, failure, timeout, cancellation, or an unknown result, with process exit metadata, concise diagnostics, and Output or Result artifact references. It does not interpret service-specific content; a Runner may suggest whether a failure is recoverable, but the Job queue applies the Job's Retry policy, and every terminal outcome is immutable, so later evidence may be attached to an unknown Attempt but never relabels it as succeeded or failed.
 _Avoid_: Business-result interpretation, raw runner output, retry decision, operator-declared outcome
 
 **Queue error code**:
