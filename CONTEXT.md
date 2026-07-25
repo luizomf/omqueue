@@ -81,8 +81,8 @@ The independent single-Attempt process that owns its Runner process tree, contro
 _Avoid_: Worker pool, Queue daemon, direct database writer
 
 **Attempt process group**:
-The exclusive operating-system process group created and owned by one Attempt supervisor as the scope for local signaling, confirmation, and cleanup. The supervisor verifies process identity rather than trusting a reusable PID, never targets process names or patterns, and leaves deliberately escaped or remote resources to the wrapper.
-_Avoid_: Shared process group, PID-only identity, name-based kill, remote-process claim
+The exclusive operating-system process group created and owned by one Attempt supervisor as the scope for local signaling, confirmation, and cleanup. The Attempt remains active until the entire group terminates even when the initial executable exits first; the supervisor verifies process identity rather than trusting a reusable PID, never targets process names or patterns, cannot infer an unreported descendant exit status, and leaves deliberately escaped or remote resources to the wrapper.
+_Avoid_: Direct-child exit as process-tree completion, shared process group, PID-only identity, name-based kill, remote-process claim
 
 **Terminal packet**:
 The private mechanical evidence atomically published by an Attempt supervisor after its process tree terminates, containing the fenced outcome and Output or Result artifact metadata needed for finalization. The Queue daemon idempotently converts it into one SQLite transition and Queue event before collection; a missing or corrupt packet yields explicit reconciliation rather than guessed state, and the packet is never a second durable-state authority.
