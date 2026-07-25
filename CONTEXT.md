@@ -116,6 +116,10 @@ _Avoid_: Raw log, prose reconstruction, filesystem scavenger hunt
 Runner stdout or stderr streamed outside memory and queryable queue state under a configurable per-Attempt size limit, then referenced by an Attempt outcome with bounded previews in the Job summary. It is diagnostic evidence, never the service result; exceeding the limit fails the Attempt explicitly, and retained bytes expire under configured retention while structured metadata remains.
 _Avoid_: Service result, buffered process output, silently truncated success, database log blob, permanent raw history, status message
 
+**Output view**:
+The bounded Queue-protocol presentation of each Output stream, showing the first 2 KiB, last 6 KiB, omitted and total byte counts, expiry state, and a direct artifact reference. Full reads use byte cursors with chunks capped at 64 KiB, while Queue events announce available offsets rather than embedding Output bytes.
+_Avoid_: Entire log in Job summary, Output bytes in Queue event, hidden omission, line-number cursor
+
 **Result artifact**:
 An opaque service result that a wrapper may write atomically to the supervisor-provided result path and that the Job queue attaches when present. Absence is a normal null reference; the queue verifies only path ownership and resource bounds, never presence, schema, or service-specific meaning.
 _Avoid_: Required result mode, parsed stdout, queue-generated business result, model response contract
