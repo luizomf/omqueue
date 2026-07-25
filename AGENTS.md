@@ -30,6 +30,9 @@ conflicts instead of silently overriding them.
 - Use small interfaces, explicit names, strict types at boundaries, and validate
   all external input.
 - Add dependencies and abstractions only for a current need.
+- Reject deterministic forward breakage before a durable transition, reporting
+  all blocking references and exact next actions. Do not pretend that later
+  host drift or external failures can be predicted transactionally.
 - Do not introduce a generic storage abstraction without a second durable
   backend with observable differences; follow ADR 0001.
 - Use the canonical terms from `CONTEXT.md` in code, tests, issues, and docs.
