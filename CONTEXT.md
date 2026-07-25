@@ -124,6 +124,10 @@ _Avoid_: Required result mode, parsed stdout, queue-generated business result, m
 The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts are excluded, cleanup runs hourly and at daemon startup without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
 _Avoid_: Active-artifact collection, broken file reference, permanent Queue archive, reboot-driven cleanup
 
+**Structured history**:
+The compact durable records for Jobs, Attempts, Definition and Schedule revisions, outcomes, and Idempotency keys that remain after expiring bulky artifacts and Queue events. The first delivery does not age them out automatically; Queue status reports database size and counts so later pruning policy follows measured use rather than speculation.
+_Avoid_: Artifact bytes, automatic metadata expiry, audit deletion, speculative pruning
+
 **Resource limits**:
 Host-wide configurable ceilings defaulting to 1 MiB of Trigger input, 64 MiB of combined Output per Attempt, and 16 MiB per Result artifact; a Job Definition may request only equal or lower limits. Oversized input is rejected before Job creation, while exceeded Output or Result limits fail explicitly without reporting silently truncated success.
 _Avoid_: Definition-raised ceiling, memory-buffered Output, silent truncation, unbounded payload
