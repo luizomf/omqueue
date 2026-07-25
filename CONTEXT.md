@@ -57,8 +57,8 @@ Opaque runner-specific input stored and delivered by the Job queue but interpret
 _Avoid_: Queue instruction, workflow definition, Trigger-time command rewrite, raw shell command
 
 **Job environment**:
-The explicit environment assembled for one Job from a small daemon baseline, declared non-secret values, named secret references provided by Secret resolvers, and an isolated per-Attempt temporary directory exposed through standard temporary-directory variables. The Job snapshot and summary identify every variable source and injected secret reference without storing values; the environment never inherits from the submitting client or loads `.env` automatically, sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
-_Avoid_: Client environment snapshot, shared temporary directory, automatic `.env`, hidden secret injection, logged secret
+The explicit environment assembled from `HOME`, `USER`, `LOGNAME`, a fixed `PATH=/usr/bin:/bin`, protected `OMQUEUE_*` values, declared non-secret values, named references provided by Secret resolvers, and isolated per-Attempt temporary-directory variables. The Job snapshot and summary identify every variable source and injected secret reference without storing values; the environment never inherits from the submitting client or loads `.env` automatically, sensitive values are redacted, and undeclared temporary files are removed after termination or confirmed orphan recovery.
+_Avoid_: Client environment snapshot, shared temporary directory, automatic `.env`, hidden secret injection, logged secret, sandbox claim
 
 **Secret resolver**:
 A host-local mapping from a named secret reference to an executable and argument vector invoked without a shell at Attempt start. Portable Job Definitions may name references but cannot choose resolver commands; resolved values enter only the declared Job environment and are never written to durable state or diagnostics.
