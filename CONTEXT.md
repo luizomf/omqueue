@@ -53,7 +53,7 @@ Opaque runner-specific input stored and delivered by the Job queue but interpret
 _Avoid_: Queue instruction, workflow definition, Trigger-time command rewrite, raw shell command
 
 **Command environment**:
-The mechanical process environment containing `HOME`, `USER`, `LOGNAME`, a fixed `PATH=/usr/bin:/bin`, protected `OMQUEUE_*` values, and isolated per-Attempt temporary-directory variables. OMQueue offers no custom environment or Secret injection, never inherits from the submitting client, and does not load, inspect, or redact application configuration; the invoked command owns any `.env`, credential store, file, or remote access it chooses to use.
+The mechanical process environment containing `HOME`, `USER`, `LOGNAME`, a fixed `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, protected `OMQUEUE_*` values, and isolated per-Attempt temporary-directory variables. OMQueue offers no custom environment or Secret injection, never inherits from the submitting client, and does not load, inspect, or redact application configuration; the invoked command owns any `.env`, credential store, file, or remote access it chooses to use.
 _Avoid_: Client environment snapshot, Definition environment map, Secret resolver, automatic `.env`, Output redaction claim, sandbox claim
 
 **Host configuration**:
