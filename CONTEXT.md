@@ -124,6 +124,10 @@ _Avoid_: Active-artifact collection, broken file reference, permanent Queue arch
 The compact durable records for Jobs, Attempts, Definition and Schedule revisions, outcomes, and Idempotency keys that remain after expiring bulky artifacts and Queue events. The first delivery does not age them out automatically; Queue status reports database size and counts so later pruning policy follows measured use rather than speculation.
 _Avoid_: Artifact bytes, automatic metadata expiry, audit deletion, speculative pruning
 
+**Database migration**:
+A forward-only schema upgrade performed automatically under the installation lock before the Queue daemon opens its socket, after creating a consistent private backup and retaining only the latest pre-migration backup. The upgrade is transactional, failure leaves the prior database usable, a newer unsupported schema refuses startup, and active supervisors may continue publishing terminal packets for later collection.
+_Avoid_: Automatic downgrade, migration after serving requests, nontransactional schema edit, overwritten newer schema, unbounded backup history
+
 **Resource limits**:
 Host-wide configurable ceilings defaulting to 1 MiB of Trigger input, 64 MiB of combined Output per Attempt, and 16 MiB per Result artifact; a Job Definition may request only equal or lower limits. Oversized input is rejected before Job creation, while exceeded Output or Result limits fail explicitly without reporting silently truncated success.
 _Avoid_: Definition-raised ceiling, memory-buffered Output, silent truncation, unbounded payload
