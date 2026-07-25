@@ -14,7 +14,7 @@ _Avoid_: Workflow engine, orchestrator, agent coordinator
 
 **Job Definition**:
 A registered reusable Runner configuration and payload stored as a Queue-protocol-managed durable record that remains inert until a Trigger creates a Job from it. Each accepted edit creates an immutable numbered revision under the definition's stable identity; future Triggers use the current revision, each Job identifies its captured revision, and reverting creates another revision rather than rewriting history. Files may be applied or exported as documents but are never watched as live configuration or treated as a second source of truth. Disabling prevents future Jobs without cancelling or changing existing Jobs, including those queued, running, or waiting to Retry; archiving removes the definition from normal discovery without deleting history.
-_Avoid_: Job, running service, mutable revision, watched configuration file, inline Hook script, destructive deletion
+_Avoid_: Job, running service, mutable revision, watched configuration file, inline callback script, destructive deletion
 
 **Apply document**:
 A portable Job Definition or Schedule document used to create a durable identity or converge an existing one through the Queue protocol. An update carries its stable identity and base revision: matching state creates one immutable revision, content already identical returns the current revision, and stale different content fails without overwriting.
@@ -33,7 +33,7 @@ One execution created from a Job Definition and tracked by the Job queue under a
 _Avoid_: Job Definition, mutable execution plan, Workflow, pipeline, step
 
 **Trigger**:
-A durable request that creates a Job from a Job Definition. A Trigger may be manual, produced by a Schedule Occurrence, or produced by a Hook.
+A durable request that creates a Job from a Job Definition. A Trigger may be manual or produced by a Schedule Occurrence.
 _Avoid_: Job, inline execution, workflow transition
 
 **Trigger input**:
@@ -43,14 +43,6 @@ _Avoid_: Coerced value, Definition edit, argument mapping DSL, mutated input, pa
 **Trigger input schema**:
 A self-contained JSON Schema Draft 2020-12 document stored in a Job Definition and validated when that Definition is applied. It permits only internal `$ref` targets, returns all invalid input paths together, and never fetches schemas from a URL or host file.
 _Avoid_: External schema registry, filesystem reference, network reference, partial validation error
-
-**Hook**:
-A registered reaction to a terminal Job event that durably Triggers another Job Definition without changing or waiting on the source Job's outcome.
-_Avoid_: Dependency, callback script, workflow edge
-
-**Hook cascade**:
-A causal sequence of Hook-triggered Jobs bounded by a configurable depth fuse. The Job queue carries only the current depth and does not build or validate a workflow graph.
-_Avoid_: Dependency graph, cycle detection, Schedule
 
 **Job payload**:
 Opaque runner-specific input stored and delivered by the Job queue but interpreted only by the selected Runner. A command payload fixes a structured executable, argument vector, and working directory, while Trigger input remains separate and cannot rewrite that configuration.
