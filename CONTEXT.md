@@ -237,7 +237,7 @@ An Occurrence that does not create a Job because the same Schedule already has a
 _Avoid_: Pending Job, concurrency-key wait
 
 **Dispatcher**:
-The Queue daemon component that claims executable Jobs in deterministic FIFO order by eligibility and identity, then invokes their selected Runners up to a configurable host-wide active-Attempt limit. It neither prioritizes nor preempts Jobs; the limit is a resource-exhaustion fuse, not submission or scheduling capacity.
+The Queue daemon component that claims executable Jobs in deterministic FIFO order by eligibility and identity, then invokes their selected Runners up to a host-wide active-Attempt limit that defaults to two. It neither prioritizes nor preempts Jobs; changing the limit does not terminate active work, and the limit is a configurable resource-exhaustion fuse rather than submission or scheduling capacity.
 _Avoid_: Scheduler, workflow coordinator, priority scheduler, schedule slot allocator
 
 **Workflow**:
