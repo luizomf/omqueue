@@ -40,6 +40,10 @@ _Avoid_: Job, inline execution, workflow transition
 A JSON value strictly validated against the Job Definition's declared schema without coercion, default insertion, or field removal, then captured unchanged in the Job snapshot. The Command Runner delivers it whole as canonical JSON on standard input, while wrappers own all interpretation and transformation.
 _Avoid_: Coerced value, Definition edit, argument mapping DSL, mutated input, partial interpolation, shell template, unvalidated form field
 
+**Trigger input schema**:
+A self-contained JSON Schema Draft 2020-12 document stored in a Job Definition and validated when that Definition is applied. It permits only internal `$ref` targets, returns all invalid input paths together, and never fetches schemas from a URL or host file.
+_Avoid_: External schema registry, filesystem reference, network reference, partial validation error
+
 **Hook**:
 A registered reaction to a terminal Job event that durably Triggers another Job Definition without changing or waiting on the source Job's outcome.
 _Avoid_: Dependency, callback script, workflow edge
