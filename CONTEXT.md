@@ -29,8 +29,8 @@ A durable request that creates a Job from a Job Definition. A Trigger may be man
 _Avoid_: Job, inline execution, workflow transition
 
 **Trigger input**:
-A JSON value validated against the Job Definition's declared schema and captured in the Job snapshot. The Command Runner delivers it whole as canonical JSON on standard input, while wrappers own all interpretation and transformation.
-_Avoid_: Definition edit, argument mapping DSL, partial interpolation, shell template, unvalidated form field
+A JSON value strictly validated against the Job Definition's declared schema without coercion, default insertion, or field removal, then captured unchanged in the Job snapshot. The Command Runner delivers it whole as canonical JSON on standard input, while wrappers own all interpretation and transformation.
+_Avoid_: Coerced value, Definition edit, argument mapping DSL, mutated input, partial interpolation, shell template, unvalidated form field
 
 **Hook**:
 A registered reaction to a terminal Job event that durably Triggers another Job Definition without changing or waiting on the source Job's outcome.
