@@ -30,7 +30,11 @@ import {
   runQueueMigrationGate,
   type QueueMigrationGateResult,
 } from "./sqlite-state.js";
-import { openQueueState, type QueueState } from "./definition-store.js";
+import {
+  openQueueState,
+  type QueueClock,
+  type QueueState,
+} from "./definition-store.js";
 
 const DAEMON_VERSION = "0.0.0";
 const OWNERSHIP_DIRECTORY_NAME = "daemon.lock";
@@ -56,6 +60,7 @@ export interface ForegroundDaemonOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly onReady?: (ready: ForegroundDaemonReady) => void;
   readonly migrationGate?: (stateRoot: string) => Promise<unknown>;
+  readonly clock?: QueueClock;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -721,10 +726,14 @@ export async function runForegroundDaemon(
           "Relaunch with the standard migration gate and verify the daemon integration.",
       });
     }
-    definitionState = openQueueState(migration.databasePath, {
-      hostConfiguration: loaded.configuration,
-      hostConfigurationFile: loaded.roots.configFile,
-    });
+    definitionState = openQueueState(
+      migration.databasePath,
+      {
+        hostConfiguration: loaded.configuration,
+        hostConfigurationFile: loaded.roots.configFile,
+      },
+      options.clock === undefined ? {} : { clock: options.clock },
+    );
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
     const status = makeStatus(loaded, identity, socketPath);
     listener = await listenOnPrivateSocket(socketPath, status, definitionState);

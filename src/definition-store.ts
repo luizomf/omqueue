@@ -121,6 +121,38 @@ export interface DefinitionRevisionsCursor {
   readonly lastRevision: number;
 }
 
+export interface QueueClock {
+  now(): Date;
+}
+
+export interface QueueStateOptions {
+  readonly clock?: QueueClock;
+}
+
+export interface QueueEvent {
+  readonly sequence: number;
+  readonly createdAt: string;
+  readonly eventCode: string;
+  readonly definitionId?: string;
+  readonly definitionRevision?: number;
+  readonly jobId?: string;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
+export interface QueueEventCursor {
+  readonly afterSequence: number;
+  readonly positionAt: string;
+  readonly throughSequence?: number;
+}
+
+export interface QueueEventCatchUpBatch {
+  readonly events: readonly QueueEvent[];
+  readonly availableFromSequence: number;
+  readonly availableThroughSequence: number;
+  readonly hasMore: boolean;
+  readonly nextCursor: QueueEventCursor;
+}
+
 interface DefinitionSummaryRow {
   readonly definition_id: string;
   readonly current_revision: number;
@@ -148,6 +180,16 @@ interface JobRow {
 
 interface TriggerIdempotencyRow extends JobRow {
   readonly canonical_trigger_input_json: string;
+}
+
+interface QueueEventRow {
+  readonly event_id: number;
+  readonly created_at: string;
+  readonly event_code: string;
+  readonly definition_id: string | null;
+  readonly definition_revision: number | null;
+  readonly job_id: string | null;
+  readonly details_json: string;
 }
 
 interface DefinitionRevisionRow {
@@ -215,6 +257,10 @@ export interface QueueState {
     input: unknown,
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
+  catchUpEvents(
+    limit: number,
+    cursor?: QueueEventCursor,
+  ): QueueEventCatchUpBatch;
   close(): void;
 }
 
@@ -480,6 +526,82 @@ function durableJob(row: JobRow): DurableJob {
   };
 }
 
+function durableQueueEvent(row: QueueEventRow): QueueEvent {
+  const sequence = parsePositiveSafeInteger(row.event_id, "event/sequence");
+  const createdAt = parseExactUtcInstant(row.created_at, "event/createdAt");
+  if (typeof row.event_code !== "string" || row.event_code.length === 0) {
+    throw malformedDefinitionState(
+      "event/eventCode",
+      "expected non-empty string",
+    );
+  }
+  const details = parseJsonText(row.details_json, "event/details");
+  if (!isRecord(details)) {
+    throw malformedDefinitionState("event/details", "expected an object");
+  }
+  if (
+    (row.definition_id === null) !== (row.definition_revision === null) ||
+    (row.definition_revision !== null &&
+      (!Number.isSafeInteger(row.definition_revision) ||
+        row.definition_revision <= 0))
+  ) {
+    throw malformedDefinitionState(
+      "event/definitionReference",
+      "expected a complete Definition identity and positive revision",
+    );
+  }
+  if (row.job_id !== null && row.job_id.length === 0) {
+    throw malformedDefinitionState("event/jobId", "expected non-empty string");
+  }
+  return {
+    sequence,
+    createdAt,
+    eventCode: row.event_code,
+    ...(row.definition_id === null
+      ? {}
+      : {
+          definitionId: row.definition_id,
+          definitionRevision: row.definition_revision as number,
+        }),
+    ...(row.job_id === null ? {} : { jobId: row.job_id }),
+    details,
+  };
+}
+
+function expiredEventCursor(
+  cursor: QueueEventCursor,
+  availableFromSequence: number,
+  availableThroughSequence: number,
+  firstLostSequence: number,
+  lastLostSequence: number,
+  lostThroughExclusive: string,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "EVENT_CURSOR_EXPIRED",
+    message: "Queue event cursor predates retained Queue-event progress.",
+    evidence: {
+      requestedAfterSequence: cursor.afterSequence,
+      availableFromSequence,
+      availableThroughSequence,
+      firstLostSequence,
+      lastLostSequence,
+      lostFromExclusive: cursor.positionAt,
+      lostThroughExclusive,
+    },
+    nextAction:
+      "Query and resynchronize current durable Queue state through the Queue protocol, then restart 'omqueue event catch-up' without --cursor.",
+  });
+}
+
+function invalidEventCursor(reason: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "PROTOCOL_CURSOR_INVALID",
+    message: "Queue event cursor contains an invalid durable sequence anchor.",
+    evidence: { path: "/cursor", reason },
+    nextAction: "Restart event catch-up without the invalid cursor.",
+  });
+}
+
 function staleTriggerValidationCursor(
   definitionId: string,
 ): QueueDiagnosticError {
@@ -613,9 +735,22 @@ function invalidCanonicalTriggerInput(cause: unknown): QueueDiagnosticError {
   );
 }
 
-function nowIsoString(): string {
-  return new Date().toISOString();
+function nowIsoString(clock: QueueClock): string {
+  const instant = clock.now();
+  if (Number.isNaN(instant.getTime())) {
+    throw new QueueDiagnosticError({
+      code: "QUEUE_CLOCK_INVALID",
+      message: "Queue clock returned an invalid UTC instant.",
+      evidence: {},
+      nextAction: "Restore the Queue daemon's system clock, then retry.",
+    });
+  }
+  return instant.toISOString();
 }
+
+const SYSTEM_QUEUE_CLOCK: QueueClock = {
+  now: () => new Date(),
+};
 
 function statementInsertRevision(database: DatabaseSync) {
   return database.prepare(`
@@ -685,13 +820,15 @@ function insertEventStatement(database: DatabaseSync) {
       event_code,
       definition_id,
       definition_revision,
-      details_json
+      details_json,
+      job_id
     ) VALUES (
       :createdAt,
       :eventCode,
       :definitionId,
       :definitionRevision,
-      :detailsJson
+      :detailsJson,
+      :jobId
     )
   `);
 }
@@ -875,8 +1012,10 @@ function definitionMutationFailure(
 export function openQueueState(
   databasePath: string,
   readinessContext: DefinitionReadinessContext,
+  options: QueueStateOptions = {},
 ): QueueState {
   const database = new DatabaseSync(databasePath, { timeout: 5_000 });
+  const clock = options.clock ?? SYSTEM_QUEUE_CLOCK;
   database.exec("PRAGMA foreign_keys = ON");
 
   const insertRevision = statementInsertRevision(database);
@@ -983,29 +1122,102 @@ export function openQueueState(
     )
   `);
 
-  const insertJobEventSql = database.prepare(`
-    INSERT INTO queue_events (
+  const deleteEventsByAgeSql = database.prepare(`
+    DELETE FROM queue_events
+     WHERE created_at <= ?
+  `);
+
+  const deleteEventsByCountSql = database.prepare(`
+    DELETE FROM queue_events
+     WHERE event_id IN (
+       SELECT event_id
+         FROM queue_events
+        ORDER BY event_id DESC
+        LIMIT -1 OFFSET ?
+     )
+  `);
+
+  const eventBoundsSql = database.prepare(`
+    SELECT
+      event_id,
+      created_at
+      FROM queue_events
+     ORDER BY event_id ASC
+     LIMIT 1
+  `);
+
+  const latestRetainedEventSql = database.prepare(`
+    SELECT event_id, created_at
+      FROM queue_events
+     ORDER BY event_id DESC
+     LIMIT 1
+  `);
+
+  const nextRetainedEventSql = database.prepare(`
+    SELECT event_id, created_at
+      FROM queue_events
+     WHERE event_id > ?
+     ORDER BY event_id ASC
+     LIMIT 1
+  `);
+
+  const latestEventSequenceSql = database.prepare(`
+    SELECT seq
+      FROM sqlite_sequence
+     WHERE name = 'queue_events'
+  `);
+
+  const catchUpEventsSql = database.prepare(`
+    SELECT
+      event_id,
       created_at,
       event_code,
       definition_id,
       definition_revision,
-      details_json,
-      job_id
-    ) VALUES (
-      :createdAt,
-      'JOB_QUEUED',
-      :definitionId,
-      :definitionRevision,
-      :detailsJson,
-      :jobId
-    )
+      job_id,
+      details_json
+      FROM queue_events
+     WHERE event_id > ?
+       AND event_id <= ?
+     ORDER BY event_id ASC
+     LIMIT ?
   `);
+
+  const pruneQueueEvents = (now: string): void => {
+    const eventRetention = readinessContext.hostConfiguration.retention;
+    const cutoffMilliseconds = Math.max(
+      Date.parse(now) - eventRetention.eventMs,
+      -8_640_000_000_000_000,
+    );
+    const cutoff = new Date(cutoffMilliseconds).toISOString();
+    deleteEventsByAgeSql.run(cutoff);
+    deleteEventsByCountSql.run(eventRetention.eventCount);
+  };
+
+  const appendEvent = (event: {
+    readonly createdAt: string;
+    readonly eventCode: string;
+    readonly definitionId: string;
+    readonly definitionRevision: number;
+    readonly jobId?: string;
+    readonly details: Readonly<Record<string, unknown>>;
+  }): void => {
+    insertEvent.run({
+      createdAt: event.createdAt,
+      eventCode: event.eventCode,
+      definitionId: event.definitionId,
+      definitionRevision: event.definitionRevision,
+      detailsJson: canonicalJson(event.details),
+      jobId: event.jobId ?? null,
+    });
+    pruneQueueEvents(event.createdAt);
+  };
 
   const state: QueueState = {
     applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult {
       const payload = extractDefinitionPayload(document);
       const snapshotHash = hashDefinitionApplyPayload(payload);
-      const now = nowIsoString();
+      const now = nowIsoString(clock);
 
       if (document.definitionId === undefined) {
         const definitionId = randomUUID();
@@ -1038,17 +1250,17 @@ export function openQueueState(
               now,
             ),
           );
-          insertEvent.run({
+          appendEvent({
             createdAt: now,
             eventCode: "DEFINITION_APPLIED",
             definitionId,
             definitionRevision: 1,
-            detailsJson: JSON.stringify({
+            details: {
               created: true,
               definitionId,
               revision: 1,
               status: "disabled",
-            }),
+            },
           });
           database.exec("COMMIT");
           return {
@@ -1134,17 +1346,17 @@ export function openQueueState(
           currentRevision: nextRevision,
           updatedAt: now,
         });
-        insertEvent.run({
+        appendEvent({
           createdAt: now,
           eventCode: "DEFINITION_APPLIED",
           definitionId,
           definitionRevision: nextRevision,
-          detailsJson: JSON.stringify({
+          details: {
             baseRevision: document.baseRevision,
             definitionId,
             revision: nextRevision,
             status,
-          }),
+          },
         });
         database.exec("COMMIT");
         return {
@@ -1169,7 +1381,7 @@ export function openQueueState(
       }
     },
     enableDefinition(definitionId) {
-      const now = nowIsoString();
+      const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
         const definition = definitionRow(database, definitionId);
@@ -1217,16 +1429,16 @@ export function openQueueState(
           status: "enabled",
           updatedAt: now,
         });
-        insertEvent.run({
+        appendEvent({
           createdAt: now,
           eventCode: "DEFINITION_ENABLED",
           definitionId,
           definitionRevision: currentRevision,
-          detailsJson: JSON.stringify({
+          details: {
             definitionId,
             revision: currentRevision,
             status: "enabled",
-          }),
+          },
         });
         database.exec("COMMIT");
         return {
@@ -1247,7 +1459,7 @@ export function openQueueState(
       }
     },
     disableDefinition(definitionId) {
-      const now = nowIsoString();
+      const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
         const definition = definitionRow(database, definitionId);
@@ -1273,16 +1485,16 @@ export function openQueueState(
           status: "disabled",
           updatedAt: now,
         });
-        insertEvent.run({
+        appendEvent({
           createdAt: now,
           eventCode: "DEFINITION_DISABLED",
           definitionId,
           definitionRevision: currentRevision,
-          detailsJson: JSON.stringify({
+          details: {
             definitionId,
             revision: currentRevision,
             status: "disabled",
-          }),
+          },
         });
         database.exec("COMMIT");
         return {
@@ -1303,7 +1515,7 @@ export function openQueueState(
       }
     },
     archiveDefinition(definitionId) {
-      const now = nowIsoString();
+      const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
         const definition = definitionRow(database, definitionId);
@@ -1329,16 +1541,16 @@ export function openQueueState(
           archivedAt: now,
           updatedAt: now,
         });
-        insertEvent.run({
+        appendEvent({
           createdAt: now,
           eventCode: "DEFINITION_ARCHIVED",
           definitionId,
           definitionRevision: currentRevision,
-          detailsJson: JSON.stringify({
+          details: {
             definitionId,
             revision: currentRevision,
             status: "archived",
-          }),
+          },
         });
         database.exec("COMMIT");
         return {
@@ -1359,7 +1571,7 @@ export function openQueueState(
       }
     },
     restoreDefinition(definitionId) {
-      const now = nowIsoString();
+      const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
         const definition = definitionRow(database, definitionId);
@@ -1384,16 +1596,16 @@ export function openQueueState(
         }
 
         restoreDefinitionSql.run({ definitionId, updatedAt: now });
-        insertEvent.run({
+        appendEvent({
           createdAt: now,
           eventCode: "DEFINITION_RESTORED",
           definitionId,
           definitionRevision: currentRevision,
-          detailsJson: JSON.stringify({
+          details: {
             definitionId,
             revision: currentRevision,
             status: "disabled",
-          }),
+          },
         });
         database.exec("COMMIT");
         return {
@@ -1620,7 +1832,7 @@ export function openQueueState(
           throw staleTriggerValidationCursor(definitionId);
         }
 
-        const now = nowIsoString();
+        const now = nowIsoString(clock);
         const jobId = randomUUID();
         const definitionSnapshotJson = canonicalDefinitionApplyPayload(payload);
         insertJobSql.run({
@@ -1638,18 +1850,19 @@ export function openQueueState(
           jobId,
           createdAt: now,
         });
-        insertJobEventSql.run({
+        appendEvent({
           createdAt: now,
+          eventCode: "JOB_QUEUED",
           definitionId,
           definitionRevision: currentRevision,
           jobId,
-          detailsJson: canonicalJson({
+          details: {
             definitionId,
             definitionRevision: currentRevision,
             jobId,
             state: "queued",
             trigger: "manual",
-          }),
+          },
         });
         const job = durableJob({
           job_id: jobId,
@@ -1675,6 +1888,123 @@ export function openQueueState(
           },
           error,
           "Stop external SQLite writers, verify Queue storage health, then retry the same Trigger with the same Idempotency key.",
+        );
+      }
+    },
+    catchUpEvents(limit, cursor) {
+      const safeLimit = Math.min(limit, 200);
+      if (!Number.isSafeInteger(safeLimit) || safeLimit <= 0) {
+        throw invalidEventCursor("expected a positive page limit");
+      }
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        pruneQueueEvents(now);
+
+        const sequenceRow = latestEventSequenceSql.get() as
+          { readonly seq: unknown } | undefined;
+        const latestSequence = sequenceRow?.seq ?? 0;
+        if (
+          !Number.isSafeInteger(latestSequence) ||
+          (latestSequence as number) < 0
+        ) {
+          throw malformedDefinitionState(
+            "event/sequence",
+            "expected non-negative safe integer",
+          );
+        }
+
+        const oldest = eventBoundsSql.get() as
+          Pick<QueueEventRow, "event_id" | "created_at"> | undefined;
+        const latestRetained = latestRetainedEventSql.get() as
+          Pick<QueueEventRow, "event_id" | "created_at"> | undefined;
+        const availableFromSequence =
+          oldest?.event_id ?? (latestSequence as number) + 1;
+        const availableThroughSequence =
+          latestRetained?.event_id ?? (latestSequence as number);
+
+        if (cursor !== undefined) {
+          if (
+            !Number.isSafeInteger(cursor.afterSequence) ||
+            cursor.afterSequence < 0 ||
+            Number.isNaN(Date.parse(cursor.positionAt)) ||
+            new Date(cursor.positionAt).toISOString() !== cursor.positionAt
+          ) {
+            throw invalidEventCursor(
+              "invalid sequence or UTC position instant",
+            );
+          }
+          if (
+            cursor.afterSequence > (latestSequence as number) ||
+            (cursor.throughSequence !== undefined &&
+              (!Number.isSafeInteger(cursor.throughSequence) ||
+                cursor.throughSequence < cursor.afterSequence ||
+                cursor.throughSequence > (latestSequence as number)))
+          ) {
+            throw invalidEventCursor(
+              "sequence anchor is outside this Queue history",
+            );
+          }
+          if (cursor.afterSequence < (latestSequence as number)) {
+            const nextRetained = nextRetainedEventSql.get(
+              cursor.afterSequence,
+            ) as Pick<QueueEventRow, "event_id" | "created_at"> | undefined;
+            if (
+              nextRetained === undefined ||
+              nextRetained.event_id !== cursor.afterSequence + 1
+            ) {
+              throw expiredEventCursor(
+                cursor,
+                availableFromSequence,
+                availableThroughSequence,
+                cursor.afterSequence + 1,
+                (nextRetained?.event_id ?? (latestSequence as number) + 1) - 1,
+                nextRetained?.created_at ?? now,
+              );
+            }
+          }
+        }
+
+        const afterSequence =
+          cursor?.afterSequence ?? availableFromSequence - 1;
+        const throughSequence =
+          cursor?.throughSequence ?? availableThroughSequence;
+        const rows = catchUpEventsSql.all(
+          afterSequence,
+          throughSequence,
+          safeLimit + 1,
+        ) as unknown as QueueEventRow[];
+        const hasMore = rows.length > safeLimit;
+        if (hasMore) rows.pop();
+        const events = rows.map((row) => durableQueueEvent(row));
+        const lastEvent = events.at(-1);
+        const nextAfterSequence = hasMore
+          ? (lastEvent?.sequence ?? afterSequence)
+          : throughSequence;
+        const nextPositionAt =
+          lastEvent?.createdAt ?? cursor?.positionAt ?? now;
+
+        database.exec("COMMIT");
+        return {
+          events,
+          availableFromSequence,
+          availableThroughSequence,
+          hasMore,
+          nextCursor: {
+            afterSequence: nextAfterSequence,
+            positionAt: nextPositionAt,
+            ...(hasMore ? { throughSequence } : {}),
+          },
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "QUEUE_EVENT_CATCH_UP_FAILED",
+          "Could not read retained Queue events.",
+          { databasePath },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry event catch-up.",
         );
       }
     },

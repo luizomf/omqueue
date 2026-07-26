@@ -29,6 +29,9 @@ import type {
   DefinitionRevisionsCursor,
   DefinitionRestoreResult,
   QueueState,
+  QueueEvent,
+  QueueEventCatchUpBatch,
+  QueueEventCursor,
 } from "./definition-store.js";
 import {
   buildTriggerValidationPage,
@@ -165,6 +168,14 @@ interface ProtocolDefinitionExportRequest {
   readonly revision?: number;
 }
 
+interface ProtocolEventCatchUpRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "event catch-up";
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
 type ProtocolRequest =
   | ProtocolStatusRequest
   | ProtocolDefinitionApplyRequest
@@ -177,7 +188,8 @@ type ProtocolRequest =
   | ProtocolDefinitionArchiveRequest
   | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
-  | ProtocolTriggerRequest;
+  | ProtocolTriggerRequest
+  | ProtocolEventCatchUpRequest;
 
 interface DefinitionListResponse {
   readonly definitions: DefinitionListPage["definitions"];
@@ -194,6 +206,15 @@ interface DefinitionRevisionsResponse {
   readonly nextAction: string;
 }
 
+export interface QueueEventCatchUpResponse {
+  readonly events: readonly QueueEvent[];
+  readonly availableFromSequence: number;
+  readonly availableThroughSequence: number;
+  readonly hasMore: boolean;
+  readonly nextCursor: string;
+  readonly nextAction: string;
+}
+
 type ProtocolSuccessResult =
   | QueueStatus
   | DefinitionApplyResult
@@ -206,7 +227,8 @@ type ProtocolSuccessResult =
   | DefinitionRevisionsResponse
   | DefinitionReadinessPage
   | DefinitionApplyExport
-  | DurableJob;
+  | DurableJob
+  | QueueEventCatchUpResponse;
 
 interface QueueProtocolResponse<
   T extends ProtocolSuccessResult = ProtocolSuccessResult,
@@ -262,6 +284,15 @@ interface DefinitionReadinessCursorPayload {
   readonly limit: number;
   readonly offset: number;
   readonly fingerprint: string;
+}
+
+interface EventCatchUpCursorPayload {
+  readonly schema: 1;
+  readonly operation: "event catch-up";
+  readonly limit: number;
+  readonly afterSequence: number;
+  readonly positionAt: string;
+  readonly throughSequence?: number;
 }
 
 class ProtocolRequestError extends QueueDiagnosticError {
@@ -589,6 +620,79 @@ function assertDefinitionRevisionsCursor(
   return { lastRevision: cursor.afterRevision };
 }
 
+function assertEventCatchUpCursor(
+  cursorText: string,
+  limit: number,
+): QueueEventCursor {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "event catch-up"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "event catch-up" },
+        "Use a cursor returned by event catch-up.",
+      ),
+      undefined,
+    );
+  }
+  if (!Number.isSafeInteger(cursor.limit)) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue event cursor contains an invalid page limit.",
+        { path: "/cursor" },
+        "Restart event catch-up without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue event cursor does not match the current catch-up query.",
+        {
+          path: "/cursor",
+          cursorLimit: cursor.limit as number,
+          requestedLimit: limit,
+        },
+        "Repeat event catch-up with the same limit used when this cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    !Number.isSafeInteger(cursor.afterSequence) ||
+    (cursor.afterSequence as number) < 0 ||
+    !isExactUtcInstant(cursor.positionAt) ||
+    (cursor.throughSequence !== undefined &&
+      (!Number.isSafeInteger(cursor.throughSequence) ||
+        (cursor.throughSequence as number) < (cursor.afterSequence as number)))
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue event cursor contains an invalid durable sequence anchor.",
+        { path: "/cursor" },
+        "Restart event catch-up without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  return {
+    afterSequence: cursor.afterSequence as number,
+    positionAt: cursor.positionAt,
+    ...(cursor.throughSequence === undefined
+      ? {}
+      : { throughSequence: cursor.throughSequence as number }),
+  };
+}
+
 function encodeDefinitionListCursor(
   payload: DefinitionListCursorPayload,
 ): string {
@@ -610,6 +714,10 @@ function encodeDefinitionReadinessCursor(
 function encodeTriggerValidationCursor(
   payload: TriggerValidationCursorPayload,
 ): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeEventCatchUpCursor(payload: EventCatchUpCursorPayload): string {
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
@@ -755,6 +863,50 @@ function parseListRequest(
     limit,
     ...(requestId === undefined ? {} : { requestId }),
     ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+  };
+}
+
+function parseEventCatchUpRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolEventCatchUpRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    requestId,
+  );
+  const limit = parseLimit(parsed.limit, "/limit");
+  const canonicalCursor = (() => {
+    if (!Object.hasOwn(parsed, "cursor")) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Queue event cursor is invalid.",
+          { path: "/cursor", reason: "must be base64 token" },
+          "Provide a non-empty cursor previously returned by event catch-up.",
+        ),
+        requestId,
+      );
+    }
+    const cursor = assertEventCatchUpCursor(parsed.cursor, limit);
+    return encodeEventCatchUpCursor({
+      schema: 1,
+      operation: "event catch-up",
+      limit,
+      afterSequence: cursor.afterSequence,
+      positionAt: cursor.positionAt,
+      ...(cursor.throughSequence === undefined
+        ? {}
+        : { throughSequence: cursor.throughSequence }),
+    });
+  })();
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "event catch-up",
+    limit,
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+    ...(requestId === undefined ? {} : { requestId }),
   };
 }
 
@@ -1412,6 +1564,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "trigger") {
     return parseTriggerRequest(parsed, requestId);
   }
+  if (parsed.operation === "event catch-up") {
+    return parseEventCatchUpRequest(parsed, requestId);
+  }
 
   throw requestError(
     protocolError(
@@ -1420,9 +1575,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up.",
     ),
     requestId,
   );
@@ -1459,6 +1614,17 @@ function triggerValidationContinuationAction(
     return "No further Trigger validation page is available; this result is complete.";
   }
   return `Repeat the same Trigger request with unchanged definitionId, idempotencyKey, and input, setting limit=${limit} and cursor=${JSON.stringify(nextCursor)} to fetch the next validation page.`;
+}
+
+function eventCatchUpContinuationAction(
+  limit: number,
+  cursor: string,
+  hasMore: boolean,
+): string {
+  const command = `omqueue event catch-up --limit ${limit} --cursor ${JSON.stringify(cursor)}`;
+  return hasMore
+    ? `Run ${command} now to fetch the rest of this deterministic catch-up window.`
+    : `Retain nextCursor and run ${command} later to resume after sequence progress already returned.`;
 }
 
 function readinessContinuationAction(
@@ -1752,6 +1918,46 @@ export function createQueueProtocolServer(
             request.definitionId,
             request.revision,
           );
+        } else if (request.operation === "event catch-up") {
+          const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+          const cursorPayload =
+            request.cursor === undefined
+              ? undefined
+              : (decodeCursor(request.cursor) as EventCatchUpCursorPayload);
+          const batch: QueueEventCatchUpBatch = definitionState.catchUpEvents(
+            limit,
+            cursorPayload === undefined
+              ? undefined
+              : {
+                  afterSequence: cursorPayload.afterSequence,
+                  positionAt: cursorPayload.positionAt,
+                  ...(cursorPayload.throughSequence === undefined
+                    ? {}
+                    : { throughSequence: cursorPayload.throughSequence }),
+                },
+          );
+          const nextCursor = encodeEventCatchUpCursor({
+            schema: 1,
+            operation: "event catch-up",
+            limit,
+            afterSequence: batch.nextCursor.afterSequence,
+            positionAt: batch.nextCursor.positionAt,
+            ...(batch.nextCursor.throughSequence === undefined
+              ? {}
+              : { throughSequence: batch.nextCursor.throughSequence }),
+          });
+          result = {
+            events: batch.events,
+            availableFromSequence: batch.availableFromSequence,
+            availableThroughSequence: batch.availableThroughSequence,
+            hasMore: batch.hasMore,
+            nextCursor,
+            nextAction: eventCatchUpContinuationAction(
+              limit,
+              nextCursor,
+              batch.hasMore,
+            ),
+          };
         } else {
           const cursorPayload =
             request.cursor === undefined
@@ -2116,6 +2322,45 @@ function isJobState(value: unknown): boolean {
     value === "cancel_requested" ||
     value === "cancelled" ||
     value === "unknown"
+  );
+}
+
+function isQueueEvent(value: unknown): value is QueueEvent {
+  return (
+    isRecord(value) &&
+    isPositiveSafeInteger(value.sequence) &&
+    isExactUtcInstant(value.createdAt) &&
+    typeof value.eventCode === "string" &&
+    value.eventCode.length > 0 &&
+    ((value.definitionId === undefined &&
+      value.definitionRevision === undefined) ||
+      (typeof value.definitionId === "string" &&
+        value.definitionId.length > 0 &&
+        isPositiveSafeInteger(value.definitionRevision))) &&
+    (value.jobId === undefined ||
+      (typeof value.jobId === "string" && value.jobId.length > 0)) &&
+    isRecord(value.details)
+  );
+}
+
+function isEventCatchUpResponse(
+  value: unknown,
+): value is QueueEventCatchUpResponse {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.events) &&
+    value.events.every((event) => isQueueEvent(event)) &&
+    Number.isSafeInteger(value.availableFromSequence) &&
+    (value.availableFromSequence as number) > 0 &&
+    Number.isSafeInteger(value.availableThroughSequence) &&
+    (value.availableThroughSequence as number) >= 0 &&
+    (value.availableFromSequence as number) <=
+      (value.availableThroughSequence as number) + 1 &&
+    typeof value.hasMore === "boolean" &&
+    typeof value.nextCursor === "string" &&
+    value.nextCursor.length > 0 &&
+    typeof value.nextAction === "string" &&
+    value.nextAction.length > 0
   );
 }
 
@@ -2529,6 +2774,23 @@ export async function requestQueueTrigger(
       ...(cursor === undefined ? {} : { cursor }),
     },
     isDurableJob,
+  );
+}
+
+export async function requestQueueEventCatchUp(
+  env: NodeJS.ProcessEnv,
+  limit?: number,
+  cursor?: string,
+): Promise<QueueEventCatchUpResponse> {
+  return requestWithShape<QueueEventCatchUpResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "event catch-up",
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isEventCatchUpResponse,
   );
 }
 

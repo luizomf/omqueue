@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 6;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 7;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -202,6 +202,24 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           WHERE archived_at IS NULL;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (6, 5);
+      `);
+    },
+  },
+  {
+    fromVersion: 6,
+    toVersion: 7,
+    purpose: "index append-only Queue events for catch-up and retention",
+    apply: (database) => {
+      database.exec(`
+        CREATE INDEX queue_events_by_retention
+          ON queue_events (created_at, event_id);
+        CREATE TRIGGER queue_events_immutable
+          BEFORE UPDATE ON queue_events
+          BEGIN
+            SELECT RAISE(ABORT, 'Queue event is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (7, 6);
       `);
     },
   },

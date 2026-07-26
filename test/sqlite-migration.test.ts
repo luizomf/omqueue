@@ -516,6 +516,27 @@ async function createVersion5Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion6Database(path: string): Promise<void> {
+  await createVersion5Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      ALTER TABLE definitions
+        ADD COLUMN archived_at TEXT
+          CHECK (archived_at IS NULL OR status = 'disabled');
+      CREATE INDEX definitions_normal_discovery
+        ON definitions (definition_id)
+        WHERE archived_at IS NULL;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (6, 5);
+      PRAGMA user_version = 6;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -588,6 +609,25 @@ function inspectTriggerSchema(path: string): {
   }
 }
 
+function inspectEventCatchUpSchema(path: string): {
+  readonly retentionIndex: boolean;
+  readonly immutableTrigger: boolean;
+} {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    const exists = (type: "index" | "trigger", name: string): boolean =>
+      database
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?")
+        .get(type, name) !== undefined;
+    return {
+      retentionIndex: exists("index", "queue_events_by_retention"),
+      immutableTrigger: exists("trigger", "queue_events_immutable"),
+    };
+  } finally {
+    database.close();
+  }
+}
+
 function createRollbackJournalVersion1Database(path: string): void {
   const database = new DatabaseSync(path);
   try {
@@ -648,6 +688,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 5,
+        toVersion: 6,
+      },
+      {
+        fromVersion: 6,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -674,6 +718,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
     queueEventJobColumn: true,
     definitions: 0,
     definitionEvents: 0,
+  });
+  assert.deepEqual(inspectEventCatchUpSchema(installation.databasePath), {
+    retentionIndex: true,
+    immutableTrigger: true,
   });
   await assert.rejects(lstat(installation.backupPath), { code: "ENOENT" });
 
@@ -781,7 +829,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7],
   });
 });
 
@@ -806,7 +854,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -927,7 +975,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6],
+      [1, 2, 3, 4, 5, 6, 7],
     );
   } finally {
     migrated.close();
@@ -953,6 +1001,74 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
   } finally {
     backup.close();
   }
+});
+
+test("populated schema version 6 gains Queue event catch-up indexes without changing history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion6Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  await stopDaemon(daemon);
+
+  assert.equal(
+    inspectDatabase(installation.databasePath).version,
+    CURRENT_QUEUE_SCHEMA_VERSION,
+  );
+  assert.deepEqual(inspectEventCatchUpSchema(installation.databasePath), {
+    retentionIndex: true,
+    immutableTrigger: true,
+  });
+  assert.deepEqual(inspectTriggerSchema(installation.databasePath), {
+    jobs: true,
+    bindings: true,
+    queueEventJobColumn: true,
+    definitions: 1,
+    definitionEvents: 2,
+  });
+  assert.equal(inspectDatabase(installation.backupPath).version, 6);
+  assert.deepEqual(inspectEventCatchUpSchema(installation.backupPath), {
+    retentionIndex: false,
+    immutableTrigger: false,
+  });
+});
+
+test("a failed schema version 6 Queue event migration rolls back indexes and preserves history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion6Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 7) {
+          throw new Error("deterministic Queue event migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+
+  assert.equal(inspectDatabase(installation.databasePath).version, 6);
+  assert.deepEqual(inspectEventCatchUpSchema(installation.databasePath), {
+    retentionIndex: false,
+    immutableTrigger: false,
+  });
+  assert.deepEqual(inspectTriggerSchema(installation.databasePath), {
+    jobs: true,
+    bindings: true,
+    queueEventJobColumn: true,
+    definitions: 1,
+    definitionEvents: 2,
+  });
+  assert.equal(inspectDatabase(installation.backupPath).version, 6);
 });
 
 test("a failed schema version 5 lifecycle migration rolls back without changing durable history", async (t) => {

@@ -56,7 +56,11 @@ numeric values are the version 1 defaults from the Queue contract; the
 The `supervision` values configure supervisor heartbeat, stale detection,
 reconciliation, and Cancellation grace periods. `resources` contains host-wide
 ceilings that later Job Definition behavior may only lower. `retention`
-contains the artifact lifetime and both Queue-event retention bounds.
+contains the artifact lifetime and both Queue-event retention bounds. The Queue
+removes an event when either its age reaches `eventMs` or keeping it would
+exceed `eventCount`, whichever bound is reached first. Cleanup runs atomically
+with event-producing transitions and before event catch-up reads; it never
+prunes structured Definition, Job, Trigger, or Idempotency history.
 `resources.triggerInputBytes` is measured from OMQueue's canonical UTF-8 JSON
 serialization, not from source-file whitespace or object member order. A
 Definition may lower this ceiling; manual Trigger admission enforces the smaller

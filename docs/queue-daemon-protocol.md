@@ -26,19 +26,22 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 6 and the oldest supported existing baseline is
+The current schema version is 7 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, and 5-to-6 steps. Existing
-supported databases are upgraded to version 6 in one transaction and gain
-immutable Definition revisions, durable `disabled`/`enabled`/`archived`
-lifecycle, queued Job snapshots, and installation-wide Trigger Idempotency
-bindings. Existing version 3 Definitions become `disabled` without rewriting
-their revisions or appending lifecycle events. The 4-to-5 step preserves
-populated Definition and Queue-event history while adding empty Job and
-Idempotency state. The 5-to-6 step preserves all Definitions, revisions, Jobs,
-Idempotency bindings, and events while making every existing Definition
-unarchived with its prior `disabled` or `enabled` status. A database already at
-version 6 is opened idempotently without another migration or backup.
+version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, and 6-to-7 steps.
+Existing supported databases are upgraded to version 7 in one transaction and
+gain immutable Definition revisions, durable
+`disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
+installation-wide Trigger Idempotency bindings, and indexed Queue-event
+catch-up retention. Existing version 3 Definitions become `disabled` without
+rewriting their revisions or appending lifecycle events. The 4-to-5 step
+preserves populated Definition and Queue-event history while adding empty Job
+and Idempotency state. The 5-to-6 step preserves all Definitions, revisions,
+Jobs, Idempotency bindings, and events while making every existing Definition
+unarchived with its prior `disabled` or `enabled` status. The 6-to-7 step
+preserves those records while adding the retention index and preventing Queue
+event updates. A database already at version 7 is opened idempotently without
+another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -50,7 +53,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 6 fails before backup rotation, writable database
+A schema newer than version 7 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -103,10 +106,10 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 supports `status`,
-manual `trigger`, and the Definition operations `definition apply`, `definition
-enable`, `definition disable`, `definition archive`, `definition restore`,
-`definition inspect`, `definition list`, `definition revisions`, `definition
-readiness`, and `definition export`.
+manual `trigger`, `event catch-up`, and the Definition operations `definition
+apply`, `definition enable`, `definition disable`, `definition archive`,
+`definition restore`, `definition inspect`, `definition list`, `definition
+revisions`, `definition readiness`, and `definition export`.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -194,8 +197,8 @@ Definition additionally requires complete readiness for the candidate revision
 at that instant. When either required check fails, apply returns
 `DEFINITION_NOT_READY` with no new identity or revision, no status change, and no
 Queue event. Each creating, revision-appending, or successful enable transition
-atomically adds one Queue event; no-op and rejected requests add none. Event
-retrieval remains deferred.
+atomically adds one Queue event; no-op and rejected requests add none. Retained
+events are available through `event catch-up`.
 
 `definition inspect` and `definition export` accept a stable `definitionId` and
 an optional positive `revision`; omission selects the current revision. Inspect
@@ -357,6 +360,60 @@ Duplicate object fields in the input document fail as
 revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
+
+## Durable Queue-event catch-up and retention
+
+`event catch-up` returns retained Queue events in ascending durable `sequence`
+order. Each event contains its exact `createdAt`, stable `eventCode`, structured
+`details`, and direct Definition revision or Job references when applicable:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "events-1",
+  "operation": "event catch-up",
+  "limit": 50,
+  "cursor": "server-issued-opaque-cursor"
+}
+```
+
+Omit `cursor` to start at the oldest retained event. The limit defaults to 50
+and is capped at 200. Every successful response includes `events`,
+`availableFromSequence`, `availableThroughSequence`, `hasMore`, `nextCursor`,
+and an exact `nextAction`. Retain `nextCursor` even when `hasMore` is false; it
+is the durable resume position for later events.
+
+The first page freezes the latest sequence in that catch-up window. Inserts
+committed between pages do not shift or extend it. A partial continuation reads
+only through the frozen sequence; after that page reports `hasMore: false`, the
+returned cursor starts a new window and exposes later inserts. Cursors are bound
+to this operation and the effective page limit. Using another operation's
+cursor fails as `PROTOCOL_CURSOR_INVALID`; changing the limit fails as
+`PROTOCOL_CURSOR_MISMATCH` rather than silently changing the query.
+
+The loaded Host configuration removes the oldest Queue events after either
+`retention.eventMs` or `retention.eventCount` is reached, whichever removes an
+event first. Cleanup runs in the same transaction as each new durable event and
+before every catch-up read. It deletes only Queue-event rows: Definition
+revisions, Jobs, Trigger input, Idempotency bindings, and other structured
+history remain unchanged.
+
+A cursor whose next sequence has already expired fails as
+`EVENT_CURSOR_EXPIRED`. Evidence includes the requested position, retained
+`availableFromSequence` and `availableThroughSequence`, first and last lost
+sequences, and the exact `lostFromExclusive` / `lostThroughExclusive` UTC time
+interval. The Queue never advances or resets it silently. `nextAction` directs
+the client to resynchronize current durable state through the Queue protocol,
+then restart catch-up without the cursor.
+
+The production CLI exposes both deterministic human output and stable JSON:
+
+```sh
+omqueue event catch-up [--limit 50] [--cursor <cursor>] [--json]
+```
+
+This operation is finite catch-up only. Acknowledged live watching and
+heartbeats are not part of this delivery.
 
 ## Minimal status
 

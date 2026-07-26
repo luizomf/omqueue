@@ -24,8 +24,10 @@ import {
   requestQueueDefinitionReadiness,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
+  requestQueueEventCatchUp,
   requestQueueStatus,
   requestQueueTrigger,
+  type QueueEventCatchUpResponse,
   type QueueStatus,
 } from "./protocol.js";
 import {
@@ -67,10 +69,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', 'omqueue trigger', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run 'omqueue daemon run', 'omqueue status', 'omqueue trigger', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
   });
 }
 
@@ -563,6 +565,72 @@ async function runDefinitionExport(
   return 0;
 }
 
+function renderEventCatchUp(
+  io: CliIo,
+  response: QueueEventCatchUpResponse,
+): void {
+  for (const event of response.events) {
+    const references = [
+      event.definitionId === undefined
+        ? undefined
+        : `definition=${event.definitionId}`,
+      event.definitionRevision === undefined
+        ? undefined
+        : `revision=${event.definitionRevision}`,
+      event.jobId === undefined ? undefined : `job=${event.jobId}`,
+    ].filter((reference): reference is string => reference !== undefined);
+    io.stdout.write(
+      `Event ${event.sequence} ${event.eventCode} at ${event.createdAt}${references.length === 0 ? "" : ` ${references.join(" ")}`} details=${JSON.stringify(event.details)}\n`,
+    );
+  }
+  io.stdout.write(
+    `Available sequences: ${response.availableFromSequence}..${response.availableThroughSequence}\n`,
+  );
+  io.stdout.write(`Has more: ${response.hasMore}\n`);
+  io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
+  io.stdout.write(`Next action: ${response.nextAction}\n`);
+}
+
+async function runEventCatchUp(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (positional[0] !== "event" || positional[1] !== "catch-up") {
+    throw usageDiagnostic();
+  }
+  let limit = 50;
+  let cursor: string | undefined;
+  for (let index = 2; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (value === undefined) throw usageDiagnostic();
+    if (argument === "--limit") {
+      limit = parseIntArg(value, "/limit");
+      index += 1;
+      continue;
+    }
+    if (argument === "--cursor" && cursor === undefined && value.length > 0) {
+      cursor = value;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+
+  const response = await requestQueueEventCatchUp(context.env, limit, cursor);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "event catch-up",
+      ...response,
+    });
+    return 0;
+  }
+  renderEventCatchUp(context.io, response);
+  return 0;
+}
+
 async function runTrigger(
   positional: readonly string[],
   context: CliContext,
@@ -743,6 +811,14 @@ export async function runCli(
 
     if (positional.length >= 1 && positional[0] === "trigger") {
       return await runTrigger(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "event" &&
+      positional[1] === "catch-up"
+    ) {
+      return await runEventCatchUp(positional, context, json);
     }
 
     if (positional.length >= 2 && positional[0] === "definition") {
