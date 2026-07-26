@@ -29,6 +29,15 @@ node dist/src/bin.js definition list --limit 25 --json
 node dist/src/bin.js definition revisions <definition-id> --json
 node dist/src/bin.js definition readiness <definition-id> --json
 node dist/src/bin.js definition export <definition-id> [revision]
+node dist/src/bin.js schedule apply schedule.json --json
+node dist/src/bin.js schedule enable <schedule-id> --json
+node dist/src/bin.js schedule disable <schedule-id> --json
+node dist/src/bin.js schedule archive <schedule-id> --json
+node dist/src/bin.js schedule restore <schedule-id> --json
+node dist/src/bin.js schedule inspect <schedule-id> [revision] --json
+node dist/src/bin.js schedule list --limit 25 --json
+node dist/src/bin.js schedule revisions <schedule-id> --json
+node dist/src/bin.js schedule export <schedule-id> [revision]
 node dist/src/bin.js trigger <definition-id> input.json --idempotency-key <key> --json
 node dist/src/bin.js job inspect <job-id> --json
 node dist/src/bin.js event catch-up --limit 50 --json

@@ -17,6 +17,12 @@ import {
   parseDefinitionApplyPayload,
   type DefinitionApplyDocument,
 } from "./definition.js";
+import {
+  canonicalScheduleApplyPayload,
+  extractSchedulePayload,
+  parseScheduleApplyPayload,
+  type ScheduleApplyDocument,
+} from "./schedule.js";
 import type {
   DefinitionApplyExport,
   DefinitionApplyResult,
@@ -29,6 +35,15 @@ import type {
   DefinitionListCursor,
   DefinitionRevisionsCursor,
   DefinitionRestoreResult,
+  ScheduleApplyExport,
+  ScheduleApplyResult,
+  ScheduleArchiveResult,
+  ScheduleDisableResult,
+  ScheduleEnableResult,
+  ScheduleInspectResult,
+  ScheduleListPage,
+  ScheduleRevisionListPage,
+  ScheduleRestoreResult,
   QueueClock,
   QueueState,
   QueueEvent,
@@ -163,6 +178,49 @@ interface ProtocolDefinitionRestoreRequest {
   readonly definitionId: string;
 }
 
+interface ProtocolScheduleApplyRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "schedule apply";
+  readonly schedule: ScheduleApplyDocument;
+}
+
+interface ProtocolScheduleIdentityRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation:
+    | "schedule enable"
+    | "schedule disable"
+    | "schedule archive"
+    | "schedule restore";
+  readonly scheduleId: string;
+}
+
+interface ProtocolScheduleInspectRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "schedule inspect" | "schedule export";
+  readonly scheduleId: string;
+  readonly revision?: number;
+}
+
+interface ProtocolScheduleListRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "schedule list";
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+interface ProtocolScheduleRevisionsRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "schedule revisions";
+  readonly scheduleId: string;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
 interface ProtocolJobInspectRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -232,6 +290,11 @@ type ProtocolRequest =
   | ProtocolDefinitionArchiveRequest
   | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
+  | ProtocolScheduleApplyRequest
+  | ProtocolScheduleIdentityRequest
+  | ProtocolScheduleInspectRequest
+  | ProtocolScheduleListRequest
+  | ProtocolScheduleRevisionsRequest
   | ProtocolJobInspectRequest
   | ProtocolExecutionHoldReleaseRequest
   | ProtocolOutputReadRequest
@@ -249,6 +312,21 @@ interface DefinitionListResponse {
 interface DefinitionRevisionsResponse {
   readonly definitionId: string;
   readonly revisions: DefinitionRevisionListPage["revisions"];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly nextAction: string;
+}
+
+interface ScheduleListResponse {
+  readonly schedules: ScheduleListPage["schedules"];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly nextAction: string;
+}
+
+interface ScheduleRevisionsResponse {
+  readonly scheduleId: string;
+  readonly revisions: ScheduleRevisionListPage["revisions"];
   readonly hasMore: boolean;
   readonly nextCursor?: string;
   readonly nextAction: string;
@@ -298,6 +376,15 @@ type ProtocolSuccessResult =
   | DefinitionRevisionsResponse
   | DefinitionReadinessPage
   | DefinitionApplyExport
+  | ScheduleApplyResult
+  | ScheduleEnableResult
+  | ScheduleDisableResult
+  | ScheduleArchiveResult
+  | ScheduleRestoreResult
+  | ScheduleInspectResult
+  | ScheduleListResponse
+  | ScheduleRevisionsResponse
+  | ScheduleApplyExport
   | DurableJob
   | JobInspection
   | ExecutionHoldReleaseResult
@@ -334,6 +421,21 @@ interface DefinitionRevisionsCursorPayload {
   readonly schema: 1;
   readonly operation: "definition revisions";
   readonly definitionId: string;
+  readonly limit: number;
+  readonly afterRevision: number;
+}
+
+interface ScheduleListCursorPayload {
+  readonly schema: 1;
+  readonly operation: "schedule list";
+  readonly limit: number;
+  readonly afterScheduleId: string;
+}
+
+interface ScheduleRevisionsCursorPayload {
+  readonly schema: 1;
+  readonly operation: "schedule revisions";
+  readonly scheduleId: string;
   readonly limit: number;
   readonly afterRevision: number;
 }
@@ -702,6 +804,97 @@ function assertDefinitionRevisionsCursor(
   return { lastRevision: cursor.afterRevision };
 }
 
+function assertScheduleListCursor(cursorText: string, limit: number): string {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "schedule list"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "schedule list" },
+        "Use a cursor returned by Schedule list on the same query.",
+      ),
+      undefined,
+    );
+  }
+  if (!Number.isSafeInteger(cursor.limit) || cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current Schedule list query.",
+        { path: "/cursor", requestedLimit: limit },
+        "Repeat Schedule list with the same limit used when the cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (typeof cursor.afterScheduleId !== "string") {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a Schedule list anchor.",
+        { path: "/cursor" },
+        "Request a new cursor from Schedule list.",
+      ),
+      undefined,
+    );
+  }
+  return cursor.afterScheduleId;
+}
+
+function assertScheduleRevisionsCursor(
+  cursorText: string,
+  scheduleId: string,
+  limit: number,
+): number {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "schedule revisions"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "schedule revisions" },
+        "Use a cursor returned by Schedule revisions on the same query.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.scheduleId !== scheduleId || cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current Schedule revision query.",
+        { path: "/cursor", scheduleId, requestedLimit: limit },
+        "Repeat Schedule revisions with the same Schedule identity and limit.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    !Number.isSafeInteger(cursor.afterRevision) ||
+    (cursor.afterRevision as number) <= 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a Schedule revision anchor.",
+        { path: "/cursor" },
+        "Request a new cursor from Schedule revisions.",
+      ),
+      undefined,
+    );
+  }
+  return cursor.afterRevision as number;
+}
+
 function assertWatchCursor(cursorText: string): QueueEventCursor {
   const cursor = decodeCursor(cursorText);
   if (
@@ -845,6 +1038,16 @@ function encodeDefinitionRevisionsCursor(
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
+function encodeScheduleListCursor(payload: ScheduleListCursorPayload): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeScheduleRevisionsCursor(
+  payload: ScheduleRevisionsCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
 function encodeDefinitionReadinessCursor(
   payload: DefinitionReadinessCursorPayload,
 ): string {
@@ -918,6 +1121,34 @@ function parseApplyRequest(
   };
 }
 
+function parseScheduleApplyRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolScheduleApplyRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "schedule"],
+    requestId,
+  );
+  if (!Object.hasOwn(parsed, "schedule")) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Schedule apply request is missing Schedule content.",
+        { path: "/schedule", reason: "missing required field" },
+        "Include the full Schedule apply document under '/schedule'.",
+      ),
+      requestId,
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "schedule apply",
+    schedule: parseScheduleApplyPayload(parsed.schedule),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseDefinitionId(value: unknown, path: string): string {
   if (typeof value !== "string" || value.length === 0) {
     throw requestError(
@@ -926,6 +1157,21 @@ function parseDefinitionId(value: unknown, path: string): string {
         "Queue request is missing a valid definitionId.",
         { path, reason: "expected non-empty string" },
         `Set '${path}' to a known Definition identity string.`,
+      ),
+      undefined,
+    );
+  }
+  return value;
+}
+
+function parseScheduleId(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue request is missing a valid scheduleId.",
+        { path, reason: "expected non-empty string" },
+        `Set '${path}' to a known Schedule identity string.`,
       ),
       undefined,
     );
@@ -947,6 +1193,136 @@ function parseRevision(value: unknown, path: string): number | undefined {
     );
   }
   return value as number;
+}
+
+function parseScheduleIdentityRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+  operation: ProtocolScheduleIdentityRequest["operation"],
+): ProtocolScheduleIdentityRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "scheduleId"],
+    requestId,
+  );
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation,
+    scheduleId: parseScheduleId(parsed.scheduleId, "/scheduleId"),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseScheduleInspectRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+  operation: "schedule inspect" | "schedule export",
+): ProtocolScheduleInspectRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "scheduleId", "revision"],
+    requestId,
+  );
+  const revision = parseRevision(parsed.revision, "/revision");
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation,
+    scheduleId: parseScheduleId(parsed.scheduleId, "/scheduleId"),
+    ...(revision === undefined ? {} : { revision }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseScheduleListRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolScheduleListRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    requestId,
+  );
+  const limit = parseLimit(parsed.limit, "/limit");
+  let cursor: string | undefined;
+  if (Object.hasOwn(parsed, "cursor")) {
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Schedule list cursor is invalid.",
+          { path: "/cursor", reason: "must be a non-empty token" },
+          "Use a cursor previously returned by Schedule list.",
+        ),
+        requestId,
+      );
+    }
+    cursor = encodeScheduleListCursor({
+      schema: 1,
+      operation: "schedule list",
+      limit,
+      afterScheduleId: assertScheduleListCursor(parsed.cursor, limit),
+    });
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "schedule list",
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseScheduleRevisionsRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolScheduleRevisionsRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "scheduleId",
+      "limit",
+      "cursor",
+    ],
+    requestId,
+  );
+  const scheduleId = parseScheduleId(parsed.scheduleId, "/scheduleId");
+  const limit = parseLimit(parsed.limit, "/limit");
+  let cursor: string | undefined;
+  if (Object.hasOwn(parsed, "cursor")) {
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Schedule revision cursor is invalid.",
+          { path: "/cursor", reason: "must be a non-empty token" },
+          "Use a cursor previously returned by Schedule revisions.",
+        ),
+        requestId,
+      );
+    }
+    cursor = encodeScheduleRevisionsCursor({
+      schema: 1,
+      operation: "schedule revisions",
+      scheduleId,
+      limit,
+      afterRevision: assertScheduleRevisionsCursor(
+        parsed.cursor,
+        scheduleId,
+        limit,
+      ),
+    });
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "schedule revisions",
+    scheduleId,
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
 }
 
 function parseInspectRequest(
@@ -1873,6 +2249,29 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "definition export") {
     return parseExportRequest(parsed, requestId);
   }
+  if (parsed.operation === "schedule apply") {
+    return parseScheduleApplyRequest(parsed, requestId);
+  }
+  if (
+    parsed.operation === "schedule enable" ||
+    parsed.operation === "schedule disable" ||
+    parsed.operation === "schedule archive" ||
+    parsed.operation === "schedule restore"
+  ) {
+    return parseScheduleIdentityRequest(parsed, requestId, parsed.operation);
+  }
+  if (
+    parsed.operation === "schedule inspect" ||
+    parsed.operation === "schedule export"
+  ) {
+    return parseScheduleInspectRequest(parsed, requestId, parsed.operation);
+  }
+  if (parsed.operation === "schedule list") {
+    return parseScheduleListRequest(parsed, requestId);
+  }
+  if (parsed.operation === "schedule revisions") {
+    return parseScheduleRevisionsRequest(parsed, requestId);
+  }
   if (parsed.operation === "job inspect") {
     return parseJobInspectRequest(parsed, requestId);
   }
@@ -1899,9 +2298,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | job execution-hold release | output read | trigger | event catch-up | watch",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job execution-hold release | output read | trigger | event catch-up | watch",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | job execution-hold release | output read | trigger | event catch-up | watch.",
+      "Set 'operation' to a supported status, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
     ),
     requestId,
   );
@@ -1928,6 +2327,24 @@ function listContinuationAction(
     cursor: nextCursor,
   };
   return `Send ${JSON.stringify(nextRequest)} on a new connection to fetch the next page.`;
+}
+
+function scheduleListContinuationAction(
+  operation: "schedule list" | "schedule revisions",
+  limit: number,
+  nextCursor: string | undefined,
+  scheduleId?: string,
+): string {
+  if (nextCursor === undefined) {
+    return `No further '${operation}' page is available; this result is complete.`;
+  }
+  return `Send ${JSON.stringify({
+    protocolVersion: PROTOCOL_MAJOR,
+    operation,
+    ...(scheduleId === undefined ? {} : { scheduleId }),
+    limit,
+    cursor: nextCursor,
+  })} on a new connection to fetch the next page.`;
 }
 
 function triggerValidationContinuationAction(
@@ -2156,6 +2573,11 @@ function dispatchOrdinaryRequest(
     request.operation === "definition disable" ||
     request.operation === "definition archive" ||
     request.operation === "definition restore" ||
+    request.operation === "schedule apply" ||
+    request.operation === "schedule enable" ||
+    request.operation === "schedule disable" ||
+    request.operation === "schedule archive" ||
+    request.operation === "schedule restore" ||
     request.operation === "job execution-hold release";
   if (status.queue.state === "recovering" && effectful) {
     throw new QueueDiagnosticError({
@@ -2319,6 +2741,85 @@ function dispatchOrdinaryRequest(
       request.definitionId,
       request.revision,
     );
+  } else if (request.operation === "schedule apply") {
+    result = definitionState.applySchedule(request.schedule);
+  } else if (request.operation === "schedule enable") {
+    result = definitionState.enableSchedule(request.scheduleId);
+  } else if (request.operation === "schedule disable") {
+    result = definitionState.disableSchedule(request.scheduleId);
+  } else if (request.operation === "schedule archive") {
+    result = definitionState.archiveSchedule(request.scheduleId);
+  } else if (request.operation === "schedule restore") {
+    result = definitionState.restoreSchedule(request.scheduleId);
+  } else if (request.operation === "schedule inspect") {
+    result = definitionState.inspectSchedule(
+      request.scheduleId,
+      request.revision,
+    );
+  } else if (request.operation === "schedule export") {
+    result = definitionState.exportSchedule(
+      request.scheduleId,
+      request.revision,
+    );
+  } else if (request.operation === "schedule list") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const cursor =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as ScheduleListCursorPayload);
+    const page = definitionState.listSchedules(limit, cursor?.afterScheduleId);
+    const nextCursor =
+      page.hasMore && page.nextAfterScheduleId !== undefined
+        ? encodeScheduleListCursor({
+            schema: 1,
+            operation: "schedule list",
+            limit,
+            afterScheduleId: page.nextAfterScheduleId,
+          })
+        : undefined;
+    result = {
+      schedules: page.schedules,
+      hasMore: page.hasMore,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+      nextAction: scheduleListContinuationAction(
+        "schedule list",
+        limit,
+        nextCursor,
+      ),
+    };
+  } else if (request.operation === "schedule revisions") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const cursor =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as ScheduleRevisionsCursorPayload);
+    const page = definitionState.listScheduleRevisions(
+      request.scheduleId,
+      limit,
+      cursor?.afterRevision,
+    );
+    const nextCursor =
+      page.hasMore && page.nextAfterRevision !== undefined
+        ? encodeScheduleRevisionsCursor({
+            schema: 1,
+            operation: "schedule revisions",
+            scheduleId: request.scheduleId,
+            limit,
+            afterRevision: page.nextAfterRevision,
+          })
+        : undefined;
+    result = {
+      scheduleId: request.scheduleId,
+      revisions: page.revisions,
+      hasMore: page.hasMore,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+      nextAction: scheduleListContinuationAction(
+        "schedule revisions",
+        limit,
+        nextCursor,
+        request.scheduleId,
+      ),
+    };
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
   } else if (request.operation === "job execution-hold release") {
@@ -2651,7 +3152,7 @@ export function createQueueProtocolServer(
             message: "Queue operation result exceeds the protocol frame limit.",
             evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
             nextAction:
-              "Request a smaller page or reduce the Definition document before retrying.",
+              "Request a smaller page or reduce the requested document before retrying.",
           },
         } satisfies ErrorResponse);
       }
@@ -3117,6 +3618,132 @@ function isDefinitionApplyExport(
   );
 }
 
+function isScheduleStatus(value: unknown): boolean {
+  return value === "disabled" || value === "enabled" || value === "archived";
+}
+
+function isSchedulePayload(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  try {
+    const parsed = parseScheduleApplyPayload(value);
+    return (
+      parsed.scheduleId === undefined &&
+      parsed.baseRevision === undefined &&
+      canonicalScheduleApplyPayload(extractSchedulePayload(parsed)) ===
+        canonicalJson(value)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isScheduleApplyResult(value: unknown): value is ScheduleApplyResult {
+  return (
+    isRecord(value) &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    isScheduleStatus(value.status) &&
+    typeof value.changed === "boolean" &&
+    typeof value.created === "boolean" &&
+    (!value.created || value.changed)
+  );
+}
+
+function isScheduleEnableResult(value: unknown): value is ScheduleEnableResult {
+  return (
+    isRecord(value) &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    value.status === "enabled" &&
+    typeof value.changed === "boolean"
+  );
+}
+
+function isScheduleLifecycleResult(
+  value: unknown,
+  statuses: readonly ("disabled" | "archived")[],
+): value is
+  ScheduleDisableResult | ScheduleArchiveResult | ScheduleRestoreResult {
+  return (
+    isRecord(value) &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    statuses.some((status) => value.status === status) &&
+    typeof value.changed === "boolean"
+  );
+}
+
+function isScheduleInspectResult(
+  value: unknown,
+): value is ScheduleInspectResult {
+  if (
+    !isRecord(value) ||
+    typeof value.scheduleId !== "string" ||
+    value.scheduleId.length === 0 ||
+    !isPositiveSafeInteger(value.revision) ||
+    !isPositiveSafeInteger(value.currentRevision) ||
+    !isScheduleStatus(value.status) ||
+    !isExactUtcInstant(value.createdAt)
+  ) {
+    return false;
+  }
+  return isSchedulePayload({
+    definitionId: value.definitionId,
+    triggerInput: value.triggerInput,
+    timeZone: value.timeZone,
+    ...(value.at === undefined ? {} : { at: value.at }),
+    ...(value.cron === undefined ? {} : { cron: value.cron }),
+    latePolicy: value.latePolicy,
+  });
+}
+
+function isScheduleSummary(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.currentRevision) &&
+    isScheduleStatus(value.status) &&
+    isExactUtcInstant(value.createdAt) &&
+    isExactUtcInstant(value.updatedAt)
+  );
+}
+
+function isScheduleListResponse(value: unknown): value is ScheduleListResponse {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.schedules) &&
+    value.schedules.every(isScheduleSummary) &&
+    hasValidContinuation(value)
+  );
+}
+
+function isScheduleRevisionsResponse(
+  value: unknown,
+): value is ScheduleRevisionsResponse {
+  return (
+    isRecord(value) &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    Array.isArray(value.revisions) &&
+    value.revisions.every(isDefinitionRevisionSummary) &&
+    hasValidContinuation(value)
+  );
+}
+
+function isScheduleApplyExport(value: unknown): value is ScheduleApplyExport {
+  return (
+    isRecord(value) &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    isSchedulePayload(value.schedule)
+  );
+}
+
 function isDiagnosticFinding(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -3172,6 +3799,10 @@ function isQueueEvent(value: unknown): value is QueueEvent {
       (typeof value.definitionId === "string" &&
         value.definitionId.length > 0 &&
         isPositiveSafeInteger(value.definitionRevision))) &&
+    ((value.scheduleId === undefined && value.scheduleRevision === undefined) ||
+      (typeof value.scheduleId === "string" &&
+        value.scheduleId.length > 0 &&
+        isPositiveSafeInteger(value.scheduleRevision))) &&
     (value.jobId === undefined ||
       (typeof value.jobId === "string" && value.jobId.length > 0)) &&
     isRecord(value.details)
@@ -3882,6 +4513,150 @@ export async function requestQueueDefinitionInspect(
       ...(revision === undefined ? {} : { revision }),
     },
     isDefinitionInspectResult,
+  );
+}
+
+export async function requestQueueScheduleApply(
+  env: NodeJS.ProcessEnv,
+  schedule: ScheduleApplyDocument,
+): Promise<ScheduleApplyResult> {
+  return requestWithShape<ScheduleApplyResult>(
+    env,
+    { protocolVersion: PROTOCOL_MAJOR, operation: "schedule apply", schedule },
+    isScheduleApplyResult,
+  );
+}
+
+export async function requestQueueScheduleEnable(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+): Promise<ScheduleEnableResult> {
+  return requestWithShape<ScheduleEnableResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule enable",
+      scheduleId,
+    },
+    isScheduleEnableResult,
+  );
+}
+
+export async function requestQueueScheduleDisable(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+): Promise<ScheduleDisableResult> {
+  return requestWithShape<ScheduleDisableResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule disable",
+      scheduleId,
+    },
+    (value): value is ScheduleDisableResult =>
+      isScheduleLifecycleResult(value, ["disabled", "archived"]),
+  );
+}
+
+export async function requestQueueScheduleArchive(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+): Promise<ScheduleArchiveResult> {
+  return requestWithShape<ScheduleArchiveResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule archive",
+      scheduleId,
+    },
+    (value): value is ScheduleArchiveResult =>
+      isScheduleLifecycleResult(value, ["archived"]),
+  );
+}
+
+export async function requestQueueScheduleRestore(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+): Promise<ScheduleRestoreResult> {
+  return requestWithShape<ScheduleRestoreResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule restore",
+      scheduleId,
+    },
+    (value): value is ScheduleRestoreResult =>
+      isScheduleLifecycleResult(value, ["disabled"]),
+  );
+}
+
+export async function requestQueueScheduleInspect(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+  revision?: number,
+): Promise<ScheduleInspectResult> {
+  return requestWithShape<ScheduleInspectResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule inspect",
+      scheduleId,
+      ...(revision === undefined ? {} : { revision }),
+    },
+    isScheduleInspectResult,
+  );
+}
+
+export async function requestQueueScheduleList(
+  env: NodeJS.ProcessEnv,
+  limit?: number,
+  cursor?: string,
+): Promise<ScheduleListResponse> {
+  return requestWithShape<ScheduleListResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule list",
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isScheduleListResponse,
+  );
+}
+
+export async function requestQueueScheduleRevisions(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+  limit?: number,
+  cursor?: string,
+): Promise<ScheduleRevisionsResponse> {
+  return requestWithShape<ScheduleRevisionsResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule revisions",
+      scheduleId,
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isScheduleRevisionsResponse,
+  );
+}
+
+export async function requestQueueScheduleExport(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+  revision?: number,
+): Promise<ScheduleApplyExport> {
+  return requestWithShape<ScheduleApplyExport>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "schedule export",
+      scheduleId,
+      ...(revision === undefined ? {} : { revision }),
+    },
+    isScheduleApplyExport,
   );
 }
 

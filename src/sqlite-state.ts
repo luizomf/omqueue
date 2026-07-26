@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 13;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 14;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -882,6 +882,83 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (13, 12);
+      `);
+    },
+  },
+  {
+    fromVersion: 13,
+    toVersion: 14,
+    purpose:
+      "add stable Schedule identities, immutable revisions, lifecycle, and Queue-event references",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE schedules (
+          schedule_id TEXT PRIMARY KEY,
+          current_revision INTEGER NOT NULL CHECK (current_revision > 0),
+          status TEXT NOT NULL CHECK (status IN ('disabled', 'enabled')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          archived_at TEXT CHECK (
+            archived_at IS NULL OR status = 'disabled'
+          )
+        ) STRICT;
+        CREATE INDEX schedules_normal_discovery
+          ON schedules (schedule_id)
+          WHERE archived_at IS NULL;
+        CREATE TABLE schedule_revisions (
+          schedule_id TEXT NOT NULL,
+          revision INTEGER NOT NULL CHECK (revision > 0),
+          created_at TEXT NOT NULL,
+          definition_id TEXT NOT NULL,
+          trigger_input_json TEXT NOT NULL,
+          time_zone TEXT NOT NULL CHECK (length(time_zone) > 0),
+          schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('at', 'cron')),
+          at_utc TEXT,
+          cron TEXT,
+          late_policy TEXT NOT NULL CHECK (late_policy IN ('skip', 'fire_once')),
+          schedule_snapshot_hash TEXT NOT NULL CHECK (
+            length(schedule_snapshot_hash) = 64 AND
+            schedule_snapshot_hash NOT GLOB '*[^0-9a-f]*'
+          ),
+          PRIMARY KEY (schedule_id, revision),
+          FOREIGN KEY (schedule_id) REFERENCES schedules(schedule_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (definition_id) REFERENCES definitions(definition_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          CHECK (
+            (schedule_kind = 'at' AND at_utc IS NOT NULL AND cron IS NULL) OR
+            (schedule_kind = 'cron' AND at_utc IS NULL AND cron IS NOT NULL)
+          )
+        ) STRICT;
+        CREATE INDEX schedule_revisions_by_schedule
+          ON schedule_revisions (schedule_id, revision);
+        CREATE INDEX schedule_revisions_by_definition
+          ON schedule_revisions (definition_id, schedule_id, revision);
+        CREATE TRIGGER schedule_revisions_immutable
+          BEFORE UPDATE ON schedule_revisions
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule revision is immutable');
+          END;
+        ALTER TABLE queue_events ADD COLUMN schedule_id TEXT;
+        ALTER TABLE queue_events ADD COLUMN schedule_revision INTEGER;
+        CREATE INDEX queue_events_by_schedule
+          ON queue_events (schedule_id, schedule_revision, event_id)
+          WHERE schedule_id IS NOT NULL;
+        CREATE TRIGGER queue_events_schedule_reference_valid
+          BEFORE INSERT ON queue_events
+          WHEN
+            (NEW.schedule_id IS NULL) != (NEW.schedule_revision IS NULL) OR
+            (NEW.schedule_revision IS NOT NULL AND NEW.schedule_revision <= 0) OR
+            (NEW.schedule_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM schedule_revisions
+               WHERE schedule_id = NEW.schedule_id
+                 AND revision = NEW.schedule_revision
+            ))
+          BEGIN
+            SELECT RAISE(ABORT, 'Queue event Schedule reference is invalid');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (14, 13);
       `);
     },
   },

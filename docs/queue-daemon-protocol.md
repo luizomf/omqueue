@@ -26,11 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 13 and the oldest supported existing baseline is
+The current schema version is 14 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
-8-to-9, 9-to-10, 10-to-11, 11-to-12, and 12-to-13 steps. Existing supported databases are upgraded
-to version 13 in one transaction and gain immutable Definition revisions,
+8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, and 13-to-14 steps. Existing
+supported databases are upgraded to version 14 in one transaction and gain
+immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
 retention, immutable Attempt outcomes, fenced Output metadata, and optional
@@ -55,9 +56,11 @@ and Queue events while admitting immutable `OUTPUT_LIMIT_EXCEEDED` and
 while adding Queue-daemon-owned Attempt lease-heartbeat evidence. The 12-to-13
 step preserves all prior state while adding immutable unknown-outcome evidence,
 non-expiring Execution holds with captured Job, Definition revision, and
-Concurrency-key associations, and immutable late Terminal-packet evidence. A
-database already at version 13 is opened idempotently without another migration
-or backup.
+Concurrency-key associations, and immutable late Terminal-packet evidence. The
+13-to-14 step preserves all prior state while adding empty stable Schedule
+identities, immutable Schedule revisions, administrative lifecycle, and
+Schedule references on Queue events. A database already at version 14 is opened
+idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -69,7 +72,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 13 fails before backup rotation, writable database
+A schema newer than version 14 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -127,7 +130,10 @@ support `status`, manual `trigger`, `job inspect`, `job execution-hold release`,
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
 `definition list`, `definition revisions`, `definition readiness`, and
-`definition export`. `watch` uses its own dedicated acknowledged stream on a
+`definition export`, and the Schedule operations `schedule apply`, `schedule
+enable`, `schedule disable`, `schedule archive`, `schedule restore`, `schedule
+inspect`, `schedule list`, `schedule revisions`, and `schedule export`. `watch`
+uses its own dedicated acknowledged stream on a
 separate connection.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
@@ -289,6 +295,97 @@ omqueue definition revisions <definition-id> [--limit 50] [--cursor <cursor>] [-
 omqueue definition readiness <definition-id> [revision] [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition export <definition-id> [revision] [--json]
 ```
+
+## Inert Schedule revisions and administration
+
+Applying a Schedule stores only future scheduling configuration. It never
+creates a Trigger, Job, Attempt, or Occurrence. A new apply omits `scheduleId`
+and `baseRevision` and references an existing stable Definition identity:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "schedule-create-1",
+  "operation": "schedule apply",
+  "schedule": {
+    "definitionId": "stable-definition-id",
+    "triggerInput": { "subject": "example" },
+    "timeZone": "America/Sao_Paulo",
+    "cron": "0,30 9-17 * * 1-5",
+    "latePolicy": "skip"
+  }
+}
+```
+
+Exactly one of `at` or `cron` is required. `at` is an ISO 8601 date-time with
+an explicit `Z` or numeric UTC offset, aligned to a whole minute with zero
+seconds and fractional seconds, and stored and returned as an exact UTC instant.
+`cron` is a numeric five-field minute-resolution rule supporting
+wildcards, lists, ranges, and steps. Field bounds are minute 0-59, hour 0-23,
+day of month 1-31, month 1-12, and day of week 0-7; Sunday `7` canonicalizes to
+`0`. Canonicalization preserves whether each day-of-month and day-of-week field
+starts with a wildcard because traditional cron OR semantics distinguish that
+marker from a restricted field selecting the same numeric set. Seconds, names,
+aliases, natural language, and invalid descending ranges are rejected. The
+runtime recognizes and canonicalizes the explicit IANA time
+zone. `latePolicy` defaults canonically to `skip`; `fire_once` is the other
+accepted value. Unknown fields and unsupported forms fail as
+`SCHEDULE_APPLY_INVALID` with a path and correction action.
+
+Creation returns a stable `scheduleId` at immutable revision 1 with status
+`disabled`. An update carries both `scheduleId` and `baseRevision`. Content
+identical to the current canonical revision returns that current revision with
+`changed: false`, including from a stale base. Stale different content fails as
+`SCHEDULE_UPDATE_REJECTED` without mutation. Reverting content appends another
+numbered revision. Omitted `latePolicy` and explicit `skip`, equivalent time
+zone identities, offset-equivalent instants, and semantically equal canonical
+cron fields converge.
+
+A new, disabled, or archived Schedule requires its referenced Definition to
+exist but may stage Trigger input that the Definition does not currently accept,
+or may reference a disabled or archived Definition. Enabling requires the
+referenced current Definition to be enabled and the stored canonical Trigger
+input to satisfy that revision's Trigger input schema and the lower of its and
+the Host's Trigger-input byte ceilings. Different content applied to an enabled
+Schedule performs those same checks atomically before appending its revision.
+Failures use `SCHEDULE_DEFINITION_NOT_FOUND`,
+`SCHEDULE_DEFINITION_NOT_ENABLED`, `SCHEDULE_TRIGGER_INPUT_TOO_LARGE`, or
+`SCHEDULE_TRIGGER_INPUT_INVALID` and leave Schedule state and Queue events
+unchanged.
+
+`schedule disable` prevents only future Occurrences. `schedule archive` also
+removes the identity from normal `schedule list` discovery while preserving
+direct inspect, export, revisions, and history. `schedule restore` always
+returns the identity as `disabled`; a later explicit enable performs current
+compatibility checks. Repeating a completed lifecycle request is an idempotent
+no-op. Every actual create, revision append, enable, disable, archive, or restore
+transition appends exactly one Queue event in the same transaction. There is no
+destructive Schedule deletion operation.
+
+`schedule inspect` and `schedule export` select the current revision unless an
+optional positive revision is supplied. Export returns the canonical portable
+Schedule document without installation-local apply identity fields. `schedule
+list` orders non-archived stable identities by `scheduleId`; `schedule
+revisions` orders one identity's revisions numerically. Both use the same
+server-issued cursor, effective-limit binding, default 50, cap 200,
+`hasMore`, `nextCursor`, and exact continuation-action conventions as Definition
+lists.
+
+```sh
+omqueue schedule apply schedule.json [--json]
+omqueue schedule enable <schedule-id> [--json]
+omqueue schedule disable <schedule-id> [--json]
+omqueue schedule archive <schedule-id> [--json]
+omqueue schedule restore <schedule-id> [--json]
+omqueue schedule inspect <schedule-id> [revision] [--json]
+omqueue schedule list [--limit 50] [--cursor <cursor>] [--json]
+omqueue schedule revisions <schedule-id> [--limit 50] [--cursor <cursor>] [--json]
+omqueue schedule export <schedule-id> [revision] [--json]
+```
+
+Scheduler ticks, recurrence evaluation, DST due-time decisions, Occurrence
+creation, and Schedule-produced Jobs are not active in this delivery; Schedule
+administration remains inert.
 
 ## Manual Trigger and canonical input
 
