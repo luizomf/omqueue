@@ -3175,6 +3175,8 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
     scheduleRevision: 1,
     occurrenceId: completed.completion?.occurrence.occurrenceId,
     scheduledAt: "2026-08-01T12:30:00.000Z",
+    localMinute: "2026-08-01T12:30",
+    timeZone: "UTC",
     latenessMs: 0,
   });
   const inspectJson = await runCommand(
@@ -3393,6 +3395,192 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   } finally {
     database.close();
   }
+  for (const scheduledJobId of [
+    jobId,
+    afterRecovery.completion?.occurrence.jobId,
+  ]) {
+    if (scheduledJobId === null || scheduledJobId === undefined) continue;
+    let state = (await requestQueueJobInspect(installation.env, scheduledJobId))
+      .job.state;
+    for (
+      let attempt = 0;
+      state === "queued" || state === "running";
+      attempt += 1
+    ) {
+      assert.ok(attempt < 50, `Job ${scheduledJobId} did not become terminal`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      state = (await requestQueueJobInspect(installation.env, scheduledJobId))
+        .job.state;
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
+});
+
+test("recurring DST Occurrences remain observable, unique across restart, and on calendar cadence", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-11-01T05:29:00.000Z"));
+  let controller = new AbortController();
+  let daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  t.after(async () => {
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForInProcessSocket(installation.socketPath);
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(3)"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "America/New_York",
+    cron: "30 1 * * *",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+
+  const occurrenceEvents = async () =>
+    (await requestQueueEventCatchUp(installation.env, 200)).events.filter(
+      (event) =>
+        event.scheduleId === schedule.scheduleId &&
+        event.eventCode === "SCHEDULE_OCCURRENCE_FIRED",
+    );
+  const waitForOccurrenceCount = async (expected: number) => {
+    let events = await occurrenceEvents();
+    for (
+      let attempt = 0;
+      events.length !== expected && attempt < 30;
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      events = await occurrenceEvents();
+    }
+    assert.equal(events.length, expected);
+    return events;
+  };
+
+  clock.set("2026-11-01T05:30:45.000Z");
+  const firstEvents = await waitForOccurrenceCount(1);
+  const firstEvent = firstEvents[0];
+  assert.ok(firstEvent !== undefined);
+  assert.equal(firstEvent.details.localMinute, "2026-11-01T01:30");
+  assert.equal(firstEvent.details.timeZone, "America/New_York");
+  assert.equal(firstEvent.details.scheduledAt, "2026-11-01T05:30:00.000Z");
+  assert.equal(firstEvent.scheduleRevision, 1);
+  assert.ok(firstEvent.jobId !== undefined);
+  const firstJob = await requestQueueJobInspect(
+    installation.env,
+    firstEvent.jobId,
+  );
+  assert.deepEqual(firstJob.job.origin, {
+    kind: "schedule",
+    scheduleId: schedule.scheduleId,
+    scheduleRevision: 1,
+    occurrenceId: firstEvent.occurrenceId,
+    scheduledAt: "2026-11-01T05:30:00.000Z",
+    localMinute: "2026-11-01T01:30",
+    timeZone: "America/New_York",
+    latenessMs: 0,
+  });
+  const firstJobCli = await runCommand(
+    ["job", "inspect", firstEvent.jobId],
+    installation.env,
+  );
+  assert.equal(firstJobCli.code, 0, firstJobCli.stderr);
+  assert.match(firstJobCli.stdout, /localMinute=2026-11-01T01:30/u);
+  assert.match(firstJobCli.stdout, /timeZone=America\/New_York/u);
+  let firstJobState = firstJob.job.state;
+  for (
+    let attempt = 0;
+    firstJobState === "queued" || firstJobState === "running";
+    attempt += 1
+  ) {
+    assert.ok(attempt < 50, `Job ${firstEvent.jobId} did not fail`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    firstJobState = (
+      await requestQueueJobInspect(installation.env, firstEvent.jobId)
+    ).job.state;
+  }
+  assert.equal(firstJobState, "failed");
+  const recurringInspect = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  assert.equal(recurringInspect.status, "enabled");
+  assert.equal(recurringInspect.completion, null);
+
+  controller.abort();
+  await daemon;
+  controller = new AbortController();
+  clock.set("2026-11-01T06:30:30.000Z");
+  daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  await waitForInProcessSocket(installation.socketPath);
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  assert.equal((await occurrenceEvents()).length, 1);
+
+  clock.set("2026-11-02T06:30:30.000Z");
+  const cadenceEvents = await waitForOccurrenceCount(2);
+  assert.equal(cadenceEvents[1]?.details.localMinute, "2026-11-02T01:30");
+  assert.equal(
+    cadenceEvents[1]?.details.scheduledAt,
+    "2026-11-02T06:30:00.000Z",
+  );
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(
+      (
+        database
+          .prepare(
+            "SELECT count(*) AS count FROM schedule_occurrences WHERE schedule_id = ?",
+          )
+          .get(schedule.scheduleId) as { readonly count: number }
+      ).count,
+      2,
+    );
+  } finally {
+    database.close();
+  }
+  for (const event of cadenceEvents) {
+    assert.ok(event.jobId !== undefined);
+    let state = (await requestQueueJobInspect(installation.env, event.jobId))
+      .job.state;
+    for (
+      let attempt = 0;
+      state === "queued" || state === "running";
+      attempt += 1
+    ) {
+      assert.ok(attempt < 50, `Job ${event.jobId} did not become terminal`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      state = (await requestQueueJobInspect(installation.env, event.jobId)).job
+        .state;
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
 });
 
 test("Definition protection Diagnostic pages enforce count and byte bounds", async (t) => {

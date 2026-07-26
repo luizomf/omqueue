@@ -424,6 +424,172 @@ export function canonicalizeCron(value: unknown): string {
     .join(" ");
 }
 
+export interface ScheduleCalendarMinute {
+  readonly localMinute: string;
+  readonly year: number;
+  readonly month: number;
+  readonly dayOfMonth: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly dayOfWeek: number;
+}
+
+const calendarMinuteFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function calendarMinuteFormatter(timeZone: string): Intl.DateTimeFormat {
+  const existing = calendarMinuteFormatters.get(timeZone);
+  if (existing !== undefined) return existing;
+  const formatter = new Intl.DateTimeFormat("en-CA-u-ca-iso8601-nu-latn", {
+    timeZone,
+    calendar: "iso8601",
+    numberingSystem: "latn",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  calendarMinuteFormatters.set(timeZone, formatter);
+  return formatter;
+}
+
+export function scheduleCalendarMinuteAt(
+  instant: Date | number,
+  timeZone: string,
+): ScheduleCalendarMinute {
+  const parts = new Map(
+    calendarMinuteFormatter(timeZone)
+      .formatToParts(instant)
+      .map((part) => [part.type, part.value]),
+  );
+  const year = Number(parts.get("year"));
+  const month = Number(parts.get("month"));
+  const dayOfMonth = Number(parts.get("day"));
+  const hour = Number(parts.get("hour"));
+  const minute = Number(parts.get("minute"));
+  if (
+    !Number.isSafeInteger(year) ||
+    !Number.isSafeInteger(month) ||
+    !Number.isSafeInteger(dayOfMonth) ||
+    !Number.isSafeInteger(hour) ||
+    !Number.isSafeInteger(minute)
+  ) {
+    throw new Error(`Could not evaluate calendar minute in ${timeZone}`);
+  }
+  const localMinute = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(dayOfMonth).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  const dayOfWeek = new Date(Date.UTC(year, month - 1, dayOfMonth)).getUTCDay();
+  return {
+    localMinute,
+    year,
+    month,
+    dayOfMonth,
+    hour,
+    minute,
+    dayOfWeek,
+  };
+}
+
+function selectedCronValues(
+  canonicalField: string,
+  minimum: number,
+  maximum: number,
+): ReadonlySet<number> {
+  const selected = new Set<number>();
+  for (const item of canonicalField.split(",")) {
+    if (item === "*") {
+      for (let value = minimum; value <= maximum; value += 1) {
+        selected.add(value);
+      }
+      continue;
+    }
+    if (item.startsWith("*/")) {
+      const step = Number(item.slice(2));
+      for (let value = minimum; value <= maximum; value += step) {
+        selected.add(value);
+      }
+      continue;
+    }
+    selected.add(Number(item));
+  }
+  return selected;
+}
+
+export function cronMatchesCalendarMinute(
+  canonicalCron: string,
+  calendar: ScheduleCalendarMinute,
+): boolean {
+  const fields = canonicalCron.split(" ");
+  if (fields.length !== CRON_FIELDS.length) {
+    throw new Error("Stored cron rule does not have five canonical fields");
+  }
+  const selected = fields.map((field, index) => {
+    const bounds = CRON_FIELDS[index] as CronField;
+    return selectedCronValues(
+      field as string,
+      bounds.minimum,
+      bounds.sunday ? 6 : bounds.maximum,
+    );
+  });
+  if (
+    !(selected[0] as ReadonlySet<number>).has(calendar.minute) ||
+    !(selected[1] as ReadonlySet<number>).has(calendar.hour) ||
+    !(selected[3] as ReadonlySet<number>).has(calendar.month)
+  ) {
+    return false;
+  }
+
+  const dayOfMonthMatches = (selected[2] as ReadonlySet<number>).has(
+    calendar.dayOfMonth,
+  );
+  const dayOfWeekMatches = (selected[4] as ReadonlySet<number>).has(
+    calendar.dayOfWeek,
+  );
+  const dayOfMonthStartsWithWildcard = (fields[2] as string).startsWith("*");
+  const dayOfWeekStartsWithWildcard = (fields[4] as string).startsWith("*");
+  return dayOfMonthStartsWithWildcard || dayOfWeekStartsWithWildcard
+    ? dayOfMonthMatches && dayOfWeekMatches
+    : dayOfMonthMatches || dayOfWeekMatches;
+}
+
+export function resolveScheduleCalendarMinute(
+  calendar: ScheduleCalendarMinute,
+  timeZone: string,
+): string | undefined {
+  const naiveUtc = Date.UTC(
+    calendar.year,
+    calendar.month - 1,
+    calendar.dayOfMonth,
+    calendar.hour,
+    calendar.minute,
+  );
+  const offsets = new Set<number>();
+  for (let hours = -36; hours <= 36; hours += 1) {
+    const sample = naiveUtc + hours * 60 * 60 * 1_000;
+    const observed = scheduleCalendarMinuteAt(sample, timeZone);
+    const observedAsUtc = Date.UTC(
+      observed.year,
+      observed.month - 1,
+      observed.dayOfMonth,
+      observed.hour,
+      observed.minute,
+    );
+    offsets.add(observedAsUtc - sample);
+  }
+
+  const candidates = [...offsets]
+    .map((offset) => naiveUtc - offset)
+    .filter(
+      (candidate) =>
+        scheduleCalendarMinuteAt(candidate, timeZone).localMinute ===
+        calendar.localMinute,
+    )
+    .sort((left, right) => left - right);
+  return candidates[0] === undefined
+    ? undefined
+    : new Date(candidates[0]).toISOString();
+}
+
 export function parseScheduleApplyDocument(
   input: Uint8Array | string,
 ): ParsedScheduleApplyDocument {

@@ -547,10 +547,10 @@ function startScheduler(
   state: QueueState,
   onError: (error: Error) => void,
 ): SchedulerRunner {
-  state.accountDueOneTimeSchedules();
+  state.accountDueSchedules();
   const timer = setInterval(() => {
     try {
-      state.accountDueOneTimeSchedules();
+      state.accountDueSchedules();
     } catch (error) {
       onError(error instanceof Error ? error : new Error(String(error)));
     }

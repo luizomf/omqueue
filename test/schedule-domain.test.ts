@@ -13,8 +13,13 @@ import {
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 import {
+  canonicalizeCron,
+  cronMatchesCalendarMinute,
   parseScheduleApplyDocument,
   parseScheduleApplyPayload,
+  resolveScheduleCalendarMinute,
+  scheduleCalendarMinuteAt,
+  type ScheduleCalendarMinute,
 } from "../src/schedule.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 
@@ -111,7 +116,7 @@ async function accountWithConcurrentWorkers(
       try {
         for (let attempt = 0; attempt < 100; attempt += 1) {
           try {
-            const accounted = state.accountDueOneTimeSchedules();
+            const accounted = state.accountDueSchedules();
             parentPort.postMessage({ type: "result", count: accounted.length });
             return;
           } catch (error) {
@@ -281,6 +286,107 @@ test("Schedule apply parsing canonicalizes instants, zones, cron, and default La
         '{"definitionId":"d","definitionId":"e","triggerInput":null,"timeZone":"UTC","cron":"* * * * *"}',
       ),
     assertCode("SCHEDULE_APPLY_INVALID"),
+  );
+});
+
+test("cron grammar boundaries and traditional day-field OR semantics are deterministic", () => {
+  assert.equal(
+    canonicalizeCron("0,15,30,45 9-17/2 1-31 1,6,12 0,7"),
+    "0,15,30,45 9,11,13,15,17 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31 1,6,12 0",
+  );
+  assert.equal(canonicalizeCron("*/59 */23 * * 7"), "0,59 0,23 * * 0");
+
+  const monday = scheduleCalendarMinuteAt(
+    Date.parse("2026-06-15T09:00:00.000Z"),
+    "UTC",
+  );
+  const thirteenth = scheduleCalendarMinuteAt(
+    Date.parse("2026-06-13T09:00:00.000Z"),
+    "UTC",
+  );
+  const neither = scheduleCalendarMinuteAt(
+    Date.parse("2026-06-16T09:00:00.000Z"),
+    "UTC",
+  );
+  const restrictedDays = canonicalizeCron("0 9 13 * 1");
+  assert.equal(cronMatchesCalendarMinute(restrictedDays, monday), true);
+  assert.equal(cronMatchesCalendarMinute(restrictedDays, thirteenth), true);
+  assert.equal(cronMatchesCalendarMinute(restrictedDays, neither), false);
+  assert.equal(
+    cronMatchesCalendarMinute(canonicalizeCron("0 9 * * 1"), thirteenth),
+    false,
+  );
+
+  for (const cron of [
+    "0 0 0 * * *",
+    "0 0 * JAN *",
+    "0 0 * * MON",
+    "@daily",
+    "tomorrow at noon",
+    "in 5 minutes",
+    "0 0 10-1 * *",
+    "0 0 * * 8",
+    "60 * * * *",
+    "*/0 * * * *",
+    "1/2 * * * *",
+  ]) {
+    let diagnostic: unknown;
+    try {
+      canonicalizeCron(cron);
+      assert.fail(`${cron} unexpectedly parsed`);
+    } catch (error) {
+      diagnostic = error;
+    }
+    assert.ok(isQueueDiagnosticError(diagnostic));
+    assert.equal(diagnostic.diagnostic.code, "SCHEDULE_APPLY_INVALID");
+    assert.equal(typeof diagnostic.diagnostic.evidence.path, "string");
+    assert.ok(diagnostic.diagnostic.nextAction.length > 0);
+  }
+});
+
+test("IANA calendar resolution omits spring gaps and chooses the earlier autumn instant", () => {
+  const springGap: ScheduleCalendarMinute = {
+    localMinute: "2026-03-08T02:30",
+    year: 2026,
+    month: 3,
+    dayOfMonth: 8,
+    hour: 2,
+    minute: 30,
+    dayOfWeek: 0,
+  };
+  assert.equal(
+    resolveScheduleCalendarMinute(springGap, "America/New_York"),
+    undefined,
+  );
+
+  const firstAutumn = scheduleCalendarMinuteAt(
+    Date.parse("2026-11-01T05:30:00.000Z"),
+    "America/New_York",
+  );
+  const secondAutumn = scheduleCalendarMinuteAt(
+    Date.parse("2026-11-01T06:30:00.000Z"),
+    "America/New_York",
+  );
+  assert.equal(firstAutumn.localMinute, "2026-11-01T01:30");
+  assert.deepEqual(secondAutumn, firstAutumn);
+  assert.equal(
+    resolveScheduleCalendarMinute(firstAutumn, "America/New_York"),
+    "2026-11-01T05:30:00.000Z",
+  );
+
+  assert.equal(
+    scheduleCalendarMinuteAt(
+      Date.parse("2026-08-01T03:45:00.000Z"),
+      "Asia/Kathmandu",
+    ).localMinute,
+    "2026-08-01T09:30",
+  );
+  assert.equal(
+    scheduleCalendarMinuteAt(
+      Date.parse("2026-08-01T12:30:00.000Z"),
+      "America/Sao_Paulo",
+    ).localMinute,
+    "2026-08-01T09:30",
   );
 });
 
@@ -684,7 +790,7 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
     latePolicy: "skip",
   });
   state.enableSchedule(schedule.scheduleId);
-  assert.deepEqual(state.accountDueOneTimeSchedules(), []);
+  assert.deepEqual(state.accountDueSchedules(), []);
 
   const revised = state.applyDefinition({
     ...definitionDocument(),
@@ -738,6 +844,8 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
     scheduleRevision: 1,
     occurrenceId: accounted.occurrence.occurrenceId,
     scheduledAt: "2026-08-01T12:30:00.000Z",
+    localMinute: "2026-08-01T09:30",
+    timeZone: "America/Sao_Paulo",
     latenessMs: 0,
   });
   assert.equal(completed.status, "completed");
@@ -746,7 +854,7 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
     accounted.occurrence.occurrenceId,
   );
   assert.equal(completed.completion?.occurrence.jobId, accounted.job.jobId);
-  assert.deepEqual(state.accountDueOneTimeSchedules(), []);
+  assert.deepEqual(state.accountDueSchedules(), []);
   assert.throws(
     () => state.archiveSchedule(schedule.scheduleId),
     assertCode("SCHEDULE_COMPLETED"),
@@ -773,7 +881,7 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
     },
     { clock },
   );
-  assert.deepEqual(state.accountDueOneTimeSchedules(), []);
+  assert.deepEqual(state.accountDueSchedules(), []);
   assert.deepEqual(counts(domain.databasePath), beforeRestart);
 
   const mutationProbe = new DatabaseSync(domain.databasePath);
@@ -841,7 +949,7 @@ test("one-time Scheduler applies disabled precedence and the exact next-minute L
   });
 
   clock.set("2026-08-01T12:31:00.000Z");
-  const decisions = domain.state.accountDueOneTimeSchedules();
+  const decisions = domain.state.accountDueSchedules();
   const bySchedule = new Map(
     decisions.map((decision) => [decision.occurrence.scheduleId, decision]),
   );
@@ -865,6 +973,285 @@ test("one-time Scheduler applies disabled precedence and the exact next-minute L
         "completed",
     ),
   );
+});
+
+test("recurring Scheduler uses current Schedule and Definition revisions while preserving calendar cadence", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T03:44:00.000Z"));
+  const domain = await createDomain(clock);
+  let state = domain.state;
+  t.after(async () => {
+    state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = state.applyDefinition(definitionDocument());
+  state.enableDefinition(definition.definitionId);
+  const schedule = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "Asia/Kathmandu",
+    cron: "31 9 * * *",
+    latePolicy: "fire_once",
+  });
+  state.enableSchedule(schedule.scheduleId);
+  assert.deepEqual(state.accountDueSchedules(), []);
+
+  const edited = state.applySchedule({
+    scheduleId: schedule.scheduleId,
+    baseRevision: 1,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 2 },
+    timeZone: "Asia/Kathmandu",
+    cron: "30 9 * * *",
+    latePolicy: "fire_once",
+  });
+  assert.equal(edited.revision, 2);
+  const revisedDefinition = state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: definition.definitionId,
+    baseRevision: 1,
+    command: {
+      ...definitionDocument().command,
+      arguments: ["--help"],
+    },
+  });
+  assert.equal(revisedDefinition.revision, 2);
+
+  clock.set("2026-08-01T03:45:59.999Z");
+  const first = state.accountDueSchedules();
+  assert.equal(first.length, 1);
+  assert.equal(first[0]?.occurrence.scheduleRevision, 2);
+  assert.equal(first[0]?.occurrence.localMinute, "2026-08-01T09:30");
+  assert.equal(
+    first[0]?.occurrence.timeZone,
+    state.inspectSchedule(schedule.scheduleId).timeZone,
+  );
+  assert.equal(first[0]?.occurrence.scheduledAt, "2026-08-01T03:45:00.000Z");
+  assert.equal(first[0]?.job?.definitionRevision, 2);
+  assert.equal(first[0]?.job?.origin.kind, "schedule");
+  assert.deepEqual(state.accountDueSchedules(), []);
+  const afterAccountingEdit = state.applySchedule({
+    scheduleId: schedule.scheduleId,
+    baseRevision: 2,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 3 },
+    timeZone: "Asia/Kathmandu",
+    cron: "30 9 * * *",
+    latePolicy: "fire_once",
+  });
+  assert.equal(afterAccountingEdit.revision, 3);
+  assert.deepEqual(state.accountDueSchedules(), []);
+  assert.equal(state.inspectSchedule(schedule.scheduleId).status, "enabled");
+  assert.equal(state.inspectSchedule(schedule.scheduleId).completion, null);
+
+  clock.set("2026-08-02T03:45:15.000Z");
+  const second = state.accountDueSchedules();
+  assert.equal(second.length, 1);
+  assert.equal(second[0]?.occurrence.scheduleRevision, 3);
+  assert.notEqual(
+    second[0]?.occurrence.occurrenceId,
+    first[0]?.occurrence.occurrenceId,
+  );
+  assert.equal(counts(domain.databasePath).jobs, 2);
+  assert.equal(counts(domain.databasePath).occurrences, 2);
+
+  state.close();
+  state = openQueueState(
+    domain.databasePath,
+    {
+      hostConfiguration: JSON.parse(
+        JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+      ) as typeof DEFAULT_HOST_CONFIGURATION,
+      hostConfigurationFile: join(domain.root, "config.json"),
+    },
+    { clock },
+  );
+  assert.deepEqual(state.accountDueSchedules(), []);
+  assert.equal(state.inspectSchedule(schedule.scheduleId).status, "enabled");
+});
+
+test("recurring day-field OR matches both calendar lanes against durable state", async (t) => {
+  const clock = new ControlledClock(new Date("2026-06-15T09:00:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const schedule = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "0 9 13 * 1",
+  });
+  domain.state.enableSchedule(schedule.scheduleId);
+
+  assert.equal(domain.state.accountDueSchedules().length, 1);
+  clock.set("2026-07-13T09:00:00.000Z");
+  assert.equal(domain.state.accountDueSchedules().length, 1);
+  clock.set("2026-08-13T09:00:00.000Z");
+  assert.equal(domain.state.accountDueSchedules().length, 1);
+  clock.set("2026-08-14T09:00:00.000Z");
+  assert.deepEqual(domain.state.accountDueSchedules(), []);
+  assert.equal(counts(domain.databasePath).occurrences, 3);
+});
+
+test("recurring DST accounting skips spring gaps and deduplicates the autumn minute across competing ticks and restart", async (t) => {
+  const clock = new ControlledClock(new Date("2026-03-08T06:59:00.000Z"));
+  const domain = await createDomain(clock);
+  let state = domain.state;
+  t.after(async () => {
+    state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = state.applyDefinition(definitionDocument());
+  state.enableDefinition(definition.definitionId);
+  const spring = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "America/New_York",
+    cron: "30 2 * * *",
+  });
+  const autumn = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 2 },
+    timeZone: "America/New_York",
+    cron: "30 1 * * *",
+  });
+  state.enableSchedule(spring.scheduleId);
+  state.enableSchedule(autumn.scheduleId);
+  assert.deepEqual(state.accountDueSchedules(), []);
+  clock.set("2026-03-08T07:30:00.000Z");
+  assert.deepEqual(state.accountDueSchedules(), []);
+  assert.equal(counts(domain.databasePath).occurrences, 0);
+
+  state.close();
+  const competingCounts = await accountWithConcurrentWorkers(
+    domain.databasePath,
+    join(domain.root, "config.json"),
+    "2026-11-01T05:30:45.000Z",
+  );
+  assert.equal(
+    competingCounts.reduce((total, count) => total + count, 0),
+    1,
+  );
+  clock.set("2026-11-01T06:30:30.000Z");
+  state = openQueueState(
+    domain.databasePath,
+    {
+      hostConfiguration: JSON.parse(
+        JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+      ) as typeof DEFAULT_HOST_CONFIGURATION,
+      hostConfigurationFile: join(domain.root, "config.json"),
+    },
+    { clock },
+  );
+  assert.deepEqual(state.accountDueSchedules(), []);
+  assert.equal(counts(domain.databasePath).occurrences, 1);
+  assert.equal(counts(domain.databasePath).jobs, 1);
+
+  const database = new DatabaseSync(domain.databasePath, { readOnly: true });
+  try {
+    const occurrence = database
+      .prepare(
+        `SELECT schedule_revision, scheduled_at, local_minute, time_zone, status
+           FROM schedule_occurrences
+          WHERE schedule_id = ?`,
+      )
+      .get(autumn.scheduleId);
+    assert.deepEqual(
+      { ...occurrence },
+      {
+        schedule_revision: 1,
+        scheduled_at: "2026-11-01T05:30:00.000Z",
+        local_minute: "2026-11-01T01:30",
+        time_zone: "America/New_York",
+        status: "fired",
+      },
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("recurring Scheduler revalidates disabled, schema-invalid, and oversized Definition state without shifting cadence", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const prepare = () => {
+    const definition = domain.state.applyDefinition(definitionDocument());
+    domain.state.enableDefinition(definition.definitionId);
+    const schedule = domain.state.applySchedule({
+      definitionId: definition.definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      cron: "30 12 * * *",
+    });
+    domain.state.enableSchedule(schedule.scheduleId);
+    domain.state.disableDefinition(definition.definitionId);
+    return { definition, schedule };
+  };
+  const disabled = prepare();
+  const invalid = prepare();
+  const oversized = prepare();
+  domain.state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: invalid.definition.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: ["name"],
+      properties: { name: { type: "string" } },
+      additionalProperties: false,
+    },
+  });
+  domain.state.enableDefinition(invalid.definition.definitionId);
+  domain.state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: oversized.definition.definitionId,
+    baseRevision: 1,
+    resourceLimits: {
+      ...definitionDocument().resourceLimits,
+      triggerInputBytes: 8,
+    },
+  });
+  domain.state.enableDefinition(oversized.definition.definitionId);
+
+  clock.set("2026-08-01T12:30:30.000Z");
+  const decisions = domain.state.accountDueSchedules();
+  const bySchedule = new Map(
+    decisions.map(({ occurrence }) => [occurrence.scheduleId, occurrence]),
+  );
+  assert.equal(
+    bySchedule.get(disabled.schedule.scheduleId)?.missReason,
+    "definition_disabled",
+  );
+  assert.equal(
+    bySchedule.get(invalid.schedule.scheduleId)?.missReason,
+    "trigger_input_invalid",
+  );
+  assert.equal(
+    bySchedule.get(oversized.schedule.scheduleId)?.missReason,
+    "trigger_input_too_large",
+  );
+  assert.equal(counts(domain.databasePath).jobs, 0);
+  assert.equal(counts(domain.databasePath).occurrences, 3);
+  assert.ok(
+    [disabled, invalid, oversized].every(
+      ({ schedule }) =>
+        domain.state.inspectSchedule(schedule.scheduleId).status === "enabled",
+    ),
+  );
+
+  clock.set("2026-08-02T12:30:00.000Z");
+  assert.equal(domain.state.accountDueSchedules().length, 3);
+  assert.equal(counts(domain.databasePath).occurrences, 6);
 });
 
 test("one-time Scheduler durably misses schema-invalid and oversized stored input revalidation", async (t) => {
@@ -916,7 +1303,7 @@ test("one-time Scheduler durably misses schema-invalid and oversized stored inpu
   domain.state.enableDefinition(oversized.definition.definitionId);
 
   clock.set("2026-08-01T12:30:00.000Z");
-  const decisions = domain.state.accountDueOneTimeSchedules();
+  const decisions = domain.state.accountDueSchedules();
   const bySchedule = new Map(
     decisions.map(({ occurrence }) => [occurrence.scheduleId, occurrence]),
   );

@@ -3,11 +3,12 @@ import { chmod, lstat, open, readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import { scheduleCalendarMinuteAt } from "./schedule.js";
 
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 15;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 16;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1084,6 +1085,62 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (15, 14);
+      `);
+    },
+  },
+  {
+    fromVersion: 15,
+    toVersion: 16,
+    purpose: "retain recurring Schedule local-minute identity and DST evidence",
+    apply: (database) => {
+      database.exec(`
+        DROP TRIGGER schedule_occurrences_immutable;
+        ALTER TABLE schedule_occurrences
+          ADD COLUMN local_minute TEXT NOT NULL DEFAULT '0000-00-00T00:00';
+      `);
+      const rows = database
+        .prepare(
+          `
+          SELECT occurrence_id, scheduled_at, time_zone
+            FROM schedule_occurrences
+        `,
+        )
+        .all() as unknown as readonly {
+        readonly occurrence_id: string;
+        readonly scheduled_at: string;
+        readonly time_zone: string;
+      }[];
+      const updateLocalMinute = database.prepare(`
+        UPDATE schedule_occurrences
+           SET local_minute = ?
+         WHERE occurrence_id = ?
+      `);
+      for (const row of rows) {
+        updateLocalMinute.run(
+          scheduleCalendarMinuteAt(Date.parse(row.scheduled_at), row.time_zone)
+            .localMinute,
+          row.occurrence_id,
+        );
+      }
+      database.exec(`
+        CREATE UNIQUE INDEX schedule_occurrences_by_local_minute
+          ON schedule_occurrences (schedule_id, local_minute, time_zone);
+        CREATE TRIGGER schedule_occurrences_local_minute_valid
+          BEFORE INSERT ON schedule_occurrences
+          WHEN
+            length(NEW.local_minute) != 16 OR
+            NEW.local_minute NOT GLOB
+              '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence local minute is invalid');
+          END;
+        CREATE TRIGGER schedule_occurrences_immutable
+          BEFORE UPDATE ON schedule_occurrences
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (16, 15);
       `);
     },
   },

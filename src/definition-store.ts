@@ -59,9 +59,12 @@ import {
 } from "./trigger.js";
 import {
   canonicalScheduleApplyPayload,
+  cronMatchesCalendarMinute,
   extractSchedulePayload,
   hashScheduleApplyPayload,
   parseScheduleApplyPayload,
+  resolveScheduleCalendarMinute,
+  scheduleCalendarMinuteAt,
   type LatePolicy,
   type ScheduleApplyDocument,
   type ScheduleApplyPayload,
@@ -170,6 +173,7 @@ export interface ScheduleOccurrence {
   readonly scheduleId: string;
   readonly scheduleRevision: number;
   readonly scheduledAt: string;
+  readonly localMinute: string;
   readonly accountedAt: string;
   readonly timeZone: string;
   readonly status: "fired" | "missed";
@@ -331,6 +335,7 @@ interface ScheduleCompletionColumns {
   readonly occurrence_schedule_id: string | null;
   readonly occurrence_schedule_revision: number | null;
   readonly occurrence_scheduled_at: string | null;
+  readonly occurrence_local_minute: string | null;
   readonly occurrence_accounted_at: string | null;
   readonly occurrence_time_zone: string | null;
   readonly occurrence_status: string | null;
@@ -378,6 +383,8 @@ interface JobRow {
   readonly schedule_revision: number | null;
   readonly occurrence_id: string | null;
   readonly occurrence_scheduled_at: string | null;
+  readonly occurrence_local_minute: string | null;
+  readonly occurrence_time_zone: string | null;
   readonly occurrence_lateness_ms: number | null;
   readonly state: string;
   readonly created_at: string;
@@ -494,11 +501,34 @@ interface DueOneTimeScheduleRow {
   readonly late_policy: LatePolicy;
 }
 
+interface DueRecurringScheduleRow {
+  readonly schedule_id: string;
+  readonly schedule_revision: number;
+  readonly definition_id: string;
+  readonly trigger_input_json: string;
+  readonly time_zone: string;
+  readonly cron: string;
+  readonly late_policy: LatePolicy;
+}
+
+interface DueScheduleDecisionRow {
+  readonly scheduleId: string;
+  readonly scheduleRevision: number;
+  readonly definitionId: string;
+  readonly triggerInputJson: string;
+  readonly timeZone: string;
+  readonly scheduledAt: string;
+  readonly localMinute: string;
+  readonly latePolicy: LatePolicy;
+  readonly oneTime: boolean;
+}
+
 interface ScheduleOccurrenceRow {
   readonly occurrence_id: string;
   readonly schedule_id: string;
   readonly schedule_revision: number;
   readonly scheduled_at: string;
+  readonly local_minute: string;
   readonly accounted_at: string;
   readonly time_zone: string;
   readonly status: string;
@@ -616,7 +646,7 @@ export interface QueueState {
     afterRevision?: number,
   ): ScheduleRevisionListPage;
   exportSchedule(scheduleId: string, revision?: number): ScheduleApplyExport;
-  accountDueOneTimeSchedules(): readonly ScheduleAccountingResult[];
+  accountDueSchedules(): readonly ScheduleAccountingResult[];
   inspectDefinition(
     definitionId: string,
     revision?: number,
@@ -953,12 +983,18 @@ function durableScheduleOccurrence(
 ): ScheduleOccurrence {
   const status = row.status;
   const missReason = parseOccurrenceMissReason(row.miss_reason);
+  const scheduledAt = parseExactUtcInstant(
+    row.scheduled_at,
+    "schedule/occurrence/scheduledAt",
+  );
   if (
     (status !== "fired" && status !== "missed") ||
     (status === "fired" && (missReason !== null || row.job_id === null)) ||
     (status === "missed" && (missReason === null || row.job_id !== null)) ||
     !Number.isSafeInteger(row.lateness_ms) ||
-    row.lateness_ms < 0
+    row.lateness_ms < 0 ||
+    scheduleCalendarMinuteAt(Date.parse(scheduledAt), row.time_zone)
+      .localMinute !== row.local_minute
   ) {
     throw malformedDefinitionState(
       "schedule/occurrence",
@@ -972,10 +1008,8 @@ function durableScheduleOccurrence(
       row.schedule_revision,
       "schedule/occurrence/scheduleRevision",
     ),
-    scheduledAt: parseExactUtcInstant(
-      row.scheduled_at,
-      "schedule/occurrence/scheduledAt",
-    ),
+    scheduledAt,
+    localMinute: row.local_minute,
     accountedAt: parseExactUtcInstant(
       row.accounted_at,
       "schedule/occurrence/accountedAt",
@@ -1000,6 +1034,7 @@ function scheduleCompletion(
     row.occurrence_schedule_id === null ||
     row.occurrence_schedule_revision === null ||
     row.occurrence_scheduled_at === null ||
+    row.occurrence_local_minute === null ||
     row.occurrence_accounted_at === null ||
     row.occurrence_time_zone === null ||
     row.occurrence_status === null ||
@@ -1017,6 +1052,7 @@ function scheduleCompletion(
       schedule_id: row.occurrence_schedule_id,
       schedule_revision: row.occurrence_schedule_revision,
       scheduled_at: row.occurrence_scheduled_at,
+      local_minute: row.occurrence_local_minute,
       accounted_at: row.occurrence_accounted_at,
       time_zone: row.occurrence_time_zone,
       status: row.occurrence_status,
@@ -1199,12 +1235,16 @@ function durableJob(row: JobRow): DurableJob {
     row.schedule_revision === null &&
     row.occurrence_id === null &&
     row.occurrence_scheduled_at === null &&
+    row.occurrence_local_minute === null &&
+    row.occurrence_time_zone === null &&
     row.occurrence_lateness_ms === null;
   const scheduleOrigin =
     row.schedule_id !== null &&
     row.schedule_revision !== null &&
     row.occurrence_id !== null &&
     row.occurrence_scheduled_at !== null &&
+    row.occurrence_local_minute !== null &&
+    row.occurrence_time_zone !== null &&
     row.occurrence_lateness_ms !== null;
   if (!manualOrigin && !scheduleOrigin) {
     throw malformedDefinitionState(
@@ -1234,6 +1274,8 @@ function durableJob(row: JobRow): DurableJob {
             row.occurrence_scheduled_at as string,
             "job/origin/scheduledAt",
           ),
+          localMinute: row.occurrence_local_minute as string,
+          timeZone: row.occurrence_time_zone as string,
           latenessMs: row.occurrence_lateness_ms as number,
         },
     state: parseJobState(row.state),
@@ -2226,6 +2268,7 @@ function listSchedulesStatement(database: DatabaseSync) {
       o.schedule_id AS occurrence_schedule_id,
       o.schedule_revision AS occurrence_schedule_revision,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
       o.accounted_at AS occurrence_accounted_at,
       o.time_zone AS occurrence_time_zone,
       o.status AS occurrence_status,
@@ -2319,6 +2362,7 @@ function inspectLatestScheduleStatement(database: DatabaseSync) {
       o.schedule_id AS occurrence_schedule_id,
       o.schedule_revision AS occurrence_schedule_revision,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
       o.accounted_at AS occurrence_accounted_at,
       o.time_zone AS occurrence_time_zone,
       o.status AS occurrence_status,
@@ -2346,6 +2390,7 @@ function inspectScheduleRevisionStatement(database: DatabaseSync) {
       o.schedule_id AS occurrence_schedule_id,
       o.schedule_revision AS occurrence_schedule_revision,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
       o.accounted_at AS occurrence_accounted_at,
       o.time_zone AS occurrence_time_zone,
       o.status AS occurrence_status,
@@ -2368,6 +2413,7 @@ function scheduleSummaryStatement(database: DatabaseSync) {
       o.schedule_id AS occurrence_schedule_id,
       o.schedule_revision AS occurrence_schedule_revision,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
       o.accounted_at AS occurrence_accounted_at,
       o.time_zone AS occurrence_time_zone,
       o.status AS occurrence_status,
@@ -2602,6 +2648,7 @@ export function openQueueState(
       o.schedule_id AS occurrence_schedule_id,
       o.schedule_revision AS occurrence_schedule_revision,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
       o.accounted_at AS occurrence_accounted_at,
       o.time_zone AS occurrence_time_zone,
       o.status AS occurrence_status,
@@ -2721,13 +2768,46 @@ export function openQueueState(
      ORDER BY r.at_utc ASC, s.schedule_id ASC
   `);
 
+  const dueRecurringSchedulesSql = database.prepare(`
+    SELECT
+      s.schedule_id,
+      s.current_revision AS schedule_revision,
+      r.definition_id,
+      r.trigger_input_json,
+      r.time_zone,
+      r.cron,
+      r.late_policy
+      FROM schedules AS s
+      JOIN schedule_revisions AS r
+        ON r.schedule_id = s.schedule_id
+       AND r.revision = s.current_revision
+     WHERE s.status = 'enabled'
+       AND s.archived_at IS NULL
+       AND s.completed_at IS NULL
+       AND r.schedule_kind = 'cron'
+     ORDER BY s.schedule_id ASC
+  `);
+
+  const occurrenceExistsSql = database.prepare(`
+    SELECT 1
+      FROM schedule_occurrences
+     WHERE schedule_id = ?
+       AND (
+         scheduled_at = ? OR
+         (local_minute = ? AND time_zone = ?)
+       )
+     LIMIT 1
+  `);
+
   const insertOccurrenceSql = database.prepare(`
     INSERT INTO schedule_occurrences (
       occurrence_id, schedule_id, schedule_revision, scheduled_at,
-      accounted_at, time_zone, status, miss_reason, lateness_ms, job_id
+      local_minute, accounted_at, time_zone, status, miss_reason,
+      lateness_ms, job_id
     ) VALUES (
       :occurrenceId, :scheduleId, :scheduleRevision, :scheduledAt,
-      :accountedAt, :timeZone, :status, :missReason, :latenessMs, :jobId
+      :localMinute, :accountedAt, :timeZone, :status, :missReason,
+      :latenessMs, :jobId
     )
   `);
 
@@ -2753,6 +2833,8 @@ export function openQueueState(
       j.schedule_revision,
       j.occurrence_id,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
+      o.time_zone AS occurrence_time_zone,
       o.lateness_ms AS occurrence_lateness_ms,
       j.state,
       j.created_at,
@@ -2816,6 +2898,8 @@ export function openQueueState(
       j.schedule_revision,
       j.occurrence_id,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
+      o.time_zone AS occurrence_time_zone,
       o.lateness_ms AS occurrence_lateness_ms,
       j.state,
       j.created_at,
@@ -2896,6 +2980,8 @@ export function openQueueState(
       j.schedule_revision,
       j.occurrence_id,
       o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
+      o.time_zone AS occurrence_time_zone,
       o.lateness_ms AS occurrence_lateness_ms,
       j.state,
       j.created_at,
@@ -4379,20 +4465,102 @@ export function openQueueState(
         schedule: schedulePayload(schedule),
       };
     },
-    accountDueOneTimeSchedules() {
+    accountDueSchedules() {
       const accountedAt = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
-        const dueSchedules = dueOneTimeSchedulesSql.all(
+        const oneTimeSchedules = dueOneTimeSchedulesSql.all(
           accountedAt,
         ) as unknown as DueOneTimeScheduleRow[];
+        const recurringSchedules =
+          dueRecurringSchedulesSql.all() as unknown as DueRecurringScheduleRow[];
+        const accountedMinuteInstant =
+          Math.floor(Date.parse(accountedAt) / 60_000) * 60_000;
+        const dueSchedules: DueScheduleDecisionRow[] = oneTimeSchedules.map(
+          (due) => {
+            const scheduledAt = parseExactUtcInstant(
+              due.at_utc,
+              "schedule/occurrence/scheduledAt",
+            );
+            return {
+              scheduleId: due.schedule_id,
+              scheduleRevision: due.schedule_revision,
+              definitionId: due.definition_id,
+              triggerInputJson: due.trigger_input_json,
+              timeZone: due.time_zone,
+              scheduledAt,
+              localMinute: scheduleCalendarMinuteAt(
+                Date.parse(scheduledAt),
+                due.time_zone,
+              ).localMinute,
+              latePolicy: due.late_policy,
+              oneTime: true,
+            };
+          },
+        );
+        const resolvedCalendarMinutes = new Map<string, string | undefined>();
+        for (const due of recurringSchedules) {
+          const calendar = scheduleCalendarMinuteAt(
+            accountedMinuteInstant,
+            due.time_zone,
+          );
+          if (!cronMatchesCalendarMinute(due.cron, calendar)) continue;
+          const cacheKey = `${due.time_zone}\0${calendar.localMinute}`;
+          let scheduledAt = resolvedCalendarMinutes.get(cacheKey);
+          if (!resolvedCalendarMinutes.has(cacheKey)) {
+            scheduledAt = resolveScheduleCalendarMinute(
+              calendar,
+              due.time_zone,
+            );
+            resolvedCalendarMinutes.set(cacheKey, scheduledAt);
+          }
+          if (
+            scheduledAt === undefined ||
+            Date.parse(scheduledAt) !== accountedMinuteInstant
+          ) {
+            continue;
+          }
+          if (
+            occurrenceExistsSql.get(
+              due.schedule_id,
+              scheduledAt,
+              calendar.localMinute,
+              due.time_zone,
+            ) !== undefined
+          ) {
+            continue;
+          }
+          dueSchedules.push({
+            scheduleId: due.schedule_id,
+            scheduleRevision: due.schedule_revision,
+            definitionId: due.definition_id,
+            triggerInputJson: due.trigger_input_json,
+            timeZone: due.time_zone,
+            scheduledAt,
+            localMinute: calendar.localMinute,
+            latePolicy: due.late_policy,
+            oneTime: false,
+          });
+        }
+        dueSchedules.sort(
+          (left, right) =>
+            left.scheduledAt.localeCompare(right.scheduledAt) ||
+            left.scheduleId.localeCompare(right.scheduleId),
+        );
         const results: ScheduleAccountingResult[] = [];
 
         for (const due of dueSchedules) {
-          const scheduledAt = parseExactUtcInstant(
-            due.at_utc,
-            "schedule/occurrence/scheduledAt",
-          );
+          const {
+            scheduledAt,
+            localMinute,
+            scheduleId,
+            scheduleRevision,
+            definitionId,
+            triggerInputJson,
+            timeZone,
+            latePolicy,
+            oneTime,
+          } = due;
           const scheduledMinute = Math.floor(Date.parse(scheduledAt) / 60_000);
           const accountedMinute = Math.floor(Date.parse(accountedAt) / 60_000);
           const late = accountedMinute > scheduledMinute;
@@ -4400,7 +4568,7 @@ export function openQueueState(
             ? Math.max(0, Date.parse(accountedAt) - Date.parse(scheduledAt))
             : 0;
           const occurrenceId = randomUUID();
-          const definition = definitionRow(database, due.definition_id);
+          const definition = definitionRow(database, definitionId);
           const definitionStatus = parseDefinitionStatus(
             definition.status,
             definition.archived_at,
@@ -4413,22 +4581,18 @@ export function openQueueState(
 
           if (definitionStatus !== "enabled") {
             missReason = "definition_disabled";
-          } else if (late && due.late_policy === "skip") {
+          } else if (late && latePolicy === "skip") {
             missReason = "late_policy_skip";
           } else {
             selectedDefinition = inspectRevisionRow(
-              revisionRow(
-                database,
-                due.definition_id,
-                definition.current_revision,
-              ),
+              revisionRow(database, definitionId, definition.current_revision),
             );
             const payload = definitionPayload(selectedDefinition);
             triggerInput = parseJsonText(
-              due.trigger_input_json,
+              triggerInputJson,
               "schedule/triggerInput",
             );
-            if (canonicalJson(triggerInput) !== due.trigger_input_json) {
+            if (canonicalJson(triggerInput) !== triggerInputJson) {
               throw malformedDefinitionState(
                 "schedule/triggerInput",
                 "expected canonical OMQueue JSON",
@@ -4439,17 +4603,17 @@ export function openQueueState(
               readinessContext.hostConfiguration.resources.triggerInputBytes,
             );
             if (
-              Buffer.byteLength(due.trigger_input_json, "utf8") >
+              Buffer.byteLength(triggerInputJson, "utf8") >
               effectiveInputByteLimit
             ) {
               missReason = "trigger_input_too_large";
             } else {
               const evaluation = evaluateTriggerInput(
-                due.definition_id,
+                definitionId,
                 selectedDefinition.revision,
                 payload.triggerInputSchema,
                 triggerInput,
-                due.trigger_input_json,
+                triggerInputJson,
                 effectiveInputByteLimit,
               );
               if (evaluation.findings.length > 0) {
@@ -4464,11 +4628,12 @@ export function openQueueState(
           const jobId = missReason === null ? randomUUID() : null;
           insertOccurrenceSql.run({
             occurrenceId,
-            scheduleId: due.schedule_id,
-            scheduleRevision: due.schedule_revision,
+            scheduleId,
+            scheduleRevision,
             scheduledAt,
+            localMinute,
             accountedAt,
-            timeZone: due.time_zone,
+            timeZone,
             status: missReason === null ? "fired" : "missed",
             missReason,
             latenessMs,
@@ -4483,40 +4648,43 @@ export function openQueueState(
           ) {
             insertJobSql.run({
               jobId,
-              definitionId: due.definition_id,
+              definitionId,
               definitionRevision: selectedDefinition.revision,
-              scheduleId: due.schedule_id,
-              scheduleRevision: due.schedule_revision,
+              scheduleId,
+              scheduleRevision,
               occurrenceId,
               createdAt: accountedAt,
               queuedAt: accountedAt,
-              triggerInputJson: due.trigger_input_json,
+              triggerInputJson,
               definitionSnapshotJson,
             });
             job = durableJob({
               job_id: jobId,
-              definition_id: due.definition_id,
+              definition_id: definitionId,
               definition_revision: selectedDefinition.revision,
-              schedule_id: due.schedule_id,
-              schedule_revision: due.schedule_revision,
+              schedule_id: scheduleId,
+              schedule_revision: scheduleRevision,
               occurrence_id: occurrenceId,
               occurrence_scheduled_at: scheduledAt,
+              occurrence_local_minute: localMinute,
+              occurrence_time_zone: timeZone,
               occurrence_lateness_ms: latenessMs,
               state: "queued",
               created_at: accountedAt,
               queued_at: accountedAt,
-              trigger_input_json: due.trigger_input_json,
+              trigger_input_json: triggerInputJson,
               definition_snapshot_json: definitionSnapshotJson,
             });
           }
 
           const occurrence = durableScheduleOccurrence({
             occurrence_id: occurrenceId,
-            schedule_id: due.schedule_id,
-            schedule_revision: due.schedule_revision,
+            schedule_id: scheduleId,
+            schedule_revision: scheduleRevision,
             scheduled_at: scheduledAt,
+            local_minute: localMinute,
             accounted_at: accountedAt,
-            time_zone: due.time_zone,
+            time_zone: timeZone,
             status: missReason === null ? "fired" : "missed",
             miss_reason: missReason,
             lateness_ms: latenessMs,
@@ -4528,15 +4696,17 @@ export function openQueueState(
               missReason === null
                 ? "SCHEDULE_OCCURRENCE_FIRED"
                 : "SCHEDULE_OCCURRENCE_MISSED",
-            scheduleId: due.schedule_id,
-            scheduleRevision: due.schedule_revision,
+            scheduleId,
+            scheduleRevision,
             occurrenceId,
             ...(jobId === null ? {} : { jobId }),
             details: {
               occurrenceId,
-              scheduleId: due.schedule_id,
-              scheduleRevision: due.schedule_revision,
+              scheduleId,
+              scheduleRevision,
               scheduledAt,
+              localMinute,
+              timeZone,
               accountedAt,
               latenessMs,
               status: occurrence.status,
@@ -4550,32 +4720,37 @@ export function openQueueState(
               eventCode: "JOB_QUEUED",
               definitionId: job.definitionId,
               definitionRevision: job.definitionRevision,
-              scheduleId: due.schedule_id,
-              scheduleRevision: due.schedule_revision,
+              scheduleId,
+              scheduleRevision,
               occurrenceId,
               jobId: job.jobId,
               details: {
                 definitionId: job.definitionId,
                 definitionRevision: job.definitionRevision,
-                scheduleId: due.schedule_id,
-                scheduleRevision: due.schedule_revision,
+                scheduleId,
+                scheduleRevision,
                 occurrenceId,
+                scheduledAt,
+                localMinute,
+                timeZone,
                 jobId: job.jobId,
                 state: "queued",
                 trigger: "schedule",
               },
             });
           }
-          const completed = completeScheduleSql.run({
-            scheduleId: due.schedule_id,
-            completedAt: accountedAt,
-            occurrenceId,
-          }).changes;
-          if (completed !== 1) {
-            throw malformedDefinitionState(
-              "schedule/completion",
-              "one-time Schedule completion lost its durable ownership",
-            );
+          if (oneTime) {
+            const completed = completeScheduleSql.run({
+              scheduleId,
+              completedAt: accountedAt,
+              occurrenceId,
+            }).changes;
+            if (completed !== 1) {
+              throw malformedDefinitionState(
+                "schedule/completion",
+                "one-time Schedule completion lost its durable ownership",
+              );
+            }
           }
           results.push({ occurrence, ...(job === undefined ? {} : { job }) });
         }
@@ -4587,7 +4762,7 @@ export function openQueueState(
         if (isQueueDiagnosticError(error)) throw error;
         throw definitionMutationFailure(
           "SCHEDULE_ACCOUNTING_FAILED",
-          "Could not account for due one-time Schedules.",
+          "Could not account for due Schedules.",
           { accountedAt },
           error,
           "Stop external SQLite writers, verify Queue storage health, then let the daemon retry the Scheduler tick.",
@@ -4844,6 +5019,8 @@ export function openQueueState(
           schedule_revision: null,
           occurrence_id: null,
           occurrence_scheduled_at: null,
+          occurrence_local_minute: null,
+          occurrence_time_zone: null,
           occurrence_lateness_ms: null,
           state: "queued",
           created_at: now,

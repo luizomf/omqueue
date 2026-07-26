@@ -46,6 +46,8 @@ export interface ScheduleJobOrigin {
   readonly scheduleRevision: number;
   readonly occurrenceId: string;
   readonly scheduledAt: string;
+  readonly localMinute: string;
+  readonly timeZone: string;
   readonly latenessMs: number;
 }
 

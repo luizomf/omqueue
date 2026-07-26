@@ -905,7 +905,24 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion16RecurringSchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER schedule_occurrences_local_minute_valid;
+    DROP INDEX schedule_occurrences_by_local_minute;
+    DROP TRIGGER schedule_occurrences_immutable;
+    ALTER TABLE schedule_occurrences DROP COLUMN local_minute;
+    CREATE TRIGGER schedule_occurrences_immutable
+      BEFORE UPDATE ON schedule_occurrences
+      BEGIN
+        SELECT RAISE(ABORT, 'Schedule Occurrence is immutable');
+      END;
+    DELETE FROM omqueue_schema_migrations WHERE version = 16;
+    PRAGMA user_version = 15;
+  `);
+}
+
 function removeVersion15OccurrenceSchema(database: DatabaseSync): void {
+  removeVersion16RecurringSchema(database);
   database.exec(`
     DROP TRIGGER schedules_completion_valid;
     DROP TRIGGER schedules_completion_immutable;
@@ -1014,6 +1031,17 @@ async function createVersion14Database(path: string): Promise<void> {
   const database = new DatabaseSync(path);
   try {
     removeVersion15OccurrenceSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion15Database(path: string): Promise<void> {
+  await createVersion14Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion16RecurringSchema(database);
   } finally {
     database.close();
   }
@@ -1303,6 +1331,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 14,
+        toVersion: 15,
+      },
+      {
+        fromVersion: 15,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1457,7 +1489,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
   });
 });
 
@@ -1482,7 +1514,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -1603,7 +1635,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
     );
   } finally {
     migrated.close();
@@ -2028,6 +2060,132 @@ test("populated schema version 12 gains immutable unknown outcomes and Execution
     assert.equal(tableExists(migrated, "attempt_late_terminal_evidence"), true);
   } finally {
     migrated.close();
+  }
+});
+
+test("populated schema version 15 gains immutable local-minute and DST identity without rewriting Occurrences", async (t) => {
+  const installation = await createInstallation();
+  await createVersion15Database(installation.databasePath);
+  const version15 = new DatabaseSync(installation.databasePath);
+  try {
+    version15.exec(`
+      INSERT INTO schedules (
+        schedule_id, current_revision, status, created_at, updated_at,
+        archived_at, completed_at, completion_occurrence_id
+      ) VALUES (
+        'preserved-recurring-schedule', 1, 'enabled',
+        '2026-11-01T05:00:00.000Z', '2026-11-01T05:00:00.000Z',
+        NULL, NULL, NULL
+      );
+      INSERT INTO schedule_revisions (
+        schedule_id, revision, created_at, definition_id, trigger_input_json,
+        time_zone, schedule_kind, at_utc, cron, late_policy,
+        schedule_snapshot_hash
+      ) VALUES (
+        'preserved-recurring-schedule', 1, '2026-11-01T05:00:00.000Z',
+        'version-3-definition', 'null', 'America/New_York', 'cron',
+        NULL, '30 1 * * *', 'skip',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      );
+      INSERT INTO schedule_occurrences (
+        occurrence_id, schedule_id, schedule_revision, scheduled_at,
+        accounted_at, time_zone, status, miss_reason, lateness_ms, job_id
+      ) VALUES (
+        'preserved-occurrence', 'preserved-recurring-schedule', 1,
+        '2026-11-01T05:30:00.000Z', '2026-11-01T05:30:10.000Z',
+        'America/New_York', 'missed', 'definition_disabled', 0, NULL
+      );
+    `);
+  } finally {
+    version15.close();
+  }
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 15);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 15);
+  const migrated = new DatabaseSync(installation.databasePath);
+  try {
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            `SELECT occurrence_id, scheduled_at, local_minute, time_zone,
+                    schedule_revision, status, miss_reason
+               FROM schedule_occurrences
+              WHERE occurrence_id = 'preserved-occurrence'`,
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        occurrence_id: "preserved-occurrence",
+        scheduled_at: "2026-11-01T05:30:00.000Z",
+        local_minute: "2026-11-01T01:30",
+        time_zone: "America/New_York",
+        schedule_revision: 1,
+        status: "missed",
+        miss_reason: "definition_disabled",
+      },
+    );
+    assert.throws(
+      () =>
+        migrated
+          .prepare(
+            "UPDATE schedule_occurrences SET local_minute = local_minute WHERE occurrence_id = 'preserved-occurrence'",
+          )
+          .run(),
+      /Schedule Occurrence is immutable/u,
+    );
+    assert.ok(
+      migrated
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'schedule_occurrences_by_local_minute'",
+        )
+        .get() !== undefined,
+    );
+  } finally {
+    migrated.close();
+  }
+});
+
+test("a failed schema version 15 recurring-Occurrence migration rolls back the local-minute representation", async (t) => {
+  const installation = await createInstallation();
+  await createVersion15Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 16) {
+          throw new Error(
+            "deterministic recurring Occurrence migration failure",
+          );
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 15);
+  assert.equal(inspectDatabase(installation.backupPath).version, 15);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const occurrenceColumns = (
+      rolledBack
+        .prepare("PRAGMA table_info(schedule_occurrences)")
+        .all() as unknown as readonly { readonly name: string }[]
+    ).map(({ name }) => name);
+    assert.equal(occurrenceColumns.includes("local_minute"), false);
+  } finally {
+    rolledBack.close();
   }
 });
 
