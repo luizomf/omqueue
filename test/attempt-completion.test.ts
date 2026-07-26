@@ -13,21 +13,28 @@ import {
   readFile,
   rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   attemptRuntimeDirectory,
+  attemptSupervisorPath,
+  ensureAttemptRuntimeDirectory,
   parseTerminalAttemptPacket,
   publishTerminalAttemptPacket,
+  readAttemptSupervisorRecord,
   readTerminalAttemptPacket,
   type TerminalAttemptPacket,
 } from "../src/attempt-protocol.js";
+import { recoverAttemptSupervisors } from "../src/attempt-runner.js";
 import { openQueueState } from "../src/definition-store.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
+import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 import {
   ensureOutputArtifactDirectory,
@@ -47,6 +54,7 @@ import {
   requestQueueDefinitionEnable,
   requestQueueEventCatchUp,
   requestQueueJobInspect,
+  requestQueueStatus,
   requestQueueTrigger,
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
@@ -109,7 +117,9 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-async function createInstallation(): Promise<Installation> {
+async function createInstallation(
+  configure?: (configuration: ReturnType<typeof cloneConfiguration>) => void,
+): Promise<Installation> {
   const root = await mkdtemp(join(tmpdir(), "oac-"));
   const home = join(root, "home");
   const configHome = join(root, "config");
@@ -133,6 +143,7 @@ async function createInstallation(): Promise<Installation> {
   };
   const hostDocument = join(root, "host.json");
   const configuration = cloneConfiguration();
+  configure?.(configuration);
   (configuration.pathRoots as Record<string, string>).workspace = root;
   await writeFile(hostDocument, JSON.stringify(configuration), "utf8");
   const applied = spawn(
@@ -201,6 +212,22 @@ function startDaemon(installation: Installation): RunningDaemon {
   return { child, output };
 }
 
+async function waitForListeningSocket(
+  installation: Installation,
+  daemon: RunningDaemon,
+): Promise<void> {
+  await waitUntil("Queue daemon listening socket", async () => {
+    if (daemon.child.exitCode !== null || daemon.child.signalCode !== null) {
+      throw new Error(`Daemon exited during startup: ${daemon.output.stderr}`);
+    }
+    try {
+      return (await lstat(installation.socketPath)).isSocket();
+    } catch {
+      return false;
+    }
+  });
+}
+
 async function waitForSocket(
   installation: Installation,
   daemon: RunningDaemon,
@@ -241,7 +268,7 @@ async function writeProcessFixture(path: string): Promise<void> {
     path,
     `
       import { spawn } from "node:child_process";
-      import { access, writeFile } from "node:fs/promises";
+      import { access, appendFile, writeFile } from "node:fs/promises";
 
       const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
       const waitFor = async (path) => {
@@ -260,9 +287,12 @@ async function writeProcessFixture(path: string): Promise<void> {
         await waitFor(recordPath);
         process.exit(0);
       }
-      if (mode === "single") {
+      if (mode === "single" || mode === "reconnect") {
+        await appendFile(recordPath + ".launches", String(process.pid) + "\\n", "utf8");
+        if (mode === "reconnect") process.stdout.write("before-restart");
         await writeFile(recordPath, JSON.stringify({ initialPid: process.pid, memberPid: process.pid }), "utf8");
         await waitFor(initialReleasePath);
+        if (mode === "reconnect") process.stdout.write("-after-restart");
         process.exit(Number(exitCode));
       }
 
@@ -371,6 +401,24 @@ async function createEnabledDefinition(
   );
   await requestQueueDefinitionEnable(installation.env, definition.definitionId);
   return definition.definitionId;
+}
+
+function attemptLeaseHeartbeat(
+  databasePath: string,
+  attemptId: string,
+): string | null {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const row = database
+      .prepare(
+        "SELECT lease_heartbeat_at AS heartbeat FROM attempts WHERE attempt_id = ?",
+      )
+      .get(attemptId) as { readonly heartbeat: string | null } | undefined;
+    assert.ok(row !== undefined);
+    return row.heartbeat;
+  } finally {
+    database.close();
+  }
 }
 
 function terminalEventsFor(
@@ -609,6 +657,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   assert.equal(claimed.attemptOutputByteLimit, 1024);
   assert.equal(claimed.resultArtifactByteLimit, 1024);
   assert.equal(claimed.cancellationGraceMs, 10_000);
+  assert.equal(claimed.leaseHeartbeatMs, 5_000);
   await ensureOutputArtifactDirectory(stateRoot);
   await Promise.all([
     writeFile(
@@ -763,6 +812,482 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     claimed.jobId,
   );
   assert.equal(terminalEvents.length, 1);
+});
+
+test("Attempt runtime recovery rejects symlinks without repairing their targets", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-runtime-"));
+  const stateRoot = join(root, "state");
+  const outside = join(root, "outside");
+  await Promise.all([
+    mkdir(stateRoot, { mode: 0o700 }),
+    mkdir(outside, { mode: 0o755 }),
+  ]);
+  await symlink(outside, attemptRuntimeDirectory(stateRoot));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  await assert.rejects(
+    ensureAttemptRuntimeDirectory(stateRoot),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_ATTEMPT_RUNTIME_UNSAFE" &&
+      error.diagnostic.evidence.reason === "symbolic-link",
+  );
+  assert.equal((await lstat(outside)).mode & 0o777, 0o755);
+});
+
+test("terminal collection completes before the full controlled reconciliation window starts", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-recovery-window-"));
+  const stateRoot = join(root, "state");
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const terminalAttemptId = randomUUID();
+  const activeAttemptId = randomUUID();
+  const activeJobId = randomUUID();
+  const activeFence = randomUUID();
+  await publishTerminalAttemptPacket(
+    join(runtimeDirectory, `${terminalAttemptId}.terminal.json`),
+    {
+      formatVersion: 1,
+      attemptId: terminalAttemptId,
+      jobId: randomUUID(),
+      ownershipFence: randomUUID(),
+      finishedAt: "2026-07-26T12:00:00.000Z",
+      outcomeCode: "COMMAND_SUCCEEDED",
+      exitCode: 0,
+      exitSignal: null,
+      diagnostic: "Command exited successfully.",
+    },
+  );
+  let monotonic = 0;
+  const waits: number[] = [];
+  const state = {
+    finalizeAttempt(): "finalized" {
+      monotonic += 1_000;
+      return "finalized";
+    },
+    listActiveAttemptLeases() {
+      return [
+        {
+          attemptId: activeAttemptId,
+          jobId: activeJobId,
+          ownershipFence: activeFence,
+          leaseHeartbeatAt: null,
+        },
+      ];
+    },
+    heartbeatAttemptLease(): boolean {
+      return false;
+    },
+  } as unknown as ReturnType<typeof openQueueState>;
+
+  await recoverAttemptSupervisors(
+    state,
+    stateRoot,
+    {
+      ...DEFAULT_HOST_CONFIGURATION.supervision,
+      reconciliationWindowMs: 300,
+    },
+    {
+      monotonicNow: () => monotonic,
+      wait: async (milliseconds) => {
+        waits.push(milliseconds);
+        monotonic += milliseconds;
+      },
+    },
+  );
+
+  assert.equal(
+    waits.reduce((total, milliseconds) => total + milliseconds, 0),
+    300,
+  );
+  assert.equal(monotonic, 1_300);
+});
+
+test("a claim crash without a supervisor reconciles without redelivery", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-claim-recovery-"));
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  const migration = await runQueueMigrationGate(stateRoot);
+  const hostConfiguration = cloneConfiguration();
+  Object.assign(
+    hostConfiguration.supervision as { reconciliationWindowMs: number },
+    { reconciliationWindowMs: 25 },
+  );
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration,
+    hostConfigurationFile: join(root, "host.json"),
+  });
+  t.after(async () => {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const admission = state.triggerJob(
+    definition.definitionId,
+    "claim-crash-before-supervisor",
+    null,
+  );
+  assert.equal(admission.kind, "accepted");
+  assert.ok(admission.kind === "accepted");
+  const claimed = state.claimNextQueuedJob();
+  assert.ok(claimed !== undefined);
+
+  await recoverAttemptSupervisors(
+    state,
+    stateRoot,
+    hostConfiguration.supervision,
+  );
+
+  const inspection = state.inspectJob(admission.job.jobId);
+  assert.equal(inspection.job.state, "running");
+  assert.equal(inspection.attempts.length, 1);
+  assert.equal(inspection.attempts[0]?.attemptId, claimed.attemptId);
+  assert.equal(state.claimNextQueuedJob(), undefined);
+});
+
+test("an active supervisor reconnects across daemon restart without relaunch or duplicate finalization", async (t) => {
+  const installation = await createInstallation((configuration) => {
+    Object.assign(
+      configuration.supervision as {
+        leaseHeartbeatMs: number;
+        leaseStaleAfterMs: number;
+        reconciliationWindowMs: number;
+      },
+      {
+        leaseHeartbeatMs: 50,
+        leaseStaleAfterMs: 200,
+        reconciliationWindowMs: 750,
+      },
+    );
+  });
+  const fixturePath = join(installation.root, "reconnect-fixture.mjs");
+  const recordPath = join(installation.root, "reconnect-process.json");
+  const releasePath = join(installation.root, "reconnect-release");
+  const unusedMemberRelease = join(installation.root, "unused-member-release");
+  await writeProcessFixture(fixturePath);
+  const daemons: RunningDaemon[] = [];
+  t.after(async () => {
+    await writeFile(releasePath, "release", "utf8").catch(() => undefined);
+    for (const daemon of daemons) await stopDaemon(daemon);
+    await delay(100);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const firstDaemon = startDaemon(installation);
+  daemons.push(firstDaemon);
+  await waitForSocket(installation, firstDaemon);
+  const definitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    ["reconnect", recordPath, releasePath, unusedMemberRelease, "0"],
+  );
+  const submitted = await requestQueueTrigger(
+    installation.env,
+    definitionId,
+    "active-reconnect",
+    null,
+  );
+  const processes = await readFixtureProcesses(recordPath);
+  const runnerIdentity = await captureProcessIdentity(processes.initialPid);
+  assert.deepEqual(
+    (await readFile(`${recordPath}.launches`, "utf8")).trim().split("\n"),
+    [String(processes.initialPid)],
+  );
+  const running = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  const attemptId = running.attempts[0]?.attemptId;
+  assert.ok(attemptId !== undefined);
+  const supervisorPath = attemptSupervisorPath(
+    attemptRuntimeDirectory(installation.stateRoot),
+    attemptId,
+  );
+  let firstSupervisorSequence = 0;
+  await waitUntil("first supervisor heartbeat", async () => {
+    const record = await readAttemptSupervisorRecord(supervisorPath);
+    firstSupervisorSequence = record?.heartbeatSequence ?? 0;
+    return firstSupervisorSequence > 0;
+  });
+  const firstLeaseHeartbeat = attemptLeaseHeartbeat(
+    installation.databasePath,
+    attemptId,
+  );
+
+  await stopDaemon(firstDaemon);
+  await delay(100);
+  assert.equal((await inspectProcessIdentity(runnerIdentity)).state, "alive");
+
+  const secondDaemon = startDaemon(installation);
+  daemons.push(secondDaemon);
+  await waitForSocket(installation, secondDaemon);
+  const reconnected = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  assert.equal(reconnected.job.state, "running");
+  assert.equal(reconnected.attempts.length, 1);
+  assert.equal(reconnected.attempts[0]?.attemptId, attemptId);
+  assert.equal((await inspectProcessIdentity(runnerIdentity)).state, "alive");
+  assert.notEqual(
+    attemptLeaseHeartbeat(installation.databasePath, attemptId),
+    firstLeaseHeartbeat,
+  );
+  const currentSupervisor = await readAttemptSupervisorRecord(supervisorPath);
+  assert.ok(currentSupervisor !== undefined);
+  assert.ok(currentSupervisor.heartbeatSequence > firstSupervisorSequence);
+
+  await writeFile(releasePath, "release", "utf8");
+  const terminal = await waitForTerminalJob(installation.env, submitted.jobId);
+  assert.equal(terminal.job.state, "succeeded");
+  assert.equal(terminal.attempts.length, 1);
+  assert.deepEqual(
+    (await readFile(`${recordPath}.launches`, "utf8")).trim().split("\n"),
+    [String(processes.initialPid)],
+  );
+  assert.deepEqual(terminal.attempts[0]?.output.stdout.first, {
+    encoding: "utf8",
+    text: "before-restart-after-restart",
+  });
+  assert.equal(
+    terminal.attempts[0]?.output.stdout.totalBytes,
+    Buffer.byteLength("before-restart-after-restart"),
+  );
+  const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  assert.equal(terminalEventsFor(events, submitted.jobId).length, 1);
+});
+
+test("a stopped supervisor heartbeat becomes stale without renewing or redelivering its Attempt", async (t) => {
+  const installation = await createInstallation((configuration) => {
+    Object.assign(
+      configuration.supervision as {
+        leaseHeartbeatMs: number;
+        leaseStaleAfterMs: number;
+        reconciliationWindowMs: number;
+      },
+      {
+        leaseHeartbeatMs: 50,
+        leaseStaleAfterMs: 150,
+        reconciliationWindowMs: 200,
+      },
+    );
+  });
+  const fixturePath = join(installation.root, "stale-lease-fixture.mjs");
+  const recordPath = join(installation.root, "stale-lease-process.json");
+  const releasePath = join(installation.root, "stale-lease-release");
+  const unusedMemberRelease = join(installation.root, "unused-member-release");
+  await writeProcessFixture(fixturePath);
+  const daemon = startDaemon(installation);
+  let runnerIdentity: ProcessIdentity | undefined;
+  t.after(async () => {
+    if (runnerIdentity !== undefined) {
+      const inspection = await inspectProcessIdentity(runnerIdentity);
+      if (inspection.state === "alive")
+        process.kill(runnerIdentity.pid, "SIGKILL");
+    }
+    await writeFile(releasePath, "release", "utf8").catch(() => undefined);
+    await stopDaemon(daemon);
+    await delay(100);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation, daemon);
+  const definitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    ["single", recordPath, releasePath, unusedMemberRelease, "0"],
+  );
+  const submitted = await requestQueueTrigger(
+    installation.env,
+    definitionId,
+    "stale-heartbeat",
+    null,
+  );
+  const processes = await readFixtureProcesses(recordPath);
+  runnerIdentity = await captureProcessIdentity(processes.initialPid);
+  const running = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  const attemptId = running.attempts[0]?.attemptId;
+  assert.ok(attemptId !== undefined);
+  const supervisorPath = attemptSupervisorPath(
+    attemptRuntimeDirectory(installation.stateRoot),
+    attemptId,
+  );
+  let supervisorIdentity: ProcessIdentity | undefined;
+  await waitUntil("stale-test supervisor heartbeat", async () => {
+    const record = await readAttemptSupervisorRecord(supervisorPath);
+    if (record === undefined) return false;
+    supervisorIdentity = {
+      pid: record.supervisorPid,
+      startEvidence: record.supervisorStartEvidence,
+    };
+    return attemptLeaseHeartbeat(installation.databasePath, attemptId) !== null;
+  });
+  assert.ok(supervisorIdentity !== undefined);
+  process.kill(supervisorIdentity.pid, "SIGKILL");
+  await waitForIdentityState(supervisorIdentity, "dead");
+  await delay(100);
+  const lastDurableHeartbeat = attemptLeaseHeartbeat(
+    installation.databasePath,
+    attemptId,
+  );
+
+  await delay(500);
+
+  assert.equal(
+    attemptLeaseHeartbeat(installation.databasePath, attemptId),
+    lastDurableHeartbeat,
+  );
+  const stale = await requestQueueJobInspect(installation.env, submitted.jobId);
+  assert.equal(stale.job.state, "running");
+  assert.equal(stale.attempts.length, 1);
+  assert.deepEqual(
+    (await readFile(`${recordPath}.launches`, "utf8")).trim().split("\n"),
+    [String(processes.initialPid)],
+  );
+});
+
+test("startup exposes the recovery barrier and reconciles corrupt or stale evidence without redelivery", async (t) => {
+  const installation = await createInstallation((configuration) => {
+    Object.assign(
+      configuration.supervision as {
+        leaseHeartbeatMs: number;
+        leaseStaleAfterMs: number;
+        reconciliationWindowMs: number;
+      },
+      {
+        leaseHeartbeatMs: 50,
+        leaseStaleAfterMs: 150,
+        reconciliationWindowMs: 1_500,
+      },
+    );
+  });
+  const fixturePath = join(installation.root, "barrier-fixture.mjs");
+  const recordPath = join(installation.root, "barrier-process.json");
+  const releasePath = join(installation.root, "barrier-release");
+  const unusedMemberRelease = join(installation.root, "unused-member-release");
+  await writeProcessFixture(fixturePath);
+  const daemons: RunningDaemon[] = [];
+  let runnerIdentity: ProcessIdentity | undefined;
+  t.after(async () => {
+    await writeFile(releasePath, "release", "utf8").catch(() => undefined);
+    if (runnerIdentity !== undefined) {
+      const inspection = await inspectProcessIdentity(runnerIdentity);
+      if (inspection.state === "alive")
+        process.kill(runnerIdentity.pid, "SIGKILL");
+    }
+    for (const daemon of daemons) await stopDaemon(daemon);
+    await delay(100);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const firstDaemon = startDaemon(installation);
+  daemons.push(firstDaemon);
+  await waitForSocket(installation, firstDaemon);
+  const definitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    ["single", recordPath, releasePath, unusedMemberRelease, "0"],
+  );
+  const submitted = await requestQueueTrigger(
+    installation.env,
+    definitionId,
+    "barrier-running-attempt",
+    null,
+  );
+  const processes = await readFixtureProcesses(recordPath);
+  runnerIdentity = await captureProcessIdentity(processes.initialPid);
+  const running = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  const attemptId = running.attempts[0]?.attemptId;
+  assert.ok(attemptId !== undefined);
+  const runtimeDirectory = attemptRuntimeDirectory(installation.stateRoot);
+  const supervisorPath = attemptSupervisorPath(runtimeDirectory, attemptId);
+  let supervisorIdentity: ProcessIdentity | undefined;
+  await waitUntil("supervisor identity", async () => {
+    const record = await readAttemptSupervisorRecord(supervisorPath);
+    if (record === undefined) return false;
+    supervisorIdentity = {
+      pid: record.supervisorPid,
+      startEvidence: record.supervisorStartEvidence,
+    };
+    return true;
+  });
+  assert.ok(supervisorIdentity !== undefined);
+
+  await stopDaemon(firstDaemon);
+  process.kill(supervisorIdentity.pid, "SIGKILL");
+  await waitForIdentityState(supervisorIdentity, "dead");
+  await writeFile(
+    join(runtimeDirectory, `${attemptId}.terminal.json`),
+    "{corrupt terminal packet",
+    { mode: 0o600 },
+  );
+  const staleRecord = await readAttemptSupervisorRecord(supervisorPath);
+  assert.ok(staleRecord !== undefined);
+  await writeFile(
+    supervisorPath,
+    JSON.stringify({ ...staleRecord, ownershipFence: randomUUID() }),
+    { mode: 0o600 },
+  );
+
+  const secondDaemon = startDaemon(installation);
+  daemons.push(secondDaemon);
+  await waitForListeningSocket(installation, secondDaemon);
+  const recovering = await requestQueueStatus(installation.env);
+  assert.equal(recovering.queue.state, "recovering");
+  assert.ok((recovering.queue.retryAfterMs ?? 0) > 0);
+  const humanStatus = await runCli(["status"], installation.env);
+  assert.equal(humanStatus.code, 0, humanStatus.stderr);
+  assert.match(humanStatus.stdout, /Queue state: recovering/u);
+  assert.match(humanStatus.stdout, /Recovery retry after: \d+ ms/u);
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      definitionId,
+      "effect-during-recovery",
+      null,
+    ),
+    (error: unknown) => {
+      assert.ok(isQueueDiagnosticError(error));
+      assert.equal(error.diagnostic.code, "QUEUE_RECOVERING");
+      assert.equal(error.diagnostic.evidence.queueState, "recovering");
+      assert.ok((error.diagnostic.evidence.retryAfterMs as number) > 0);
+      return true;
+    },
+  );
+
+  await waitForSocket(installation, secondDaemon);
+  assert.equal(
+    (await requestQueueStatus(installation.env)).queue.state,
+    "ready",
+  );
+  const reconciled = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  assert.equal(reconciled.job.state, "running");
+  assert.equal(reconciled.attempts.length, 1);
+  assert.equal(reconciled.attempts[0]?.attemptId, attemptId);
 });
 
 test("terminal packets survive daemon downtime and exact duplicate replay is collected once", async (t) => {

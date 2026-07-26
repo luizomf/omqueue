@@ -62,7 +62,8 @@ const WATCH_POLL_INTERVAL_MS = 25;
 
 export interface QueueStatus {
   readonly queue: {
-    readonly state: "ready";
+    readonly state: "ready" | "recovering";
+    readonly retryAfterMs?: number;
   };
   readonly protocol: {
     readonly major: typeof PROTOCOL_MAJOR;
@@ -2085,6 +2086,24 @@ function dispatchOrdinaryRequest(
   definitionState: QueueState,
   request: Exclude<ProtocolRequest, ProtocolWatchRequest>,
 ): ProtocolSuccessResult {
+  const effectful =
+    request.operation === "trigger" ||
+    request.operation === "definition apply" ||
+    request.operation === "definition enable" ||
+    request.operation === "definition disable" ||
+    request.operation === "definition archive" ||
+    request.operation === "definition restore";
+  if (status.queue.state === "recovering" && effectful) {
+    throw new QueueDiagnosticError({
+      code: "QUEUE_RECOVERING",
+      message: "Queue startup recovery has not completed.",
+      evidence: {
+        retryAfterMs: status.queue.retryAfterMs ?? 1,
+        queueState: "recovering",
+      },
+      nextAction: `Wait ${status.queue.retryAfterMs ?? 1} ms, confirm 'omqueue status' reports queue state 'ready', then retry this effectful request unchanged.`,
+    });
+  }
   let result: ProtocolSuccessResult | undefined;
 
   if (request.operation === "status") {
@@ -2827,7 +2846,11 @@ function isQueueStatus(value: unknown): value is QueueStatus {
   const socket = value.socket;
   return (
     isRecord(queue) &&
-    queue.state === "ready" &&
+    (queue.state === "ready" || queue.state === "recovering") &&
+    (queue.retryAfterMs === undefined ||
+      (typeof queue.retryAfterMs === "number" &&
+        Number.isSafeInteger(queue.retryAfterMs) &&
+        queue.retryAfterMs >= 0)) &&
     isRecord(protocol) &&
     protocol.major === PROTOCOL_MAJOR &&
     isRecord(daemon) &&

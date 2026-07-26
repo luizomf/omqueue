@@ -240,6 +240,13 @@ interface AttemptFinalizationRow extends AttemptRow {
   readonly job_state: string;
 }
 
+export interface ActiveAttemptLease {
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+  readonly leaseHeartbeatAt: string | null;
+}
+
 export interface ClaimedAttempt {
   readonly attemptId: string;
   readonly jobId: string;
@@ -251,6 +258,7 @@ export interface ClaimedAttempt {
   readonly attemptOutputByteLimit: number;
   readonly resultArtifactByteLimit: number;
   readonly cancellationGraceMs: number;
+  readonly leaseHeartbeatMs: number;
   readonly outputArtifacts: {
     readonly stdout: string;
     readonly stderr: string;
@@ -336,6 +344,8 @@ export interface QueueState {
   inspectJob(jobId: string): JobInspection;
   readOutput(artifactId: string, cursor: number): OutputReadResult;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
+  listActiveAttemptLeases(): readonly ActiveAttemptLease[];
+  heartbeatAttemptLease(attemptId: string, ownershipFence: string): boolean;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
   ): "finalized" | "already-finalized" | "ignored";
@@ -1780,6 +1790,7 @@ export function openQueueState(
       stderr_artifact_id,
       result_capture,
       result_artifact_id,
+      lease_heartbeat_at,
       attempt_output_byte_limit,
       result_artifact_byte_limit
     ) VALUES (
@@ -1794,9 +1805,29 @@ export function openQueueState(
       :stderrArtifactId,
       1,
       :resultArtifactId,
+      :leaseHeartbeatAt,
       :attemptOutputByteLimit,
       :resultArtifactByteLimit
     )
+  `);
+
+  const activeAttemptLeasesSql = database.prepare(`
+    SELECT
+      attempt_id AS attemptId,
+      job_id AS jobId,
+      ownership_fence AS ownershipFence,
+      lease_heartbeat_at AS leaseHeartbeatAt
+      FROM attempts
+     WHERE state = 'running'
+     ORDER BY claimed_at ASC, attempt_id ASC
+  `);
+
+  const heartbeatAttemptLeaseSql = database.prepare(`
+    UPDATE attempts
+       SET lease_heartbeat_at = :heartbeatAt
+     WHERE attempt_id = :attemptId
+       AND ownership_fence = :ownershipFence
+       AND state = 'running'
   `);
 
   const findAttemptSql = database.prepare(`
@@ -2748,6 +2779,7 @@ export function openQueueState(
           stdoutArtifactId,
           stderrArtifactId,
           resultArtifactId,
+          leaseHeartbeatAt: now,
           attemptOutputByteLimit,
           resultArtifactByteLimit,
         });
@@ -2767,6 +2799,8 @@ export function openQueueState(
           resultArtifactByteLimit,
           cancellationGraceMs:
             readinessContext.hostConfiguration.supervision.cancellationGraceMs,
+          leaseHeartbeatMs:
+            readinessContext.hostConfiguration.supervision.leaseHeartbeatMs,
           outputArtifacts: {
             stdout: stdoutArtifactId,
             stderr: stderrArtifactId,
@@ -2784,6 +2818,18 @@ export function openQueueState(
           "Stop external SQLite writers, verify Queue storage health, then retry dispatch.",
         );
       }
+    },
+    listActiveAttemptLeases() {
+      return activeAttemptLeasesSql.all() as unknown as readonly ActiveAttemptLease[];
+    },
+    heartbeatAttemptLease(attemptId, ownershipFence) {
+      return (
+        heartbeatAttemptLeaseSql.run({
+          attemptId,
+          ownershipFence,
+          heartbeatAt: nowIsoString(clock),
+        }).changes === 1
+      );
     },
     finalizeAttempt(packet) {
       try {

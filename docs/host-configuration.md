@@ -54,7 +54,11 @@ numeric values are the version 1 defaults from the Queue contract; the
 
 `dispatcher.capacity` bounds active Attempts plus unresolved Execution holds.
 The `supervision` values configure supervisor heartbeat, stale detection,
-reconciliation, and Cancellation grace periods. `resources` contains host-wide
+reconciliation, and Cancellation grace periods. A matching supervisor
+heartbeats every `leaseHeartbeatMs`; no new verified heartbeat for
+`leaseStaleAfterMs` starts a `reconciliationWindowMs` reconnect window without
+authorizing redelivery. These values are loaded once at daemon startup.
+`resources` contains host-wide
 ceilings that later Job Definition behavior may only lower. `retention`
 contains the artifact lifetime and both Queue-event retention bounds. The Queue
 removes an event when either its age reaches `eventMs` or keeping it would

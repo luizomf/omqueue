@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalJson } from "./canonical-json.js";
 import type { DefinitionCommand } from "./definition.js";
+import { QueueDiagnosticError } from "./diagnostic.js";
 import {
   prepareOutputArtifactPaths,
   type AttemptOutputArtifactIds,
@@ -20,6 +21,9 @@ export const COMMAND_PATH =
 export const ATTEMPT_RUNTIME_DIRECTORY_NAME = "attempts";
 const LAUNCH_FILE_SUFFIX = ".launch.json";
 const TERMINAL_FILE_SUFFIX = ".terminal.json";
+const SUPERVISOR_FILE_SUFFIX = ".supervisor.json";
+const CONTROL_FILE_SUFFIX = ".control.json";
+const CONTROL_ACK_FILE_SUFFIX = ".control-ack.json";
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -50,9 +54,37 @@ export interface AttemptLaunch {
   readonly attemptOutputByteLimit: number;
   readonly resultArtifactByteLimit: number;
   readonly cancellationGraceMs: number;
+  readonly leaseHeartbeatMs: number;
   readonly output: AttemptOutputArtifactPaths;
   readonly result: AttemptResultArtifactPath;
   readonly terminalPacketPath: string;
+}
+
+export interface AttemptSupervisorRecord {
+  readonly formatVersion: 1;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+  readonly supervisorPid: number;
+  readonly supervisorStartEvidence: string;
+  readonly heartbeatSequence: number;
+  readonly heartbeatAt: string;
+  readonly terminalPacketPath: string;
+}
+
+export interface AttemptControlRequest {
+  readonly formatVersion: 1;
+  readonly operation: "reconnect";
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+}
+
+export interface AttemptControlAcknowledgement extends AttemptControlRequest {
+  readonly supervisorPid: number;
+  readonly supervisorStartEvidence: string;
+  readonly heartbeatSequence: number;
 }
 
 export interface TerminalAttemptPacket {
@@ -83,6 +115,7 @@ export interface ClaimedAttemptLaunchInput {
   readonly attemptOutputByteLimit: number;
   readonly resultArtifactByteLimit: number;
   readonly cancellationGraceMs: number;
+  readonly leaseHeartbeatMs: number;
   readonly outputArtifacts: AttemptOutputArtifactIds;
   readonly resultArtifact: string;
 }
@@ -298,6 +331,27 @@ function terminalPacketPath(
   return join(runtimeDirectory, `${attemptId}${TERMINAL_FILE_SUFFIX}`);
 }
 
+export function attemptSupervisorPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}${SUPERVISOR_FILE_SUFFIX}`);
+}
+
+export function attemptControlRequestPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}${CONTROL_FILE_SUFFIX}`);
+}
+
+export function attemptControlAcknowledgementPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}${CONTROL_ACK_FILE_SUFFIX}`);
+}
+
 export function attemptRuntimeDirectory(stateRoot: string): string {
   return join(stateRoot, ATTEMPT_RUNTIME_DIRECTORY_NAME);
 }
@@ -307,7 +361,26 @@ export async function ensureAttemptRuntimeDirectory(
 ): Promise<string> {
   const path = attemptRuntimeDirectory(stateRoot);
   await mkdir(path, { recursive: true, mode: 0o700 });
-  await chmod(path, 0o700);
+  const metadata = await lstat(path);
+  const expectedOwner = process.getuid?.();
+  const reason = metadata.isSymbolicLink()
+    ? "symbolic-link"
+    : !metadata.isDirectory()
+      ? "not-directory"
+      : (metadata.mode & 0o777) !== 0o700
+        ? "unsafe-mode"
+        : expectedOwner !== undefined && metadata.uid !== expectedOwner
+          ? "wrong-owner"
+          : undefined;
+  if (reason !== undefined) {
+    throw new QueueDiagnosticError({
+      code: "QUEUE_ATTEMPT_RUNTIME_UNSAFE",
+      message: "Attempt runtime storage is not owner-private and safe.",
+      evidence: { reason },
+      nextAction:
+        "Stop OMQueue, move the unsafe 'attempts' entry out of the Queue state root for inspection, recreate it as an owner-only directory with mode 0700, then restart the daemon.",
+    });
+  }
   return path;
 }
 
@@ -394,6 +467,7 @@ export async function writeAttemptLaunch(
     attemptOutputByteLimit: attempt.attemptOutputByteLimit,
     resultArtifactByteLimit: attempt.resultArtifactByteLimit,
     cancellationGraceMs: attempt.cancellationGraceMs,
+    leaseHeartbeatMs: attempt.leaseHeartbeatMs,
     output,
     result,
     terminalPacketPath: terminalPath,
@@ -422,6 +496,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     "attemptOutputByteLimit",
     "resultArtifactByteLimit",
     "cancellationGraceMs",
+    "leaseHeartbeatMs",
     "output",
     "result",
     "terminalPacketPath",
@@ -456,6 +531,8 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     (value.resultArtifactByteLimit as number) <= 0 ||
     !Number.isSafeInteger(value.cancellationGraceMs) ||
     (value.cancellationGraceMs as number) <= 0 ||
+    !Number.isSafeInteger(value.leaseHeartbeatMs) ||
+    (value.leaseHeartbeatMs as number) <= 0 ||
     !isOutputArtifactPaths(value.output) ||
     !isResultArtifactPath(value.result) ||
     value.environment.OMQUEUE_RESULT_PATH !== value.result.path ||
@@ -478,6 +555,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     attemptOutputByteLimit: value.attemptOutputByteLimit as number,
     resultArtifactByteLimit: value.resultArtifactByteLimit as number,
     cancellationGraceMs: value.cancellationGraceMs as number,
+    leaseHeartbeatMs: value.leaseHeartbeatMs as number,
     output: value.output,
     result: value.result,
     terminalPacketPath: value.terminalPacketPath,
@@ -570,6 +648,138 @@ export function parseTerminalAttemptPacket(
       ? { result: value.result as ResultArtifactReference | null }
       : {}),
   };
+}
+
+export function parseAttemptSupervisorRecord(
+  value: unknown,
+): AttemptSupervisorRecord | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 9 ||
+    value.formatVersion !== 1 ||
+    !isUuid(value.attemptId) ||
+    !isUuid(value.jobId) ||
+    !isUuid(value.ownershipFence) ||
+    !Number.isSafeInteger(value.supervisorPid) ||
+    (value.supervisorPid as number) <= 0 ||
+    typeof value.supervisorStartEvidence !== "string" ||
+    value.supervisorStartEvidence.length === 0 ||
+    value.supervisorStartEvidence.length > 512 ||
+    !Number.isSafeInteger(value.heartbeatSequence) ||
+    (value.heartbeatSequence as number) <= 0 ||
+    !isExactUtcInstant(value.heartbeatAt) ||
+    typeof value.terminalPacketPath !== "string" ||
+    value.terminalPacketPath.length === 0
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptSupervisorRecord;
+}
+
+export async function publishAttemptSupervisorRecord(
+  path: string,
+  record: AttemptSupervisorRecord,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(record));
+}
+
+export async function readAttemptSupervisorRecord(
+  path: string,
+): Promise<AttemptSupervisorRecord | undefined> {
+  try {
+    return parseAttemptSupervisorRecord(
+      JSON.parse(await readFile(path, "utf8")),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export function isSupervisorRecordFileName(name: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.supervisor\.json$/u.test(
+    name,
+  );
+}
+
+function parseAttemptControlRequest(
+  value: unknown,
+): AttemptControlRequest | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 6 ||
+    value.formatVersion !== 1 ||
+    value.operation !== "reconnect" ||
+    !isUuid(value.requestId) ||
+    !isUuid(value.attemptId) ||
+    !isUuid(value.jobId) ||
+    !isUuid(value.ownershipFence)
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptControlRequest;
+}
+
+function parseAttemptControlAcknowledgement(
+  value: unknown,
+): AttemptControlAcknowledgement | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 9 ||
+    parseAttemptControlRequest({
+      formatVersion: value.formatVersion,
+      operation: value.operation,
+      requestId: value.requestId,
+      attemptId: value.attemptId,
+      jobId: value.jobId,
+      ownershipFence: value.ownershipFence,
+    }) === undefined ||
+    !Number.isSafeInteger(value.supervisorPid) ||
+    (value.supervisorPid as number) <= 0 ||
+    typeof value.supervisorStartEvidence !== "string" ||
+    value.supervisorStartEvidence.length === 0 ||
+    value.supervisorStartEvidence.length > 512 ||
+    !Number.isSafeInteger(value.heartbeatSequence) ||
+    (value.heartbeatSequence as number) <= 0
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptControlAcknowledgement;
+}
+
+export async function publishAttemptControlRequest(
+  path: string,
+  request: AttemptControlRequest,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(request));
+}
+
+export async function readAttemptControlRequest(
+  path: string,
+): Promise<AttemptControlRequest | undefined> {
+  try {
+    return parseAttemptControlRequest(JSON.parse(await readFile(path, "utf8")));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function publishAttemptControlAcknowledgement(
+  path: string,
+  acknowledgement: AttemptControlAcknowledgement,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(acknowledgement));
+}
+
+export async function readAttemptControlAcknowledgement(
+  path: string,
+): Promise<AttemptControlAcknowledgement | undefined> {
+  try {
+    return parseAttemptControlAcknowledgement(
+      JSON.parse(await readFile(path, "utf8")),
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export async function publishTerminalAttemptPacket(
