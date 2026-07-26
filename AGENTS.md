@@ -1,110 +1,186 @@
-# Project Guidelines
+# Rules
 
-## Repository Context
+AI context for this repository. Read this before doing anything.
 
-OMQueue is a private project for a durable, per-user, per-host local Job queue
-and Scheduler on macOS and Linux. The runtime targets TypeScript on Node.js 24,
-and models are primary operators of its structured local interface.
+---
 
-## Sources of Truth
+## Hard Rules
 
-- `docs/spec.md` defines the current observable product contract when it exists.
-- `CONTEXT.md` defines canonical domain language.
-- `docs/adr/` records durable architecture decisions.
-- GitHub Issues hold specs and executable units of work.
+These are non-negotiable. If speed conflicts with these rules, follow the rules.
 
-Development is spec-driven: when implementation and the approved spec conflict,
-the spec controls until an explicit product decision revises it. Update the spec
-before or with an observable behavior change; code and tests must not silently
-redefine the product. Keep the contract evolvable by describing delivered
-capabilities and genuine invariants without turning deferred possibilities into
-permanent rejections.
+1. **Start with simple solutions and increase complexity only for a current
+   need.** Do not add dependencies, generic abstractions, or infrastructure for
+   deferred possibilities.
+2. **Understand the accepted request before changing behavior.** Read the live
+   issue, governing contract, `CONTEXT.md`, applicable ADRs, and relevant code.
+   Ask only when a material behavior, safety, scope, or authority decision
+   remains unresolved.
+3. **The approved contract controls.** Implementation and tests must not
+   silently redefine observable behavior. Clarify an issue or specification
+   before or with a behavior change without inventing new acceptance criteria.
+4. **Use canonical OMQueue language.** Names in code, tests, issues, and docs
+   must follow `CONTEXT.md`.
+5. **Every shared behavior change ships with a targeted test.** Exercise domain
+   behavior against real temporary SQLite databases and observable client
+   behavior through the production Queue protocol.
+6. **Run the smallest relevant test during development and the required
+   formatter, type checker, and hermetic suite before handoff.** State clearly
+   what was inspected but not executed.
+7. **Keep durable Queue transitions behind the SQLite domain module.** Only the
+   Queue daemon writes SQLite; do not add a generic storage adapter without a
+   second durable backend with observable differences.
+8. **Keep the execution boundary structured and deterministic.** Execute a fixed
+   executable and argument vector directly, deliver canonical Trigger JSON on
+   stdin, and never construct or evaluate shell text or inherit a submitting
+   client's environment.
+9. **Turn project conversations into durable artifacts.** Capture accepted
+   product context, decisions, bugs, plans, and constraints in the smallest
+   appropriate issue, specification, ADR, domain doc, user doc, test, or
+   repository rule instead of leaving them only in chat.
+10. **Keep `AGENTS.md` as a map, not an encyclopedia.** Put durable invariants
+    and navigation here. Put detailed product behavior in issues, `CONTEXT.md`,
+    ADRs, protocol docs, and tests.
 
-Read the applicable sources before changing behavior or architecture. Surface
-conflicts instead of silently overriding them.
+**CRITICAL:** Check live GitHub issues and native dependency/conflict state before
+starting feature work. Confirm whether the request is open, blocked, deferred,
+already delivered, or in conflict with another change to the single SQLite
+module. Keep tracker state accurate as part of delivery.
 
-## Working Agreements
+---
 
-- Keep changes small, explicit, complete, and easy to inspect.
-- Prefer one package initially and modules separated by real responsibility.
-- Use small interfaces, explicit names, strict types at boundaries, and validate
-  all external input.
-- Add dependencies and abstractions only for a current need.
-- Reject deterministic forward breakage before a durable transition, reporting
-  all blocking references and exact next actions. Do not pretend that later
-  host drift or external failures can be predicted transactionally.
-- Do not introduce a generic storage abstraction without a second durable
-  backend with observable differences; follow ADR 0001.
-- Use the canonical terms from `CONTEXT.md` in code, tests, issues, and docs.
-- Use the user's language in chat. Use English for code, comments, repository
-  documentation, issues, and commits.
-- Ask only when ambiguity materially changes behavior, safety, scope, or
-  required authority.
+## Repository context
 
-## Delivery Convergence
+- **Product:** OMQueue, a durable per-user, per-host local Job queue and
+  Scheduler for macOS and Linux.
+- **Stack:** Node.js 24, TypeScript strict ESM, built-in `node:sqlite`, and
+  `node:test`.
+- **Client boundary:** the versioned owner-private Unix-socket Queue protocol;
+  SQLite, artifacts, logs, and process discovery are not client APIs.
+- **Language:** English for code, comments, commits, issues, and repository
+  documentation. Use the owner's language in chat.
+- Models are primary operators of the structured local interface, so diagnostics
+  must remain concise, bounded, stable, and actionable.
+- Otavio may dictate informal or imperfectly transcribed messages. Infer intent
+  from the accepted issue and repository evidence, but do not guess through a
+  material ambiguity.
+- End significant changes with a clear summary and exact verification evidence.
 
-- Freeze the approved spec or issue before implementation. Implementation-era
-  documentation may clarify delivery but does not create new acceptance criteria.
-- Use one accountable implementation pass, one independent whole-diff review as
-  evidence, and one consolidated correction pass. A targeted re-review is
-  justified only when corrections materially change behavior, durable data,
-  security, or acceptance evidence.
-- Review findings must identify a reachable failure, regression, security issue,
-  or violation of the approved contract. If work does not converge, simplify,
-  split, or stop instead of launching autonomous writer/reviewer loops.
-- Treat the queue in `luizomf/ompi-old` as Pi-specific historical evidence, not
-  the initial implementation baseline. Port individual invariants and test
-  scenarios only after validating them against the current OMQueue contract.
+## Project map
 
-## Product Boundaries
+OMQueue accepts manual or Schedule-produced Triggers, snapshots immutable Job
+Definitions into Jobs, and executes authorized Commands while keeping internal
+Workflow and business meaning opaque.
 
-- The Queue protocol is the only client interface. SQLite, artifacts, logs, and
-  process state are not client APIs.
-- The Command Runner uses a fixed structured executable, argument vector, and
-  working directory, and delivers the complete validated Trigger input as
-  canonical JSON on standard input. Wrappers own input transformation. Never
-  construct or evaluate shell text.
-- The current delivery ships the Queue core, OMQueue CLI, and Command Runner.
-  Model and harness integrations remain external commands or protocol clients.
-- The current delivery accepts manual and Schedule-produced Triggers only. Do
-  not infer Hooks, dependency edges, or cascade behavior.
-- The Queue daemon never inherits a submitting client's environment. It supplies
-  only the canonical Command environment defined in `CONTEXT.md`.
-- Path roots are portability aliases, not a sandbox. Do not inspect, allowlist,
-  or reinterpret the behavior of an authorized command.
-- OMQueue protects Queue integrity, not the host from an authorized Job. The
-  invoked command or wrapper owns credentials, application security, and remote
-  access; do not add Secret management or application policy to the Queue.
-- The Command Runner does not provide an interactive session, PTY, or socket
-  proxy, but it never blocks the command from creating or using those itself.
-- Keep model-facing feedback concise and structured, with stable codes, exact
-  timestamps, bounded Output, and direct references.
-- Use monotonic time for durations, leases, backoff, and grace periods; use UTC
-  instants for durable audit timestamps and convert only at presentation edges.
-- Do not turn deferred possibilities into permanent product rejections.
+### Sources of truth
 
-## Security
+- GitHub Issues hold the frozen parent contract and executable delivery units.
+- `docs/spec.md` defines the observable product contract when present.
+- `CONTEXT.md` defines canonical domain language and boundaries.
+- `docs/adr/` contains accepted architecture decisions.
+- `docs/agents/` configures tracker, labels, and domain-document discovery.
+- Current source, migrations, and tests establish integrated behavior already
+  delivered under the approved contract.
 
-- Never commit secrets, `.env` files, credentials, Pi sessions, conversations,
-  runtime databases or artifacts, real logs, PIDs, or sockets.
-- Treat command Output as opaque bytes and do not claim secret detection or
-  redaction. Queue-owned diagnostics must not copy environment or file contents.
-- Preserve unrelated work and never force-push or use destructive Git commands
-  without explicit approval.
+When sources conflict, the approved specification or issue controls until an
+explicit product decision revises it. Surface the conflict rather than silently
+choosing implementation behavior.
 
-## Verification
+### Stable paths
 
-- Exercise domain behavior against real temporary SQLite databases.
-- Use a controlled clock and deterministic fixture executables for output,
-  signals, descendants, Cancellation, Result artifacts, and resource limits.
-- Test through the production Queue protocol interface and cover versioned
-  migrations.
-- Keep the regular suite hermetic: no real models, Docker, SSH, TTS, credentials,
-  or user data. Real integrations are opt-in smoke tests.
-- Assert observable behavior and invariants, not provider names or incidental
-  configuration values.
-- Run the relevant formatter, type checker, and tests. State clearly what was
-  inspected but not executed.
+- `src/daemon.ts` — foreground daemon ownership, startup, and lifecycle
+- `src/protocol.ts` — versioned Queue protocol parsing, dispatch, and clients
+- `src/cli.ts` — human and JSON CLI presentation
+- `src/sqlite-state.ts` — forward-only database migration gate and schema
+  sequence
+- `src/definition-store.ts` — deep SQLite-backed domain transitions and Queue
+  events
+- `src/definition.ts`, `src/definition-readiness.ts` — Definition contracts,
+  readiness, and Path-root resolution
+- `src/trigger.ts` — public Job, Attempt, and Trigger representations
+- `src/attempt-*.ts` — Attempt launch, supervision, and terminal evidence
+- `test/` — hermetic protocol, CLI, process, migration, and domain coverage
+- `docs/queue-daemon-protocol.md` — delivered daemon/protocol behavior
+- `docs/host-configuration.md` — strict Host configuration and XDG roots
+
+## Product boundaries
+
+- A Job Definition is inert until a Trigger creates a Job from an immutable
+  revision snapshot.
+- The Queue manages mechanical lifecycle, Attempts, outcomes, Output, and
+  recovery evidence. It does not interpret Workflow progress or business
+  success.
+- Path roots are portability aliases, not a sandbox or authorization boundary.
+- Authorized commands may create their own subprocesses, PTYs, sockets, network
+  connections, and filesystem effects. OMQueue does not provide an interactive
+  session, PTY, or socket proxy.
+- The Queue owns no application Secrets, custom environment injection, `.env`
+  loading, credential policy, or Output-redaction guarantee.
+- Model, provider, harness, and notification integrations remain external
+  commands or Queue-protocol clients.
+- The current contract admits manual and Schedule-produced Triggers. Do not
+  infer Hooks, dependency edges, or terminal-event cascades.
+- Treat command Output as opaque bytes. Queue diagnostics must not copy
+  environment values or file contents.
+- Use monotonic time for durations, leases, backoff, and grace periods. Use UTC
+  instants for durable audit timestamps and presentation boundaries.
+- Do not convert deferred possibilities into permanent product rejection.
+
+---
+
+## Workflow
+
+OMQueue is spec-driven. Freeze observable product behavior in an approved
+specification or parent contract before breaking it into executable issues.
+Implementation issues may clarify delivery but must not silently add acceptance
+criteria or revise the frozen contract.
+
+Default flow: **accepted spec -> executable issue -> short-lived branch -> PR ->
+squash merge**.
+
+Tiny workflow or documentation adjustments may be committed directly when the
+owner requests them. A quick local fix, debugging pass, or pairing session may
+also stay on the current branch when explicitly authorized.
+
+1. Inspect Git status, recent history, the governing specification, the live
+   issue, and dependency/conflict state.
+2. Pick or create one executable issue within the approved contract and assign
+   it before modifying the repository.
+3. Create a short-lived branch for substantial work.
+4. Work in small conventional commits: `feat`, `fix`, `refactor`, `test`,
+   `docs`, or `chore`.
+5. Open a PR that references the issue and includes verification evidence.
+6. Squash merge, delete the branch, and leave the issue and repository state
+   accurate.
+
+Release versions, tags, and publication require explicit owner authorization.
+Never force-push `main`.
+
+Keep sessions focused. One issue per session is the default. Leave a clear
+handoff when work continues in another context.
+
+### Conversation capture
+
+Before handoff, decide whether accepted project-relevant conversation should
+create or update a durable artifact:
+
+- **Issue:** actionable work, bug, cleanup, follow-up, or delivery slice.
+- **Specification:** product behavior, user workflows, acceptance boundaries, or
+  a larger delivery contract.
+- **ADR:** durable architecture, persistence, process, security, migration, or
+  operational decisions.
+- **`CONTEXT.md`:** canonical language and domain boundaries.
+- **Documentation:** stable setup, protocol, CLI, troubleshooting, or operator
+  behavior.
+- **Test or check:** a mechanical invariant or repeated regression.
+
+Prefer updating an existing artifact over creating a duplicate. If the correct
+artifact is not established, recommend one and ask before publishing. When no
+artifact is needed, say why in the handoff.
+
+When the same mistake recurs, record the smallest durable correction and prefer
+an enforceable test or check over another prose reminder.
+
+---
 
 ## Agent skills
 
@@ -123,20 +199,65 @@ Use the standard omskills category and state labels. See
 This is a single-context repository with `CONTEXT.md` at the root and durable
 architecture decisions under `docs/adr/`. See `docs/agents/domain.md`.
 
-## Git as Project Memory
+---
 
-Use Git as the durable backup, checkpoint system, and memory for this project:
+## Implementation defaults
 
-- Inspect Git status, recent history, and relevant diffs before resuming work.
-- Treat every coherent repository edit as checkpoint-worthy: verify it, commit
-  it, and push it unless the owner explicitly says not to or the push is blocked.
-- Create a checkpoint before risky experiments or broad changes.
-- Use conventional commits and explain non-obvious intent in commit bodies or
-  project docs.
-- Keep the working tree understandable and do not mix unrelated changes.
-- Never use Git to store secrets, raw conversations, or generated runtime state.
+- Keep changes small, complete, reviewable, and limited to the accepted issue.
+- Preserve unrelated work and integrated protocol, CLI, migration, event, and
+  watch behavior unless the issue explicitly changes it.
+- Separate modules by real responsibility. Prefer a deep interface that hides
+  durable invariants over thin repository or storage facades.
+- Keep all state transition, idempotency, fencing, and event-append invariants in
+  one SQLite transaction owned by the domain module.
+- Reject deterministic forward breakage before mutation and report every known
+  blocking reference with an exact repair action. Do not claim transactional
+  prediction of later host drift or external failures.
+- Treat `luizomf/ompi-old` only as historical evidence. Port an invariant or test
+  scenario only after validating it against the current OMQueue contract.
+- Validate every external boundary strictly, reject unknown fields where the
+  contract is closed, and use explicit types for public shapes.
+- Use stable Queue error codes, exact timestamps, direct identities and
+  references, bounded evidence, and an exact next action.
+- Never use shell text for Command execution. Pass executable and argument
+  vectors directly.
+- Keep application configuration, credentials, remote resources, and command
+  internals opaque to the Queue.
+- Inject controllable clocks and use deterministic fixture executables for time,
+  signals, descendants, Cancellation, Output, Result, and resource-limit tests.
+- Exercise migrations from every supported schema version and test failure
+  rollback, backup behavior, and newer-schema refusal when migration behavior
+  changes.
+- Keep the regular suite hermetic: no real models, Docker, SSH, TTS, credentials,
+  external services, or user data. Real integrations are opt-in smoke tests.
+- Assert observable behavior and invariants rather than provider names,
+  incidental configuration, or implementation call order. Inspect SQL schema
+  directly only when testing migrations or durable database invariants.
+- Use guard clauses, precise names, explicit interfaces, and strict TypeScript.
+  Avoid `any`, vague utility modules, speculative factories, and abstractions
+  without a current second behavior.
+- Update public protocol and operator documentation with delivered observable
+  changes.
+- Use the repository formatter and type checker; do not bikeshed enforced style.
 
-Keep the GitHub repository private. Use issues and short-lived branches for
-substantial features. Tiny workflow or documentation adjustments may be
-committed directly when requested. Release and version changes require explicit
-authorization.
+---
+
+## Safety rules
+
+Always apply these checks:
+
+- Inspect `.gitignore` when adding generated files, fixtures, runtime paths, or
+  artifacts.
+- **Never commit secrets, `.env` files, credentials, Pi sessions,
+  conversations, runtime databases, artifacts, real logs, PIDs, or sockets.**
+- Treat paths, protocol frames, JSON, database rows, command arguments, and
+  artifact metadata as untrusted at their boundary.
+- Never log Secrets, tokens, private keys, authorization headers, environment
+  contents, file contents, or private user data.
+- Use private modes for Queue-owned directories and sensitive files as required
+  by the contract.
+- Keep the GitHub repository private.
+- No destructive Git operations or force-pushes without explicit owner
+  authorization.
+- Before recursive or batch deletion, inspect the fully expanded target and
+  prefer reversible deletion when practical.
