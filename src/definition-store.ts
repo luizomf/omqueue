@@ -35,6 +35,7 @@ import {
   type ResultArtifactReference,
 } from "./result.js";
 import {
+  buildTriggerValidationPage,
   evaluateTriggerInput,
   isWellFormedUnicode,
   type AttemptOutcomeCode,
@@ -48,6 +49,15 @@ import {
   type LateTerminalEvidence,
   type TriggerValidationEvaluation,
 } from "./trigger.js";
+import {
+  canonicalScheduleApplyPayload,
+  extractSchedulePayload,
+  hashScheduleApplyPayload,
+  parseScheduleApplyPayload,
+  type LatePolicy,
+  type ScheduleApplyDocument,
+  type ScheduleApplyPayload,
+} from "./schedule.js";
 
 export interface DefinitionSummary {
   readonly definitionId: string;
@@ -139,6 +149,98 @@ export interface DefinitionRevisionsCursor {
   readonly lastRevision: number;
 }
 
+export type ScheduleStatus = "disabled" | "enabled" | "archived";
+
+export interface ScheduleSummary {
+  readonly scheduleId: string;
+  readonly currentRevision: number;
+  readonly status: ScheduleStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ScheduleRevisionSummary {
+  readonly revision: number;
+  readonly createdAt: string;
+}
+
+export interface ScheduleInspectResult {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly currentRevision: number;
+  readonly status: ScheduleStatus;
+  readonly createdAt: string;
+  readonly definitionId: string;
+  readonly triggerInput: unknown;
+  readonly timeZone: string;
+  readonly at?: string;
+  readonly cron?: string;
+  readonly latePolicy: LatePolicy;
+}
+
+export interface ScheduleApplyResult {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly status: ScheduleStatus;
+  readonly changed: boolean;
+  readonly created: boolean;
+}
+
+export interface ScheduleEnableResult {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly status: "enabled";
+  readonly changed: boolean;
+}
+
+export interface ScheduleDisableResult {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly status: "disabled" | "archived";
+  readonly changed: boolean;
+}
+
+export interface ScheduleArchiveResult {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly status: "archived";
+  readonly changed: boolean;
+}
+
+export interface ScheduleRestoreResult {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly status: "disabled";
+  readonly changed: boolean;
+}
+
+export interface ScheduleListPage {
+  readonly schedules: readonly ScheduleSummary[];
+  readonly hasMore: boolean;
+  readonly nextAfterScheduleId: string | undefined;
+}
+
+export interface ScheduleRevisionListPage {
+  readonly scheduleId: string;
+  readonly revisions: readonly ScheduleRevisionSummary[];
+  readonly hasMore: boolean;
+  readonly nextAfterRevision: number | undefined;
+}
+
+export interface ScheduleApplyExport {
+  readonly scheduleId: string;
+  readonly revision: number;
+  readonly schedule: ScheduleApplyPayload;
+}
+
+export interface ScheduleListCursor {
+  readonly lastScheduleId: string;
+}
+
+export interface ScheduleRevisionsCursor {
+  readonly lastRevision: number;
+}
+
 export interface QueueClock {
   now(): Date;
   monotonicNow?(): number;
@@ -154,6 +256,8 @@ export interface QueueEvent {
   readonly eventCode: string;
   readonly definitionId?: string;
   readonly definitionRevision?: number;
+  readonly scheduleId?: string;
+  readonly scheduleRevision?: number;
   readonly jobId?: string;
   readonly details: Readonly<Record<string, unknown>>;
 }
@@ -184,6 +288,37 @@ interface DefinitionSummaryRow {
 interface DefinitionRevisionSummaryRow {
   readonly revision: number;
   readonly created_at: string;
+}
+
+interface ScheduleSummaryRow {
+  readonly schedule_id: string;
+  readonly current_revision: number;
+  readonly status: string;
+  readonly archived_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface ScheduleRevisionSummaryRow {
+  readonly revision: number;
+  readonly created_at: string;
+}
+
+interface ScheduleRevisionRow {
+  readonly schedule_id: string;
+  readonly revision: number;
+  readonly current_revision: number;
+  readonly status: string;
+  readonly archived_at: string | null;
+  readonly created_at: string;
+  readonly definition_id: string;
+  readonly trigger_input_json: string;
+  readonly time_zone: string;
+  readonly schedule_kind: string;
+  readonly at_utc: string | null;
+  readonly cron: string | null;
+  readonly late_policy: string;
+  readonly schedule_snapshot_hash: string;
 }
 
 interface JobRow {
@@ -301,6 +436,8 @@ interface QueueEventRow {
   readonly event_code: string;
   readonly definition_id: string | null;
   readonly definition_revision: number | null;
+  readonly schedule_id: string | null;
+  readonly schedule_revision: number | null;
   readonly job_id: string | null;
   readonly details_json: string;
 }
@@ -343,6 +480,19 @@ export interface QueueState {
   disableDefinition(definitionId: string): DefinitionDisableResult;
   archiveDefinition(definitionId: string): DefinitionArchiveResult;
   restoreDefinition(definitionId: string): DefinitionRestoreResult;
+  applySchedule(document: ScheduleApplyDocument): ScheduleApplyResult;
+  enableSchedule(scheduleId: string): ScheduleEnableResult;
+  disableSchedule(scheduleId: string): ScheduleDisableResult;
+  archiveSchedule(scheduleId: string): ScheduleArchiveResult;
+  restoreSchedule(scheduleId: string): ScheduleRestoreResult;
+  inspectSchedule(scheduleId: string, revision?: number): ScheduleInspectResult;
+  listSchedules(limit: number, afterScheduleId?: string): ScheduleListPage;
+  listScheduleRevisions(
+    scheduleId: string,
+    limit: number,
+    afterRevision?: number,
+  ): ScheduleRevisionListPage;
+  exportSchedule(scheduleId: string, revision?: number): ScheduleApplyExport;
   inspectDefinition(
     definitionId: string,
     revision?: number,
@@ -446,6 +596,56 @@ function missingDefinitionRevision(
   });
 }
 
+function missingSchedule(scheduleId: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "SCHEDULE_NOT_FOUND",
+    message: "Schedule does not exist.",
+    evidence: { scheduleId },
+    nextAction:
+      "Create a Schedule without scheduleId, or use a known Schedule identity.",
+  });
+}
+
+function missingScheduleRevision(
+  scheduleId: string,
+  revision: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "SCHEDULE_REVISION_NOT_FOUND",
+    message: "Requested Schedule revision does not exist.",
+    evidence: { scheduleId, revision },
+    nextAction:
+      "Inspect the Schedule revision list and request a valid revision.",
+  });
+}
+
+function conflictingScheduleUpdate(
+  scheduleId: string,
+  currentRevision: number,
+  baseRevision: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "SCHEDULE_UPDATE_REJECTED",
+    message: "Schedule apply was rejected due to stale base revision.",
+    evidence: { scheduleId, currentRevision, baseRevision },
+    nextAction:
+      "Read the latest Schedule revision and reapply with that base revision.",
+  });
+}
+
+function scheduleDefinitionMissing(
+  definitionId: string,
+  operation: "schedule apply" | "schedule enable",
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "SCHEDULE_DEFINITION_NOT_FOUND",
+    message: "Schedule references a Definition that does not exist.",
+    evidence: { definitionId, operation },
+    nextAction:
+      "Create the referenced Definition or update the Schedule to a known stable Definition identity, then retry.",
+  });
+}
+
 function parsePositiveSafeInteger(value: unknown, path: string): number {
   if (!Number.isSafeInteger(value) || (value as number) <= 0) {
     throw malformedDefinitionState(path, "expected positive safe integer");
@@ -479,6 +679,28 @@ function parseCommandArguments(jsonText: string): readonly string[] {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseScheduleStatus(
+  value: unknown,
+  archivedAt: unknown,
+  path: string,
+): ScheduleStatus {
+  if (archivedAt !== null) {
+    if (value !== "disabled" || typeof archivedAt !== "string") {
+      throw malformedDefinitionState(
+        path,
+        "archived Schedule must retain disabled status and an archive instant",
+      );
+    }
+    parseExactUtcInstant(archivedAt, "schedule/archivedAt");
+    return "archived";
+  }
+  if (value === "disabled" || value === "enabled") return value;
+  throw malformedDefinitionState(
+    path,
+    "expected disabled or enabled Schedule status",
+  );
 }
 
 function parseDefinitionStatus(
@@ -556,6 +778,82 @@ function inspectRevisionRow(
     },
     executionTimeoutMs: row.execution_timeout_ms,
     concurrencyKey: row.concurrency_key,
+  };
+}
+
+function inspectScheduleRevisionRow(
+  row: ScheduleRevisionRow,
+): ScheduleInspectResult {
+  const triggerInput = parseJsonText(
+    row.trigger_input_json,
+    "schedule/triggerInput",
+  );
+  if (canonicalJson(triggerInput) !== row.trigger_input_json) {
+    throw malformedDefinitionState(
+      "schedule/triggerInput",
+      "expected canonical OMQueue JSON",
+    );
+  }
+  const validRule =
+    (row.schedule_kind === "at" && row.at_utc !== null && row.cron === null) ||
+    (row.schedule_kind === "cron" && row.cron !== null && row.at_utc === null);
+  if (!validRule) {
+    throw malformedDefinitionState(
+      "schedule/rule",
+      "invalid Schedule rule association",
+    );
+  }
+
+  const storedPayload = {
+    definitionId: row.definition_id,
+    triggerInput,
+    timeZone: row.time_zone,
+    ...(row.at_utc === null ? {} : { at: row.at_utc }),
+    ...(row.cron === null ? {} : { cron: row.cron }),
+    latePolicy: row.late_policy,
+  };
+  let payload: ScheduleApplyPayload;
+  try {
+    payload = extractSchedulePayload(parseScheduleApplyPayload(storedPayload));
+  } catch {
+    throw malformedDefinitionState(
+      "schedule/revision",
+      "stored Schedule revision is invalid",
+    );
+  }
+  if (
+    canonicalScheduleApplyPayload(payload) !== canonicalJson(storedPayload) ||
+    hashScheduleApplyPayload(payload) !== row.schedule_snapshot_hash
+  ) {
+    throw malformedDefinitionState(
+      "schedule/revision",
+      "stored Schedule revision is not canonical or its hash does not match",
+    );
+  }
+
+  return {
+    scheduleId: row.schedule_id,
+    revision: parsePositiveSafeInteger(row.revision, "schedule/revision"),
+    currentRevision: parsePositiveSafeInteger(
+      row.current_revision,
+      "schedule/currentRevision",
+    ),
+    status: parseScheduleStatus(row.status, row.archived_at, "schedule/status"),
+    createdAt: parseExactUtcInstant(row.created_at, "schedule/createdAt"),
+    ...payload,
+  };
+}
+
+function schedulePayload(
+  schedule: ScheduleInspectResult,
+): ScheduleApplyPayload {
+  return {
+    definitionId: schedule.definitionId,
+    triggerInput: schedule.triggerInput,
+    timeZone: schedule.timeZone,
+    ...(schedule.at === undefined ? {} : { at: schedule.at }),
+    ...(schedule.cron === undefined ? {} : { cron: schedule.cron }),
+    latePolicy: schedule.latePolicy,
   };
 }
 
@@ -1256,6 +1554,17 @@ function durableQueueEvent(row: QueueEventRow): QueueEvent {
       "expected a complete Definition identity and positive revision",
     );
   }
+  if (
+    (row.schedule_id === null) !== (row.schedule_revision === null) ||
+    (row.schedule_revision !== null &&
+      (!Number.isSafeInteger(row.schedule_revision) ||
+        row.schedule_revision <= 0))
+  ) {
+    throw malformedDefinitionState(
+      "event/scheduleReference",
+      "expected a complete Schedule identity and positive revision",
+    );
+  }
   if (row.job_id !== null && row.job_id.length === 0) {
     throw malformedDefinitionState("event/jobId", "expected non-empty string");
   }
@@ -1268,6 +1577,12 @@ function durableQueueEvent(row: QueueEventRow): QueueEvent {
       : {
           definitionId: row.definition_id,
           definitionRevision: row.definition_revision as number,
+        }),
+    ...(row.schedule_id === null
+      ? {}
+      : {
+          scheduleId: row.schedule_id,
+          scheduleRevision: row.schedule_revision as number,
         }),
     ...(row.job_id === null ? {} : { jobId: row.job_id }),
     details,
@@ -1519,6 +1834,42 @@ function buildRevisionParameters(
   };
 }
 
+function insertScheduleRevisionStatement(database: DatabaseSync) {
+  return database.prepare(`
+    INSERT INTO schedule_revisions (
+      schedule_id, revision, created_at, definition_id, trigger_input_json,
+      time_zone, schedule_kind, at_utc, cron, late_policy,
+      schedule_snapshot_hash
+    ) VALUES (
+      :scheduleId, :revision, :createdAt, :definitionId, :triggerInputJson,
+      :timeZone, :scheduleKind, :atUtc, :cron, :latePolicy,
+      :scheduleSnapshotHash
+    )
+  `);
+}
+
+function buildScheduleRevisionParameters(
+  scheduleId: string,
+  revision: number,
+  snapshotHash: string,
+  payload: ScheduleApplyPayload,
+  createdAt: string,
+) {
+  return {
+    scheduleId,
+    revision,
+    createdAt,
+    definitionId: payload.definitionId,
+    triggerInputJson: canonicalJson(payload.triggerInput),
+    timeZone: payload.timeZone,
+    scheduleKind: payload.at === undefined ? "cron" : "at",
+    atUtc: payload.at ?? null,
+    cron: payload.cron ?? null,
+    latePolicy: payload.latePolicy,
+    scheduleSnapshotHash: snapshotHash,
+  };
+}
+
 function insertEventStatement(database: DatabaseSync) {
   return database.prepare(`
     INSERT INTO queue_events (
@@ -1526,6 +1877,8 @@ function insertEventStatement(database: DatabaseSync) {
       event_code,
       definition_id,
       definition_revision,
+      schedule_id,
+      schedule_revision,
       details_json,
       job_id
     ) VALUES (
@@ -1533,6 +1886,8 @@ function insertEventStatement(database: DatabaseSync) {
       :eventCode,
       :definitionId,
       :definitionRevision,
+      :scheduleId,
+      :scheduleRevision,
       :detailsJson,
       :jobId
     )
@@ -1555,6 +1910,28 @@ function listDefinitionRevisionsStatement(database: DatabaseSync) {
     SELECT revision, created_at
       FROM definition_revisions
      WHERE definition_id = ?
+       AND (? IS NULL OR revision > ?)
+     ORDER BY revision ASC
+     LIMIT ?
+  `);
+}
+
+function listSchedulesStatement(database: DatabaseSync) {
+  return database.prepare(`
+    SELECT schedule_id, current_revision, status, archived_at, created_at, updated_at
+      FROM schedules
+     WHERE archived_at IS NULL
+       AND (? IS NULL OR schedule_id > ?)
+     ORDER BY schedule_id ASC
+     LIMIT ?
+  `);
+}
+
+function listScheduleRevisionsStatement(database: DatabaseSync) {
+  return database.prepare(`
+    SELECT revision, created_at
+      FROM schedule_revisions
+     WHERE schedule_id = ?
        AND (? IS NULL OR revision > ?)
      ORDER BY revision ASC
      LIMIT ?
@@ -1616,6 +1993,42 @@ function inspectRevisionStatement(database: DatabaseSync) {
   `);
 }
 
+function inspectLatestScheduleStatement(database: DatabaseSync) {
+  return database.prepare(`
+    SELECT
+      s.schedule_id, s.current_revision, s.status, s.archived_at,
+      r.revision, r.created_at, r.definition_id, r.trigger_input_json,
+      r.time_zone, r.schedule_kind, r.at_utc, r.cron, r.late_policy,
+      r.schedule_snapshot_hash
+    FROM schedules AS s
+    JOIN schedule_revisions AS r
+      ON r.schedule_id = s.schedule_id
+     AND r.revision = s.current_revision
+    WHERE s.schedule_id = ?
+  `);
+}
+
+function inspectScheduleRevisionStatement(database: DatabaseSync) {
+  return database.prepare(`
+    SELECT
+      s.current_revision, s.status, s.archived_at,
+      r.schedule_id, r.revision, r.created_at, r.definition_id,
+      r.trigger_input_json, r.time_zone, r.schedule_kind, r.at_utc, r.cron,
+      r.late_policy, r.schedule_snapshot_hash
+    FROM schedule_revisions AS r
+    JOIN schedules AS s ON s.schedule_id = r.schedule_id
+    WHERE r.schedule_id = ? AND r.revision = ?
+  `);
+}
+
+function scheduleSummaryStatement(database: DatabaseSync) {
+  return database.prepare(`
+    SELECT schedule_id, current_revision, status, archived_at, created_at, updated_at
+      FROM schedules
+     WHERE schedule_id = ?
+  `);
+}
+
 function definitionSummaryStatement(database: DatabaseSync) {
   return database.prepare(`
     SELECT definition_id, current_revision, status, archived_at, created_at, updated_at
@@ -1657,6 +2070,38 @@ function revisionRow(
   return row;
 }
 
+function scheduleExists(database: DatabaseSync, scheduleId: string): boolean {
+  return (
+    database
+      .prepare("SELECT 1 FROM schedules WHERE schedule_id = ?")
+      .get(scheduleId) !== undefined
+  );
+}
+
+function scheduleRow(
+  database: DatabaseSync,
+  scheduleId: string,
+): ScheduleSummaryRow {
+  const row = scheduleSummaryStatement(database).get(scheduleId) as
+    ScheduleSummaryRow | undefined;
+  if (row === undefined) throw missingSchedule(scheduleId);
+  parseScheduleStatus(row.status, row.archived_at, "schedule/status");
+  return row;
+}
+
+function scheduleRevisionRow(
+  database: DatabaseSync,
+  scheduleId: string,
+  revision: number,
+): ScheduleRevisionRow {
+  const row = inspectScheduleRevisionStatement(database).get(
+    scheduleId,
+    revision,
+  ) as ScheduleRevisionRow | undefined;
+  if (row === undefined) throw missingScheduleRevision(scheduleId, revision);
+  return row;
+}
+
 function rollback(database: DatabaseSync): void {
   try {
     database.exec("ROLLBACK");
@@ -1685,6 +2130,42 @@ function readinessError(
       "Correct the reported readiness findings, then retry the same Definition request.",
     readiness,
   });
+}
+
+function scheduleArchived(
+  scheduleId: string,
+  currentRevision: number,
+  operation: string,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "SCHEDULE_ARCHIVED",
+    message: "Archived Schedule cannot perform this operation.",
+    evidence: { scheduleId, currentRevision, operation },
+    nextAction: "Restore the Schedule, then retry the requested operation.",
+  });
+}
+
+function scheduleNotArchived(
+  scheduleId: string,
+  currentRevision: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "SCHEDULE_NOT_ARCHIVED",
+    message: "Schedule restore requires an archived Schedule.",
+    evidence: { scheduleId, currentRevision, status: "enabled" },
+    nextAction:
+      "Archive the Schedule before restoring it, or disable it directly.",
+  });
+}
+
+function toScheduleSummary(row: ScheduleSummaryRow): ScheduleSummary {
+  return {
+    scheduleId: row.schedule_id,
+    currentRevision: row.current_revision,
+    status: parseScheduleStatus(row.status, row.archived_at, "schedule/status"),
+    createdAt: parseExactUtcInstant(row.created_at, "schedule/createdAt"),
+    updatedAt: parseExactUtcInstant(row.updated_at, "schedule/updatedAt"),
+  };
 }
 
 function toSummary(row: DefinitionSummaryRow): DefinitionSummary {
@@ -1726,10 +2207,14 @@ export function openQueueState(
   database.exec("PRAGMA foreign_keys = ON");
 
   const insertRevision = statementInsertRevision(database);
+  const insertScheduleRevision = insertScheduleRevisionStatement(database);
   const insertEvent = insertEventStatement(database);
   const listDefinitionsSql = listDefinitionsStatement(database);
   const listRevisionsSql = listDefinitionRevisionsStatement(database);
+  const listSchedulesSql = listSchedulesStatement(database);
+  const listScheduleRevisionsSql = listScheduleRevisionsStatement(database);
   const inspectLatestSql = inspectLatestStatement(database);
+  const inspectLatestScheduleSql = inspectLatestScheduleStatement(database);
 
   const updateDefinitionRevisionSql = database.prepare(`
     UPDATE definitions
@@ -1775,6 +2260,40 @@ export function openQueueState(
       :updatedAt,
       :status
     )
+  `);
+
+  const insertScheduleSql = database.prepare(`
+    INSERT INTO schedules (
+      schedule_id, current_revision, status, created_at, updated_at
+    ) VALUES (
+      :scheduleId, :currentRevision, 'disabled', :createdAt, :updatedAt
+    )
+  `);
+
+  const updateScheduleRevisionSql = database.prepare(`
+    UPDATE schedules
+       SET current_revision = :currentRevision,
+           updated_at = :updatedAt
+     WHERE schedule_id = :scheduleId
+  `);
+
+  const updateScheduleStatusSql = database.prepare(`
+    UPDATE schedules
+       SET status = :status,
+           updated_at = :updatedAt
+     WHERE schedule_id = :scheduleId
+  `);
+
+  const archiveScheduleSql = database.prepare(`
+    UPDATE schedules
+       SET status = 'disabled', archived_at = :archivedAt, updated_at = :updatedAt
+     WHERE schedule_id = :scheduleId
+  `);
+
+  const restoreScheduleSql = database.prepare(`
+    UPDATE schedules
+       SET status = 'disabled', archived_at = NULL, updated_at = :updatedAt
+     WHERE schedule_id = :scheduleId
   `);
 
   const findTriggerBindingSql = database.prepare(`
@@ -2154,6 +2673,8 @@ export function openQueueState(
       event_code,
       definition_id,
       definition_revision,
+      schedule_id,
+      schedule_revision,
       job_id,
       details_json
       FROM queue_events
@@ -2177,20 +2698,111 @@ export function openQueueState(
   const appendEvent = (event: {
     readonly createdAt: string;
     readonly eventCode: string;
-    readonly definitionId: string;
-    readonly definitionRevision: number;
+    readonly definitionId?: string;
+    readonly definitionRevision?: number;
+    readonly scheduleId?: string;
+    readonly scheduleRevision?: number;
     readonly jobId?: string;
     readonly details: Readonly<Record<string, unknown>>;
   }): void => {
     insertEvent.run({
       createdAt: event.createdAt,
       eventCode: event.eventCode,
-      definitionId: event.definitionId,
-      definitionRevision: event.definitionRevision,
+      definitionId: event.definitionId ?? null,
+      definitionRevision: event.definitionRevision ?? null,
+      scheduleId: event.scheduleId ?? null,
+      scheduleRevision: event.scheduleRevision ?? null,
       detailsJson: canonicalJson(event.details),
       jobId: event.jobId ?? null,
     });
     pruneQueueEvents(event.createdAt);
+  };
+
+  const validateScheduleReference = (
+    payload: ScheduleApplyPayload,
+    requireEnabled: boolean,
+    operation: "schedule apply" | "schedule enable",
+  ): void => {
+    if (!definitionExists(database, payload.definitionId)) {
+      throw scheduleDefinitionMissing(payload.definitionId, operation);
+    }
+    if (!requireEnabled) return;
+
+    const definition = definitionRow(database, payload.definitionId);
+    const status = parseDefinitionStatus(
+      definition.status,
+      definition.archived_at,
+      "status",
+    );
+    if (status !== "enabled") {
+      throw new QueueDiagnosticError({
+        code: "SCHEDULE_DEFINITION_NOT_ENABLED",
+        message: "Schedule requires an enabled current Definition.",
+        evidence: {
+          definitionId: payload.definitionId,
+          definitionRevision: definition.current_revision,
+          definitionStatus: status,
+          operation,
+        },
+        nextAction:
+          "Enable the referenced Definition, or update the Schedule to an enabled compatible Definition, then retry.",
+      });
+    }
+
+    const selected = inspectRevisionRow(
+      revisionRow(database, payload.definitionId, definition.current_revision),
+    );
+    const definitionPayloadValue = definitionPayload(selected);
+    const canonicalInput = canonicalJson(payload.triggerInput);
+    const inputBytes = Buffer.byteLength(canonicalInput, "utf8");
+    const definitionLimit =
+      definitionPayloadValue.resourceLimits.triggerInputBytes;
+    const hostLimit =
+      readinessContext.hostConfiguration.resources.triggerInputBytes;
+    const effectiveLimit = Math.min(definitionLimit, hostLimit);
+    if (inputBytes > effectiveLimit) {
+      throw new QueueDiagnosticError({
+        code: "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
+        message: "Schedule Trigger input exceeds its effective byte ceiling.",
+        evidence: {
+          definitionId: payload.definitionId,
+          definitionRevision: definition.current_revision,
+          inputBytes,
+          definitionLimitBytes: definitionLimit,
+          hostLimitBytes: hostLimit,
+          effectiveLimitBytes: effectiveLimit,
+          operation,
+        },
+        nextAction:
+          "Reduce the Schedule Trigger input or apply and enable a compatible Definition with an allowed higher limit, then retry.",
+      });
+    }
+    const evaluation = evaluateTriggerInput(
+      payload.definitionId,
+      definition.current_revision,
+      definitionPayloadValue.triggerInputSchema,
+      payload.triggerInput,
+      canonicalInput,
+      effectiveLimit,
+    );
+    if (evaluation.findings.length > 0) {
+      const validation = buildTriggerValidationPage(evaluation, 200);
+      throw new QueueDiagnosticError({
+        code: "SCHEDULE_TRIGGER_INPUT_INVALID",
+        message:
+          "Schedule Trigger input does not satisfy the current Definition revision.",
+        evidence: {
+          definitionId: payload.definitionId,
+          definitionRevision: definition.current_revision,
+          findingCount: evaluation.findings.length,
+          operation,
+        },
+        nextAction: validation.hasMore
+          ? "Inspect the current Definition Trigger input schema and correct all Schedule input violations, then retry."
+          : "Correct every reported Schedule Trigger input path or select a compatible enabled Definition, then retry.",
+        ...(validation.hasMore ? {} : { validation }),
+      });
+    }
   };
 
   const state: QueueState = {
@@ -2604,6 +3216,443 @@ export function openQueueState(
           error,
         );
       }
+    },
+    applySchedule(document) {
+      const parsedDocument = parseScheduleApplyPayload(document);
+      const payload = extractSchedulePayload(parsedDocument);
+      const snapshotHash = hashScheduleApplyPayload(payload);
+      const now = nowIsoString(clock);
+      const scheduleId = parsedDocument.scheduleId ?? randomUUID();
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        if (parsedDocument.scheduleId === undefined) {
+          validateScheduleReference(payload, false, "schedule apply");
+          insertScheduleSql.run({
+            scheduleId,
+            currentRevision: 1,
+            createdAt: now,
+            updatedAt: now,
+          });
+          insertScheduleRevision.run(
+            buildScheduleRevisionParameters(
+              scheduleId,
+              1,
+              snapshotHash,
+              payload,
+              now,
+            ),
+          );
+          appendEvent({
+            createdAt: now,
+            eventCode: "SCHEDULE_APPLIED",
+            scheduleId,
+            scheduleRevision: 1,
+            details: {
+              created: true,
+              scheduleId,
+              revision: 1,
+              status: "disabled",
+            },
+          });
+          database.exec("COMMIT");
+          return {
+            scheduleId,
+            revision: 1,
+            status: "disabled",
+            changed: true,
+            created: true,
+          };
+        }
+
+        const schedule = scheduleRow(database, scheduleId);
+        const status = parseScheduleStatus(
+          schedule.status,
+          schedule.archived_at,
+          "schedule/status",
+        );
+        const currentRevision = schedule.current_revision;
+        const current = scheduleRevisionRow(
+          database,
+          scheduleId,
+          currentRevision,
+        );
+        if (current.schedule_snapshot_hash === snapshotHash) {
+          database.exec("COMMIT");
+          return {
+            scheduleId,
+            revision: currentRevision,
+            status,
+            changed: false,
+            created: false,
+          };
+        }
+        if (parsedDocument.baseRevision !== currentRevision) {
+          throw conflictingScheduleUpdate(
+            scheduleId,
+            currentRevision,
+            parsedDocument.baseRevision ?? 0,
+          );
+        }
+        validateScheduleReference(
+          payload,
+          status === "enabled",
+          "schedule apply",
+        );
+        const nextRevision = currentRevision + 1;
+        insertScheduleRevision.run(
+          buildScheduleRevisionParameters(
+            scheduleId,
+            nextRevision,
+            snapshotHash,
+            payload,
+            now,
+          ),
+        );
+        updateScheduleRevisionSql.run({
+          scheduleId,
+          currentRevision: nextRevision,
+          updatedAt: now,
+        });
+        appendEvent({
+          createdAt: now,
+          eventCode: "SCHEDULE_APPLIED",
+          scheduleId,
+          scheduleRevision: nextRevision,
+          details: {
+            baseRevision: parsedDocument.baseRevision,
+            scheduleId,
+            revision: nextRevision,
+            status,
+          },
+        });
+        database.exec("COMMIT");
+        return {
+          scheduleId,
+          revision: nextRevision,
+          status,
+          changed: true,
+          created: false,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "SCHEDULE_STATE_MUTATION_FAILED",
+          parsedDocument.scheduleId === undefined
+            ? "Could not create Schedule revision."
+            : "Could not update Schedule revision.",
+          { scheduleId, baseRevision: parsedDocument.baseRevision ?? 0 },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry the Schedule apply.",
+        );
+      }
+    },
+    enableSchedule(scheduleId) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const schedule = scheduleRow(database, scheduleId);
+        const currentRevision = schedule.current_revision;
+        const status = parseScheduleStatus(
+          schedule.status,
+          schedule.archived_at,
+          "schedule/status",
+        );
+        if (status === "enabled") {
+          database.exec("COMMIT");
+          return {
+            scheduleId,
+            revision: currentRevision,
+            status: "enabled",
+            changed: false,
+          };
+        }
+        if (status === "archived") {
+          throw scheduleArchived(
+            scheduleId,
+            currentRevision,
+            "schedule enable",
+          );
+        }
+        const current = inspectScheduleRevisionRow(
+          scheduleRevisionRow(database, scheduleId, currentRevision),
+        );
+        validateScheduleReference(
+          schedulePayload(current),
+          true,
+          "schedule enable",
+        );
+        updateScheduleStatusSql.run({
+          scheduleId,
+          status: "enabled",
+          updatedAt: now,
+        });
+        appendEvent({
+          createdAt: now,
+          eventCode: "SCHEDULE_ENABLED",
+          scheduleId,
+          scheduleRevision: currentRevision,
+          details: {
+            scheduleId,
+            revision: currentRevision,
+            status: "enabled",
+          },
+        });
+        database.exec("COMMIT");
+        return {
+          scheduleId,
+          revision: currentRevision,
+          status: "enabled",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "SCHEDULE_STATE_MUTATION_FAILED",
+          "Could not enable Schedule.",
+          { scheduleId },
+          error,
+        );
+      }
+    },
+    disableSchedule(scheduleId) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const schedule = scheduleRow(database, scheduleId);
+        const currentRevision = schedule.current_revision;
+        const status = parseScheduleStatus(
+          schedule.status,
+          schedule.archived_at,
+          "schedule/status",
+        );
+        if (status !== "enabled") {
+          database.exec("COMMIT");
+          return {
+            scheduleId,
+            revision: currentRevision,
+            status,
+            changed: false,
+          };
+        }
+        updateScheduleStatusSql.run({
+          scheduleId,
+          status: "disabled",
+          updatedAt: now,
+        });
+        appendEvent({
+          createdAt: now,
+          eventCode: "SCHEDULE_DISABLED",
+          scheduleId,
+          scheduleRevision: currentRevision,
+          details: {
+            scheduleId,
+            revision: currentRevision,
+            status: "disabled",
+          },
+        });
+        database.exec("COMMIT");
+        return {
+          scheduleId,
+          revision: currentRevision,
+          status: "disabled",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "SCHEDULE_STATE_MUTATION_FAILED",
+          "Could not disable Schedule.",
+          { scheduleId },
+          error,
+        );
+      }
+    },
+    archiveSchedule(scheduleId) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const schedule = scheduleRow(database, scheduleId);
+        const currentRevision = schedule.current_revision;
+        const status = parseScheduleStatus(
+          schedule.status,
+          schedule.archived_at,
+          "schedule/status",
+        );
+        if (status === "archived") {
+          database.exec("COMMIT");
+          return {
+            scheduleId,
+            revision: currentRevision,
+            status: "archived",
+            changed: false,
+          };
+        }
+        archiveScheduleSql.run({ scheduleId, archivedAt: now, updatedAt: now });
+        appendEvent({
+          createdAt: now,
+          eventCode: "SCHEDULE_ARCHIVED",
+          scheduleId,
+          scheduleRevision: currentRevision,
+          details: {
+            scheduleId,
+            revision: currentRevision,
+            status: "archived",
+          },
+        });
+        database.exec("COMMIT");
+        return {
+          scheduleId,
+          revision: currentRevision,
+          status: "archived",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "SCHEDULE_STATE_MUTATION_FAILED",
+          "Could not archive Schedule.",
+          { scheduleId },
+          error,
+        );
+      }
+    },
+    restoreSchedule(scheduleId) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const schedule = scheduleRow(database, scheduleId);
+        const currentRevision = schedule.current_revision;
+        const status = parseScheduleStatus(
+          schedule.status,
+          schedule.archived_at,
+          "schedule/status",
+        );
+        if (status === "disabled") {
+          database.exec("COMMIT");
+          return {
+            scheduleId,
+            revision: currentRevision,
+            status: "disabled",
+            changed: false,
+          };
+        }
+        if (status === "enabled") {
+          throw scheduleNotArchived(scheduleId, currentRevision);
+        }
+        restoreScheduleSql.run({ scheduleId, updatedAt: now });
+        appendEvent({
+          createdAt: now,
+          eventCode: "SCHEDULE_RESTORED",
+          scheduleId,
+          scheduleRevision: currentRevision,
+          details: {
+            scheduleId,
+            revision: currentRevision,
+            status: "disabled",
+          },
+        });
+        database.exec("COMMIT");
+        return {
+          scheduleId,
+          revision: currentRevision,
+          status: "disabled",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "SCHEDULE_STATE_MUTATION_FAILED",
+          "Could not restore Schedule.",
+          { scheduleId },
+          error,
+        );
+      }
+    },
+    inspectSchedule(scheduleId, revision) {
+      if (
+        revision !== undefined &&
+        (!Number.isSafeInteger(revision) || revision <= 0)
+      ) {
+        throw new QueueDiagnosticError({
+          code: "SCHEDULE_REVISION_INVALID",
+          message: "Requested Schedule revision is invalid.",
+          evidence: { scheduleId, revision },
+          nextAction: "Use a positive safe integer Schedule revision.",
+        });
+      }
+      const row =
+        revision === undefined
+          ? (inspectLatestScheduleSql.get(scheduleId) as
+              ScheduleRevisionRow | undefined)
+          : scheduleRevisionRow(database, scheduleId, revision);
+      if (row === undefined) throw missingSchedule(scheduleId);
+      return inspectScheduleRevisionRow(row);
+    },
+    listSchedules(limit, afterScheduleId) {
+      const safeLimit = Math.min(limit, 200);
+      if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
+        throw new QueueDiagnosticError({
+          code: "SCHEDULE_LIST_INVALID_CURSOR",
+          message: "Invalid Schedule list limit.",
+          evidence: { limit },
+          nextAction: "Use a positive integer limit between 1 and 200.",
+        });
+      }
+      const rows = listSchedulesSql.all(
+        afterScheduleId ?? null,
+        afterScheduleId ?? null,
+        safeLimit + 1,
+      ) as unknown as ScheduleSummaryRow[];
+      const hasMore = rows.length > safeLimit;
+      if (hasMore) rows.pop();
+      return {
+        schedules: rows.map(toScheduleSummary),
+        hasMore,
+        nextAfterScheduleId: rows.at(-1)?.schedule_id,
+      };
+    },
+    listScheduleRevisions(scheduleId, limit, afterRevision) {
+      if (!scheduleExists(database, scheduleId))
+        throw missingSchedule(scheduleId);
+      const safeLimit = Math.min(limit, 200);
+      if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
+        throw new QueueDiagnosticError({
+          code: "SCHEDULE_LIST_INVALID_CURSOR",
+          message: "Invalid Schedule revision list limit.",
+          evidence: { scheduleId, limit },
+          nextAction: "Use a positive integer limit between 1 and 200.",
+        });
+      }
+      const rows = listScheduleRevisionsSql.all(
+        scheduleId,
+        afterRevision ?? null,
+        afterRevision ?? null,
+        safeLimit + 1,
+      ) as unknown as ScheduleRevisionSummaryRow[];
+      const hasMore = rows.length > safeLimit;
+      if (hasMore) rows.pop();
+      return {
+        scheduleId,
+        revisions: rows.map((row) => ({
+          revision: row.revision,
+          createdAt: row.created_at,
+        })),
+        hasMore,
+        nextAfterRevision: rows.at(-1)?.revision,
+      };
+    },
+    exportSchedule(scheduleId, revision) {
+      const schedule = this.inspectSchedule(scheduleId, revision);
+      return {
+        scheduleId,
+        revision: schedule.revision,
+        schedule: schedulePayload(schedule),
+      };
     },
     inspectDefinition(definitionId, revision) {
       let row: DefinitionRevisionRow;

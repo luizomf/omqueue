@@ -13,6 +13,7 @@ import {
   type QueueDiagnostic,
 } from "./diagnostic.js";
 import { parseDefinitionApplyDocument } from "./definition.js";
+import { parseScheduleApplyDocument } from "./schedule.js";
 import {
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
@@ -30,6 +31,15 @@ import {
   requestQueueDefinitionRevisions,
   requestQueueEventCatchUp,
   requestQueueStatus,
+  requestQueueScheduleApply,
+  requestQueueScheduleArchive,
+  requestQueueScheduleDisable,
+  requestQueueScheduleEnable,
+  requestQueueScheduleExport,
+  requestQueueScheduleInspect,
+  requestQueueScheduleList,
+  requestQueueScheduleRestore,
+  requestQueueScheduleRevisions,
   requestQueueTrigger,
   type QueueEventCatchUpResponse,
   type QueueEventWatchFrame,
@@ -83,10 +93,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue job inspect', 'omqueue job execution-hold release', 'omqueue output read', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run a supported daemon, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
   });
 }
 
@@ -604,6 +614,238 @@ async function runDefinitionExport(
   return 0;
 }
 
+async function runScheduleApply(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const documentPath = positional[2];
+  if (documentPath === undefined || positional.length !== 3) {
+    throw usageDiagnostic();
+  }
+  const input = await readInput(
+    documentPath,
+    context,
+    "SCHEDULE_DOCUMENT_READ_FAILED",
+    `Make ${JSON.stringify(documentPath)} readable for omqueue schedule apply.`,
+  );
+  const result = await requestQueueScheduleApply(
+    context.env,
+    parseScheduleApplyDocument(input),
+  );
+  if (json) {
+    renderJson(context.io, { ok: true, operation: "schedule apply", result });
+  } else {
+    const outcome = result.created
+      ? "created"
+      : result.changed
+        ? "updated"
+        : "unchanged";
+    context.io.stdout.write(
+      `Schedule ${result.scheduleId} at revision ${result.revision} ${outcome} status=${result.status}.\n`,
+    );
+  }
+  return 0;
+}
+
+async function runScheduleLifecycle(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+  operation: "enable" | "disable" | "archive" | "restore",
+): Promise<number> {
+  const scheduleId = positional[2];
+  if (scheduleId === undefined || positional.length !== 3) {
+    throw usageDiagnostic();
+  }
+  const request =
+    operation === "enable"
+      ? requestQueueScheduleEnable
+      : operation === "disable"
+        ? requestQueueScheduleDisable
+        : operation === "archive"
+          ? requestQueueScheduleArchive
+          : requestQueueScheduleRestore;
+  const result = await request(context.env, scheduleId);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: `schedule ${operation}`,
+      result,
+    });
+  } else {
+    context.io.stdout.write(
+      `Schedule ${result.scheduleId} status=${result.status} revision=${result.revision} changed=${result.changed}.\n`,
+    );
+  }
+  return 0;
+}
+
+async function runScheduleInspect(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (positional.length < 3 || positional.length > 4) throw usageDiagnostic();
+  const scheduleId = positional[2];
+  if (scheduleId === undefined) throw usageDiagnostic();
+  const revision =
+    positional[3] === undefined
+      ? undefined
+      : parseIntArg(positional[3], "/revision");
+  const schedule = await requestQueueScheduleInspect(
+    context.env,
+    scheduleId,
+    revision,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "schedule inspect",
+      schedule,
+    });
+  } else {
+    context.io.stdout.write(
+      `Schedule ${schedule.scheduleId}: revision ${schedule.revision} currentRevision=${schedule.currentRevision} status=${schedule.status}\n`,
+    );
+    context.io.stdout.write(
+      `Definition: ${schedule.definitionId} Time zone: ${schedule.timeZone} Late policy: ${schedule.latePolicy}\n`,
+    );
+    context.io.stdout.write(
+      schedule.at === undefined
+        ? `Cron: ${schedule.cron}\n`
+        : `At: ${schedule.at}\n`,
+    );
+    context.io.stdout.write(
+      `Trigger input: ${terminalSafeJson(schedule.triggerInput)}\n`,
+    );
+  }
+  return 0;
+}
+
+function parseSchedulePageArguments(
+  positional: readonly string[],
+  startIndex: number,
+): { readonly limit: number; readonly cursor?: string } {
+  let limit = 50;
+  let cursor: string | undefined;
+  for (let index = startIndex; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (value === undefined) throw usageDiagnostic();
+    if (argument === "--limit") {
+      limit = parseIntArg(value, "/limit");
+      index += 1;
+    } else if (
+      argument === "--cursor" &&
+      cursor === undefined &&
+      value.length > 0
+    ) {
+      cursor = value;
+      index += 1;
+    } else {
+      throw usageDiagnostic();
+    }
+  }
+  return { limit, ...(cursor === undefined ? {} : { cursor }) };
+}
+
+async function runScheduleList(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const page = parseSchedulePageArguments(positional, 2);
+  const response = await requestQueueScheduleList(
+    context.env,
+    page.limit,
+    page.cursor,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "schedule list",
+      ...response,
+    });
+  } else {
+    for (const schedule of response.schedules) {
+      context.io.stdout.write(
+        `Schedule ${schedule.scheduleId} @ revision ${schedule.currentRevision} status=${schedule.status}\n`,
+      );
+    }
+    context.io.stdout.write(`Has more: ${response.hasMore}\n`);
+    if (response.nextCursor !== undefined) {
+      context.io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
+    }
+    context.io.stdout.write(`Next action: ${response.nextAction}\n`);
+  }
+  return 0;
+}
+
+async function runScheduleRevisions(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const scheduleId = positional[2];
+  if (scheduleId === undefined) throw usageDiagnostic();
+  const page = parseSchedulePageArguments(positional, 3);
+  const response = await requestQueueScheduleRevisions(
+    context.env,
+    scheduleId,
+    page.limit,
+    page.cursor,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "schedule revisions",
+      ...response,
+    });
+  } else {
+    for (const revision of response.revisions) {
+      context.io.stdout.write(
+        `Revision ${revision.revision}: createdAt ${revision.createdAt}\n`,
+      );
+    }
+    context.io.stdout.write(`Has more: ${response.hasMore}\n`);
+    if (response.nextCursor !== undefined) {
+      context.io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
+    }
+    context.io.stdout.write(`Next action: ${response.nextAction}\n`);
+  }
+  return 0;
+}
+
+async function runScheduleExport(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (positional.length < 3 || positional.length > 4) throw usageDiagnostic();
+  const scheduleId = positional[2];
+  if (scheduleId === undefined) throw usageDiagnostic();
+  const revision =
+    positional[3] === undefined
+      ? undefined
+      : parseIntArg(positional[3], "/revision");
+  const schedule = await requestQueueScheduleExport(
+    context.env,
+    scheduleId,
+    revision,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "schedule export",
+      schedule,
+    });
+  } else {
+    context.io.stdout.write(`${JSON.stringify(schedule.schedule)}\n`);
+  }
+  return 0;
+}
+
 function renderOutputView(
   io: CliIo,
   stream: "stdout" | "stderr",
@@ -818,6 +1060,10 @@ function queueEventReferences(
     event.definitionRevision === undefined
       ? undefined
       : `revision=${event.definitionRevision}`,
+    event.scheduleId === undefined ? undefined : `schedule=${event.scheduleId}`,
+    event.scheduleRevision === undefined
+      ? undefined
+      : `scheduleRevision=${event.scheduleRevision}`,
     event.jobId === undefined ? undefined : `job=${event.jobId}`,
   ]
     .filter((reference): reference is string => reference !== undefined)
@@ -1186,6 +1432,37 @@ export async function runCli(
       positional[1] === "catch-up"
     ) {
       return await runEventCatchUp(positional, context, json);
+    }
+
+    if (positional.length >= 2 && positional[0] === "schedule") {
+      if (positional[1] === "apply") {
+        return await runScheduleApply(positional, context, json);
+      }
+      if (
+        positional[1] === "enable" ||
+        positional[1] === "disable" ||
+        positional[1] === "archive" ||
+        positional[1] === "restore"
+      ) {
+        return await runScheduleLifecycle(
+          positional,
+          context,
+          json,
+          positional[1],
+        );
+      }
+      if (positional[1] === "inspect") {
+        return await runScheduleInspect(positional, context, json);
+      }
+      if (positional[1] === "list") {
+        return await runScheduleList(positional, context, json);
+      }
+      if (positional[1] === "revisions") {
+        return await runScheduleRevisions(positional, context, json);
+      }
+      if (positional[1] === "export") {
+        return await runScheduleExport(positional, context, json);
+      }
     }
 
     if (positional.length >= 2 && positional[0] === "definition") {

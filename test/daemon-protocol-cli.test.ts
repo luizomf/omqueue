@@ -32,7 +32,13 @@ import {
   requestQueueDefinitionReadiness,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
+  requestQueueEventCatchUp,
   requestQueueJobInspect,
+  requestQueueScheduleApply,
+  requestQueueScheduleExport,
+  requestQueueScheduleInspect,
+  requestQueueScheduleList,
+  requestQueueScheduleRevisions,
   requestQueueTrigger,
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
@@ -2731,4 +2737,294 @@ test("real CLI reports the foreground daemon status with private socket evidence
   assert.equal(protocol.protocolVersion, 1);
   assert.equal(protocol.requestId, "status-proof");
   assert.deepEqual(protocol.result, response.status);
+});
+
+test("Schedule protocol and CLI administer inert immutable revisions with human and JSON parity", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["--version"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const schedulePath = join(installation.root, "schedule.json");
+  await writeFile(
+    schedulePath,
+    JSON.stringify({
+      definitionId: definition.definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      at: "2026-08-01T09:30:00-03:00",
+    }),
+    "utf8",
+  );
+  const create = await runCommand(
+    ["schedule", "apply", schedulePath, "--json"],
+    installation.env,
+  );
+  assert.equal(create.code, 0, create.stderr);
+  const created = JSON.parse(create.stdout) as {
+    readonly operation: string;
+    readonly result: {
+      readonly scheduleId: string;
+      readonly revision: number;
+      readonly status: string;
+    };
+  };
+  assert.equal(created.operation, "schedule apply");
+  assert.equal(created.result.revision, 1);
+  assert.equal(created.result.status, "disabled");
+  const scheduleId = created.result.scheduleId;
+
+  const inspected = await requestQueueScheduleInspect(
+    installation.env,
+    scheduleId,
+  );
+  assert.equal(inspected.at, "2026-08-01T12:30:00.000Z");
+  assert.equal(inspected.latePolicy, "skip");
+  const inspectedCli = await runCommand(
+    ["schedule", "inspect", scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(inspectedCli.code, 0, inspectedCli.stderr);
+  assert.deepEqual(
+    (JSON.parse(inspectedCli.stdout) as { schedule: unknown }).schedule,
+    inspected,
+  );
+
+  await writeFile(
+    schedulePath,
+    JSON.stringify({
+      scheduleId,
+      baseRevision: 1,
+      definitionId: definition.definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      cron: "*/30 * * * 7",
+      latePolicy: "fire_once",
+    }),
+    "utf8",
+  );
+  const update = await runCommand(
+    ["schedule", "apply", schedulePath],
+    installation.env,
+  );
+  assert.equal(update.code, 0, update.stderr);
+  assert.match(
+    update.stdout,
+    new RegExp(
+      `Schedule ${scheduleId} at revision 2 updated status=disabled\\.`,
+    ),
+  );
+
+  const converged = await requestQueueScheduleApply(installation.env, {
+    scheduleId,
+    baseRevision: 1,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "0,30 * * * 0",
+    latePolicy: "fire_once",
+  });
+  assert.equal(converged.changed, false);
+  assert.equal(converged.revision, 2);
+
+  const revisions = await requestQueueScheduleRevisions(
+    installation.env,
+    scheduleId,
+    1,
+  );
+  assert.deepEqual(
+    revisions.revisions.map(({ revision }) => revision),
+    [1],
+  );
+  assert.equal(revisions.hasMore, true);
+  const secondPage = await requestQueueScheduleRevisions(
+    installation.env,
+    scheduleId,
+    1,
+    revisions.nextCursor,
+  );
+  assert.deepEqual(
+    secondPage.revisions.map(({ revision }) => revision),
+    [2],
+  );
+  assert.equal(secondPage.hasMore, false);
+  const revisionsCli = await runCommand(
+    ["schedule", "revisions", scheduleId, "--limit", "1", "--json"],
+    installation.env,
+  );
+  assert.equal(revisionsCli.code, 0, revisionsCli.stderr);
+  assert.deepEqual(
+    (
+      JSON.parse(revisionsCli.stdout) as {
+        revisions: readonly { revision: number }[];
+      }
+    ).revisions.map(({ revision }) => revision),
+    [1],
+  );
+  const mismatchedCursorFrame = await exchangeProtocolFrame(
+    installation.socketPath,
+    Buffer.from(
+      `${JSON.stringify({
+        protocolVersion: 1,
+        requestId: "schedule-cursor-mismatch",
+        operation: "schedule revisions",
+        scheduleId,
+        limit: 2,
+        cursor: revisions.nextCursor,
+      })}\n`,
+      "utf8",
+    ),
+  );
+  const mismatchedCursor = JSON.parse(
+    mismatchedCursorFrame.toString("utf8"),
+  ) as {
+    readonly requestId: string;
+    readonly error: { readonly code: string };
+  };
+  assert.equal(mismatchedCursor.requestId, "schedule-cursor-mismatch");
+  assert.equal(mismatchedCursor.error.code, "PROTOCOL_CURSOR_MISMATCH");
+
+  const exported = await requestQueueScheduleExport(
+    installation.env,
+    scheduleId,
+  );
+  assert.equal(exported.schedule.cron, "0,30 * * * 0");
+  assert.equal(exported.schedule.latePolicy, "fire_once");
+  const exportedCli = await runCommand(
+    ["schedule", "export", scheduleId],
+    installation.env,
+  );
+  assert.equal(exportedCli.code, 0, exportedCli.stderr);
+  assert.deepEqual(JSON.parse(exportedCli.stdout), exported.schedule);
+
+  const enabled = await runCommand(
+    ["schedule", "enable", scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(enabled.code, 0, enabled.stderr);
+  const enabledBody = JSON.parse(enabled.stdout) as {
+    readonly result: { readonly status: string; readonly changed: boolean };
+  };
+  assert.deepEqual(enabledBody.result, {
+    scheduleId,
+    revision: 2,
+    status: "enabled",
+    changed: true,
+  });
+
+  const listed = await requestQueueScheduleList(installation.env, 50);
+  assert.deepEqual(
+    listed.schedules.map(({ scheduleId: id }) => id),
+    [scheduleId],
+  );
+  const listedCli = await runCommand(
+    ["schedule", "list", "--limit", "50"],
+    installation.env,
+  );
+  assert.equal(listedCli.code, 0, listedCli.stderr);
+  assert.match(
+    listedCli.stdout,
+    new RegExp(`Schedule ${scheduleId} @ revision 2`),
+  );
+
+  const disabled = await runCommand(
+    ["schedule", "disable", scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(disabled.code, 0, disabled.stderr);
+  assert.equal(
+    (JSON.parse(disabled.stdout) as { result: { status: string } }).result
+      .status,
+    "disabled",
+  );
+  const reenabled = await runCommand(
+    ["schedule", "enable", scheduleId],
+    installation.env,
+  );
+  assert.equal(reenabled.code, 0, reenabled.stderr);
+  assert.match(reenabled.stdout, /status=enabled revision=2 changed=true/u);
+
+  const archived = await runCommand(
+    ["schedule", "archive", scheduleId],
+    installation.env,
+  );
+  assert.equal(archived.code, 0, archived.stderr);
+  assert.match(archived.stdout, /status=archived revision=2 changed=true/u);
+  assert.equal(
+    (await requestQueueScheduleList(installation.env)).schedules.length,
+    0,
+  );
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, scheduleId)).status,
+    "archived",
+  );
+  const restored = await runCommand(
+    ["schedule", "restore", scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(restored.code, 0, restored.stderr);
+  assert.equal(
+    (JSON.parse(restored.stdout) as { result: { status: string } }).result
+      .status,
+    "disabled",
+  );
+
+  const eventPage = await requestQueueEventCatchUp(installation.env, 50);
+  const scheduleEvents = eventPage.events.filter(
+    (event) => event.scheduleId === scheduleId,
+  );
+  assert.deepEqual(
+    scheduleEvents.map(({ eventCode }) => eventCode),
+    [
+      "SCHEDULE_APPLIED",
+      "SCHEDULE_APPLIED",
+      "SCHEDULE_ENABLED",
+      "SCHEDULE_DISABLED",
+      "SCHEDULE_ENABLED",
+      "SCHEDULE_ARCHIVED",
+      "SCHEDULE_RESTORED",
+    ],
+  );
+  assert.deepEqual(
+    scheduleEvents.map(({ scheduleRevision }) => scheduleRevision),
+    [1, 2, 2, 2, 2, 2, 2],
+  );
+
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const count = (table: string): number =>
+      (
+        database.prepare(`SELECT count(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+    assert.equal(count("jobs"), 0);
+    assert.equal(count("attempts"), 0);
+  } finally {
+    database.close();
+  }
 });
