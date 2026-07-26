@@ -26,23 +26,27 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 8 and the oldest supported existing baseline is
+The current schema version is 9 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, and 7-to-8
-steps. Existing supported databases are upgraded to version 8 in one transaction
-and gain immutable Definition revisions, durable
+version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8, and
+8-to-9 steps. Existing supported databases are upgraded to version 9 in one
+transaction and gain immutable Definition revisions, durable
 `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
-retention, and immutable Attempt outcomes. Existing version 3 Definitions become
-`disabled` without rewriting their revisions or appending lifecycle events. The
-4-to-5 step preserves populated Definition and Queue-event history while adding
-empty Job and Idempotency state. The 5-to-6 step preserves all Definitions,
-revisions, Jobs, Idempotency bindings, and events while making every existing
-Definition unarchived with its prior `disabled` or `enabled` status. The 6-to-7
-step preserves those records while adding the retention index and preventing
-Queue event updates. The 7-to-8 step preserves them while adding empty Attempt
-history and its immutability constraints. A database already at version 8 is
-opened idempotently without another migration or backup.
+retention, immutable Attempt outcomes, and fenced Output metadata. Existing
+version 3 Definitions become `disabled` without rewriting their revisions or
+appending lifecycle events. The 4-to-5 step preserves populated Definition and
+Queue-event history while adding empty Job and Idempotency state. The 5-to-6
+step preserves all Definitions, revisions, Jobs, Idempotency bindings, and
+events while making every existing Definition unarchived with its prior
+`disabled` or `enabled` status. The 6-to-7 step preserves those records while
+adding the retention index and preventing Queue event updates. The 7-to-8 step
+preserves them while adding empty Attempt history and its immutability
+constraints. The 8-to-9 step preserves Attempt identities and outcomes while
+assigning separate stable stdout and stderr artifact identities; pre-Output
+Attempts retain zero-byte legacy artifacts, while newly claimed Attempts
+require ownership-fenced terminal byte metadata. A database already at version
+9 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -54,7 +58,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 8 fails before backup rotation, writable database
+A schema newer than version 9 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -107,7 +111,7 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, manual `trigger`, `job inspect`, `event catch-up`, and the
+support `status`, manual `trigger`, `job inspect`, `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
 `definition list`, `definition revisions`, `definition readiness`, and
@@ -364,7 +368,7 @@ revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
 
-## No-output Command execution and Attempt inspection
+## Command execution, Attempt inspection, and Output
 
 The daemon claims queued Jobs into immutable Attempts and launches one detached,
 independent supervisor per claimed Attempt. The supervisor never writes SQLite.
@@ -377,16 +381,18 @@ The command receives the complete canonical Trigger input once on standard input
 followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
 `PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities, and
 `TMPDIR`, `TMP`, and `TEMP` pointing to the private per-Attempt temporary
-directory. Output and Result capture are not part of this no-output slice.
+directory. Result capture remains deferred. The configured
+`attemptOutputBytes` limit is not enforced in this slice; Output is never
+silently truncated.
 
 The supervisor owns one exclusive Attempt process group. After the initial
 executable exits, the Attempt and Job remain `running` while any verified live
-Runner member of that owned group remains. The supervisor publishes terminal evidence
-only after the group is fully terminated, preserving the initial executable's
-mechanical exit code or signal as the Attempt outcome. Group observation is
-anchored to operating-system process-start identity and process-group membership;
-OMQueue never discovers or targets work by process name or by a reusable PID
-alone.
+Runner member of that owned group remains. The supervisor publishes terminal
+evidence only after the group is fully terminated, preserving the initial
+executable's mechanical exit code or signal as the Attempt outcome. Group
+observation is anchored to operating-system process-start identity and
+process-group membership; OMQueue never discovers or targets work by process
+name or by a reusable PID alone.
 
 A process that deliberately creates another process group or session has escaped
 the Attempt process group. OMQueue does not wait for or claim control of that
@@ -394,26 +400,88 @@ process, and wrappers likewise own remote resources and their cleanup. The
 Attempt process group is a signaling and completion boundary, not a sandbox or
 containment guarantee.
 
+The supervisor streams stdout and stderr separately and byte-exactly to
+Queue-owned Output artifacts while the command and inherited writers in the
+owned Attempt process group remain active. It does not retain complete streams
+in process memory. The artifact directory remains private mode `0700` and each
+artifact file mode `0600`. Artifact filesystem paths are private implementation
+details and never appear in Queue-protocol responses or diagnostics.
+
 The supervisor atomically publishes one private ownership-fenced terminal packet
-for mechanical success or ordinary failure. Only the daemon converts matching
-evidence into one immutable Attempt outcome, terminal Job state, and one
-`JOB_SUCCEEDED` or `JOB_FAILED` Queue event. A stale or mismatched ownership fence
-cannot finalize the Attempt. An exact duplicate packet or a packet retained while
-the daemon was unavailable is collected idempotently: replay produces no second
-transition or terminal Queue event. The packet remains private mechanical
-evidence rather than Queue state or a client interface.
+for mechanical success or ordinary failure, including the two artifact
+identities and exact terminal byte counts. Only the daemon converts matching
+evidence into one immutable Attempt outcome, terminal Output metadata, terminal
+Job state, and one `JOB_SUCCEEDED` or `JOB_FAILED` Queue event. A stale or
+mismatched ownership fence or artifact association cannot finalize the Attempt.
+An exact duplicate packet or a packet retained while the daemon was unavailable
+is collected idempotently: replay produces no second transition or terminal
+Queue event. The packet remains private mechanical evidence rather than Queue
+state or a client interface.
 
 Supervisor reconnect, recovery readiness barriers, leases and reconciliation,
-Output, Result, resource limits, Cancellation, timeout, and Retry remain later
-delivery work.
+Result, Output-limit enforcement, retention, Cancellation, timeout, and Retry
+remain later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
-outcome code, diagnostic, exit code, and signal when terminal:
+outcome code, diagnostic, exit code, and signal when terminal. Every Attempt,
+including a running Attempt, has an `output` object with separate `stdout` and
+`stderr` views. Each view is one current byte snapshot containing its stable
+opaque `artifactId`, exact `totalBytes` and `omittedBytes`, and `first` and
+`tail` payloads. The first payload preserves up to the first 2,048 bytes; the
+tail then preserves up to the last 6,144 bytes without overlap. Each payload is
+`{"encoding":"utf8","text":"..."}` only when all of its bytes pass fatal
+UTF-8 validation, or `{"encoding":"base64","base64":"..."}` otherwise.
+Empty streams are ordinary zero-byte artifacts. A running view is only a
+currently available snapshot and does not claim terminal completion.
 
 ```sh
 omqueue job inspect <job-id> [--json]
 ```
+
+`output read` accepts an opaque artifact identity and an optional non-negative
+safe-integer zero-based byte cursor, defaulting to zero:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "output-1",
+  "operation": "output read",
+  "artifactId": "opaque-artifact-id",
+  "cursor": 0
+}
+```
+
+A successful response contains at most 65,536 bytes. `startByte` is the
+requested offset, `endByte` is the exclusive byte end, `totalBytes` is the
+currently available endpoint observed for that read, and `nextCursor` equals
+`endByte`. `payload` uses the same fatal-UTF-8-or-Base64 representation as an
+Output view. `nextAction` gives the exact continuation request; reaching the
+currently available endpoint does not claim that an active artifact is
+terminal. A cursor exactly equal to `totalBytes` succeeds with an empty UTF-8
+payload. A cursor beyond it fails with `OUTPUT_CURSOR_OUT_OF_RANGE`; an unknown
+identity fails with `OUTPUT_ARTIFACT_NOT_FOUND`. Neither diagnostic discloses a
+filesystem path.
+
+The production CLI exposes one safe chunk by default or under `--json`:
+
+```sh
+omqueue output read <artifact-id> [--cursor <byte-offset>] [--json]
+```
+
+Human mode quotes the tagged payload, and JSON mode retains its explicit UTF-8
+or Base64 representation. Neither mode decodes arbitrary bytes to stdout.
+Explicit `--raw`, which is incompatible with `--json`, snapshots the currently
+available endpoint from its first response, follows chunks only through that
+endpoint, and writes the exact concatenated bytes with no label or added
+newline:
+
+```sh
+omqueue output read <artifact-id> [--cursor <byte-offset>] --raw
+```
+
+Starting at the endpoint writes zero bytes and succeeds. Diagnostics go to CLI
+stderr and never become raw stdout bytes.
 
 ## Durable Queue-event catch-up and retention
 

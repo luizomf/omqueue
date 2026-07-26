@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TerminalAttemptPacket } from "./attempt-protocol.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
@@ -24,6 +25,11 @@ import {
   type DefinitionStatus,
 } from "./definition-readiness.js";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import {
+  readOutputChunk,
+  readOutputView,
+  type OutputReadResult,
+} from "./output.js";
 import {
   evaluateTriggerInput,
   isWellFormedUnicode,
@@ -200,6 +206,20 @@ interface AttemptRow {
   readonly exit_code: number | null;
   readonly exit_signal: string | null;
   readonly diagnostic: string | null;
+  readonly output_capture: number;
+  readonly stdout_artifact_id: string;
+  readonly stderr_artifact_id: string;
+  readonly stdout_bytes: number | null;
+  readonly stderr_bytes: number | null;
+}
+
+interface OutputArtifactRow {
+  readonly state: string;
+  readonly output_capture: number;
+  readonly stdout_artifact_id: string;
+  readonly stderr_artifact_id: string;
+  readonly stdout_bytes: number | null;
+  readonly stderr_bytes: number | null;
 }
 
 interface AttemptFinalizationRow extends AttemptRow {
@@ -216,6 +236,10 @@ export interface ClaimedAttempt {
   readonly ownershipFence: string;
   readonly command: DefinitionCommand;
   readonly canonicalTriggerInput: string;
+  readonly outputArtifacts: {
+    readonly stdout: string;
+    readonly stderr: string;
+  };
 }
 
 interface QueueEventRow {
@@ -294,6 +318,7 @@ export interface QueueState {
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
   inspectJob(jobId: string): JobInspection;
+  readOutput(artifactId: string, cursor: number): OutputReadResult;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
@@ -599,7 +624,36 @@ function parseAttemptOutcomeCode(value: unknown): AttemptOutcomeCode {
   );
 }
 
-function durableAttempt(row: AttemptRow): DurableAttempt {
+function parseOutputCapture(value: unknown): 0 | 1 {
+  if (value === 0 || value === 1) return value;
+  throw malformedDefinitionState(
+    "attempt/outputCapture",
+    "expected legacy or active Output capture marker",
+  );
+}
+
+function parseOutputArtifactId(value: unknown, path: string): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    Buffer.byteLength(value, "utf8") > 256
+  ) {
+    throw malformedDefinitionState(path, "expected bounded artifact identity");
+  }
+  return value;
+}
+
+function parseOutputBytes(value: unknown, path: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    throw malformedDefinitionState(
+      path,
+      "expected non-negative safe integer byte count",
+    );
+  }
+  return value as number;
+}
+
+function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
   const state = parseAttemptState(row.state);
   const attemptId = row.attempt_id;
   const jobId = row.job_id;
@@ -608,25 +662,66 @@ function durableAttempt(row: AttemptRow): DurableAttempt {
     "attempt/attemptNumber",
   );
   const claimedAt = parseExactUtcInstant(row.claimed_at, "attempt/claimedAt");
+  const outputCapture = parseOutputCapture(row.output_capture);
+  const stdoutArtifactId = parseOutputArtifactId(
+    row.stdout_artifact_id,
+    "attempt/output/stdout/artifactId",
+  );
+  const stderrArtifactId = parseOutputArtifactId(
+    row.stderr_artifact_id,
+    "attempt/output/stderr/artifactId",
+  );
+  if (stdoutArtifactId === stderrArtifactId) {
+    throw malformedDefinitionState(
+      "attempt/output",
+      "stdout and stderr must use separate artifacts",
+    );
+  }
+  const terminalStdoutBytes =
+    row.stdout_bytes === null
+      ? null
+      : parseOutputBytes(row.stdout_bytes, "attempt/output/stdout/totalBytes");
+  const terminalStderrBytes =
+    row.stderr_bytes === null
+      ? null
+      : parseOutputBytes(row.stderr_bytes, "attempt/output/stderr/totalBytes");
+  const output = {
+    stdout: readOutputView(
+      stateRoot,
+      stdoutArtifactId,
+      terminalStdoutBytes,
+      outputCapture === 0,
+    ),
+    stderr: readOutputView(
+      stateRoot,
+      stderrArtifactId,
+      terminalStderrBytes,
+      outputCapture === 0,
+    ),
+  };
   if (state === "running") {
     if (
       row.finished_at !== null ||
       row.outcome_code !== null ||
       row.exit_code !== null ||
       row.exit_signal !== null ||
-      row.diagnostic !== null
+      row.diagnostic !== null ||
+      terminalStdoutBytes !== null ||
+      terminalStderrBytes !== null
     ) {
       throw malformedDefinitionState(
         "attempt/outcome",
         "running Attempt contains terminal outcome fields",
       );
     }
-    return { attemptId, jobId, attemptNumber, state, claimedAt };
+    return { attemptId, jobId, attemptNumber, state, claimedAt, output };
   }
   if (
     row.finished_at === null ||
     row.outcome_code === null ||
-    row.diagnostic === null
+    row.diagnostic === null ||
+    terminalStdoutBytes === null ||
+    terminalStderrBytes === null
   ) {
     throw malformedDefinitionState(
       "attempt/outcome",
@@ -659,6 +754,7 @@ function durableAttempt(row: AttemptRow): DurableAttempt {
     attemptNumber,
     state,
     claimedAt,
+    output,
     finishedAt: parseExactUtcInstant(row.finished_at, "attempt/finishedAt"),
     outcome: {
       code: outcomeCode,
@@ -675,6 +771,16 @@ function packetMatchesTerminalAttempt(
 ): boolean {
   const terminalState =
     packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
+  const outputMatches =
+    attempt.output_capture === 0
+      ? packet.output === undefined &&
+        attempt.stdout_bytes === 0 &&
+        attempt.stderr_bytes === 0
+      : packet.output !== undefined &&
+        packet.output.stdout.artifactId === attempt.stdout_artifact_id &&
+        packet.output.stderr.artifactId === attempt.stderr_artifact_id &&
+        packet.output.stdout.totalBytes === attempt.stdout_bytes &&
+        packet.output.stderr.totalBytes === attempt.stderr_bytes;
   return (
     attempt.job_id === packet.jobId &&
     attempt.ownership_fence === packet.ownershipFence &&
@@ -684,8 +790,57 @@ function packetMatchesTerminalAttempt(
     attempt.outcome_code === packet.outcomeCode &&
     attempt.exit_code === packet.exitCode &&
     attempt.exit_signal === packet.exitSignal &&
-    attempt.diagnostic === packet.diagnostic
+    attempt.diagnostic === packet.diagnostic &&
+    outputMatches
   );
+}
+
+function terminalPacketOutputBytes(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+  stateRoot: string,
+): { readonly stdoutBytes: number; readonly stderrBytes: number } | undefined {
+  const capture = parseOutputCapture(attempt.output_capture);
+  if (capture === 0) {
+    return packet.output === undefined
+      ? { stdoutBytes: 0, stderrBytes: 0 }
+      : undefined;
+  }
+  if (
+    packet.output === undefined ||
+    packet.output.stdout.artifactId !== attempt.stdout_artifact_id ||
+    packet.output.stderr.artifactId !== attempt.stderr_artifact_id
+  ) {
+    return undefined;
+  }
+  try {
+    readOutputView(
+      stateRoot,
+      attempt.stdout_artifact_id,
+      packet.output.stdout.totalBytes,
+    );
+    readOutputView(
+      stateRoot,
+      attempt.stderr_artifact_id,
+      packet.output.stderr.totalBytes,
+    );
+  } catch {
+    return undefined;
+  }
+  return {
+    stdoutBytes: packet.output.stdout.totalBytes,
+    stderrBytes: packet.output.stderr.totalBytes,
+  };
+}
+
+function missingOutputArtifact(artifactId: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "OUTPUT_ARTIFACT_NOT_FOUND",
+    message: "Output artifact does not exist.",
+    evidence: { artifactId },
+    nextAction:
+      "Use an artifactId returned by 'omqueue job inspect', then retry 'omqueue output read'.",
+  });
 }
 
 function jobPayload(row: JobRow): DefinitionApplyPayload {
@@ -1210,6 +1365,7 @@ export function openQueueState(
   options: QueueStateOptions = {},
 ): QueueState {
   const database = new DatabaseSync(databasePath, { timeout: 5_000 });
+  const stateRoot = dirname(databasePath);
   const clock = options.clock ?? SYSTEM_QUEUE_CLOCK;
   database.exec("PRAGMA foreign_keys = ON");
 
@@ -1343,7 +1499,12 @@ export function openQueueState(
       outcome_code,
       exit_code,
       exit_signal,
-      diagnostic
+      diagnostic,
+      output_capture,
+      stdout_artifact_id,
+      stderr_artifact_id,
+      stdout_bytes,
+      stderr_bytes
       FROM attempts
      WHERE job_id = ?
      ORDER BY attempt_number ASC
@@ -1379,14 +1540,20 @@ export function openQueueState(
       attempt_number,
       ownership_fence,
       state,
-      claimed_at
+      claimed_at,
+      output_capture,
+      stdout_artifact_id,
+      stderr_artifact_id
     ) VALUES (
       :attemptId,
       :jobId,
       :attemptNumber,
       :ownershipFence,
       'running',
-      :claimedAt
+      :claimedAt,
+      1,
+      :stdoutArtifactId,
+      :stderrArtifactId
     )
   `);
 
@@ -1403,6 +1570,11 @@ export function openQueueState(
       a.exit_code,
       a.exit_signal,
       a.diagnostic,
+      a.output_capture,
+      a.stdout_artifact_id,
+      a.stderr_artifact_id,
+      a.stdout_bytes,
+      a.stderr_bytes,
       j.definition_id,
       j.definition_revision,
       j.state AS job_state
@@ -1418,10 +1590,24 @@ export function openQueueState(
            outcome_code = :outcomeCode,
            exit_code = :exitCode,
            exit_signal = :exitSignal,
-           diagnostic = :diagnostic
+           diagnostic = :diagnostic,
+           stdout_bytes = :stdoutBytes,
+           stderr_bytes = :stderrBytes
      WHERE attempt_id = :attemptId
        AND ownership_fence = :ownershipFence
        AND state = 'running'
+  `);
+
+  const findOutputArtifactSql = database.prepare(`
+    SELECT
+      state,
+      output_capture,
+      stdout_artifact_id,
+      stderr_artifact_id,
+      stdout_bytes,
+      stderr_bytes
+      FROM attempts
+     WHERE stdout_artifact_id = ? OR stderr_artifact_id = ?
   `);
 
   const finalizeJobSql = database.prepare(`
@@ -2211,8 +2397,67 @@ export function openQueueState(
       ) as unknown as AttemptRow[];
       return {
         job: durableJob(job),
-        attempts: attempts.map((attempt) => durableAttempt(attempt)),
+        attempts: attempts.map((attempt) => durableAttempt(attempt, stateRoot)),
       };
+    },
+    readOutput(artifactId, cursor) {
+      if (
+        typeof artifactId !== "string" ||
+        artifactId.length === 0 ||
+        Buffer.byteLength(artifactId, "utf8") > 256
+      ) {
+        throw missingOutputArtifact("invalid or oversized artifact identity");
+      }
+      if (!Number.isSafeInteger(cursor) || cursor < 0) {
+        throw new QueueDiagnosticError({
+          code: "OUTPUT_CURSOR_INVALID",
+          message: "Output byte cursor is invalid.",
+          evidence: { artifactId, cursor },
+          nextAction:
+            "Use a non-negative safe-integer zero-based byte cursor, then retry 'omqueue output read'.",
+        });
+      }
+      const row = findOutputArtifactSql.get(artifactId, artifactId) as
+        OutputArtifactRow | undefined;
+      if (row === undefined) throw missingOutputArtifact(artifactId);
+      const state = parseAttemptState(row.state);
+      const outputCapture = parseOutputCapture(row.output_capture);
+      const stdoutArtifactId = parseOutputArtifactId(
+        row.stdout_artifact_id,
+        "attempt/output/stdout/artifactId",
+      );
+      const stderrArtifactId = parseOutputArtifactId(
+        row.stderr_artifact_id,
+        "attempt/output/stderr/artifactId",
+      );
+      if (
+        stdoutArtifactId === stderrArtifactId ||
+        (artifactId !== stdoutArtifactId && artifactId !== stderrArtifactId)
+      ) {
+        throw malformedDefinitionState(
+          "attempt/output",
+          "Output artifact association is inconsistent",
+        );
+      }
+      const terminalBytes =
+        state === "running"
+          ? null
+          : artifactId === stdoutArtifactId
+            ? parseOutputBytes(
+                row.stdout_bytes,
+                "attempt/output/stdout/totalBytes",
+              )
+            : parseOutputBytes(
+                row.stderr_bytes,
+                "attempt/output/stderr/totalBytes",
+              );
+      return readOutputChunk(
+        stateRoot,
+        artifactId,
+        cursor,
+        terminalBytes,
+        outputCapture === 0,
+      );
     },
     claimNextQueuedJob() {
       if ((nextQueuedJobSql.get() as JobRow | undefined) === undefined) {
@@ -2228,6 +2473,8 @@ export function openQueueState(
         }
         const attemptId = randomUUID();
         const ownershipFence = randomUUID();
+        const stdoutArtifactId = randomUUID();
+        const stderrArtifactId = randomUUID();
         claimJobSql.run(job.job_id);
         insertAttemptSql.run({
           attemptId,
@@ -2235,6 +2482,8 @@ export function openQueueState(
           attemptNumber: 1,
           ownershipFence,
           claimedAt: now,
+          stdoutArtifactId,
+          stderrArtifactId,
         });
         const payload = jobPayload(job);
         database.exec("COMMIT");
@@ -2249,6 +2498,10 @@ export function openQueueState(
           ownershipFence,
           command: payload.command,
           canonicalTriggerInput: job.trigger_input_json,
+          outputArtifacts: {
+            stdout: stdoutArtifactId,
+            stderr: stderrArtifactId,
+          },
         };
       } catch (error) {
         rollback(database);
@@ -2283,6 +2536,11 @@ export function openQueueState(
           database.exec("COMMIT");
           return "ignored";
         }
+        const output = terminalPacketOutputBytes(attempt, packet, stateRoot);
+        if (output === undefined) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
         const state =
           packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
         finalizeAttemptSql.run({
@@ -2294,6 +2552,8 @@ export function openQueueState(
           exitCode: packet.exitCode,
           exitSignal: packet.exitSignal,
           diagnostic: packet.diagnostic,
+          stdoutBytes: output.stdoutBytes,
+          stderrBytes: output.stderrBytes,
         });
         finalizeJobSql.run({ jobId: packet.jobId, state });
         appendEvent({

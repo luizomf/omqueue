@@ -44,6 +44,12 @@ import {
   type JobInspection,
   type TriggerValidationPage,
 } from "./trigger.js";
+import {
+  OUTPUT_FIRST_BYTES,
+  OUTPUT_TAIL_BYTES,
+  type OutputReadResult,
+  type OutputView,
+} from "./output.js";
 
 export const PROTOCOL_MAJOR = 1 as const;
 export const PROTOCOL_FRAME_BYTES = 2 * 1024 * 1024;
@@ -162,6 +168,14 @@ interface ProtocolJobInspectRequest {
   readonly jobId: string;
 }
 
+interface ProtocolOutputReadRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "output read";
+  readonly artifactId: string;
+  readonly cursor: number;
+}
+
 interface ProtocolTriggerRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -209,6 +223,7 @@ type ProtocolRequest =
   | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
   | ProtocolJobInspectRequest
+  | ProtocolOutputReadRequest
   | ProtocolTriggerRequest
   | ProtocolEventCatchUpRequest
   | ProtocolWatchRequest;
@@ -274,6 +289,7 @@ type ProtocolSuccessResult =
   | DefinitionApplyExport
   | DurableJob
   | JobInspection
+  | OutputReadResult
   | QueueEventCatchUpResponse;
 
 interface QueueProtocolResponse<
@@ -1411,6 +1427,56 @@ function parseJobInspectRequest(
   };
 }
 
+function parseOutputReadRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolOutputReadRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "artifactId", "cursor"],
+    requestId,
+  );
+  if (
+    typeof parsed.artifactId !== "string" ||
+    parsed.artifactId.length === 0 ||
+    Buffer.byteLength(parsed.artifactId, "utf8") > 256 ||
+    !isWellFormedUnicode(parsed.artifactId)
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Output read request is missing a valid artifactId.",
+        {
+          path: "/artifactId",
+          reason:
+            "expected non-empty well-formed string of at most 256 UTF-8 bytes",
+        },
+        "Set '/artifactId' to an artifact identity returned by 'job inspect'.",
+      ),
+      requestId,
+    );
+  }
+  const cursor = Object.hasOwn(parsed, "cursor") ? parsed.cursor : 0;
+  if (!Number.isSafeInteger(cursor) || (cursor as number) < 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Output byte cursor is invalid.",
+        { path: "/cursor", reason: "expected non-negative safe integer" },
+        "Set '/cursor' to a zero-based byte offset returned as nextCursor by a prior Output read, or omit it to start at zero.",
+      ),
+      requestId,
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "output read",
+    artifactId: parsed.artifactId,
+    cursor: cursor as number,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseTriggerRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -1749,6 +1815,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "job inspect") {
     return parseJobInspectRequest(parsed, requestId);
   }
+  if (parsed.operation === "output read") {
+    return parseOutputReadRequest(parsed, requestId);
+  }
   if (parsed.operation === "trigger") {
     return parseTriggerRequest(parsed, requestId);
   }
@@ -1766,9 +1835,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | trigger | event catch-up | watch",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | output read | trigger | event catch-up | watch",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | trigger | event catch-up | watch.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | output read | trigger | event catch-up | watch.",
     ),
     requestId,
   );
@@ -2169,6 +2238,8 @@ function dispatchOrdinaryRequest(
     );
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
+  } else if (request.operation === "output read") {
+    result = definitionState.readOutput(request.artifactId, request.cursor);
   } else if (request.operation === "event catch-up") {
     const limit = request.limit ?? DEFAULT_LIST_LIMIT;
     const cursorPayload =
@@ -3094,6 +3165,75 @@ function isDurableJob(value: unknown): value is DurableJob {
   return true;
 }
 
+function losslessOutputPayloadBytes(value: unknown): Buffer | undefined {
+  if (!isRecord(value)) return undefined;
+  if (
+    value.encoding === "utf8" &&
+    typeof value.text === "string" &&
+    isWellFormedUnicode(value.text) &&
+    Object.keys(value).length === 2
+  ) {
+    return Buffer.from(value.text, "utf8");
+  }
+  if (
+    value.encoding === "base64" &&
+    typeof value.base64 === "string" &&
+    Object.keys(value).length === 2
+  ) {
+    const bytes = Buffer.from(value.base64, "base64");
+    return bytes.toString("base64") === value.base64 ? bytes : undefined;
+  }
+  return undefined;
+}
+
+function isOutputView(value: unknown): value is OutputView {
+  if (
+    !isRecord(value) ||
+    typeof value.artifactId !== "string" ||
+    value.artifactId.length === 0 ||
+    !Number.isSafeInteger(value.totalBytes) ||
+    (value.totalBytes as number) < 0 ||
+    !Number.isSafeInteger(value.omittedBytes) ||
+    (value.omittedBytes as number) < 0
+  ) {
+    return false;
+  }
+  const first = losslessOutputPayloadBytes(value.first);
+  const tail = losslessOutputPayloadBytes(value.tail);
+  return (
+    first !== undefined &&
+    tail !== undefined &&
+    first.length <= OUTPUT_FIRST_BYTES &&
+    tail.length <= OUTPUT_TAIL_BYTES &&
+    first.length + tail.length + (value.omittedBytes as number) ===
+      value.totalBytes
+  );
+}
+
+function isOutputReadResult(value: unknown): value is OutputReadResult {
+  if (
+    !isRecord(value) ||
+    typeof value.artifactId !== "string" ||
+    value.artifactId.length === 0 ||
+    !Number.isSafeInteger(value.startByte) ||
+    (value.startByte as number) < 0 ||
+    !Number.isSafeInteger(value.endByte) ||
+    (value.endByte as number) < (value.startByte as number) ||
+    !Number.isSafeInteger(value.totalBytes) ||
+    (value.totalBytes as number) < (value.endByte as number) ||
+    value.nextCursor !== value.endByte ||
+    typeof value.nextAction !== "string" ||
+    value.nextAction.length === 0
+  ) {
+    return false;
+  }
+  const payload = losslessOutputPayloadBytes(value.payload);
+  return (
+    payload !== undefined &&
+    payload.length === (value.endByte as number) - (value.startByte as number)
+  );
+}
+
 function isDurableAttempt(value: unknown): value is DurableAttempt {
   if (
     !isRecord(value) ||
@@ -3105,7 +3245,10 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
     (value.state !== "running" &&
       value.state !== "succeeded" &&
       value.state !== "failed") ||
-    !isExactUtcInstant(value.claimedAt)
+    !isExactUtcInstant(value.claimedAt) ||
+    !isRecord(value.output) ||
+    !isOutputView(value.output.stdout) ||
+    !isOutputView(value.output.stderr)
   ) {
     return false;
   }
@@ -3559,6 +3702,23 @@ export async function requestQueueJobInspect(
       jobId,
     },
     isJobInspection,
+  );
+}
+
+export async function requestQueueOutputRead(
+  env: NodeJS.ProcessEnv,
+  artifactId: string,
+  cursor = 0,
+): Promise<OutputReadResult> {
+  return requestWithShape<OutputReadResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "output read",
+      artifactId,
+      cursor,
+    },
+    isOutputReadResult,
   );
 }
 
