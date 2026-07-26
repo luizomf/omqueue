@@ -11,11 +11,20 @@ import {
   extractDefinitionPayload,
   hashDefinitionApplyPayload,
 } from "./definition.js";
+import {
+  buildDefinitionReadinessPage,
+  evaluateDefinitionReadiness,
+  hasDefinitionHostCeilingFinding,
+  type DefinitionReadinessContext,
+  type DefinitionReadinessEvaluation,
+  type DefinitionStatus,
+} from "./definition-readiness.js";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 
 export interface DefinitionSummary {
   readonly definitionId: string;
   readonly currentRevision: number;
+  readonly status: DefinitionStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -28,6 +37,8 @@ export interface DefinitionRevisionSummary {
 export interface DefinitionInspectResult {
   readonly definitionId: string;
   readonly revision: number;
+  readonly currentRevision: number;
+  readonly status: DefinitionStatus;
   readonly createdAt: string;
   readonly command: DefinitionCommand;
   readonly triggerInputSchema: unknown;
@@ -40,8 +51,16 @@ export interface DefinitionInspectResult {
 export interface DefinitionApplyResult {
   readonly definitionId: string;
   readonly revision: number;
+  readonly status: DefinitionStatus;
   readonly changed: boolean;
   readonly created: boolean;
+}
+
+export interface DefinitionEnableResult {
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly status: "enabled";
+  readonly changed: boolean;
 }
 
 export interface DefinitionListPage {
@@ -74,6 +93,7 @@ export interface DefinitionRevisionsCursor {
 interface DefinitionSummaryRow {
   readonly definition_id: string;
   readonly current_revision: number;
+  readonly status: string;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -86,6 +106,8 @@ interface DefinitionRevisionSummaryRow {
 interface DefinitionRevisionRow {
   readonly definition_id: string;
   readonly revision: number;
+  readonly current_revision: number;
+  readonly status: string;
   readonly created_at: string;
   readonly command_executable: string;
   readonly command_arguments_json: string;
@@ -102,6 +124,7 @@ interface DefinitionRevisionRow {
 
 export interface DefinitionState {
   applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult;
+  enableDefinition(definitionId: string): DefinitionEnableResult;
   inspectDefinition(
     definitionId: string,
     revision?: number,
@@ -119,6 +142,10 @@ export interface DefinitionState {
     definitionId: string,
     revision?: number,
   ): DefinitionApplyExport;
+  readDefinitionReadiness(
+    definitionId: string,
+    revision?: number,
+  ): DefinitionReadinessEvaluation;
   close(): void;
 }
 
@@ -201,6 +228,15 @@ function parseCommandArguments(jsonText: string): readonly string[] {
   return value;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseDefinitionStatus(value: unknown, path: string): DefinitionStatus {
+  if (value === "disabled" || value === "enabled") return value;
+  throw malformedDefinitionState(path, "expected 'disabled' or 'enabled'");
+}
+
 function inspectRevisionRow(
   row: DefinitionRevisionRow,
 ): DefinitionInspectResult {
@@ -239,6 +275,11 @@ function inspectRevisionRow(
   return {
     definitionId: row.definition_id,
     revision: row.revision,
+    currentRevision: parsePositiveSafeInteger(
+      row.current_revision,
+      "currentRevision",
+    ),
+    status: parseDefinitionStatus(row.status, "status"),
     createdAt: row.created_at,
     command: {
       executable: row.command_executable,
@@ -255,8 +296,21 @@ function inspectRevisionRow(
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function definitionPayload(
+  definition: DefinitionInspectResult,
+): DefinitionApplyPayload {
+  return {
+    command: definition.command,
+    triggerInputSchema: definition.triggerInputSchema,
+    resourceLimits: definition.resourceLimits,
+    retryPolicy: definition.retryPolicy,
+    ...(definition.executionTimeoutMs === null
+      ? {}
+      : { executionTimeoutMs: definition.executionTimeoutMs }),
+    ...(definition.concurrencyKey === null
+      ? {}
+      : { concurrencyKey: definition.concurrencyKey }),
+  };
 }
 
 function nowIsoString(): string {
@@ -344,7 +398,7 @@ function insertEventStatement(database: DatabaseSync) {
 
 function listDefinitionsStatement(database: DatabaseSync) {
   return database.prepare(`
-    SELECT definition_id, current_revision, created_at, updated_at
+    SELECT definition_id, current_revision, status, created_at, updated_at
       FROM definitions
      WHERE (? IS NULL OR definition_id > ?)
      ORDER BY definition_id ASC
@@ -367,7 +421,9 @@ function inspectLatestStatement(database: DatabaseSync) {
   return database.prepare(`
     SELECT
       d.definition_id,
-      d.current_revision AS revision,
+      d.current_revision,
+      d.status,
+      r.revision,
       r.created_at,
       r.command_executable,
       r.command_arguments_json,
@@ -391,28 +447,32 @@ function inspectLatestStatement(database: DatabaseSync) {
 function inspectRevisionStatement(database: DatabaseSync) {
   return database.prepare(`
     SELECT
-      definition_id,
-      revision,
-      created_at,
-      command_executable,
-      command_arguments_json,
-      command_working_directory,
-      trigger_input_schema_json,
-      trigger_input_byte_limit,
-      attempt_output_byte_limit,
-      result_artifact_byte_limit,
-      retry_policy_json,
-      execution_timeout_ms,
-      concurrency_key,
-      definition_snapshot_hash
-    FROM definition_revisions
-    WHERE definition_id = ? AND revision = ?
+      d.current_revision,
+      d.status,
+      r.definition_id,
+      r.revision,
+      r.created_at,
+      r.command_executable,
+      r.command_arguments_json,
+      r.command_working_directory,
+      r.trigger_input_schema_json,
+      r.trigger_input_byte_limit,
+      r.attempt_output_byte_limit,
+      r.result_artifact_byte_limit,
+      r.retry_policy_json,
+      r.execution_timeout_ms,
+      r.concurrency_key,
+      r.definition_snapshot_hash
+    FROM definition_revisions AS r
+    JOIN definitions AS d
+      ON d.definition_id = r.definition_id
+    WHERE r.definition_id = ? AND r.revision = ?
   `);
 }
 
 function definitionSummaryStatement(database: DatabaseSync) {
   return database.prepare(`
-    SELECT definition_id, current_revision, created_at, updated_at
+    SELECT definition_id, current_revision, status, created_at, updated_at
       FROM definitions
      WHERE definition_id = ?
   `);
@@ -435,6 +495,7 @@ function definitionRow(
   const row = definitionSummaryStatement(database).get(definitionId) as
     DefinitionSummaryRow | undefined;
   if (row === undefined) throw missingDefinition(definitionId);
+  parseDefinitionStatus(row.status, "status");
   return row;
 }
 
@@ -450,7 +511,67 @@ function revisionRow(
   return row;
 }
 
-export function openDefinitionState(databasePath: string): DefinitionState {
+function rollback(database: DatabaseSync): void {
+  try {
+    database.exec("ROLLBACK");
+  } catch {
+    // Rollback failure is surfaced by the surrounding diagnostic.
+  }
+}
+
+function readinessError(
+  evaluation: DefinitionReadinessEvaluation,
+  operation: "definition apply" | "definition enable",
+): QueueDiagnosticError {
+  const readiness = buildDefinitionReadinessPage(evaluation);
+  return new QueueDiagnosticError({
+    code: "DEFINITION_NOT_READY",
+    message: "Definition is not ready on this host.",
+    evidence: {
+      operation,
+      definitionId: evaluation.definitionId,
+      revision: evaluation.revision,
+      currentRevision: evaluation.currentRevision,
+      status: evaluation.status,
+      findingCount: evaluation.findings.length,
+    },
+    nextAction:
+      "Correct the reported readiness findings, then retry the same Definition request.",
+    readiness,
+  });
+}
+
+function toSummary(row: DefinitionSummaryRow): DefinitionSummary {
+  return {
+    definitionId: row.definition_id,
+    currentRevision: row.current_revision,
+    status: parseDefinitionStatus(row.status, "status"),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function definitionMutationFailure(
+  code: string,
+  message: string,
+  evidence: Readonly<Record<string, string | number | boolean>>,
+  cause: unknown,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError(
+    {
+      code,
+      message,
+      evidence,
+      nextAction: "Retry the Definition request after correcting the payload.",
+    },
+    { cause },
+  );
+}
+
+export function openDefinitionState(
+  databasePath: string,
+  readinessContext: DefinitionReadinessContext,
+): DefinitionState {
   const database = new DatabaseSync(databasePath, { timeout: 5_000 });
   database.exec("PRAGMA foreign_keys = ON");
 
@@ -460,16 +581,34 @@ export function openDefinitionState(databasePath: string): DefinitionState {
   const listRevisionsSql = listDefinitionRevisionsStatement(database);
   const inspectLatestSql = inspectLatestStatement(database);
 
-  const updateDefinitionSql = database.prepare(`
+  const updateDefinitionRevisionSql = database.prepare(`
     UPDATE definitions
        SET current_revision = :currentRevision,
            updated_at = :updatedAt
      WHERE definition_id = :definitionId
   `);
 
+  const updateDefinitionStatusSql = database.prepare(`
+    UPDATE definitions
+       SET status = :status,
+           updated_at = :updatedAt
+     WHERE definition_id = :definitionId
+  `);
+
   const insertDefinitionSql = database.prepare(`
-    INSERT INTO definitions (definition_id, current_revision, created_at, updated_at)
-    VALUES (:definitionId, :currentRevision, :createdAt, :updatedAt)
+    INSERT INTO definitions (
+      definition_id,
+      current_revision,
+      created_at,
+      updated_at,
+      status
+    ) VALUES (
+      :definitionId,
+      :currentRevision,
+      :createdAt,
+      :updatedAt,
+      :status
+    )
   `);
 
   const state: DefinitionState = {
@@ -480,6 +619,17 @@ export function openDefinitionState(databasePath: string): DefinitionState {
 
       if (document.definitionId === undefined) {
         const definitionId = randomUUID();
+        const readiness = evaluateDefinitionReadiness(
+          definitionId,
+          "disabled",
+          1,
+          1,
+          payload,
+          readinessContext,
+        );
+        if (hasDefinitionHostCeilingFinding(readiness)) {
+          throw readinessError(readiness, "definition apply");
+        }
         try {
           database.exec("BEGIN IMMEDIATE");
           insertDefinitionSql.run({
@@ -487,6 +637,7 @@ export function openDefinitionState(databasePath: string): DefinitionState {
             currentRevision: 1,
             createdAt: now,
             updatedAt: now,
+            status: "disabled",
           });
           insertRevision.run(
             buildRevisionParameters(
@@ -506,65 +657,75 @@ export function openDefinitionState(databasePath: string): DefinitionState {
               created: true,
               definitionId,
               revision: 1,
+              status: "disabled",
             }),
           });
           database.exec("COMMIT");
           return {
             definitionId,
             revision: 1,
+            status: "disabled",
             changed: true,
             created: true,
           };
         } catch (error) {
-          try {
-            database.exec("ROLLBACK");
-          } catch {
-            // rollback failure is surfaced by the diagnostic below.
-          }
+          rollback(database);
           if (isQueueDiagnosticError(error)) throw error;
-          throw new QueueDiagnosticError(
-            {
-              code: "DEFINITION_STATE_MUTATION_FAILED",
-              message: "Could not create Definition revision.",
-              evidence: {
-                operation: "definition apply",
-              },
-              nextAction:
-                "Retry the definition apply request after correcting the payload.",
-            },
-            { cause: error },
+          throw definitionMutationFailure(
+            "DEFINITION_STATE_MUTATION_FAILED",
+            "Could not create Definition revision.",
+            { operation: "definition apply" },
+            error,
           );
         }
       }
 
       const definitionId = document.definitionId;
-      const definition = definitionRow(database, definitionId);
-      const currentRevision = definition.current_revision;
-      const currentRow = revisionRow(database, definitionId, currentRevision);
-
-      if (currentRow.definition_snapshot_hash === snapshotHash) {
-        return {
-          definitionId,
-          revision: currentRevision,
-          changed: false,
-          created: false,
-        };
-      }
-
-      if (
-        document.baseRevision === undefined ||
-        document.baseRevision !== currentRevision
-      ) {
-        throw conflictingDefinitionUpdate(
-          definitionId,
-          currentRevision,
-          document.baseRevision ?? 0,
-        );
-      }
-
-      const nextRevision = currentRevision + 1;
       try {
         database.exec("BEGIN IMMEDIATE");
+        const definition = definitionRow(database, definitionId);
+        const currentRevision = definition.current_revision;
+        const status = parseDefinitionStatus(definition.status, "status");
+        const currentRow = revisionRow(database, definitionId, currentRevision);
+
+        if (currentRow.definition_snapshot_hash === snapshotHash) {
+          database.exec("COMMIT");
+          return {
+            definitionId,
+            revision: currentRevision,
+            status,
+            changed: false,
+            created: false,
+          };
+        }
+
+        if (
+          document.baseRevision === undefined ||
+          document.baseRevision !== currentRevision
+        ) {
+          throw conflictingDefinitionUpdate(
+            definitionId,
+            currentRevision,
+            document.baseRevision ?? 0,
+          );
+        }
+
+        const nextRevision = currentRevision + 1;
+        const readiness = evaluateDefinitionReadiness(
+          definitionId,
+          status,
+          nextRevision,
+          currentRevision,
+          payload,
+          readinessContext,
+        );
+        if (
+          !readiness.ready &&
+          (status === "enabled" || hasDefinitionHostCeilingFinding(readiness))
+        ) {
+          throw readinessError(readiness, "definition apply");
+        }
+
         insertRevision.run(
           buildRevisionParameters(
             definitionId,
@@ -574,7 +735,7 @@ export function openDefinitionState(databasePath: string): DefinitionState {
             now,
           ),
         );
-        updateDefinitionSql.run({
+        updateDefinitionRevisionSql.run({
           definitionId,
           currentRevision: nextRevision,
           updatedAt: now,
@@ -588,35 +749,95 @@ export function openDefinitionState(databasePath: string): DefinitionState {
             baseRevision: document.baseRevision,
             definitionId,
             revision: nextRevision,
+            status,
           }),
         });
         database.exec("COMMIT");
         return {
           definitionId,
           revision: nextRevision,
+          status,
           changed: true,
           created: false,
         };
       } catch (error) {
-        try {
-          database.exec("ROLLBACK");
-        } catch {
-          // rollback failure is surfaced by diagnostic below.
-        }
+        rollback(database);
         if (isQueueDiagnosticError(error)) throw error;
-        throw new QueueDiagnosticError(
+        throw definitionMutationFailure(
+          "DEFINITION_STATE_MUTATION_FAILED",
+          "Could not update Definition revision.",
           {
-            code: "DEFINITION_STATE_MUTATION_FAILED",
-            message: "Could not update Definition revision.",
-            evidence: {
-              definitionId,
-              currentRevision,
-              baseRevision: document.baseRevision ?? 0,
-            },
-            nextAction:
-              "Retry the definition apply request after correcting the payload.",
+            definitionId,
+            baseRevision: document.baseRevision ?? 0,
           },
-          { cause: error },
+          error,
+        );
+      }
+    },
+    enableDefinition(definitionId) {
+      const now = nowIsoString();
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const definition = definitionRow(database, definitionId);
+        const currentRevision = definition.current_revision;
+        const status = parseDefinitionStatus(definition.status, "status");
+
+        if (status === "enabled") {
+          database.exec("COMMIT");
+          return {
+            definitionId,
+            revision: currentRevision,
+            status: "enabled",
+            changed: false,
+          };
+        }
+
+        const currentDefinition = inspectRevisionRow(
+          revisionRow(database, definitionId, currentRevision),
+        );
+        const readiness = evaluateDefinitionReadiness(
+          definitionId,
+          status,
+          currentRevision,
+          currentRevision,
+          definitionPayload(currentDefinition),
+          readinessContext,
+        );
+        if (!readiness.ready) {
+          throw readinessError(readiness, "definition enable");
+        }
+
+        updateDefinitionStatusSql.run({
+          definitionId,
+          status: "enabled",
+          updatedAt: now,
+        });
+        insertEvent.run({
+          createdAt: now,
+          eventCode: "DEFINITION_ENABLED",
+          definitionId,
+          definitionRevision: currentRevision,
+          detailsJson: JSON.stringify({
+            definitionId,
+            revision: currentRevision,
+            status: "enabled",
+          }),
+        });
+        database.exec("COMMIT");
+        return {
+          definitionId,
+          revision: currentRevision,
+          status: "enabled",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "DEFINITION_STATE_MUTATION_FAILED",
+          "Could not enable Definition.",
+          { definitionId },
+          error,
         );
       }
     },
@@ -661,12 +882,7 @@ export function openDefinitionState(databasePath: string): DefinitionState {
       if (hasMore) rows.pop();
 
       return {
-        definitions: rows.map((entry) => ({
-          definitionId: entry.definition_id,
-          currentRevision: entry.current_revision,
-          createdAt: entry.created_at,
-          updatedAt: entry.updated_at,
-        })),
+        definitions: rows.map((entry) => toSummary(entry)),
         hasMore,
         nextAfterDefinitionId: rows.at(-1)?.definition_id,
       };
@@ -709,19 +925,19 @@ export function openDefinitionState(databasePath: string): DefinitionState {
       return {
         definitionId,
         revision: definition.revision,
-        definition: {
-          command: definition.command,
-          triggerInputSchema: definition.triggerInputSchema,
-          resourceLimits: definition.resourceLimits,
-          retryPolicy: definition.retryPolicy,
-          ...(definition.executionTimeoutMs === null
-            ? {}
-            : { executionTimeoutMs: definition.executionTimeoutMs }),
-          ...(definition.concurrencyKey === null
-            ? {}
-            : { concurrencyKey: definition.concurrencyKey }),
-        },
+        definition: definitionPayload(definition),
       };
+    },
+    readDefinitionReadiness(definitionId, revision) {
+      const definition = this.inspectDefinition(definitionId, revision);
+      return evaluateDefinitionReadiness(
+        definitionId,
+        definition.status,
+        definition.revision,
+        definition.currentRevision,
+        definitionPayload(definition),
+        readinessContext,
+      );
     },
     close() {
       database.close();

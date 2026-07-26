@@ -314,6 +314,87 @@ async function createVersion2Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion3Database(path: string): Promise<void> {
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE TABLE omqueue_schema_migrations (
+        version INTEGER PRIMARY KEY CHECK (version > 0),
+        predecessor_version INTEGER
+      ) STRICT;
+      CREATE UNIQUE INDEX omqueue_schema_migrations_predecessor
+        ON omqueue_schema_migrations (predecessor_version)
+        WHERE predecessor_version IS NOT NULL;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (1, NULL), (2, 1), (3, 2);
+      CREATE TABLE definitions (
+        definition_id TEXT PRIMARY KEY,
+        current_revision INTEGER NOT NULL CHECK (current_revision > 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE definition_revisions (
+        definition_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        created_at TEXT NOT NULL,
+        command_executable TEXT NOT NULL,
+        command_arguments_json TEXT NOT NULL,
+        command_working_directory TEXT NOT NULL,
+        trigger_input_schema_json TEXT NOT NULL,
+        trigger_input_byte_limit INTEGER NOT NULL CHECK (trigger_input_byte_limit > 0),
+        attempt_output_byte_limit INTEGER NOT NULL CHECK (attempt_output_byte_limit > 0),
+        result_artifact_byte_limit INTEGER NOT NULL CHECK (result_artifact_byte_limit > 0),
+        retry_policy_json TEXT NOT NULL,
+        execution_timeout_ms INTEGER CHECK (execution_timeout_ms IS NULL OR execution_timeout_ms > 0),
+        concurrency_key TEXT CHECK (concurrency_key IS NULL OR length(concurrency_key) > 0),
+        definition_snapshot_hash TEXT NOT NULL,
+        PRIMARY KEY (definition_id, revision),
+        FOREIGN KEY (definition_id) REFERENCES definitions(definition_id)
+          ON DELETE RESTRICT
+          ON UPDATE CASCADE
+      ) STRICT;
+      CREATE INDEX definition_revisions_by_definition
+        ON definition_revisions (definition_id, revision);
+      CREATE TABLE queue_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        event_code TEXT NOT NULL,
+        definition_id TEXT,
+        definition_revision INTEGER,
+        details_json TEXT NOT NULL,
+        CHECK ((definition_id IS NULL) = (definition_revision IS NULL)),
+        FOREIGN KEY (definition_id, definition_revision)
+          REFERENCES definition_revisions(definition_id, revision)
+          ON DELETE RESTRICT
+          ON UPDATE CASCADE
+      ) STRICT;
+      INSERT INTO definitions (
+        definition_id, current_revision, created_at, updated_at
+      ) VALUES (
+        'version-3-definition', 1,
+        '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+      );
+      INSERT INTO definition_revisions (
+        definition_id, revision, created_at,
+        command_executable, command_arguments_json,
+        command_working_directory, trigger_input_schema_json,
+        trigger_input_byte_limit, attempt_output_byte_limit,
+        result_artifact_byte_limit, retry_policy_json,
+        execution_timeout_ms, concurrency_key, definition_snapshot_hash
+      ) VALUES (
+        'version-3-definition', 1, '2026-01-01T00:00:00.000Z',
+        '/bin/sh', '[]', '/tmp', 'true',
+        1024, 2048, 4096, '{"maxAttempts":1}',
+        NULL, NULL, 'version-3-snapshot'
+      );
+      PRAGMA user_version = 3;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -325,6 +406,7 @@ function inspectDefinitionTables(path: string): {
   readonly definitions: boolean;
   readonly definitionRevisions: boolean;
   readonly queueEvents: boolean;
+  readonly definitionStatusColumn: boolean;
   readonly migrationVersions: readonly number[];
 } {
   const database = new DatabaseSync(path, { readOnly: true });
@@ -332,10 +414,20 @@ function inspectDefinitionTables(path: string): {
     const migrationRows = database
       .prepare("SELECT version FROM omqueue_schema_migrations ORDER BY version")
       .all() as unknown as ReadonlyArray<{ readonly version: number }>;
+    const definitionColumns = tableExists(database, "definitions")
+      ? (
+          database
+            .prepare("PRAGMA table_info(definitions)")
+            .all() as unknown as ReadonlyArray<{
+            readonly name: string;
+          }>
+        ).map((column) => column.name)
+      : [];
     return {
       definitions: tableExists(database, "definitions"),
       definitionRevisions: tableExists(database, "definition_revisions"),
       queueEvents: tableExists(database, "queue_events"),
+      definitionStatusColumn: definitionColumns.includes("status"),
       migrationVersions: migrationRows.map((row) => row.version),
     };
   } finally {
@@ -391,6 +483,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 2,
+        toVersion: 3,
+      },
+      {
+        fromVersion: 3,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -516,8 +612,53 @@ test("schema version 2 databases upgrade to immutable Definition state schema", 
     definitions: true,
     definitionRevisions: true,
     queueEvents: true,
-    migrationVersions: [1, 2, 3],
+    definitionStatusColumn: true,
+    migrationVersions: [1, 2, 3, 4],
   });
+});
+
+test("schema version 3 databases upgrade to durable Definition status", async (t) => {
+  const installation = await createInstallation();
+  await createVersion3Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  await stopDaemon(daemon);
+
+  assert.deepEqual(inspectDatabase(installation.databasePath), {
+    version: CURRENT_QUEUE_SCHEMA_VERSION,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectDefinitionTables(installation.databasePath), {
+    definitions: true,
+    definitionRevisions: true,
+    queueEvents: true,
+    definitionStatusColumn: true,
+    migrationVersions: [1, 2, 3, 4],
+  });
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const row = migrated
+      .prepare(
+        "SELECT current_revision, status FROM definitions WHERE definition_id = ?",
+      )
+      .get("version-3-definition") as {
+      readonly current_revision: number;
+      readonly status: string;
+    };
+    assert.deepEqual(
+      { current_revision: row.current_revision, status: row.status },
+      { current_revision: 1, status: "disabled" },
+    );
+  } finally {
+    migrated.close();
+  }
 });
 
 test("a failed version 2 Definition migration rolls back its schema and history row", async (t) => {
@@ -553,10 +694,54 @@ test("a failed version 2 Definition migration rolls back its schema and history 
     definitions: false,
     definitionRevisions: false,
     queueEvents: false,
+    definitionStatusColumn: false,
     migrationVersions: [1, 2],
   });
   assert.deepEqual(inspectDatabase(installation.backupPath), {
     version: 2,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+});
+
+test("a failed version 3 Definition status migration rolls back its schema and history row", async (t) => {
+  const installation = await createInstallation();
+  await createVersion3Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 4) {
+          throw new Error("deterministic Definition status migration failure");
+        }
+      },
+    }),
+    (error: unknown) => {
+      assert.equal(
+        isQueueDiagnosticError(error) ? error.diagnostic.code : undefined,
+        "QUEUE_DATABASE_MIGRATION_FAILED",
+      );
+      return true;
+    },
+  );
+
+  assert.deepEqual(inspectDatabase(installation.databasePath), {
+    version: 3,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectDefinitionTables(installation.databasePath), {
+    definitions: true,
+    definitionRevisions: true,
+    queueEvents: true,
+    definitionStatusColumn: false,
+    migrationVersions: [1, 2, 3],
+  });
+  assert.deepEqual(inspectDatabase(installation.backupPath), {
+    version: 3,
     integrity: "ok",
     fixtureRows: [],
   });

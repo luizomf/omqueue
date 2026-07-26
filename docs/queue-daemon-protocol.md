@@ -26,12 +26,14 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 3 and the oldest supported existing baseline is
+The current schema version is 4 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, and 2-to-3 steps. Existing version 1 and version 2
-databases are upgraded to version 3 in one transaction and gain immutable
-Definitions with revision history. A database already at version 3 is opened
-idempotently without another migration or backup.
+version 0-to-1, 1-to-2, 2-to-3, and 3-to-4 steps. Existing version 1, version 2,
+and version 3 databases are upgraded to version 4 in one transaction and gain
+immutable Definition revisions plus durable `disabled`/`enabled` status.
+Existing version 3 Definitions become `disabled` without rewriting their
+revisions or appending lifecycle events. A database already at version 4 is
+opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -43,7 +45,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 3 fails before backup rotation, writable database
+A schema newer than version 4 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -96,8 +98,9 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 supports `status` and
-the inert Definition operations `definition apply`, `definition inspect`,
-`definition list`, `definition revisions`, and `definition export`.
+the Definition operations `definition apply`, `definition enable`,
+`definition inspect`, `definition list`, `definition revisions`,
+`definition readiness`, and `definition export`.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -112,13 +115,15 @@ A successful response has this envelope:
 ```
 
 A failed response has `ok: false` and an `error` containing a stable `code`,
-concise `message`, bounded `evidence`, and exact `nextAction`.
+concise `message`, bounded `evidence`, and exact `nextAction`. Definition
+readiness failures also include a bounded `readiness` page with code counts,
+findings, and continuation metadata.
 
-## Inert Job Definition revisions
+## Inert Job Definition revisions, readiness, and enablement
 
 Applying a Definition stores configuration only. Apply, inspect, list, revision
-history, and export never create a Job or execute the command. A new apply omits
-`definitionId` and `baseRevision`:
+history, readiness checks, enablement, and export never create a Job or execute
+the command. A new apply omits `definitionId` and `baseRevision`:
 
 ```json
 {
@@ -152,47 +157,89 @@ history, and export never create a Job or execute the command. A new apply omits
 ```
 
 The command is always an executable plus an argument vector and working
-directory, never shell text. An object Trigger schema must declare Draft 2020-12,
-be valid against that dialect, and use only internal `$ref` and `$dynamicRef`
-targets. Boolean Draft 2020-12 schemas are also valid. Every shown command,
-schema, resource-limit, and Retry field is required; timeout and one literal
-Concurrency key are optional.
+directory, never shell text. `command.executable` and
+`command.workingDirectory` accept ordinary path strings plus portable Path-root
+references written as `@root-name` or `@root-name/subpath`. Direct absolute
+paths remain valid. When a referenced root exists, OMQueue resolves that root to
+its current target before applying the optional suffix; `..` components and
+symlink destinations are therefore allowed and are never treated as containment
+violations.
 
-Creation returns a generated stable `definitionId` at revision 1. An update sends
-that identity and `baseRevision` inside `definition`. If its content is already
-identical to the current revision, apply returns the current revision with
-`changed: false`, even when `baseRevision` is stale. Different content with a
-stale base fails with `DEFINITION_UPDATE_REJECTED` and no mutation. Different
-content with the current base appends the next immutable revision. Applying
-content from an older revision likewise appends a new revision rather than
-rewriting history. Each creating or revision-appending transition atomically
-adds one Queue event; no-op and rejected apply requests add none. Event retrieval
-remains deferred.
+An object Trigger schema must declare Draft 2020-12, be valid against that
+dialect, and use only internal `$ref` and `$dynamicRef` targets. Boolean Draft
+2020-12 schemas are also valid. Every shown command, schema, resource-limit,
+and Retry field is required; timeout and one literal Concurrency key are
+optional.
+
+Creation returns a generated stable `definitionId` at revision 1 with durable
+status `disabled`. An update sends that identity and `baseRevision` inside
+`definition`. If its content is already identical to the current revision, apply
+returns the current revision with `changed: false`, even when `baseRevision` is
+stale. Different content with a stale base fails with
+`DEFINITION_UPDATE_REJECTED` and no mutation. Different content with the current
+base appends the next immutable revision. Applying content from an older
+revision likewise appends a new revision rather than rewriting history.
+
+A new or currently disabled Definition may store a structurally valid but
+filesystem-unready revision. Resource limits are a compatibility boundary, not
+portable staging: every new or updated Definition must keep each requested limit
+at or below the daemon's loaded Host configuration ceiling. Updating an enabled
+Definition additionally requires complete readiness for the candidate revision
+at that instant. When either required check fails, apply returns
+`DEFINITION_NOT_READY` with no new identity or revision, no status change, and no
+Queue event. Each creating, revision-appending, or successful enable transition
+atomically adds one Queue event; no-op and rejected requests add none. Event
+retrieval remains deferred.
 
 `definition inspect` and `definition export` accept a stable `definitionId` and
 an optional positive `revision`; omission selects the current revision. Inspect
-returns the complete immutable snapshot and its UTC creation instant. Export
-returns the selected identity and revision plus a portable `definition` document
-without installation-local identity fields; its human CLI form can be passed to
-`definition apply` in another Queue installation.
+returns the selected immutable snapshot plus the Definition's current
+`status` and `currentRevision`. Export returns the selected identity and
+revision plus a portable `definition` document without installation-local
+identity fields; its human CLI form can be passed to `definition apply` in
+another Queue installation.
 
-`definition list` lists stable identities in ascending identity order.
-`definition revisions` also requires `definitionId` and lists revision numbers in
-ascending order. Both accept an optional `limit` and opaque `cursor`. The limit
-defaults to 50 and is capped at 200. A cursor is bound to its operation and the
-complete query, including the Definition identity and effective limit; continue
-with the exact limit returned in `nextAction`. Query mismatch fails explicitly.
-A partial result includes `hasMore: true`, `nextCursor`, and a `nextAction` that
-contains the exact next request fields. A complete result has `hasMore: false`,
-omits `nextCursor`, and states that no further page is available.
+`definition list` lists stable identities in ascending identity order together
+with each current revision and status. `definition revisions` also requires
+`definitionId` and lists revision numbers in ascending order. Both accept an
+optional `limit` and opaque `cursor`. The limit defaults to 50 and is capped at 200. A cursor is bound to its operation and the complete query, including the
+Definition identity and effective limit; continue with the exact limit returned
+in `nextAction`. Query mismatch fails explicitly. A partial result includes
+`hasMore: true`, `nextCursor`, and a `nextAction` that contains the exact next
+request fields. A complete result has `hasMore: false`, omits `nextCursor`, and
+states that no further page is available.
+
+`definition readiness` evaluates one selected revision against the daemon's
+loaded Host configuration and current host filesystem state. It reports:
+
+- `DEFINITION_EXECUTABLE_MISSING` when the executable cannot be found or used;
+- `DEFINITION_WORKING_DIRECTORY_MISSING` when the resolved working directory is absent, not a directory, or inaccessible;
+- `DEFINITION_PATH_ROOT_MISSING` when a referenced Path root is absent from the loaded Host configuration or its resolved target does not exist;
+- `DEFINITION_PATH_EVIDENCE_TOO_LARGE` when a stored path cannot be copied exactly into a bounded finding, with a direct inspect-and-update action instead; and
+- `DEFINITION_LIMIT_EXCEEDS_HOST` when a Definition limit is above the loaded Host configuration ceiling.
+
+The readiness result is a Diagnostic page with `ready`, `checkedAt`, summary
+counts by code and severity, bounded findings, `hasMore`, `nextCursor`, and an
+exact `nextAction`. The page limit defaults to 50 findings and is capped at 200. A readiness cursor is also bound to the selected Definition revision and a
+fingerprint of the evaluated host state; if the Definition or host findings
+change between pages, continuation fails with `PROTOCOL_CURSOR_STALE` instead of
+mixing evaluations.
+
+`definition enable` requires the current revision to be ready at that instant.
+A disabled ready Definition transitions atomically to `enabled` and appends one
+Queue event. Repeating enable on an already enabled Definition returns
+`changed: false`. Later host drift is reported through readiness and never
+silently rewrites or disables the durable Definition state.
 
 The CLI exposes the same operations without a pager or TTY-dependent output:
 
 ```sh
 omqueue definition apply definition.json [--json]
+omqueue definition enable <definition-id> [--json]
 omqueue definition inspect <definition-id> [revision] [--json]
 omqueue definition list [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition revisions <definition-id> [--limit 50] [--cursor <cursor>] [--json]
+omqueue definition readiness <definition-id> [revision] [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition export <definition-id> [revision] [--json]
 ```
 

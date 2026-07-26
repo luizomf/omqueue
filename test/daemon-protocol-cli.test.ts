@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { connect } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,9 +22,11 @@ import {
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
   requestQueueDefinitionApply,
+  requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
+  requestQueueDefinitionReadiness,
   requestQueueDefinitionRevisions,
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
@@ -153,7 +163,9 @@ async function exchangeProtocolFrame(
   });
 }
 
-async function createInstallation(): Promise<Installation> {
+async function createInstallation(
+  configuration: HostConfiguration = cloneConfiguration(),
+): Promise<Installation> {
   const root = await mkdtemp(join(tmpdir(), "omqueue-daemon-test-"));
   const home = join(root, "home");
   const configHome = join(root, "config");
@@ -174,7 +186,7 @@ async function createInstallation(): Promise<Installation> {
     XDG_RUNTIME_DIR: runtimeHome,
   };
   const document = join(root, "host.json");
-  await writeFile(document, JSON.stringify(cloneConfiguration()), "utf8");
+  await writeFile(document, JSON.stringify(configuration), "utf8");
   const apply = await runCommand(["config", "apply", document, "--json"], env);
   assert.equal(apply.code, 0, apply.stderr);
   return {
@@ -186,6 +198,35 @@ async function createInstallation(): Promise<Installation> {
   };
 }
 
+async function writeExecutable(path: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await chmod(path, 0o755);
+}
+
+function inspectDefinitionCounts(databasePath: string): {
+  readonly definitions: number;
+  readonly revisions: number;
+  readonly events: number;
+} {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const count = (table: string): number =>
+      (
+        database.prepare(`SELECT count(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+    return {
+      definitions: count("definitions"),
+      revisions: count("definition_revisions"),
+      events: count("queue_events"),
+    };
+  } finally {
+    database.close();
+  }
+}
+
 function inspectDefinitionPersistence(
   databasePath: string,
   definitionId: string,
@@ -194,7 +235,9 @@ function inspectDefinitionPersistence(
   readonly revisions: number;
   readonly events: number;
   readonly currentRevision: number;
+  readonly status: string;
   readonly definitionEventRevisions: readonly number[];
+  readonly definitionEventCodes: readonly string[];
   readonly jobsTableExists: boolean;
 } {
   const database = new DatabaseSync(databasePath, { readOnly: true });
@@ -209,14 +252,18 @@ function inspectDefinitionPersistence(
     };
     const current = database
       .prepare(
-        "SELECT current_revision FROM definitions WHERE definition_id = ?",
+        "SELECT current_revision, status FROM definitions WHERE definition_id = ?",
       )
-      .get(definitionId) as { readonly current_revision: number };
+      .get(definitionId) as {
+      readonly current_revision: number;
+      readonly status: string;
+    };
     const eventRows = database
       .prepare(
-        "SELECT definition_revision FROM queue_events WHERE definition_id = ? ORDER BY event_id",
+        "SELECT event_code, definition_revision FROM queue_events WHERE definition_id = ? ORDER BY event_id",
       )
       .all(definitionId) as unknown as ReadonlyArray<{
+      readonly event_code: string;
       readonly definition_revision: number;
     }>;
     const jobsTable = database
@@ -229,7 +276,9 @@ function inspectDefinitionPersistence(
       revisions: count("definition_revisions"),
       events: count("queue_events"),
       currentRevision: current.current_revision,
+      status: current.status,
       definitionEventRevisions: eventRows.map((row) => row.definition_revision),
+      definitionEventCodes: eventRows.map((row) => row.event_code),
       jobsTableExists: jobsTable.count > 0,
     };
   } finally {
@@ -619,7 +668,13 @@ test("definition protocol supports immutable revisions, pagination, and export",
       revisions: 5,
       events: 5,
       currentRevision: 3,
+      status: "disabled",
       definitionEventRevisions: [1, 2, 3],
+      definitionEventCodes: [
+        "DEFINITION_APPLIED",
+        "DEFINITION_APPLIED",
+        "DEFINITION_APPLIED",
+      ],
       jobsTableExists: false,
     },
   );
@@ -686,7 +741,14 @@ test("definition protocol supports immutable revisions, pagination, and export",
       revisions: 6,
       events: 6,
       currentRevision: 4,
+      status: "disabled",
       definitionEventRevisions: [1, 2, 3, 4],
+      definitionEventCodes: [
+        "DEFINITION_APPLIED",
+        "DEFINITION_APPLIED",
+        "DEFINITION_APPLIED",
+        "DEFINITION_APPLIED",
+      ],
       jobsTableExists: false,
     },
   );
@@ -899,6 +961,559 @@ test("definition CLI supports apply, inspect, list, revisions, and export operat
   assert.equal(exportBody.operation, "definition export");
   assert.equal(exportBody.definition.definitionId, definitionId);
   assert.equal(exportBody.definition.revision, 2);
+});
+
+test("definition readiness paginates diagnostics and stale cursors reject after host changes", async (t) => {
+  const configuration = cloneConfiguration();
+  const installation = await createInstallation(configuration);
+  let daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const missingExecutable = join(installation.root, "fixtures", "missing-tool");
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: missingExecutable,
+        arguments: ["hello"],
+        workingDirectory: "@workspace/work",
+      },
+      resourceLimits: {
+        triggerInputBytes: 512,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 2048,
+      },
+    }),
+  );
+  assert.equal(created.status, "disabled");
+
+  await stopDaemon(daemon);
+  Object.assign(
+    configuration as { resources: HostConfiguration["resources"] },
+    {
+      resources: {
+        triggerInputBytes: 256,
+        attemptOutputBytes: 512,
+        resultArtifactBytes: 1024,
+      },
+    },
+  );
+  const hostDocument = join(installation.root, "host.json");
+  await writeFile(hostDocument, JSON.stringify(configuration), "utf8");
+  const hostDrift = await runCommand(
+    ["config", "apply", hostDocument, "--json"],
+    installation.env,
+  );
+  assert.equal(hostDrift.code, 0, hostDrift.stderr);
+  daemon = startDaemon(installation);
+  await waitForSocket(installation.socketPath, daemon);
+
+  const firstPage = await requestQueueDefinitionReadiness(
+    installation.env,
+    created.definitionId,
+    undefined,
+    2,
+  );
+  assert.equal(firstPage.ready, false);
+  assert.equal(firstPage.status, "disabled");
+  assert.equal(firstPage.findings.length, 2);
+  assert.equal(firstPage.hasMore, true);
+  assert.equal(typeof firstPage.nextCursor, "string");
+  assert.match(firstPage.nextAction, /definition readiness/u);
+
+  const cliReadiness = await runCommand(
+    [
+      "definition",
+      "readiness",
+      created.definitionId,
+      String(firstPage.revision),
+      "--limit",
+      "2",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(cliReadiness.code, 0, cliReadiness.stderr);
+  const cliReadinessBody = JSON.parse(cliReadiness.stdout) as {
+    ok: boolean;
+    operation: string;
+    hasMore: boolean;
+    nextCursor?: string;
+  };
+  assert.equal(cliReadinessBody.ok, true);
+  assert.equal(cliReadinessBody.operation, "definition readiness");
+  assert.equal(cliReadinessBody.hasMore, true);
+  assert.equal(typeof cliReadinessBody.nextCursor, "string");
+
+  await writeExecutable(missingExecutable);
+  await assert.rejects(
+    requestQueueDefinitionReadiness(
+      installation.env,
+      created.definitionId,
+      firstPage.revision,
+      2,
+      firstPage.nextCursor,
+    ),
+    (error: unknown) => {
+      if (
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "PROTOCOL_CURSOR_STALE"
+      ) {
+        return true;
+      }
+      return false;
+    },
+  );
+
+  const findings: string[] = [];
+  let page = await requestQueueDefinitionReadiness(
+    installation.env,
+    created.definitionId,
+    firstPage.revision,
+    2,
+  );
+  for (;;) {
+    findings.push(...page.findings.map((finding) => finding.code));
+    if (!page.hasMore || page.nextCursor === undefined) break;
+    page = await requestQueueDefinitionReadiness(
+      installation.env,
+      created.definitionId,
+      firstPage.revision,
+      2,
+      page.nextCursor,
+    );
+  }
+  assert.deepEqual(findings.sort(), [
+    "DEFINITION_LIMIT_EXCEEDS_HOST",
+    "DEFINITION_LIMIT_EXCEEDS_HOST",
+    "DEFINITION_LIMIT_EXCEEDS_HOST",
+    "DEFINITION_PATH_ROOT_MISSING",
+  ]);
+  const durable = await requestQueueDefinitionInspect(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(durable.status, "disabled");
+  assert.equal(durable.currentRevision, 1);
+});
+
+test("Definition applies never raise loaded Host configuration ceilings", async (t) => {
+  const configuration = cloneConfiguration();
+  Object.assign(
+    configuration as { resources: HostConfiguration["resources"] },
+    {
+      resources: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+    },
+  );
+  const installation = await createInstallation(configuration);
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  await assert.rejects(
+    requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument({
+        resourceLimits: {
+          triggerInputBytes: 1025,
+          attemptOutputBytes: 2048,
+          resultArtifactBytes: 4096,
+        },
+      }),
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_NOT_READY" &&
+      error.diagnostic.readiness?.findings.some(
+        (finding) => finding.code === "DEFINITION_LIMIT_EXCEEDS_HOST",
+      ) === true,
+  );
+  assert.deepEqual(inspectDefinitionCounts(installation.databasePath), {
+    definitions: 0,
+    revisions: 0,
+    events: 0,
+  });
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  await assert.rejects(
+    requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument({
+        definitionId: created.definitionId,
+        baseRevision: 1,
+        resourceLimits: {
+          triggerInputBytes: 1024,
+          attemptOutputBytes: 2049,
+          resultArtifactBytes: 4096,
+        },
+      }),
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_NOT_READY",
+  );
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    {
+      definitions: 1,
+      revisions: 1,
+      events: 1,
+      currentRevision: 1,
+      status: "disabled",
+      definitionEventRevisions: [1],
+      definitionEventCodes: ["DEFINITION_APPLIED"],
+      jobsTableExists: false,
+    },
+  );
+});
+
+test("readiness rejects missing working directories and keeps pages within 64 KiB", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const missingWorkingDirectory = join(
+    installation.root,
+    "missing-working-directory",
+  );
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: "/bin/sh",
+        arguments: [],
+        workingDirectory: missingWorkingDirectory,
+      },
+    }),
+  );
+  const readiness = await requestQueueDefinitionReadiness(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(readiness.ready, false);
+  assert.deepEqual(
+    readiness.findings.map((finding) => finding.code),
+    ["DEFINITION_WORKING_DIRECTORY_MISSING"],
+  );
+  await assert.rejects(
+    requestQueueDefinitionEnable(installation.env, created.definitionId),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_NOT_READY",
+  );
+
+  const oversizedPath = `/${"a".repeat(70_000)}`;
+  const oversized = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: oversizedPath,
+        arguments: [],
+        workingDirectory: "/tmp",
+      },
+    }),
+  );
+  const bounded = await requestQueueDefinitionReadiness(
+    installation.env,
+    oversized.definitionId,
+  );
+  assert.equal(bounded.ready, false);
+  assert.deepEqual(
+    bounded.findings.map((finding) => finding.code),
+    ["DEFINITION_PATH_EVIDENCE_TOO_LARGE"],
+  );
+  assert.ok(Buffer.byteLength(JSON.stringify(bounded), "utf8") <= 64 * 1024);
+  await assert.rejects(
+    requestQueueDefinitionEnable(installation.env, oversized.definitionId),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_NOT_READY" &&
+      error.diagnostic.readiness !== undefined &&
+      Buffer.byteLength(JSON.stringify(error.diagnostic.readiness), "utf8") <=
+        64 * 1024,
+  );
+});
+
+test("definition enable requires readiness and preserves disabled durable state", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const missingExecutable = join(
+    installation.root,
+    "fixtures",
+    "still-missing",
+  );
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: missingExecutable,
+        arguments: ["hello"],
+        workingDirectory: "/tmp",
+      },
+    }),
+  );
+  assert.equal(created.status, "disabled");
+
+  const enabled = await runCommand(
+    ["definition", "enable", created.definitionId, "--json"],
+    installation.env,
+  );
+  assert.equal(enabled.code, 2);
+  const error = JSON.parse(enabled.stderr) as {
+    ok: boolean;
+    error: {
+      code: string;
+      readiness: {
+        ready: boolean;
+        status: string;
+        revision: number;
+        findings: ReadonlyArray<{ code: string }>;
+      };
+    };
+  };
+  assert.equal(error.ok, false);
+  assert.equal(error.error.code, "DEFINITION_NOT_READY");
+  assert.equal(error.error.readiness.ready, false);
+  assert.equal(error.error.readiness.status, "disabled");
+  assert.equal(error.error.readiness.revision, 1);
+  assert.deepEqual(
+    error.error.readiness.findings.map((finding) => finding.code),
+    ["DEFINITION_EXECUTABLE_MISSING"],
+  );
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    {
+      definitions: 1,
+      revisions: 1,
+      events: 1,
+      currentRevision: 1,
+      status: "disabled",
+      definitionEventRevisions: [1],
+      definitionEventCodes: ["DEFINITION_APPLIED"],
+      jobsTableExists: false,
+    },
+  );
+});
+
+test("enabled Definition updates roll back atomically when the candidate revision is unready", async (t) => {
+  const configuration = cloneConfiguration();
+  Object.assign(
+    configuration as { resources: HostConfiguration["resources"] },
+    {
+      resources: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 2048,
+      },
+    },
+  );
+  const installation = await createInstallation(configuration);
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const executable = join(installation.root, "fixtures", "ready-tool");
+  await writeExecutable(executable);
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable,
+        arguments: ["hello"],
+        workingDirectory: "/tmp",
+      },
+      resourceLimits: {
+        triggerInputBytes: 512,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+    }),
+  );
+  const enabled = await requestQueueDefinitionEnable(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(enabled.changed, true);
+  assert.equal(enabled.status, "enabled");
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    {
+      definitions: 1,
+      revisions: 1,
+      events: 2,
+      currentRevision: 1,
+      status: "enabled",
+      definitionEventRevisions: [1, 1],
+      definitionEventCodes: ["DEFINITION_APPLIED", "DEFINITION_ENABLED"],
+      jobsTableExists: false,
+    },
+  );
+
+  await assert.rejects(
+    requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument({
+        definitionId: created.definitionId,
+        baseRevision: 1,
+        command: {
+          executable,
+          arguments: ["hello"],
+          workingDirectory: "/tmp",
+        },
+        resourceLimits: {
+          triggerInputBytes: 512,
+          attemptOutputBytes: 2048,
+          resultArtifactBytes: 1024,
+        },
+      }),
+    ),
+    (error: unknown) => {
+      if (
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "DEFINITION_NOT_READY"
+      ) {
+        return true;
+      }
+      return false;
+    },
+  );
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    {
+      definitions: 1,
+      revisions: 1,
+      events: 2,
+      currentRevision: 1,
+      status: "enabled",
+      definitionEventRevisions: [1, 1],
+      definitionEventCodes: ["DEFINITION_APPLIED", "DEFINITION_ENABLED"],
+      jobsTableExists: false,
+    },
+  );
+  const latest = await requestQueueDefinitionExport(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(latest.revision, 1);
+  assert.equal(latest.definition.resourceLimits.attemptOutputBytes, 1024);
+});
+
+test("path-root parent components and symlink targets remain valid, and later drift is reported through readiness", async (t) => {
+  const configuration = cloneConfiguration();
+  (configuration.pathRoots as Record<string, string>).workspace = join(
+    process.cwd(),
+    "placeholder",
+  );
+  const installation = await createInstallation(configuration);
+  const realRoot = join(installation.root, "real-root");
+  const nestedRoot = join(realRoot, "nested");
+  const workdir = join(realRoot, "workdir");
+  const executable = join(realRoot, "escaped-bin", "tool");
+  await mkdir(nestedRoot, { recursive: true, mode: 0o700 });
+  await mkdir(workdir, { recursive: true, mode: 0o700 });
+  await writeExecutable(executable);
+  await rm(join(installation.root, "portable-root"), { force: true });
+  await symlink(nestedRoot, join(installation.root, "portable-root"));
+  (configuration.pathRoots as Record<string, string>).workspace = join(
+    installation.root,
+    "portable-root",
+  );
+  const document = join(installation.root, "host.json");
+  await writeFile(document, JSON.stringify(configuration), "utf8");
+  const reapplied = await runCommand(
+    ["config", "apply", document, "--json"],
+    installation.env,
+  );
+  assert.equal(reapplied.code, 0, reapplied.stderr);
+
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: "@workspace/../escaped-bin/tool",
+        arguments: ["hello"],
+        workingDirectory: "@workspace/../workdir",
+      },
+    }),
+  );
+  const enableResult = await runCommand(
+    ["definition", "enable", created.definitionId, "--json"],
+    installation.env,
+  );
+  assert.equal(enableResult.code, 0, enableResult.stderr);
+  const enableBody = JSON.parse(enableResult.stdout) as {
+    ok: boolean;
+    operation: string;
+    result: { changed: boolean; status: string };
+  };
+  assert.equal(enableBody.ok, true);
+  assert.equal(enableBody.operation, "definition enable");
+  assert.equal(enableBody.result.changed, true);
+  assert.equal(enableBody.result.status, "enabled");
+
+  await rm(executable);
+  const readiness = await requestQueueDefinitionReadiness(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(readiness.ready, false);
+  assert.equal(readiness.status, "enabled");
+  assert.deepEqual(
+    readiness.findings.map((finding) => finding.code),
+    ["DEFINITION_EXECUTABLE_MISSING"],
+  );
+  const inspected = await requestQueueDefinitionInspect(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(inspected.status, "enabled");
+  assert.equal(inspected.currentRevision, 1);
 });
 
 test("ordinary protocol dispatch waits for the client write-side EOF", async (t) => {

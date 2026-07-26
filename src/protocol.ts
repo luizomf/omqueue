@@ -7,12 +7,18 @@ import {
 } from "./diagnostic.js";
 import { locateXdgRoots } from "./host-config.js";
 import {
+  buildDefinitionReadinessPage,
+  pageDiagnosticFindingLimit,
+  type DefinitionReadinessPage,
+} from "./definition-readiness.js";
+import {
   parseDefinitionApplyPayload,
   type DefinitionApplyDocument,
 } from "./definition.js";
 import type {
   DefinitionApplyExport,
   DefinitionApplyResult,
+  DefinitionEnableResult,
   DefinitionInspectResult,
   DefinitionListPage,
   DefinitionRevisionListPage,
@@ -91,6 +97,23 @@ interface ProtocolDefinitionRevisionsRequest {
   readonly cursor?: string;
 }
 
+interface ProtocolDefinitionReadinessRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition readiness";
+  readonly definitionId: string;
+  readonly revision?: number;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+interface ProtocolDefinitionEnableRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition enable";
+  readonly definitionId: string;
+}
+
 interface ProtocolDefinitionExportRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -105,6 +128,8 @@ type ProtocolRequest =
   | ProtocolDefinitionInspectRequest
   | ProtocolDefinitionListRequest
   | ProtocolDefinitionRevisionsRequest
+  | ProtocolDefinitionReadinessRequest
+  | ProtocolDefinitionEnableRequest
   | ProtocolDefinitionExportRequest;
 
 interface DefinitionListResponse {
@@ -125,9 +150,11 @@ interface DefinitionRevisionsResponse {
 type ProtocolSuccessResult =
   | QueueStatus
   | DefinitionApplyResult
+  | DefinitionEnableResult
   | DefinitionInspectResult
   | DefinitionListResponse
   | DefinitionRevisionsResponse
+  | DefinitionReadinessPage
   | DefinitionApplyExport;
 
 interface QueueProtocolResponse<
@@ -162,6 +189,16 @@ interface DefinitionRevisionsCursorPayload {
   readonly definitionId: string;
   readonly limit: number;
   readonly afterRevision: number;
+}
+
+interface DefinitionReadinessCursorPayload {
+  readonly schema: 1;
+  readonly operation: "definition readiness";
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly fingerprint: string;
 }
 
 class ProtocolRequestError extends QueueDiagnosticError {
@@ -501,6 +538,12 @@ function encodeDefinitionRevisionsCursor(
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
+function encodeDefinitionReadinessCursor(
+  payload: DefinitionReadinessCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
 function parseLimit(value: unknown, path: string): number {
   if (value === undefined) return DEFAULT_LIST_LIMIT;
   if (!Number.isSafeInteger(value) || (value as number) <= 0) {
@@ -646,6 +689,140 @@ function parseListRequest(
   };
 }
 
+function assertDefinitionReadinessCursor(
+  cursorText: string,
+  definitionId: string,
+  revision: number | undefined,
+  limit: number,
+): DefinitionReadinessCursorPayload {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "definition readiness"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "definition readiness" },
+        "Use a cursor returned by definition readiness on the same query.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.definitionId !== definitionId) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor is bound to another Definition identity.",
+        {
+          path: "/cursor",
+          cursorDefinitionId:
+            typeof cursor.definitionId === "string" ? cursor.definitionId : "",
+          requestedDefinitionId: definitionId,
+        },
+        "Request a fresh readiness cursor for this Definition identity.",
+      ),
+      undefined,
+    );
+  }
+  if (typeof cursor.limit !== "number" || !Number.isSafeInteger(cursor.limit)) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor contains an invalid readiness limit anchor.",
+        { path: "/cursor", cursorLimit: -1, requestedLimit: limit },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current readiness query.",
+        {
+          path: "/cursor",
+          cursorLimit: cursor.limit,
+          requestedLimit: limit,
+        },
+        "Repeat the readiness request with the same limit and operation as when the cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    typeof cursor.revision !== "number" ||
+    !Number.isSafeInteger(cursor.revision) ||
+    cursor.revision <= 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a readiness revision anchor.",
+        { path: "/cursor" },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  if (revision !== undefined && cursor.revision !== revision) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current readiness revision.",
+        {
+          path: "/cursor",
+          cursorRevision: cursor.revision,
+          requestedRevision: revision,
+        },
+        "Repeat the readiness request with the same revision and limit as when the cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    typeof cursor.offset !== "number" ||
+    !Number.isSafeInteger(cursor.offset) ||
+    cursor.offset < 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a readiness page anchor.",
+        { path: "/cursor" },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    typeof cursor.fingerprint !== "string" ||
+    cursor.fingerprint.length === 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a readiness source fingerprint.",
+        { path: "/cursor" },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  return {
+    schema: 1,
+    operation: "definition readiness",
+    definitionId,
+    revision: cursor.revision,
+    limit: cursor.limit,
+    offset: cursor.offset,
+    fingerprint: cursor.fingerprint,
+  };
+}
+
 function parseRevisionsRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -699,6 +876,77 @@ function parseRevisionsRequest(
     limit,
     ...(requestId === undefined ? {} : { requestId }),
     ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+  };
+}
+
+function parseReadinessRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionReadinessRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "definitionId",
+      "revision",
+      "limit",
+      "cursor",
+    ],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  const revision = parseRevision(parsed.revision, "/revision");
+  const limit = pageDiagnosticFindingLimit(parseLimit(parsed.limit, "/limit"));
+
+  const canonicalCursor = (() => {
+    if (!Object.hasOwn(parsed, "cursor")) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Definition readiness cursor is invalid.",
+          { path: "/cursor", reason: "must be base64 token" },
+          "Provide a non-empty cursor previously returned by this endpoint.",
+        ),
+        requestId,
+      );
+    }
+    const cursor = assertDefinitionReadinessCursor(
+      parsed.cursor,
+      definitionId,
+      revision,
+      limit,
+    );
+    return encodeDefinitionReadinessCursor(cursor);
+  })();
+
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition readiness",
+    definitionId,
+    limit,
+    ...(revision === undefined ? {} : { revision }),
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+  };
+}
+
+function parseEnableRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionEnableRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "definitionId"],
+    requestId,
+  );
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition enable",
+    definitionId: parseDefinitionId(parsed.definitionId, "/definitionId"),
+    ...(requestId === undefined ? {} : { requestId }),
   };
 }
 
@@ -889,6 +1137,12 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "definition revisions") {
     return parseRevisionsRequest(parsed, requestId);
   }
+  if (parsed.operation === "definition readiness") {
+    return parseReadinessRequest(parsed, requestId);
+  }
+  if (parsed.operation === "definition enable") {
+    return parseEnableRequest(parsed, requestId);
+  }
   if (parsed.operation === "definition export") {
     return parseExportRequest(parsed, requestId);
   }
@@ -900,9 +1154,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition export",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition export.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export.",
     ),
     requestId,
   );
@@ -929,6 +1183,25 @@ function listContinuationAction(
     cursor: nextCursor,
   };
   return `Send ${JSON.stringify(nextRequest)} on a new connection to fetch the next page.`;
+}
+
+function readinessContinuationAction(
+  definitionId: string,
+  revision: number,
+  limit: number,
+  nextCursor: string | undefined,
+): string {
+  if (nextCursor === undefined) {
+    return "No further 'definition readiness' page is available; this result is complete.";
+  }
+  return `Send ${JSON.stringify({
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition readiness",
+    definitionId,
+    revision,
+    limit,
+    cursor: nextCursor,
+  })} on a new connection to fetch the next readiness page.`;
 }
 
 export function createQueueProtocolServer(
@@ -1052,6 +1325,8 @@ export function createQueueProtocolServer(
           result = status;
         } else if (request.operation === "definition apply") {
           result = definitionState.applyDefinition(request.definition);
+        } else if (request.operation === "definition enable") {
+          result = definitionState.enableDefinition(request.definitionId);
         } else if (request.operation === "definition inspect") {
           result = definitionState.inspectDefinition(
             request.definitionId,
@@ -1125,6 +1400,71 @@ export function createQueueProtocolServer(
               request.definitionId,
             ),
           } as DefinitionRevisionsResponse;
+        } else if (request.operation === "definition readiness") {
+          const evaluation = definitionState.readDefinitionReadiness(
+            request.definitionId,
+            request.cursor === undefined
+              ? request.revision
+              : (() => {
+                  const parsed = decodeCursor(
+                    request.cursor,
+                  ) as DefinitionReadinessCursorPayload;
+                  return parsed.revision;
+                })(),
+          );
+          const limit = pageDiagnosticFindingLimit(request.limit);
+          const cursorPayload =
+            request.cursor === undefined
+              ? undefined
+              : (decodeCursor(
+                  request.cursor,
+                ) as DefinitionReadinessCursorPayload);
+          if (
+            cursorPayload !== undefined &&
+            cursorPayload.fingerprint !== evaluation.fingerprint
+          ) {
+            throw protocolError(
+              "PROTOCOL_CURSOR_STALE",
+              "Queue cursor refers to a stale readiness evaluation.",
+              {
+                path: "/cursor",
+                definitionId: request.definitionId,
+                revision: cursorPayload.revision,
+              },
+              "Restart the readiness request without the stale cursor to evaluate the current host state.",
+            );
+          }
+          const nextOffset =
+            (cursorPayload?.offset ?? 0) +
+            buildDefinitionReadinessPage(
+              evaluation,
+              limit,
+              cursorPayload?.offset ?? 0,
+            ).findings.length;
+          const hasMore = nextOffset < evaluation.findings.length;
+          const nextCursor = hasMore
+            ? encodeDefinitionReadinessCursor({
+                schema: 1,
+                operation: "definition readiness",
+                definitionId: request.definitionId,
+                revision: evaluation.revision,
+                limit,
+                offset: nextOffset,
+                fingerprint: evaluation.fingerprint,
+              })
+            : undefined;
+          result = buildDefinitionReadinessPage(
+            evaluation,
+            limit,
+            cursorPayload?.offset ?? 0,
+            nextCursor,
+            readinessContinuationAction(
+              request.definitionId,
+              evaluation.revision,
+              limit,
+              nextCursor,
+            ),
+          );
         } else {
           result = definitionState.exportDefinition(
             request.definitionId,
@@ -1218,6 +1558,10 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) > 0;
 }
 
+function isDefinitionStatus(value: unknown): value is "disabled" | "enabled" {
+  return value === "disabled" || value === "enabled";
+}
+
 function isDefinitionApplyResult(
   value: unknown,
 ): value is DefinitionApplyResult {
@@ -1226,9 +1570,23 @@ function isDefinitionApplyResult(
     typeof value.definitionId === "string" &&
     value.definitionId.length > 0 &&
     isPositiveSafeInteger(value.revision) &&
+    isDefinitionStatus(value.status) &&
     typeof value.changed === "boolean" &&
     typeof value.created === "boolean" &&
     (!value.created || value.changed)
+  );
+}
+
+function isDefinitionEnableResult(
+  value: unknown,
+): value is DefinitionEnableResult {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    value.status === "enabled" &&
+    typeof value.changed === "boolean"
   );
 }
 
@@ -1251,6 +1609,8 @@ function isDefinitionInspectResult(
     typeof value.definitionId !== "string" ||
     value.definitionId.length === 0 ||
     !isPositiveSafeInteger(value.revision) ||
+    !isPositiveSafeInteger(value.currentRevision) ||
+    !isDefinitionStatus(value.status) ||
     !isExactUtcInstant(value.createdAt) ||
     (value.executionTimeoutMs !== null &&
       !isPositiveSafeInteger(value.executionTimeoutMs)) ||
@@ -1281,6 +1641,7 @@ function isDefinitionSummary(value: unknown): boolean {
     typeof value.definitionId === "string" &&
     value.definitionId.length > 0 &&
     isPositiveSafeInteger(value.currentRevision) &&
+    isDefinitionStatus(value.status) &&
     isExactUtcInstant(value.createdAt) &&
     isExactUtcInstant(value.updatedAt)
   );
@@ -1351,6 +1712,56 @@ function isDefinitionApplyExport(
   );
 }
 
+function isDiagnosticFinding(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.code === "string" &&
+    value.code.length > 0 &&
+    value.severity === "error" &&
+    typeof value.message === "string" &&
+    value.message.length > 0 &&
+    isRecord(value.evidence) &&
+    Object.values(value.evidence).every(
+      (entry) =>
+        typeof entry === "string" ||
+        typeof entry === "number" ||
+        typeof entry === "boolean",
+    ) &&
+    typeof value.nextAction === "string" &&
+    value.nextAction.length > 0
+  );
+}
+
+function isDiagnosticSummaryEntry(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.code === "string" &&
+    value.code.length > 0 &&
+    value.severity === "error" &&
+    isPositiveSafeInteger(value.count)
+  );
+}
+
+function isDefinitionReadinessPage(
+  value: unknown,
+): value is DefinitionReadinessPage {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isDefinitionStatus(value.status) &&
+    isPositiveSafeInteger(value.revision) &&
+    isPositiveSafeInteger(value.currentRevision) &&
+    typeof value.ready === "boolean" &&
+    isExactUtcInstant(value.checkedAt) &&
+    Array.isArray(value.summary) &&
+    value.summary.every((entry) => isDiagnosticSummaryEntry(entry)) &&
+    Array.isArray(value.findings) &&
+    value.findings.every((entry) => isDiagnosticFinding(entry)) &&
+    hasValidContinuation(value)
+  );
+}
+
 function isQueueDiagnostic(value: unknown): value is QueueDiagnostic {
   if (!isRecord(value) || !isRecord(value.evidence)) return false;
   return (
@@ -1365,7 +1776,9 @@ function isQueueDiagnostic(value: unknown): value is QueueDiagnostic {
         typeof entry === "boolean",
     ) &&
     typeof value.nextAction === "string" &&
-    value.nextAction.length > 0
+    value.nextAction.length > 0 &&
+    (value.readiness === undefined ||
+      isDefinitionReadinessPage(value.readiness))
   );
 }
 
@@ -1537,6 +1950,21 @@ export async function requestQueueDefinitionApply(
   );
 }
 
+export async function requestQueueDefinitionEnable(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+): Promise<DefinitionEnableResult> {
+  return requestWithShape<DefinitionEnableResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition enable",
+      definitionId,
+    },
+    isDefinitionEnableResult,
+  );
+}
+
 export async function requestQueueDefinitionInspect(
   env: NodeJS.ProcessEnv,
   definitionId: string,
@@ -1587,6 +2015,27 @@ export async function requestQueueDefinitionRevisions(
       ...(cursor === undefined ? {} : { cursor }),
     },
     isDefinitionRevisionsResponse,
+  );
+}
+
+export async function requestQueueDefinitionReadiness(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  revision?: number,
+  limit?: number,
+  cursor?: string,
+): Promise<DefinitionReadinessPage> {
+  return requestWithShape<DefinitionReadinessPage>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition readiness",
+      definitionId,
+      ...(revision === undefined ? {} : { revision }),
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isDefinitionReadinessPage,
   );
 }
 

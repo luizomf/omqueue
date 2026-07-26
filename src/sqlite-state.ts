@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 3;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 4;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -99,6 +99,21 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
         ) STRICT;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (3, 2);
+      `);
+    },
+  },
+  {
+    fromVersion: 3,
+    toVersion: 4,
+    purpose:
+      "add durable enabled and disabled Definition status without rewriting revisions",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE definitions
+          ADD COLUMN status TEXT NOT NULL DEFAULT 'disabled'
+            CHECK (status IN ('disabled', 'enabled'));
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (4, 3);
       `);
     },
   },

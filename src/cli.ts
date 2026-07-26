@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import type { DefinitionReadinessPage } from "./definition-readiness.js";
 import { runForegroundDaemon } from "./daemon.js";
 import {
   applyHostConfiguration,
@@ -14,9 +15,11 @@ import {
 import { parseDefinitionApplyDocument } from "./definition.js";
 import {
   requestQueueDefinitionApply,
+  requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
+  requestQueueDefinitionReadiness,
   requestQueueDefinitionRevisions,
   requestQueueStatus,
   type QueueStatus,
@@ -56,7 +59,7 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|inspect|list|revisions|export> ... [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|inspect|list|revisions|readiness|export> ... [--json]",
     },
     nextAction:
       "Run 'omqueue daemon run', 'omqueue status', or use 'omqueue definition' / 'omqueue config' commands.",
@@ -72,6 +75,34 @@ function renderJson(
   stream.write(`${JSON.stringify(value)}\n`);
 }
 
+function renderReadinessPage(
+  io: CliIo,
+  readiness: DefinitionReadinessPage,
+  error = false,
+): void {
+  const stream = error ? io.stderr : io.stdout;
+  stream.write(
+    `Readiness: ${readiness.ready ? "ready" : "unready"} definition=${readiness.definitionId} revision=${readiness.revision} currentRevision=${readiness.currentRevision} status=${readiness.status} checkedAt=${readiness.checkedAt}\n`,
+  );
+  if (readiness.summary.length > 0) {
+    stream.write(
+      `Summary: ${readiness.summary
+        .map((entry) => `${entry.code}:${entry.severity}=${entry.count}`)
+        .join(", ")}\n`,
+    );
+  }
+  for (const finding of readiness.findings) {
+    stream.write(
+      `${finding.code} [${finding.severity}]: ${finding.message} Evidence=${JSON.stringify(finding.evidence)} Next=${finding.nextAction}\n`,
+    );
+  }
+  stream.write(`Has more: ${readiness.hasMore}\n`);
+  if (readiness.hasMore && readiness.nextCursor !== undefined) {
+    stream.write(`Next cursor: ${readiness.nextCursor}\n`);
+  }
+  stream.write(`Next action: ${readiness.nextAction}\n`);
+}
+
 function renderDiagnostic(
   io: CliIo,
   diagnostic: QueueDiagnostic,
@@ -84,6 +115,9 @@ function renderDiagnostic(
   io.stderr.write(`${diagnostic.code}: ${diagnostic.message}\n`);
   if (Object.keys(diagnostic.evidence).length > 0) {
     io.stderr.write(`Evidence: ${JSON.stringify(diagnostic.evidence)}\n`);
+  }
+  if (diagnostic.readiness !== undefined) {
+    renderReadinessPage(io, diagnostic.readiness, true);
   }
   io.stderr.write(`Next action: ${diagnostic.nextAction}\n`);
 }
@@ -172,6 +206,32 @@ async function runDefinitionApply(
   return 0;
 }
 
+async function runDefinitionEnable(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const definitionId = positional[2];
+  if (definitionId === undefined || positional.length !== 3) {
+    throw usageDiagnostic();
+  }
+  const result = await requestQueueDefinitionEnable(context.env, definitionId);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition enable",
+      result,
+    });
+    return 0;
+  }
+  context.io.stdout.write(
+    result.changed
+      ? `Definition ${result.definitionId} enabled at revision ${result.revision}.\n`
+      : `Definition ${result.definitionId} is already enabled at revision ${result.revision}.\n`,
+  );
+  return 0;
+}
+
 async function runDefinitionInspect(
   positional: readonly string[],
   context: CliContext,
@@ -203,7 +263,7 @@ async function runDefinitionInspect(
     return 0;
   }
   context.io.stdout.write(
-    `Definition ${definition.definitionId}: revision ${definition.revision}\n`,
+    `Definition ${definition.definitionId}: revision ${definition.revision} currentRevision=${definition.currentRevision} status=${definition.status}\n`,
   );
   context.io.stdout.write(
     `Command: ${definition.command.executable} ${definition.command.arguments.join(" ")}\n`,
@@ -263,7 +323,7 @@ async function runDefinitionList(
 
   for (const definition of response.definitions) {
     context.io.stdout.write(
-      `Definition ${definition.definitionId} @ revision ${definition.currentRevision}\n`,
+      `Definition ${definition.definitionId} @ revision ${definition.currentRevision} status=${definition.status}\n`,
     );
   }
   context.io.stdout.write(`Has more: ${response.hasMore}\n`);
@@ -332,6 +392,67 @@ async function runDefinitionRevisions(
     context.io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
   }
   context.io.stdout.write(`Next action: ${response.nextAction}\n`);
+  return 0;
+}
+
+async function runDefinitionReadiness(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const definitionId = positional[2];
+  if (definitionId === undefined || positional.length < 3) {
+    throw usageDiagnostic();
+  }
+
+  let revision: number | undefined;
+  let limit = 50;
+  let cursor: string | undefined;
+  let index = 3;
+  if (index < positional.length && !positional[index]?.startsWith("--")) {
+    const revisionArg = positional[index];
+    if (revisionArg === undefined) throw usageDiagnostic();
+    revision = parseIntArg(revisionArg, "/revision");
+    index += 1;
+  }
+
+  for (; index < positional.length; index += 1) {
+    const argument = positional[index];
+    if (argument === "--limit") {
+      if (index + 1 >= positional.length) throw usageDiagnostic();
+      const limitArg = positional[index + 1];
+      if (limitArg === undefined) throw usageDiagnostic();
+      limit = parseIntArg(limitArg, "/limit");
+      index += 1;
+      continue;
+    }
+    if (argument === "--cursor") {
+      if (index + 1 >= positional.length) throw usageDiagnostic();
+      const cursorArg = positional[index + 1];
+      if (cursorArg === undefined) throw usageDiagnostic();
+      cursor = cursorArg;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+
+  const readiness = await requestQueueDefinitionReadiness(
+    context.env,
+    definitionId,
+    revision,
+    limit,
+    cursor,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition readiness",
+      ...readiness,
+    });
+    return 0;
+  }
+  renderReadinessPage(context.io, readiness);
   return 0;
 }
 
@@ -479,6 +600,9 @@ export async function runCli(
       if (positional[1] === "apply") {
         return await runDefinitionApply(positional, context, json);
       }
+      if (positional[1] === "enable") {
+        return await runDefinitionEnable(positional, context, json);
+      }
       if (positional[1] === "inspect") {
         return await runDefinitionInspect(positional, context, json);
       }
@@ -487,6 +611,9 @@ export async function runCli(
       }
       if (positional[1] === "revisions") {
         return await runDefinitionRevisions(positional, context, json);
+      }
+      if (positional[1] === "readiness") {
+        return await runDefinitionReadiness(positional, context, json);
       }
       if (positional[1] === "export") {
         return await runDefinitionExport(positional, context, json);

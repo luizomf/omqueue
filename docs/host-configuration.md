@@ -62,8 +62,9 @@ contains the artifact lifetime and both Queue-event retention bounds.
 stored exactly as declared: OMQueue performs no shell-variable or tilde
 expansion. Absolute paths, relative paths, `..` components, and symlink targets
 are allowed. A Path root is a portability alias, not a sandbox or containment
-rule. Later readiness diagnostics may separately expose normalized or resolved
-targets without changing the declared value.
+rule. When a Definition resolves a relative root, OMQueue resolves it against
+the loaded `config.json` directory, then readiness may separately expose the
+current resolved target without changing the declared value.
 
 ## Private XDG roots
 

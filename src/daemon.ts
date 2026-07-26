@@ -724,7 +724,10 @@ export async function runForegroundDaemon(
           "Relaunch with the standard migration gate and verify the daemon integration.",
       });
     }
-    definitionState = openDefinitionState(migration.databasePath);
+    definitionState = openDefinitionState(migration.databasePath, {
+      hostConfiguration: loaded.configuration,
+      hostConfigurationFile: loaded.roots.configFile,
+    });
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
     const status = makeStatus(loaded, identity, socketPath);
     listener = await listenOnPrivateSocket(socketPath, status, definitionState);

@@ -1,8 +1,11 @@
+import type { DefinitionReadinessPage } from "./definition-readiness.js";
+
 export interface QueueDiagnostic {
   readonly code: string;
   readonly message: string;
   readonly evidence: Readonly<Record<string, string | number | boolean>>;
   readonly nextAction: string;
+  readonly readiness?: DefinitionReadinessPage;
 }
 
 export class QueueDiagnosticError extends Error {
