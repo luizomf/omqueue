@@ -537,6 +537,28 @@ async function createVersion6Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion7Database(path: string): Promise<void> {
+  await createVersion6Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE INDEX queue_events_by_retention
+        ON queue_events (created_at, event_id);
+      CREATE TRIGGER queue_events_immutable
+        BEFORE UPDATE ON queue_events
+        BEGIN
+          SELECT RAISE(ABORT, 'Queue event is immutable');
+        END;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (7, 6);
+      PRAGMA user_version = 7;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -628,6 +650,35 @@ function inspectEventCatchUpSchema(path: string): {
   }
 }
 
+function inspectAttemptSchema(path: string): {
+  readonly attempts: boolean;
+  readonly byJobAttemptNumber: boolean;
+  readonly identityImmutable: boolean;
+  readonly terminalOutcomeImmutable: boolean;
+} {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    const exists = (
+      type: "table" | "index" | "trigger",
+      name: string,
+    ): boolean =>
+      database
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?")
+        .get(type, name) !== undefined;
+    return {
+      attempts: exists("table", "attempts"),
+      byJobAttemptNumber: exists("index", "attempts_by_job_attempt_number"),
+      identityImmutable: exists("trigger", "attempts_identity_immutable"),
+      terminalOutcomeImmutable: exists(
+        "trigger",
+        "attempts_terminal_outcome_immutable",
+      ),
+    };
+  } finally {
+    database.close();
+  }
+}
+
 function createRollbackJournalVersion1Database(path: string): void {
   const database = new DatabaseSync(path);
   try {
@@ -692,6 +743,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 6,
+        toVersion: 7,
+      },
+      {
+        fromVersion: 7,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -722,6 +777,12 @@ test("fresh initialization and repeated attached startup are idempotent", async 
   assert.deepEqual(inspectEventCatchUpSchema(installation.databasePath), {
     retentionIndex: true,
     immutableTrigger: true,
+  });
+  assert.deepEqual(inspectAttemptSchema(installation.databasePath), {
+    attempts: true,
+    byJobAttemptNumber: true,
+    identityImmutable: true,
+    terminalOutcomeImmutable: true,
   });
   await assert.rejects(lstat(installation.backupPath), { code: "ENOENT" });
 
@@ -829,7 +890,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8],
   });
 });
 
@@ -854,7 +915,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -975,7 +1036,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7],
+      [1, 2, 3, 4, 5, 6, 7, 8],
     );
   } finally {
     migrated.close();
@@ -1033,6 +1094,36 @@ test("populated schema version 6 gains Queue event catch-up indexes without chan
   assert.deepEqual(inspectEventCatchUpSchema(installation.backupPath), {
     retentionIndex: false,
     immutableTrigger: false,
+  });
+});
+
+test("populated schema version 7 gains immutable Attempt history without changing earlier data", async (t) => {
+  const installation = await createInstallation();
+  await createVersion7Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  await stopDaemon(daemon);
+
+  assert.equal(
+    inspectDatabase(installation.databasePath).version,
+    CURRENT_QUEUE_SCHEMA_VERSION,
+  );
+  assert.deepEqual(inspectAttemptSchema(installation.databasePath), {
+    attempts: true,
+    byJobAttemptNumber: true,
+    identityImmutable: true,
+    terminalOutcomeImmutable: true,
+  });
+  assert.equal(inspectDatabase(installation.backupPath).version, 7);
+  assert.deepEqual(inspectAttemptSchema(installation.backupPath), {
+    attempts: false,
+    byJobAttemptNumber: false,
+    identityImmutable: false,
+    terminalOutcomeImmutable: false,
   });
 });
 

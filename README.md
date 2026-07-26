@@ -30,6 +30,7 @@ node dist/src/bin.js definition revisions <definition-id> --json
 node dist/src/bin.js definition readiness <definition-id> --json
 node dist/src/bin.js definition export <definition-id> [revision]
 node dist/src/bin.js trigger <definition-id> input.json --idempotency-key <key> --json
+node dist/src/bin.js job inspect <job-id> --json
 node dist/src/bin.js event catch-up --limit 50 --json
 node dist/src/bin.js watch [--cursor <cursor>] --json
 ```

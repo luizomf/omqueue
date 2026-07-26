@@ -39,7 +39,9 @@ import {
   buildTriggerValidationPage,
   isWellFormedUnicode,
   pageTriggerDiagnosticFindingLimit,
+  type DurableAttempt,
   type DurableJob,
+  type JobInspection,
   type TriggerValidationPage,
 } from "./trigger.js";
 
@@ -153,6 +155,13 @@ interface ProtocolDefinitionRestoreRequest {
   readonly definitionId: string;
 }
 
+interface ProtocolJobInspectRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "job inspect";
+  readonly jobId: string;
+}
+
 interface ProtocolTriggerRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -199,6 +208,7 @@ type ProtocolRequest =
   | ProtocolDefinitionArchiveRequest
   | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
+  | ProtocolJobInspectRequest
   | ProtocolTriggerRequest
   | ProtocolEventCatchUpRequest
   | ProtocolWatchRequest;
@@ -263,6 +273,7 @@ type ProtocolSuccessResult =
   | DefinitionReadinessPage
   | DefinitionApplyExport
   | DurableJob
+  | JobInspection
   | QueueEventCatchUpResponse;
 
 interface QueueProtocolResponse<
@@ -1372,6 +1383,34 @@ function assertTriggerValidationCursor(
   };
 }
 
+function parseJobInspectRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolJobInspectRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "jobId"],
+    requestId,
+  );
+  if (typeof parsed.jobId !== "string" || parsed.jobId.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue job inspect request is missing a valid jobId.",
+        { path: "/jobId", reason: "expected non-empty string" },
+        "Set '/jobId' to a known Job identity string.",
+      ),
+      requestId,
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "job inspect",
+    jobId: parsed.jobId,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseTriggerRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -1707,6 +1746,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "definition export") {
     return parseExportRequest(parsed, requestId);
   }
+  if (parsed.operation === "job inspect") {
+    return parseJobInspectRequest(parsed, requestId);
+  }
   if (parsed.operation === "trigger") {
     return parseTriggerRequest(parsed, requestId);
   }
@@ -1724,9 +1766,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up | watch",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | trigger | event catch-up | watch",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up | watch.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | trigger | event catch-up | watch.",
     ),
     requestId,
   );
@@ -2125,6 +2167,8 @@ function dispatchOrdinaryRequest(
       request.definitionId,
       request.revision,
     );
+  } else if (request.operation === "job inspect") {
+    result = definitionState.inspectJob(request.jobId);
   } else if (request.operation === "event catch-up") {
     const limit = request.limit ?? DEFAULT_LIST_LIMIT;
     const cursorPayload =
@@ -3050,6 +3094,65 @@ function isDurableJob(value: unknown): value is DurableJob {
   return true;
 }
 
+function isDurableAttempt(value: unknown): value is DurableAttempt {
+  if (
+    !isRecord(value) ||
+    typeof value.attemptId !== "string" ||
+    value.attemptId.length === 0 ||
+    typeof value.jobId !== "string" ||
+    value.jobId.length === 0 ||
+    !isPositiveSafeInteger(value.attemptNumber) ||
+    (value.state !== "running" &&
+      value.state !== "succeeded" &&
+      value.state !== "failed") ||
+    !isExactUtcInstant(value.claimedAt)
+  ) {
+    return false;
+  }
+  if (value.state === "running") {
+    return value.finishedAt === undefined && value.outcome === undefined;
+  }
+  if (!isExactUtcInstant(value.finishedAt) || !isRecord(value.outcome)) {
+    return false;
+  }
+  return (
+    (value.outcome.code === "COMMAND_SUCCEEDED" ||
+      value.outcome.code === "COMMAND_EXITED_NONZERO" ||
+      value.outcome.code === "COMMAND_TERMINATED_BY_SIGNAL" ||
+      value.outcome.code === "COMMAND_START_FAILED") &&
+    typeof value.outcome.diagnostic === "string" &&
+    value.outcome.diagnostic.length > 0 &&
+    (value.outcome.exitCode === null ||
+      (Number.isSafeInteger(value.outcome.exitCode) &&
+        (value.outcome.exitCode as number) >= 0)) &&
+    (value.outcome.exitSignal === null ||
+      (typeof value.outcome.exitSignal === "string" &&
+        value.outcome.exitSignal.length > 0)) &&
+    (value.state === "succeeded"
+      ? value.outcome.code === "COMMAND_SUCCEEDED" &&
+        value.outcome.exitCode === 0 &&
+        value.outcome.exitSignal === null
+      : value.outcome.code === "COMMAND_EXITED_NONZERO"
+        ? typeof value.outcome.exitCode === "number" &&
+          value.outcome.exitCode > 0 &&
+          value.outcome.exitSignal === null
+        : value.outcome.code === "COMMAND_TERMINATED_BY_SIGNAL"
+          ? value.outcome.exitCode === null && value.outcome.exitSignal !== null
+          : value.outcome.code === "COMMAND_START_FAILED" &&
+            value.outcome.exitCode === null &&
+            value.outcome.exitSignal === null)
+  );
+}
+
+function isJobInspection(value: unknown): value is JobInspection {
+  return (
+    isRecord(value) &&
+    isDurableJob(value.job) &&
+    Array.isArray(value.attempts) &&
+    value.attempts.every((attempt) => isDurableAttempt(attempt))
+  );
+}
+
 function isTriggerValidationPage(
   value: unknown,
 ): value is TriggerValidationPage {
@@ -3441,6 +3544,21 @@ export async function requestQueueDefinitionInspect(
       ...(revision === undefined ? {} : { revision }),
     },
     isDefinitionInspectResult,
+  );
+}
+
+export async function requestQueueJobInspect(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<JobInspection> {
+  return requestWithShape<JobInspection>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "job inspect",
+      jobId,
+    },
+    isJobInspection,
   );
 }
 

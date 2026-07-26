@@ -841,14 +841,17 @@ test("Definition lifecycle converges through protocol and both CLI surfaces with
     operation: "definition disable",
     result: { ...disabled, changed: false },
   });
-  assert.deepEqual(
-    await requestQueueTrigger(
-      installation.env,
-      created.definitionId,
-      "accepted-before-lifecycle",
-      { message: "preserved" },
-    ),
-    accepted,
+  const acceptedReplay = await requestQueueTrigger(
+    installation.env,
+    created.definitionId,
+    "accepted-before-lifecycle",
+    { message: "preserved" },
+  );
+  assert.equal(acceptedReplay.jobId, accepted.jobId);
+  assert.equal(acceptedReplay.definitionRevision, accepted.definitionRevision);
+  assert.equal(
+    acceptedReplay.definitionSnapshotSha256,
+    accepted.definitionSnapshotSha256,
   );
   await assert.rejects(
     requestQueueTrigger(
@@ -959,31 +962,34 @@ test("Definition lifecycle converges through protocol and both CLI surfaces with
   );
   assert.equal(future.state, "queued");
 
+  const persistence = inspectDefinitionPersistence(
+    installation.databasePath,
+    created.definitionId,
+  );
+  assert.equal(persistence.definitions, 1);
+  assert.equal(persistence.revisions, 1);
+  assert.ok(persistence.events >= 9);
+  assert.equal(persistence.currentRevision, 1);
+  assert.equal(persistence.status, "enabled");
+  assert.equal(persistence.jobs, 2);
   assert.deepEqual(
-    inspectDefinitionPersistence(
-      installation.databasePath,
-      created.definitionId,
+    persistence.definitionEventCodes.filter(
+      (code) => code !== "JOB_SUCCEEDED" && code !== "JOB_FAILED",
     ),
-    {
-      definitions: 1,
-      revisions: 1,
-      events: 9,
-      currentRevision: 1,
-      status: "enabled",
-      definitionEventRevisions: [1, 1, 1, 1, 1, 1, 1, 1, 1],
-      definitionEventCodes: [
-        "DEFINITION_APPLIED",
-        "DEFINITION_ENABLED",
-        "JOB_QUEUED",
-        "DEFINITION_DISABLED",
-        "DEFINITION_ENABLED",
-        "DEFINITION_ARCHIVED",
-        "DEFINITION_RESTORED",
-        "DEFINITION_ENABLED",
-        "JOB_QUEUED",
-      ],
-      jobs: 2,
-    },
+    [
+      "DEFINITION_APPLIED",
+      "DEFINITION_ENABLED",
+      "JOB_QUEUED",
+      "DEFINITION_DISABLED",
+      "DEFINITION_ENABLED",
+      "DEFINITION_ARCHIVED",
+      "DEFINITION_RESTORED",
+      "DEFINITION_ENABLED",
+      "JOB_QUEUED",
+    ],
+  );
+  assert.ok(
+    persistence.definitionEventRevisions.every((revision) => revision === 1),
   );
 });
 
@@ -1820,7 +1826,13 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
     "concurrent-manual-trigger",
     { task: "build", options: { second: 2, first: 1 } },
   );
-  assert.deepEqual(replay, original);
+  assert.equal(replay.jobId, original.jobId);
+  assert.equal(replay.definitionRevision, original.definitionRevision);
+  assert.equal(replay.triggerInputSha256, original.triggerInputSha256);
+  assert.equal(
+    replay.definitionSnapshotSha256,
+    original.definitionSnapshotSha256,
+  );
 
   for (const malformedKey of ["\ud800", "\ud801"]) {
     await assert.rejects(
@@ -1929,7 +1941,7 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
   );
   assert.equal(cliHuman.code, 0, cliHuman.stderr);
   assert.match(cliHuman.stdout, new RegExp(cliBody.job.jobId, "u"));
-  assert.match(cliHuman.stdout, / queued /u);
+  assert.match(cliHuman.stdout, / (queued|running|succeeded|failed) /u);
 
   const duplicateInputPath = join(installation.root, "duplicate-trigger.json");
   await writeFile(duplicateInputPath, '{"value":1,"value":2}', "utf8");

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { homedir, userInfo } from "node:os";
 import {
   chmod,
   link,
@@ -13,6 +14,8 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import type { Server, Socket } from "node:net";
+import { type AttemptCommandIdentity } from "./attempt-protocol.js";
+import { startAttemptRunner, type AttemptRunner } from "./attempt-runner.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
 import {
   loadHostConfigurationFromRoots,
@@ -657,6 +660,16 @@ async function listenOnPrivateSocket(
   }
 }
 
+function commandIdentity(env: NodeJS.ProcessEnv): AttemptCommandIdentity {
+  const owner = userInfo();
+  return {
+    home: env.HOME && env.HOME.length > 0 ? env.HOME : homedir(),
+    user: env.USER && env.USER.length > 0 ? env.USER : owner.username,
+    logname:
+      env.LOGNAME && env.LOGNAME.length > 0 ? env.LOGNAME : owner.username,
+  };
+}
+
 function makeStatus(
   loaded: LoadedHostConfiguration,
   identity: DaemonIdentity,
@@ -712,6 +725,7 @@ export async function runForegroundDaemon(
   const socketPath = join(roots.runtimeRoot, QUEUE_SOCKET_NAME);
   let listener: Awaited<ReturnType<typeof listenOnPrivateSocket>> | undefined;
   let definitionState: ReturnType<typeof openQueueState> | undefined;
+  let attemptRunner: AttemptRunner | undefined;
 
   try {
     const loaded = await loadHostConfigurationFromRoots(roots);
@@ -731,12 +745,13 @@ export async function runForegroundDaemon(
           "Relaunch with the standard migration gate and verify the daemon integration.",
       });
     }
+    const readinessContext = {
+      hostConfiguration: loaded.configuration,
+      hostConfigurationFile: loaded.roots.configFile,
+    };
     definitionState = openQueueState(
       migration.databasePath,
-      {
-        hostConfiguration: loaded.configuration,
-        hostConfigurationFile: loaded.roots.configFile,
-      },
+      readinessContext,
       options.clock === undefined ? {} : { clock: options.clock },
     );
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
@@ -747,9 +762,16 @@ export async function runForegroundDaemon(
       definitionState,
       options.clock,
     );
+    attemptRunner = startAttemptRunner(
+      definitionState,
+      roots.stateRoot,
+      commandIdentity(options.env),
+      readinessContext,
+    );
     options.onReady?.({ status });
     await waitForTermination(listener.server);
   } finally {
+    attemptRunner?.stop();
     if (listener !== undefined) {
       await closePrivateSocketListener(listener);
       await unlink(socketPath).catch(() => undefined);

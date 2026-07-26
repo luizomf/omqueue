@@ -6,7 +6,10 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { DefinitionApplyPayload } from "./definition.js";
+import type {
+  DefinitionApplyPayload,
+  DefinitionCommand,
+} from "./definition.js";
 import type { HostConfiguration } from "./host-config.js";
 
 export type DefinitionStatus = "disabled" | "enabled" | "archived";
@@ -458,6 +461,44 @@ function readinessFingerprint(
       }),
     )
     .digest("hex");
+}
+
+export type DefinitionCommandResolution =
+  | { readonly resolved: true; readonly command: DefinitionCommand }
+  | { readonly resolved: false; readonly diagnostic: string };
+
+export function resolveDefinitionCommand(
+  command: DefinitionCommand,
+  context: DefinitionReadinessContext,
+): DefinitionCommandResolution {
+  const findings: DiagnosticFinding[] = [];
+  const workingDirectory = resolveWorkingDirectoryPath(
+    command.workingDirectory,
+    "/command/workingDirectory",
+    context,
+    findings,
+  );
+  const executable = directExecutablePath(
+    command.executable,
+    workingDirectory,
+    context,
+    findings,
+  );
+  if (workingDirectory === undefined || executable === undefined) {
+    const codes = [...new Set(findings.map((finding) => finding.code))].sort();
+    return {
+      resolved: false,
+      diagnostic: `Command paths could not be resolved (${codes.join(", ") || "UNKNOWN"}).`,
+    };
+  }
+  return {
+    resolved: true,
+    command: {
+      executable: executable.resolvedPath,
+      arguments: command.arguments,
+      workingDirectory: workingDirectory.resolvedPath,
+    },
+  };
 }
 
 export function evaluateDefinitionReadiness(

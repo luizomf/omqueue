@@ -20,6 +20,7 @@ import {
   requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
+  requestQueueJobInspect,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
   openQueueEventWatch,
@@ -32,6 +33,7 @@ import {
   type QueueEventWatchFrame,
   type QueueStatus,
 } from "./protocol.js";
+import type { JobInspection } from "./trigger.js";
 import {
   parseTriggerInputDocument,
   type TriggerValidationPage,
@@ -71,10 +73,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue job inspect', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
   });
 }
 
@@ -567,6 +569,38 @@ async function runDefinitionExport(
   return 0;
 }
 
+function renderJobInspection(io: CliIo, inspection: JobInspection): void {
+  const { job } = inspection;
+  io.stdout.write(
+    `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
+  );
+  for (const attempt of inspection.attempts) {
+    const outcome =
+      attempt.outcome === undefined
+        ? ""
+        : ` outcome=${attempt.outcome.code} exitCode=${attempt.outcome.exitCode ?? "none"} exitSignal=${attempt.outcome.exitSignal ?? "none"} diagnostic=${JSON.stringify(attempt.outcome.diagnostic)}`;
+    io.stdout.write(
+      `Attempt ${attempt.attemptNumber} ${attempt.attemptId} ${attempt.state} claimedAt=${attempt.claimedAt}${attempt.finishedAt === undefined ? "" : ` finishedAt=${attempt.finishedAt}`}${outcome}\n`,
+    );
+  }
+}
+
+async function runJobInspect(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const jobId = positional[2];
+  if (jobId === undefined || positional.length !== 3) throw usageDiagnostic();
+  const job = await requestQueueJobInspect(context.env, jobId);
+  if (json) {
+    renderJson(context.io, { ok: true, operation: "job inspect", job });
+  } else {
+    renderJobInspection(context.io, job);
+  }
+  return 0;
+}
+
 function queueEventReferences(
   event: QueueEventCatchUpResponse["events"][number],
 ): string {
@@ -908,6 +942,14 @@ export async function runCli(
 
     if (positional.length >= 1 && positional[0] === "watch") {
       return await runWatch(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "job" &&
+      positional[1] === "inspect"
+    ) {
+      return await runJobInspect(positional, context, json);
     }
 
     if (positional.length >= 1 && positional[0] === "trigger") {

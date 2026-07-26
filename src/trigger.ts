@@ -51,6 +51,34 @@ export interface DurableJob {
   readonly definitionSnapshotSha256: string;
 }
 
+export type AttemptState = "running" | "succeeded" | "failed";
+
+export type AttemptOutcomeCode =
+  | "COMMAND_SUCCEEDED"
+  | "COMMAND_EXITED_NONZERO"
+  | "COMMAND_TERMINATED_BY_SIGNAL"
+  | "COMMAND_START_FAILED";
+
+export interface DurableAttempt {
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly attemptNumber: number;
+  readonly state: AttemptState;
+  readonly claimedAt: string;
+  readonly finishedAt?: string;
+  readonly outcome?: {
+    readonly code: AttemptOutcomeCode;
+    readonly diagnostic: string;
+    readonly exitCode: number | null;
+    readonly exitSignal: string | null;
+  };
+}
+
+export interface JobInspection {
+  readonly job: DurableJob;
+  readonly attempts: readonly DurableAttempt[];
+}
+
 export interface TriggerValidationEvaluation {
   readonly definitionId: string;
   readonly definitionRevision: number;

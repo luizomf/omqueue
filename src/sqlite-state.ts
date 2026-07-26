@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 7;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 8;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -220,6 +220,79 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (7, 6);
+      `);
+    },
+  },
+  {
+    fromVersion: 7,
+    toVersion: 8,
+    purpose:
+      "add immutable Attempt history and ownership-fenced terminal command outcomes",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE attempts (
+          attempt_id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+          ownership_fence TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed')),
+          claimed_at TEXT NOT NULL,
+          finished_at TEXT,
+          outcome_code TEXT CHECK (outcome_code IN (
+            'COMMAND_SUCCEEDED',
+            'COMMAND_EXITED_NONZERO',
+            'COMMAND_TERMINATED_BY_SIGNAL',
+            'COMMAND_START_FAILED'
+          )),
+          exit_code INTEGER CHECK (exit_code IS NULL OR exit_code >= 0),
+          exit_signal TEXT CHECK (exit_signal IS NULL OR length(exit_signal) > 0),
+          diagnostic TEXT,
+          UNIQUE (job_id, attempt_number),
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT
+            ON UPDATE CASCADE,
+          CHECK (
+            (state = 'running' AND
+              finished_at IS NULL AND outcome_code IS NULL AND
+              exit_code IS NULL AND exit_signal IS NULL AND diagnostic IS NULL) OR
+            (state IN ('succeeded', 'failed') AND
+              finished_at IS NOT NULL AND outcome_code IS NOT NULL AND
+              diagnostic IS NOT NULL)
+          ),
+          CHECK (
+            state = 'running' OR
+            (state = 'succeeded' AND outcome_code = 'COMMAND_SUCCEEDED') OR
+            (state = 'failed' AND outcome_code != 'COMMAND_SUCCEEDED')
+          ),
+          CHECK (
+            outcome_code IS NULL OR
+            (outcome_code = 'COMMAND_SUCCEEDED' AND
+              exit_code = 0 AND exit_signal IS NULL) OR
+            (outcome_code = 'COMMAND_EXITED_NONZERO' AND
+              exit_code IS NOT NULL AND exit_code > 0 AND exit_signal IS NULL) OR
+            (outcome_code = 'COMMAND_TERMINATED_BY_SIGNAL' AND
+              exit_code IS NULL AND exit_signal IS NOT NULL) OR
+            (outcome_code = 'COMMAND_START_FAILED' AND
+              exit_code IS NULL AND exit_signal IS NULL)
+          )
+        ) STRICT;
+        CREATE INDEX attempts_by_job_attempt_number
+          ON attempts (job_id, attempt_number);
+        CREATE TRIGGER attempts_identity_immutable
+          BEFORE UPDATE OF attempt_id, job_id, attempt_number, ownership_fence, claimed_at
+          ON attempts
+          BEGIN
+            SELECT RAISE(ABORT, 'Attempt identity is immutable');
+          END;
+        CREATE TRIGGER attempts_terminal_outcome_immutable
+          BEFORE UPDATE OF state, finished_at, outcome_code, exit_code, exit_signal, diagnostic
+          ON attempts
+          WHEN OLD.state != 'running'
+          BEGIN
+            SELECT RAISE(ABORT, 'Attempt outcome is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (8, 7);
       `);
     },
   },

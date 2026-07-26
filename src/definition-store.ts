@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { type TerminalAttemptPacket } from "./attempt-protocol.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import type {
   DefinitionApplyDocument,
@@ -26,7 +27,11 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 import {
   evaluateTriggerInput,
   isWellFormedUnicode,
+  type AttemptOutcomeCode,
+  type AttemptState,
+  type DurableAttempt,
   type DurableJob,
+  type JobInspection,
   type JobState,
   type TriggerValidationEvaluation,
 } from "./trigger.js";
@@ -183,6 +188,36 @@ interface TriggerIdempotencyRow extends JobRow {
   readonly canonical_trigger_input_json: string;
 }
 
+interface AttemptRow {
+  readonly attempt_id: string;
+  readonly job_id: string;
+  readonly attempt_number: number;
+  readonly ownership_fence: string;
+  readonly state: string;
+  readonly claimed_at: string;
+  readonly finished_at: string | null;
+  readonly outcome_code: string | null;
+  readonly exit_code: number | null;
+  readonly exit_signal: string | null;
+  readonly diagnostic: string | null;
+}
+
+interface AttemptFinalizationRow extends AttemptRow {
+  readonly definition_id: string;
+  readonly definition_revision: number;
+  readonly job_state: string;
+}
+
+export interface ClaimedAttempt {
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly definitionId: string;
+  readonly definitionRevision: number;
+  readonly ownershipFence: string;
+  readonly command: DefinitionCommand;
+  readonly canonicalTriggerInput: string;
+}
+
 interface QueueEventRow {
   readonly event_id: number;
   readonly created_at: string;
@@ -258,6 +293,9 @@ export interface QueueState {
     input: unknown,
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
+  inspectJob(jobId: string): JobInspection;
+  claimNextQueuedJob(): ClaimedAttempt | undefined;
+  finalizeAttempt(packet: TerminalAttemptPacket): "finalized" | "ignored";
   catchUpEvents(
     limit: number,
     cursor?: QueueEventCursor,
@@ -285,6 +323,16 @@ function missingDefinition(definitionId: string): QueueDiagnosticError {
     evidence: { definitionId },
     nextAction:
       "Create a Definition without definitionId, or use a known definition identity.",
+  });
+}
+
+function missingJob(jobId: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "JOB_NOT_FOUND",
+    message: "Job does not exist.",
+    evidence: { jobId },
+    nextAction:
+      "Use a Job identity returned by Trigger or inspect Queue events.",
   });
 }
 
@@ -525,6 +573,131 @@ function durableJob(row: JobRow): DurableJob {
     triggerInputSha256: hashUtf8(row.trigger_input_json),
     definitionSnapshotSha256: hashUtf8(row.definition_snapshot_json),
   };
+}
+
+function parseAttemptState(value: unknown): AttemptState {
+  if (value === "running" || value === "succeeded" || value === "failed") {
+    return value;
+  }
+  throw malformedDefinitionState("attempt/state", "unknown Attempt state");
+}
+
+function parseAttemptOutcomeCode(value: unknown): AttemptOutcomeCode {
+  if (
+    value === "COMMAND_SUCCEEDED" ||
+    value === "COMMAND_EXITED_NONZERO" ||
+    value === "COMMAND_TERMINATED_BY_SIGNAL" ||
+    value === "COMMAND_START_FAILED"
+  ) {
+    return value;
+  }
+  throw malformedDefinitionState(
+    "attempt/outcomeCode",
+    "unknown Attempt outcome",
+  );
+}
+
+function durableAttempt(row: AttemptRow): DurableAttempt {
+  const state = parseAttemptState(row.state);
+  const attemptId = row.attempt_id;
+  const jobId = row.job_id;
+  const attemptNumber = parsePositiveSafeInteger(
+    row.attempt_number,
+    "attempt/attemptNumber",
+  );
+  const claimedAt = parseExactUtcInstant(row.claimed_at, "attempt/claimedAt");
+  if (state === "running") {
+    if (
+      row.finished_at !== null ||
+      row.outcome_code !== null ||
+      row.exit_code !== null ||
+      row.exit_signal !== null ||
+      row.diagnostic !== null
+    ) {
+      throw malformedDefinitionState(
+        "attempt/outcome",
+        "running Attempt contains terminal outcome fields",
+      );
+    }
+    return { attemptId, jobId, attemptNumber, state, claimedAt };
+  }
+  if (
+    row.finished_at === null ||
+    row.outcome_code === null ||
+    row.diagnostic === null
+  ) {
+    throw malformedDefinitionState(
+      "attempt/outcome",
+      "terminal Attempt is missing terminal outcome fields",
+    );
+  }
+  const outcomeCode = parseAttemptOutcomeCode(row.outcome_code);
+  if (
+    (state === "succeeded" && outcomeCode !== "COMMAND_SUCCEEDED") ||
+    (state === "failed" && outcomeCode === "COMMAND_SUCCEEDED") ||
+    (outcomeCode === "COMMAND_SUCCEEDED" &&
+      (row.exit_code !== 0 || row.exit_signal !== null)) ||
+    (outcomeCode === "COMMAND_EXITED_NONZERO" &&
+      (row.exit_code === null ||
+        row.exit_code <= 0 ||
+        row.exit_signal !== null)) ||
+    (outcomeCode === "COMMAND_TERMINATED_BY_SIGNAL" &&
+      (row.exit_code !== null || row.exit_signal === null)) ||
+    (outcomeCode === "COMMAND_START_FAILED" &&
+      (row.exit_code !== null || row.exit_signal !== null))
+  ) {
+    throw malformedDefinitionState(
+      "attempt/outcome",
+      "terminal Attempt outcome fields are inconsistent",
+    );
+  }
+  return {
+    attemptId,
+    jobId,
+    attemptNumber,
+    state,
+    claimedAt,
+    finishedAt: parseExactUtcInstant(row.finished_at, "attempt/finishedAt"),
+    outcome: {
+      code: outcomeCode,
+      diagnostic: row.diagnostic,
+      exitCode: row.exit_code,
+      exitSignal: row.exit_signal,
+    },
+  };
+}
+
+function jobPayload(row: JobRow): DefinitionApplyPayload {
+  let snapshot: DefinitionApplyDocument;
+  try {
+    snapshot = parseDefinitionApplyPayload(
+      parseJsonText(row.definition_snapshot_json, "job/definitionSnapshot"),
+    );
+  } catch {
+    throw malformedDefinitionState(
+      "job/definitionSnapshot",
+      "invalid Definition snapshot",
+    );
+  }
+  if (
+    snapshot.definitionId !== undefined ||
+    snapshot.baseRevision !== undefined
+  ) {
+    throw malformedDefinitionState(
+      "job/definitionSnapshot",
+      "snapshot contains apply identity fields",
+    );
+  }
+  const payload = extractDefinitionPayload(snapshot);
+  if (
+    canonicalDefinitionApplyPayload(payload) !== row.definition_snapshot_json
+  ) {
+    throw malformedDefinitionState(
+      "job/definitionSnapshot",
+      "expected canonical OMQueue JSON",
+    );
+  }
+  return payload;
 }
 
 function durableQueueEvent(row: QueueEventRow): QueueEvent {
@@ -1121,6 +1294,120 @@ export function openQueueState(
       :jobId,
       :createdAt
     )
+  `);
+
+  const inspectJobSql = database.prepare(`
+    SELECT
+      job_id,
+      definition_id,
+      definition_revision,
+      state,
+      created_at,
+      queued_at,
+      trigger_input_json,
+      definition_snapshot_json
+      FROM jobs
+     WHERE job_id = ?
+  `);
+
+  const inspectJobAttemptsSql = database.prepare(`
+    SELECT
+      attempt_id,
+      job_id,
+      attempt_number,
+      ownership_fence,
+      state,
+      claimed_at,
+      finished_at,
+      outcome_code,
+      exit_code,
+      exit_signal,
+      diagnostic
+      FROM attempts
+     WHERE job_id = ?
+     ORDER BY attempt_number ASC
+  `);
+
+  const nextQueuedJobSql = database.prepare(`
+    SELECT
+      job_id,
+      definition_id,
+      definition_revision,
+      state,
+      created_at,
+      queued_at,
+      trigger_input_json,
+      definition_snapshot_json
+      FROM jobs
+     WHERE state = 'queued'
+     ORDER BY queued_at ASC, job_id ASC
+     LIMIT 1
+  `);
+
+  const claimJobSql = database.prepare(`
+    UPDATE jobs
+       SET state = 'running'
+     WHERE job_id = ?
+       AND state = 'queued'
+  `);
+
+  const insertAttemptSql = database.prepare(`
+    INSERT INTO attempts (
+      attempt_id,
+      job_id,
+      attempt_number,
+      ownership_fence,
+      state,
+      claimed_at
+    ) VALUES (
+      :attemptId,
+      :jobId,
+      :attemptNumber,
+      :ownershipFence,
+      'running',
+      :claimedAt
+    )
+  `);
+
+  const findAttemptSql = database.prepare(`
+    SELECT
+      a.attempt_id,
+      a.job_id,
+      a.attempt_number,
+      a.ownership_fence,
+      a.state,
+      a.claimed_at,
+      a.finished_at,
+      a.outcome_code,
+      a.exit_code,
+      a.exit_signal,
+      a.diagnostic,
+      j.definition_id,
+      j.definition_revision,
+      j.state AS job_state
+      FROM attempts AS a
+      JOIN jobs AS j ON j.job_id = a.job_id
+     WHERE a.attempt_id = ?
+  `);
+
+  const finalizeAttemptSql = database.prepare(`
+    UPDATE attempts
+       SET state = :state,
+           finished_at = :finishedAt,
+           outcome_code = :outcomeCode,
+           exit_code = :exitCode,
+           exit_signal = :exitSignal,
+           diagnostic = :diagnostic
+     WHERE attempt_id = :attemptId
+       AND ownership_fence = :ownershipFence
+       AND state = 'running'
+  `);
+
+  const finalizeJobSql = database.prepare(`
+    UPDATE jobs
+       SET state = :state
+     WHERE job_id = :jobId
+       AND state = 'running'
   `);
 
   const deleteEventsByAgeSql = database.prepare(`
@@ -1889,6 +2176,129 @@ export function openQueueState(
           },
           error,
           "Stop external SQLite writers, verify Queue storage health, then retry the same Trigger with the same Idempotency key.",
+        );
+      }
+    },
+    inspectJob(jobId) {
+      if (typeof jobId !== "string" || jobId.length === 0) {
+        throw missingJob(jobId);
+      }
+      const job = inspectJobSql.get(jobId) as JobRow | undefined;
+      if (job === undefined) throw missingJob(jobId);
+      const attempts = inspectJobAttemptsSql.all(
+        jobId,
+      ) as unknown as AttemptRow[];
+      return {
+        job: durableJob(job),
+        attempts: attempts.map((attempt) => durableAttempt(attempt)),
+      };
+    },
+    claimNextQueuedJob() {
+      if ((nextQueuedJobSql.get() as JobRow | undefined) === undefined) {
+        return undefined;
+      }
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const job = nextQueuedJobSql.get() as JobRow | undefined;
+        if (job === undefined) {
+          database.exec("COMMIT");
+          return undefined;
+        }
+        const attemptId = randomUUID();
+        const ownershipFence = randomUUID();
+        claimJobSql.run(job.job_id);
+        insertAttemptSql.run({
+          attemptId,
+          jobId: job.job_id,
+          attemptNumber: 1,
+          ownershipFence,
+          claimedAt: now,
+        });
+        const payload = jobPayload(job);
+        database.exec("COMMIT");
+        return {
+          attemptId,
+          jobId: job.job_id,
+          definitionId: job.definition_id,
+          definitionRevision: parsePositiveSafeInteger(
+            job.definition_revision,
+            "job/definitionRevision",
+          ),
+          ownershipFence,
+          command: payload.command,
+          canonicalTriggerInput: job.trigger_input_json,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "DISPATCH_CLAIM_FAILED",
+          "Could not atomically claim the next queued Job.",
+          { databasePath },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry dispatch.",
+        );
+      }
+    },
+    finalizeAttempt(packet) {
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const attempt = findAttemptSql.get(packet.attemptId) as
+          AttemptFinalizationRow | undefined;
+        if (
+          attempt === undefined ||
+          attempt.job_id !== packet.jobId ||
+          attempt.ownership_fence !== packet.ownershipFence ||
+          attempt.state !== "running" ||
+          attempt.job_state !== "running"
+        ) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
+        const state =
+          packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
+        finalizeAttemptSql.run({
+          attemptId: packet.attemptId,
+          ownershipFence: packet.ownershipFence,
+          state,
+          finishedAt: packet.finishedAt,
+          outcomeCode: packet.outcomeCode,
+          exitCode: packet.exitCode,
+          exitSignal: packet.exitSignal,
+          diagnostic: packet.diagnostic,
+        });
+        finalizeJobSql.run({ jobId: packet.jobId, state });
+        appendEvent({
+          createdAt: packet.finishedAt,
+          eventCode: state === "succeeded" ? "JOB_SUCCEEDED" : "JOB_FAILED",
+          definitionId: attempt.definition_id,
+          definitionRevision: parsePositiveSafeInteger(
+            attempt.definition_revision,
+            "job/definitionRevision",
+          ),
+          jobId: packet.jobId,
+          details: {
+            attemptId: packet.attemptId,
+            attemptNumber: parsePositiveSafeInteger(
+              attempt.attempt_number,
+              "attempt/attemptNumber",
+            ),
+            outcomeCode: packet.outcomeCode,
+            state,
+          },
+        });
+        database.exec("COMMIT");
+        return "finalized";
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "ATTEMPT_FINALIZATION_FAILED",
+          "Could not durably finalize the Attempt terminal packet.",
+          { attemptId: packet.attemptId, jobId: packet.jobId },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry terminal packet collection.",
         );
       }
     },

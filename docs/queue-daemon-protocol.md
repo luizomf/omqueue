@@ -26,22 +26,23 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 7 and the oldest supported existing baseline is
+The current schema version is 8 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, and 6-to-7 steps.
-Existing supported databases are upgraded to version 7 in one transaction and
-gain immutable Definition revisions, durable
+version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, and 7-to-8
+steps. Existing supported databases are upgraded to version 8 in one transaction
+and gain immutable Definition revisions, durable
 `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
-installation-wide Trigger Idempotency bindings, and indexed Queue-event
-catch-up retention. Existing version 3 Definitions become `disabled` without
-rewriting their revisions or appending lifecycle events. The 4-to-5 step
-preserves populated Definition and Queue-event history while adding empty Job
-and Idempotency state. The 5-to-6 step preserves all Definitions, revisions,
-Jobs, Idempotency bindings, and events while making every existing Definition
-unarchived with its prior `disabled` or `enabled` status. The 6-to-7 step
-preserves those records while adding the retention index and preventing Queue
-event updates. A database already at version 7 is opened idempotently without
-another migration or backup.
+installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
+retention, and immutable Attempt outcomes. Existing version 3 Definitions become
+`disabled` without rewriting their revisions or appending lifecycle events. The
+4-to-5 step preserves populated Definition and Queue-event history while adding
+empty Job and Idempotency state. The 5-to-6 step preserves all Definitions,
+revisions, Jobs, Idempotency bindings, and events while making every existing
+Definition unarchived with its prior `disabled` or `enabled` status. The 6-to-7
+step preserves those records while adding the retention index and preventing
+Queue event updates. The 7-to-8 step preserves them while adding empty Attempt
+history and its immutability constraints. A database already at version 8 is
+opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -53,7 +54,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 7 fails before backup rotation, writable database
+A schema newer than version 8 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -106,11 +107,12 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, manual `trigger`, `event catch-up`, and the Definition
-operations `definition apply`, `definition enable`, `definition disable`,
-`definition archive`, `definition restore`, `definition inspect`, `definition
-list`, `definition revisions`, `definition readiness`, and `definition export`.
-`watch` uses its own dedicated acknowledged stream on a separate connection.
+support `status`, manual `trigger`, `job inspect`, `event catch-up`, and the
+Definition operations `definition apply`, `definition enable`, `definition
+disable`, `definition archive`, `definition restore`, `definition inspect`,
+`definition list`, `definition revisions`, `definition readiness`, and
+`definition export`. `watch` uses its own dedicated acknowledged stream on a
+separate connection.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -276,8 +278,8 @@ omqueue definition export <definition-id> [revision] [--json]
 
 `trigger` accepts one manual Trigger for the current revision of an enabled Job
 Definition. Acceptance creates one durable Job in public state `queued`, appends
-one `JOB_QUEUED` Queue event, and returns immediately without Dispatch or command
-execution:
+one `JOB_QUEUED` Queue event, and returns immediately without waiting for
+Dispatch or command completion:
 
 ```json
 {
@@ -316,7 +318,7 @@ OMQueue canonical JSON has these deterministic rules:
 
 Those exact UTF-8 bytes are used for the effective Trigger-input byte limit,
 Idempotency equality, immutable Job snapshot storage, its SHA-256 reference, and
-the future Command Runner standard input. Object member order and insignificant
+the Command Runner standard input. Object member order and insignificant
 source whitespace therefore do not make different Trigger requests.
 
 Before mutation, OMQueue computes the smaller of the loaded Host configuration
@@ -361,6 +363,36 @@ Duplicate object fields in the input document fail as
 revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
+
+## No-output Command execution and Attempt inspection
+
+The daemon claims queued Jobs into immutable Attempts and launches one detached,
+independent supervisor per claimed Attempt. The supervisor never writes SQLite.
+It resolves portable Path-root references against the loaded Host configuration,
+executes the snapshot's fixed executable and argument vector directly in the
+resolved working directory, and supplies no shell, PTY, interactive session, or
+Queue socket proxy.
+
+The command receives the complete canonical Trigger input once on standard input
+followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
+`PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities, and
+`TMPDIR`, `TMP`, and `TEMP` pointing to the private per-Attempt temporary
+directory. Output and Result capture are not part of this no-output slice.
+
+The supervisor owns a separate process group and atomically publishes one
+ownership-fenced terminal packet for mechanical success or ordinary failure.
+Only the daemon converts that packet into one immutable Attempt outcome, the
+terminal Job state, and one `JOB_SUCCEEDED` or `JOB_FAILED` Queue event. Complete
+descendant-group waiting, replay/reconciliation, Output, Result, resource-limit,
+Cancellation, timeout, and Retry behavior remain later delivery work.
+
+`job inspect` returns the immutable Job summary and its Attempts ordered by
+Attempt number, including exact claim and terminal timestamps plus mechanical
+outcome code, diagnostic, exit code, and signal when terminal:
+
+```sh
+omqueue job inspect <job-id> [--json]
+```
 
 ## Durable Queue-event catch-up and retention
 
