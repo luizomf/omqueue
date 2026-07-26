@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { homedir, userInfo } from "node:os";
 import {
   chmod,
@@ -29,6 +28,7 @@ import {
   QUEUE_SOCKET_NAME,
   type QueueStatus,
 } from "./protocol.js";
+import { captureProcessIdentity } from "./process-identity.js";
 import {
   runQueueMigrationGate,
   type QueueMigrationGateResult,
@@ -71,52 +71,7 @@ function isNodeError(error: unknown): error is NodeJS.ErrnoException {
 }
 
 async function processStartEvidence(pid: number): Promise<string> {
-  if (process.platform === "linux") {
-    const [stat, bootId] = await Promise.all([
-      readFile(`/proc/${pid}/stat`, "utf8"),
-      readFile("/proc/sys/kernel/random/boot_id", "utf8"),
-    ]);
-    const commandEnd = stat.lastIndexOf(")");
-    const fields = stat
-      .slice(commandEnd + 2)
-      .trim()
-      .split(/\s+/u);
-    const startTicks = fields[19];
-    if (commandEnd < 0 || startTicks === undefined) {
-      throw new Error("Linux process start evidence is unavailable");
-    }
-    return `linux:${bootId.trim()}:${startTicks}`;
-  }
-
-  if (process.platform === "darwin") {
-    return new Promise((resolve, reject) => {
-      const child = spawn("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
-        env: { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => (stdout += chunk));
-      child.stderr.on("data", (chunk: string) => (stderr += chunk));
-      child.once("error", reject);
-      child.once("close", (code) => {
-        const evidence = stdout.trim().replaceAll(/\s+/gu, " ");
-        if (code === 0 && evidence.length > 0) {
-          resolve(`darwin:${evidence}`);
-        } else {
-          reject(
-            new Error(
-              `ps did not return process start evidence (${code ?? "signal"}): ${stderr.trim()}`,
-            ),
-          );
-        }
-      });
-    });
-  }
-
-  throw new Error(`unsupported platform ${process.platform}`);
+  return (await captureProcessIdentity(pid)).startEvidence;
 }
 
 async function currentDaemonIdentity(): Promise<DaemonIdentity> {

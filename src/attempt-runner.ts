@@ -41,7 +41,7 @@ export function startAttemptRunner(
       const path = `${runtimeDirectory}/${name}`;
       const packet = await readTerminalAttemptPacket(path);
       if (packet === undefined) continue;
-      if (state.finalizeAttempt(packet) === "finalized") {
+      if (state.finalizeAttempt(packet) !== "ignored") {
         await unlink(path).catch(() => undefined);
       }
     }

@@ -1,0 +1,718 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import {
+  spawn,
+  type ChildProcess,
+  type ChildProcessWithoutNullStreams,
+} from "node:child_process";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import {
+  attemptRuntimeDirectory,
+  publishTerminalAttemptPacket,
+  readTerminalAttemptPacket,
+  type TerminalAttemptPacket,
+} from "../src/attempt-protocol.js";
+import { openQueueState } from "../src/definition-store.js";
+import { parseDefinitionApplyPayload } from "../src/definition.js";
+import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
+import {
+  captureProcessIdentity,
+  inspectProcessIdentity,
+  type ProcessIdentity,
+} from "../src/process-identity.js";
+import {
+  requestQueueDefinitionApply,
+  requestQueueDefinitionEnable,
+  requestQueueEventCatchUp,
+  requestQueueJobInspect,
+  requestQueueTrigger,
+} from "../src/protocol.js";
+import { runQueueMigrationGate } from "../src/sqlite-state.js";
+import type { JobInspection } from "../src/trigger.js";
+
+const cliPath = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "src",
+  "bin.js",
+);
+const WAIT_TIMEOUT_MS = 10_000;
+
+interface Installation {
+  readonly root: string;
+  readonly stateRoot: string;
+  readonly databasePath: string;
+  readonly socketPath: string;
+  readonly env: NodeJS.ProcessEnv;
+}
+
+interface RunningDaemon {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly output: { stdout: string; stderr: string };
+}
+
+interface FixtureProcesses {
+  readonly initialPid: number;
+  readonly memberPid: number;
+}
+
+function cloneConfiguration() {
+  return JSON.parse(
+    JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+  ) as typeof DEFAULT_HOST_CONFIGURATION;
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function waitUntil(
+  description: string,
+  condition: () => boolean | Promise<boolean>,
+): Promise<void> {
+  const deadline = Date.now() + WAIT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await delay(20);
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function createInstallation(): Promise<Installation> {
+  const root = await mkdtemp(join(tmpdir(), "oac-"));
+  const home = join(root, "home");
+  const configHome = join(root, "config");
+  const stateHome = join(root, "state");
+  const runtimeHome = join(root, "runtime");
+  await Promise.all([
+    mkdir(home, { mode: 0o700 }),
+    mkdir(configHome, { mode: 0o755 }),
+    mkdir(stateHome, { mode: 0o755 }),
+    mkdir(runtimeHome, { mode: 0o700 }),
+  ]);
+  await chmod(runtimeHome, 0o700);
+  const env = {
+    ...process.env,
+    HOME: home,
+    USER: "attempt-fixture-user",
+    LOGNAME: "attempt-fixture-login",
+    XDG_CONFIG_HOME: configHome,
+    XDG_STATE_HOME: stateHome,
+    XDG_RUNTIME_DIR: runtimeHome,
+  };
+  const hostDocument = join(root, "host.json");
+  const configuration = cloneConfiguration();
+  (configuration.pathRoots as Record<string, string>).workspace = root;
+  await writeFile(hostDocument, JSON.stringify(configuration), "utf8");
+  const applied = spawn(
+    process.execPath,
+    [cliPath, "config", "apply", hostDocument],
+    {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const result = await collectProcess(applied);
+  assert.equal(result.code, 0, result.stderr);
+  const stateRoot = join(stateHome, "omqueue");
+  return {
+    root,
+    stateRoot,
+    databasePath: join(stateRoot, "queue.sqlite3"),
+    socketPath: join(runtimeHome, "omqueue", "queue.sock"),
+    env,
+  };
+}
+
+async function collectProcess(child: ChildProcess): Promise<{
+  readonly code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  return await new Promise((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => (stdout += chunk));
+    child.stderr?.on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+async function runCli(
+  arguments_: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  readonly code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  return collectProcess(
+    spawn(process.execPath, [cliPath, ...arguments_], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    }),
+  );
+}
+
+function startDaemon(installation: Installation): RunningDaemon {
+  const child = spawn(process.execPath, [cliPath, "daemon", "run"], {
+    env: installation.env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const output = { stdout: "", stderr: "" };
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => (output.stdout += chunk));
+  child.stderr.on("data", (chunk: string) => (output.stderr += chunk));
+  return { child, output };
+}
+
+async function waitForSocket(
+  installation: Installation,
+  daemon: RunningDaemon,
+): Promise<void> {
+  await waitUntil("Queue daemon socket", async () => {
+    if (daemon.child.exitCode !== null || daemon.child.signalCode !== null) {
+      throw new Error(`Daemon exited during startup: ${daemon.output.stderr}`);
+    }
+    try {
+      return (
+        (await lstat(installation.socketPath)).isSocket() &&
+        daemon.output.stdout.includes("Queue daemon ready:")
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function stopDaemon(daemon: RunningDaemon): Promise<void> {
+  if (daemon.child.exitCode !== null || daemon.child.signalCode !== null)
+    return;
+  daemon.child.kill("SIGTERM");
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      daemon.child.kill("SIGKILL");
+      reject(new Error("Daemon did not stop after SIGTERM"));
+    }, 5_000);
+    daemon.child.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function writeProcessFixture(path: string): Promise<void> {
+  await writeFile(
+    path,
+    `
+      import { spawn } from "node:child_process";
+      import { access, writeFile } from "node:fs/promises";
+
+      const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+      const waitFor = async (path) => {
+        for (;;) {
+          try {
+            await access(path);
+            return;
+          } catch {
+            await delay(20);
+          }
+        }
+      };
+
+      const [mode, recordPath, initialReleasePath, memberReleasePath, exitCode] = process.argv.slice(2);
+      if (mode === "member") {
+        await waitFor(recordPath);
+        process.exit(0);
+      }
+      if (mode === "single") {
+        await writeFile(recordPath, JSON.stringify({ initialPid: process.pid, memberPid: process.pid }), "utf8");
+        await waitFor(initialReleasePath);
+        process.exit(Number(exitCode));
+      }
+
+      const member = spawn(
+        process.execPath,
+        [process.argv[1], "member", memberReleasePath, "unused", "unused", "0"],
+        {
+          detached: mode === "escaped",
+          env: process.env,
+          stdio: "ignore",
+        },
+      );
+      member.unref();
+      await writeFile(
+        recordPath,
+        JSON.stringify({ initialPid: process.pid, memberPid: member.pid }),
+        "utf8",
+      );
+      await waitFor(initialReleasePath);
+      process.exit(Number(exitCode));
+    `,
+    { mode: 0o755 },
+  );
+  await chmod(path, 0o755);
+}
+
+async function readFixtureProcesses(path: string): Promise<FixtureProcesses> {
+  let processes: FixtureProcesses | undefined;
+  await waitUntil(`fixture record ${path}`, async () => {
+    try {
+      const parsed = JSON.parse(
+        await readFile(path, "utf8"),
+      ) as Partial<FixtureProcesses>;
+      if (
+        !Number.isSafeInteger(parsed.initialPid) ||
+        (parsed.initialPid ?? 0) <= 0 ||
+        !Number.isSafeInteger(parsed.memberPid) ||
+        (parsed.memberPid ?? 0) <= 0
+      ) {
+        return false;
+      }
+      processes = parsed as FixtureProcesses;
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  assert.ok(processes !== undefined);
+  return processes;
+}
+
+async function waitForIdentityState(
+  identity: ProcessIdentity,
+  expected: "alive" | "dead",
+): Promise<void> {
+  await waitUntil(`process ${identity.pid} to be ${expected}`, async () => {
+    const inspection = await inspectProcessIdentity(identity);
+    return inspection.state === expected;
+  });
+}
+
+async function waitForTerminalJob(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<JobInspection> {
+  let terminal: JobInspection | undefined;
+  await waitUntil(`Job ${jobId} to become terminal`, async () => {
+    const inspection = await requestQueueJobInspect(env, jobId);
+    if (
+      inspection.job.state === "succeeded" ||
+      inspection.job.state === "failed"
+    ) {
+      terminal = inspection;
+      return true;
+    }
+    return false;
+  });
+  assert.ok(terminal !== undefined);
+  return terminal;
+}
+
+async function createEnabledDefinition(
+  installation: Installation,
+  fixturePath: string,
+  arguments_: readonly string[],
+): Promise<string> {
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: [fixturePath, ...arguments_],
+        workingDirectory: installation.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  return definition.definitionId;
+}
+
+function terminalEventsFor(
+  events: Awaited<ReturnType<typeof requestQueueEventCatchUp>>["events"],
+  jobId: string,
+) {
+  return events.filter(
+    (event) =>
+      event.jobId === jobId &&
+      (event.eventCode === "JOB_SUCCEEDED" || event.eventCode === "JOB_FAILED"),
+  );
+}
+
+test("process identity verification rejects stale start evidence for a live PID", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-process-identity-"));
+  const releasePath = join(root, "release");
+  const child = spawn(
+    process.execPath,
+    [
+      "-e",
+      "const fs=require('fs'); const p=process.argv[1]; const t=setInterval(()=>{if(fs.existsSync(p)){clearInterval(t);}},10)",
+      releasePath,
+    ],
+    { stdio: "ignore" },
+  );
+  t.after(async () => {
+    await writeFile(releasePath, "release", "utf8").catch(() => undefined);
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill("SIGTERM");
+    await rm(root, { recursive: true, force: true });
+  });
+  assert.ok(child.pid !== undefined);
+  const identity = await captureProcessIdentity(child.pid);
+  const matching = await inspectProcessIdentity(identity);
+  assert.equal(matching.state, "alive");
+  const stale = await inspectProcessIdentity({
+    pid: identity.pid,
+    startEvidence: `${identity.startEvidence}:stale`,
+  });
+  assert.equal(stale.state, "reused");
+  await writeFile(releasePath, "release", "utf8");
+  await new Promise<void>((resolve) => child.once("close", () => resolve()));
+  assert.deepEqual(await inspectProcessIdentity(identity), { state: "dead" });
+});
+
+test("Attempt completion waits for verified in-group descendants but leaves escaped processes wrapper-owned", async (t) => {
+  const installation = await createInstallation();
+  const fixturePath = join(installation.root, "process-fixture.mjs");
+  const groupRecord = join(installation.root, "group-record.json");
+  const groupInitialRelease = join(installation.root, "group-initial-release");
+  const groupMemberRelease = join(installation.root, "group-member-release");
+  const escapedRecord = join(installation.root, "escaped-record.json");
+  const escapedInitialRelease = join(
+    installation.root,
+    "escaped-initial-release",
+  );
+  const escapedMemberRelease = join(
+    installation.root,
+    "escaped-member-release",
+  );
+  await writeProcessFixture(fixturePath);
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    for (const path of [
+      groupInitialRelease,
+      groupMemberRelease,
+      escapedInitialRelease,
+      escapedMemberRelease,
+    ]) {
+      await writeFile(path, "release", "utf8").catch(() => undefined);
+    }
+    await stopDaemon(daemon);
+    await delay(100);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation, daemon);
+
+  const groupDefinitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    ["group", groupRecord, groupInitialRelease, groupMemberRelease, "23"],
+  );
+  const groupJob = await requestQueueTrigger(
+    installation.env,
+    groupDefinitionId,
+    "group-descendant",
+    null,
+  );
+  const groupProcesses = await readFixtureProcesses(groupRecord);
+  const initialIdentity = await captureProcessIdentity(
+    groupProcesses.initialPid,
+  );
+  const memberIdentity = await captureProcessIdentity(groupProcesses.memberPid);
+  const initialInspection = await inspectProcessIdentity(initialIdentity);
+  const memberInspection = await inspectProcessIdentity(memberIdentity);
+  assert.equal(initialInspection.state, "alive");
+  assert.equal(memberInspection.state, "alive");
+  assert.equal(
+    initialInspection.state === "alive"
+      ? initialInspection.snapshot.processGroupId
+      : undefined,
+    memberInspection.state === "alive"
+      ? memberInspection.snapshot.processGroupId
+      : undefined,
+  );
+
+  await writeFile(groupInitialRelease, "release", "utf8");
+  await waitForIdentityState(initialIdentity, "dead");
+  await waitForIdentityState(memberIdentity, "alive");
+  await delay(150);
+  const stillRunning = await requestQueueJobInspect(
+    installation.env,
+    groupJob.jobId,
+  );
+  assert.equal(stillRunning.job.state, "running");
+  assert.equal(stillRunning.attempts[0]?.state, "running");
+  const runningCli = await runCli(
+    ["job", "inspect", groupJob.jobId, "--json"],
+    installation.env,
+  );
+  assert.equal(runningCli.code, 0, runningCli.stderr);
+  assert.equal(
+    (JSON.parse(runningCli.stdout) as { job: JobInspection }).job.job.state,
+    "running",
+  );
+
+  await writeFile(groupMemberRelease, "release", "utf8");
+  const groupTerminal = await waitForTerminalJob(
+    installation.env,
+    groupJob.jobId,
+  );
+  assert.equal(groupTerminal.job.state, "failed");
+  assert.deepEqual(groupTerminal.attempts[0]?.outcome, {
+    code: "COMMAND_EXITED_NONZERO",
+    diagnostic: "Command exited with status 23.",
+    exitCode: 23,
+    exitSignal: null,
+  });
+
+  const escapedDefinitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    [
+      "escaped",
+      escapedRecord,
+      escapedInitialRelease,
+      escapedMemberRelease,
+      "0",
+    ],
+  );
+  const escapedJob = await requestQueueTrigger(
+    installation.env,
+    escapedDefinitionId,
+    "escaped-process",
+    null,
+  );
+  const escapedProcesses = await readFixtureProcesses(escapedRecord);
+  const escapedInitialIdentity = await captureProcessIdentity(
+    escapedProcesses.initialPid,
+  );
+  const escapedMemberIdentity = await captureProcessIdentity(
+    escapedProcesses.memberPid,
+  );
+  const escapedInitialInspection = await inspectProcessIdentity(
+    escapedInitialIdentity,
+  );
+  const escapedMemberInspection = await inspectProcessIdentity(
+    escapedMemberIdentity,
+  );
+  assert.equal(escapedInitialInspection.state, "alive");
+  assert.equal(escapedMemberInspection.state, "alive");
+  assert.notEqual(
+    escapedInitialInspection.state === "alive"
+      ? escapedInitialInspection.snapshot.processGroupId
+      : undefined,
+    escapedMemberInspection.state === "alive"
+      ? escapedMemberInspection.snapshot.processGroupId
+      : undefined,
+  );
+
+  await writeFile(escapedInitialRelease, "release", "utf8");
+  const escapedTerminal = await waitForTerminalJob(
+    installation.env,
+    escapedJob.jobId,
+  );
+  assert.equal(escapedTerminal.job.state, "succeeded");
+  await waitForIdentityState(escapedMemberIdentity, "alive");
+  await writeFile(escapedMemberRelease, "release", "utf8");
+  await waitForIdentityState(escapedMemberIdentity, "dead");
+
+  const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  assert.equal(terminalEventsFor(events, groupJob.jobId).length, 1);
+  assert.equal(terminalEventsFor(events, escapedJob.jobId).length, 1);
+});
+
+test("SQLite finalization rejects stale ownership and makes exact terminal-packet replay idempotent", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-domain-"));
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  const migration = await runQueueMigrationGate(stateRoot);
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration: cloneConfiguration(),
+    hostConfigurationFile: join(root, "host.json"),
+  });
+  t.after(async () => {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const admission = state.triggerJob(
+    definition.definitionId,
+    "domain-terminal-packet",
+    null,
+  );
+  assert.equal(admission.kind, "accepted");
+  assert.ok(admission.kind === "accepted");
+  const claimed = state.claimNextQueuedJob();
+  assert.ok(claimed !== undefined);
+  const packet: TerminalAttemptPacket = {
+    formatVersion: 1,
+    attemptId: claimed.attemptId,
+    jobId: claimed.jobId,
+    ownershipFence: claimed.ownershipFence,
+    finishedAt: "2026-07-26T12:00:00.000Z",
+    outcomeCode: "COMMAND_SUCCEEDED",
+    exitCode: 0,
+    exitSignal: null,
+    diagnostic: "Command exited successfully.",
+  };
+
+  assert.equal(
+    state.finalizeAttempt({ ...packet, ownershipFence: randomUUID() }),
+    "ignored",
+  );
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  assert.equal(state.finalizeAttempt(packet), "finalized");
+  assert.equal(state.finalizeAttempt(packet), "already-finalized");
+  assert.equal(
+    state.finalizeAttempt({
+      ...packet,
+      outcomeCode: "COMMAND_EXITED_NONZERO",
+      exitCode: 9,
+      diagnostic: "Command exited with status 9.",
+    }),
+    "ignored",
+  );
+  const inspection = state.inspectJob(claimed.jobId);
+  assert.equal(inspection.job.state, "succeeded");
+  assert.deepEqual(inspection.attempts[0]?.outcome, {
+    code: "COMMAND_SUCCEEDED",
+    diagnostic: "Command exited successfully.",
+    exitCode: 0,
+    exitSignal: null,
+  });
+  const terminalEvents = terminalEventsFor(
+    state.catchUpEvents(200).events,
+    claimed.jobId,
+  );
+  assert.equal(terminalEvents.length, 1);
+});
+
+test("terminal packets survive daemon downtime and exact duplicate replay is collected once", async (t) => {
+  const installation = await createInstallation();
+  const fixturePath = join(installation.root, "downtime-fixture.mjs");
+  const recordPath = join(installation.root, "downtime-record.json");
+  const releasePath = join(installation.root, "downtime-release");
+  const unusedMemberRelease = join(installation.root, "unused-member-release");
+  await writeProcessFixture(fixturePath);
+  const daemons: RunningDaemon[] = [];
+  t.after(async () => {
+    await writeFile(releasePath, "release", "utf8").catch(() => undefined);
+    for (const daemon of daemons) await stopDaemon(daemon);
+    await delay(100);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const firstDaemon = startDaemon(installation);
+  daemons.push(firstDaemon);
+  await waitForSocket(installation, firstDaemon);
+  const definitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    ["single", recordPath, releasePath, unusedMemberRelease, "0"],
+  );
+  const submitted = await requestQueueTrigger(
+    installation.env,
+    definitionId,
+    "daemon-downtime-terminal-packet",
+    null,
+  );
+  await readFixtureProcesses(recordPath);
+  const running = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  const attemptId = running.attempts[0]?.attemptId;
+  assert.ok(attemptId !== undefined);
+  assert.equal(running.job.state, "running");
+  await stopDaemon(firstDaemon);
+
+  await writeFile(releasePath, "release", "utf8");
+  const terminalPath = join(
+    attemptRuntimeDirectory(installation.stateRoot),
+    `${attemptId}.terminal.json`,
+  );
+  let packet: TerminalAttemptPacket | undefined;
+  await waitUntil(
+    "terminal packet publication during daemon downtime",
+    async () => {
+      packet = await readTerminalAttemptPacket(terminalPath);
+      return packet !== undefined;
+    },
+  );
+  assert.ok(packet !== undefined);
+
+  const secondDaemon = startDaemon(installation);
+  daemons.push(secondDaemon);
+  await waitForSocket(installation, secondDaemon);
+  const terminal = await waitForTerminalJob(installation.env, submitted.jobId);
+  assert.equal(terminal.job.state, "succeeded");
+  await waitUntil(
+    "terminal packet collection",
+    async () => !(await pathExists(terminalPath)),
+  );
+  await stopDaemon(secondDaemon);
+
+  await publishTerminalAttemptPacket(terminalPath, packet);
+  const thirdDaemon = startDaemon(installation);
+  daemons.push(thirdDaemon);
+  await waitForSocket(installation, thirdDaemon);
+  await waitUntil(
+    "duplicate terminal packet collection",
+    async () => !(await pathExists(terminalPath)),
+  );
+  const replayed = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  assert.deepEqual(replayed, terminal);
+  const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  assert.equal(terminalEventsFor(events, submitted.jobId).length, 1);
+});

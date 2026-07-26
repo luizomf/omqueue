@@ -295,7 +295,9 @@ export interface QueueState {
   ): TriggerAdmissionResult;
   inspectJob(jobId: string): JobInspection;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
-  finalizeAttempt(packet: TerminalAttemptPacket): "finalized" | "ignored";
+  finalizeAttempt(
+    packet: TerminalAttemptPacket,
+  ): "finalized" | "already-finalized" | "ignored";
   catchUpEvents(
     limit: number,
     cursor?: QueueEventCursor,
@@ -665,6 +667,25 @@ function durableAttempt(row: AttemptRow): DurableAttempt {
       exitSignal: row.exit_signal,
     },
   };
+}
+
+function packetMatchesTerminalAttempt(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+): boolean {
+  const terminalState =
+    packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
+  return (
+    attempt.job_id === packet.jobId &&
+    attempt.ownership_fence === packet.ownershipFence &&
+    attempt.state === terminalState &&
+    attempt.job_state === terminalState &&
+    attempt.finished_at === packet.finishedAt &&
+    attempt.outcome_code === packet.outcomeCode &&
+    attempt.exit_code === packet.exitCode &&
+    attempt.exit_signal === packet.exitSignal &&
+    attempt.diagnostic === packet.diagnostic
+  );
 }
 
 function jobPayload(row: JobRow): DefinitionApplyPayload {
@@ -2249,10 +2270,16 @@ export function openQueueState(
         if (
           attempt === undefined ||
           attempt.job_id !== packet.jobId ||
-          attempt.ownership_fence !== packet.ownershipFence ||
-          attempt.state !== "running" ||
-          attempt.job_state !== "running"
+          attempt.ownership_fence !== packet.ownershipFence
         ) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
+        if (packetMatchesTerminalAttempt(attempt, packet)) {
+          database.exec("COMMIT");
+          return "already-finalized";
+        }
+        if (attempt.state !== "running" || attempt.job_state !== "running") {
           database.exec("COMMIT");
           return "ignored";
         }

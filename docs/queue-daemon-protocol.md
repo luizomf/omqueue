@@ -379,12 +379,33 @@ followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
 `TMPDIR`, `TMP`, and `TEMP` pointing to the private per-Attempt temporary
 directory. Output and Result capture are not part of this no-output slice.
 
-The supervisor owns a separate process group and atomically publishes one
-ownership-fenced terminal packet for mechanical success or ordinary failure.
-Only the daemon converts that packet into one immutable Attempt outcome, the
-terminal Job state, and one `JOB_SUCCEEDED` or `JOB_FAILED` Queue event. Complete
-descendant-group waiting, replay/reconciliation, Output, Result, resource-limit,
-Cancellation, timeout, and Retry behavior remain later delivery work.
+The supervisor owns one exclusive Attempt process group. After the initial
+executable exits, the Attempt and Job remain `running` while any verified live
+Runner member of that owned group remains. The supervisor publishes terminal evidence
+only after the group is fully terminated, preserving the initial executable's
+mechanical exit code or signal as the Attempt outcome. Group observation is
+anchored to operating-system process-start identity and process-group membership;
+OMQueue never discovers or targets work by process name or by a reusable PID
+alone.
+
+A process that deliberately creates another process group or session has escaped
+the Attempt process group. OMQueue does not wait for or claim control of that
+process, and wrappers likewise own remote resources and their cleanup. The
+Attempt process group is a signaling and completion boundary, not a sandbox or
+containment guarantee.
+
+The supervisor atomically publishes one private ownership-fenced terminal packet
+for mechanical success or ordinary failure. Only the daemon converts matching
+evidence into one immutable Attempt outcome, terminal Job state, and one
+`JOB_SUCCEEDED` or `JOB_FAILED` Queue event. A stale or mismatched ownership fence
+cannot finalize the Attempt. An exact duplicate packet or a packet retained while
+the daemon was unavailable is collected idempotently: replay produces no second
+transition or terminal Queue event. The packet remains private mechanical
+evidence rather than Queue state or a client interface.
+
+Supervisor reconnect, recovery readiness barriers, leases and reconciliation,
+Output, Result, resource limits, Cancellation, timeout, and Retry remain later
+delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
