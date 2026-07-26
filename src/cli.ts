@@ -21,6 +21,7 @@ import {
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueJobInspect,
+  requestQueueOutputRead,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
   openQueueEventWatch,
@@ -34,14 +35,22 @@ import {
   type QueueStatus,
 } from "./protocol.js";
 import type { JobInspection } from "./trigger.js";
+import type {
+  LosslessOutputPayload,
+  OutputReadResult,
+  OutputView,
+} from "./output.js";
 import {
   parseTriggerInputDocument,
   type TriggerValidationPage,
 } from "./trigger.js";
 
 interface CliIo {
-  readonly stdout: { write(chunk: string): unknown };
-  readonly stderr: { write(chunk: string): unknown };
+  readonly stdout: {
+    write(chunk: string | Uint8Array): unknown;
+    once?(event: "drain", listener: () => void): unknown;
+  };
+  readonly stderr: { write(chunk: string | Uint8Array): unknown };
 }
 
 export interface CliContext {
@@ -73,11 +82,19 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue job inspect', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue job inspect', 'omqueue output read', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
   });
+}
+
+function terminalSafeJson(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/gu,
+    (character) =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 function renderJson(
@@ -86,7 +103,7 @@ function renderJson(
   error = false,
 ): void {
   const stream = error ? io.stderr : io.stdout;
-  stream.write(`${JSON.stringify(value)}\n`);
+  stream.write(`${terminalSafeJson(value)}\n`);
 }
 
 function renderReadinessPage(
@@ -210,6 +227,20 @@ function parseIntArg(value: string, path: string): number {
       message: "Expected a positive integer argument.",
       evidence: { path, value },
       nextAction: "Use a positive safe integer and retry the command.",
+    });
+  }
+  return parsed;
+}
+
+function parseByteCursor(value: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new QueueDiagnosticError({
+      code: "CLI_USAGE_INVALID",
+      message: "Expected a non-negative Output byte cursor.",
+      evidence: { path: "/cursor", value },
+      nextAction:
+        "Use a non-negative safe-integer byte offset and retry 'omqueue output read'.",
     });
   }
   return parsed;
@@ -569,6 +600,16 @@ async function runDefinitionExport(
   return 0;
 }
 
+function renderOutputView(
+  io: CliIo,
+  stream: "stdout" | "stderr",
+  output: OutputView,
+): void {
+  io.stdout.write(
+    `Output ${stream}: artifactId=${output.artifactId} totalBytes=${output.totalBytes} omittedBytes=${output.omittedBytes} first=${terminalSafeJson(output.first)} tail=${terminalSafeJson(output.tail)}\n`,
+  );
+}
+
 function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   const { job } = inspection;
   io.stdout.write(
@@ -582,6 +623,8 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
     io.stdout.write(
       `Attempt ${attempt.attemptNumber} ${attempt.attemptId} ${attempt.state} claimedAt=${attempt.claimedAt}${attempt.finishedAt === undefined ? "" : ` finishedAt=${attempt.finishedAt}`}${outcome}\n`,
     );
+    renderOutputView(io, "stdout", attempt.output.stdout);
+    renderOutputView(io, "stderr", attempt.output.stderr);
   }
 }
 
@@ -598,6 +641,106 @@ async function runJobInspect(
   } else {
     renderJobInspection(context.io, job);
   }
+  return 0;
+}
+
+function outputPayloadBytes(payload: LosslessOutputPayload): Buffer {
+  return payload.encoding === "utf8"
+    ? Buffer.from(payload.text, "utf8")
+    : Buffer.from(payload.base64, "base64");
+}
+
+function renderOutputRead(io: CliIo, output: OutputReadResult): void {
+  io.stdout.write(
+    `Output ${output.artifactId}: bytes=${output.startByte}..${output.endByte} totalBytes=${output.totalBytes} nextCursor=${output.nextCursor} payload=${terminalSafeJson(output.payload)}\n`,
+  );
+  io.stdout.write(`Next action: ${output.nextAction}\n`);
+}
+
+async function writeRawOutput(io: CliIo, bytes: Uint8Array): Promise<void> {
+  const accepted = io.stdout.write(bytes);
+  if (accepted === false && io.stdout.once !== undefined) {
+    await new Promise<void>((resolve) => io.stdout.once?.("drain", resolve));
+  }
+}
+
+async function runOutputRead(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (
+    positional[0] !== "output" ||
+    positional[1] !== "read" ||
+    positional[2] === undefined
+  ) {
+    throw usageDiagnostic();
+  }
+  const artifactId = positional[2];
+  let cursor = 0;
+  let raw = false;
+  for (let index = 3; index < positional.length; index += 1) {
+    const argument = positional[index];
+    if (argument === "--raw") {
+      if (raw) throw usageDiagnostic();
+      raw = true;
+      continue;
+    }
+    if (argument === "--cursor") {
+      const value = positional[index + 1];
+      if (value === undefined) throw usageDiagnostic();
+      cursor = parseByteCursor(value);
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+  if (raw && json) throw usageDiagnostic();
+
+  if (!raw) {
+    const output = await requestQueueOutputRead(
+      context.env,
+      artifactId,
+      cursor,
+    );
+    if (json) {
+      renderJson(context.io, {
+        ok: true,
+        operation: "output read",
+        output,
+      });
+    } else {
+      renderOutputRead(context.io, output);
+    }
+    return 0;
+  }
+
+  let nextCursor = cursor;
+  let endpoint: number | undefined;
+  do {
+    const output = await requestQueueOutputRead(
+      context.env,
+      artifactId,
+      nextCursor,
+    );
+    endpoint ??= output.totalBytes;
+    if (
+      output.startByte !== nextCursor ||
+      output.totalBytes < endpoint ||
+      (output.endByte <= nextCursor && nextCursor < endpoint)
+    ) {
+      throw new QueueDiagnosticError({
+        code: "PROTOCOL_RESPONSE_MALFORMED",
+        message: "Queue daemon returned inconsistent Output cursor evidence.",
+        evidence: { artifactId, requestedCursor: nextCursor },
+        nextAction: "Restart the Queue daemon and retry the raw Output read.",
+      });
+    }
+    const bytes = outputPayloadBytes(output.payload);
+    const remaining = endpoint - output.startByte;
+    await writeRawOutput(context.io, bytes.subarray(0, remaining));
+    nextCursor = output.nextCursor;
+  } while (nextCursor < (endpoint ?? cursor));
   return 0;
 }
 
@@ -950,6 +1093,14 @@ export async function runCli(
       positional[1] === "inspect"
     ) {
       return await runJobInspect(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "output" &&
+      positional[1] === "read"
+    ) {
+      return await runOutputRead(positional, context, json);
     }
 
     if (positional.length >= 1 && positional[0] === "trigger") {

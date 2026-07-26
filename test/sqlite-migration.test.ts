@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
+import { requestQueueJobInspect } from "../src/protocol.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
   applyHostConfiguration,
@@ -559,6 +560,92 @@ async function createVersion7Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion8Database(path: string): Promise<void> {
+  await createVersion7Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE TABLE attempts (
+        attempt_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+        ownership_fence TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed')),
+        claimed_at TEXT NOT NULL,
+        finished_at TEXT,
+        outcome_code TEXT CHECK (outcome_code IN (
+          'COMMAND_SUCCEEDED',
+          'COMMAND_EXITED_NONZERO',
+          'COMMAND_TERMINATED_BY_SIGNAL',
+          'COMMAND_START_FAILED'
+        )),
+        exit_code INTEGER CHECK (exit_code IS NULL OR exit_code >= 0),
+        exit_signal TEXT CHECK (exit_signal IS NULL OR length(exit_signal) > 0),
+        diagnostic TEXT,
+        UNIQUE (job_id, attempt_number),
+        FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+          ON DELETE RESTRICT
+          ON UPDATE CASCADE,
+        CHECK (
+          (state = 'running' AND
+            finished_at IS NULL AND outcome_code IS NULL AND
+            exit_code IS NULL AND exit_signal IS NULL AND diagnostic IS NULL) OR
+          (state IN ('succeeded', 'failed') AND
+            finished_at IS NOT NULL AND outcome_code IS NOT NULL AND
+            diagnostic IS NOT NULL)
+        ),
+        CHECK (
+          state = 'running' OR
+          (state = 'succeeded' AND outcome_code = 'COMMAND_SUCCEEDED') OR
+          (state = 'failed' AND outcome_code != 'COMMAND_SUCCEEDED')
+        ),
+        CHECK (
+          outcome_code IS NULL OR
+          (outcome_code = 'COMMAND_SUCCEEDED' AND
+            exit_code = 0 AND exit_signal IS NULL) OR
+          (outcome_code = 'COMMAND_EXITED_NONZERO' AND
+            exit_code IS NOT NULL AND exit_code > 0 AND exit_signal IS NULL) OR
+          (outcome_code = 'COMMAND_TERMINATED_BY_SIGNAL' AND
+            exit_code IS NULL AND exit_signal IS NOT NULL) OR
+          (outcome_code = 'COMMAND_START_FAILED' AND
+            exit_code IS NULL AND exit_signal IS NULL)
+        )
+      ) STRICT;
+      CREATE INDEX attempts_by_job_attempt_number
+        ON attempts (job_id, attempt_number);
+      CREATE TRIGGER attempts_identity_immutable
+        BEFORE UPDATE OF attempt_id, job_id, attempt_number, ownership_fence, claimed_at
+        ON attempts
+        BEGIN
+          SELECT RAISE(ABORT, 'Attempt identity is immutable');
+        END;
+      CREATE TRIGGER attempts_terminal_outcome_immutable
+        BEFORE UPDATE OF state, finished_at, outcome_code, exit_code, exit_signal, diagnostic
+        ON attempts
+        WHEN OLD.state != 'running'
+        BEGIN
+          SELECT RAISE(ABORT, 'Attempt outcome is immutable');
+        END;
+      UPDATE jobs SET state = 'succeeded' WHERE job_id = 'version-5-job';
+      INSERT INTO attempts (
+        attempt_id, job_id, attempt_number, ownership_fence, state,
+        claimed_at, finished_at, outcome_code, exit_code, diagnostic
+      ) VALUES (
+        'version-8-attempt', 'version-5-job', 1, 'version-8-fence',
+        'succeeded', '2026-01-01T00:00:03.000Z',
+        '2026-01-01T00:00:04.000Z', 'COMMAND_SUCCEEDED', 0,
+        'Command exited successfully.'
+      );
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (8, 7);
+      PRAGMA user_version = 8;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -679,6 +766,48 @@ function inspectAttemptSchema(path: string): {
   }
 }
 
+function inspectOutputSchema(path: string): {
+  readonly outputColumns: boolean;
+  readonly stdoutIndex: boolean;
+  readonly stderrIndex: boolean;
+  readonly associationUnique: boolean;
+} {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    const columns = tableExists(database, "attempts")
+      ? (
+          database
+            .prepare("PRAGMA table_info(attempts)")
+            .all() as unknown as ReadonlyArray<{ readonly name: string }>
+        ).map((column) => column.name)
+      : [];
+    const schemaObjectExists = (
+      type: "index" | "trigger",
+      name: string,
+    ): boolean =>
+      database
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?")
+        .get(type, name) !== undefined;
+    return {
+      outputColumns: [
+        "output_capture",
+        "stdout_artifact_id",
+        "stderr_artifact_id",
+        "stdout_bytes",
+        "stderr_bytes",
+      ].every((column) => columns.includes(column)),
+      stdoutIndex: schemaObjectExists("index", "attempts_by_stdout_artifact"),
+      stderrIndex: schemaObjectExists("index", "attempts_by_stderr_artifact"),
+      associationUnique: schemaObjectExists(
+        "trigger",
+        "attempts_output_artifacts_unique",
+      ),
+    };
+  } finally {
+    database.close();
+  }
+}
+
 function createRollbackJournalVersion1Database(path: string): void {
   const database = new DatabaseSync(path);
   try {
@@ -747,6 +876,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 7,
+        toVersion: 8,
+      },
+      {
+        fromVersion: 8,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -783,6 +916,12 @@ test("fresh initialization and repeated attached startup are idempotent", async 
     byJobAttemptNumber: true,
     identityImmutable: true,
     terminalOutcomeImmutable: true,
+  });
+  assert.deepEqual(inspectOutputSchema(installation.databasePath), {
+    outputColumns: true,
+    stdoutIndex: true,
+    stderrIndex: true,
+    associationUnique: true,
   });
   await assert.rejects(lstat(installation.backupPath), { code: "ENOENT" });
 
@@ -890,7 +1029,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9],
   });
 });
 
@@ -915,7 +1054,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -1036,7 +1175,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
   } finally {
     migrated.close();
@@ -1125,6 +1264,123 @@ test("populated schema version 7 gains immutable Attempt history without changin
     identityImmutable: false,
     terminalOutcomeImmutable: false,
   });
+});
+
+test("populated schema version 8 gains fenced Output metadata without rewriting Attempt history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion8Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  const migratedInspection = await requestQueueJobInspect(
+    installation.env,
+    "version-5-job",
+  );
+  await stopDaemon(daemon);
+
+  assert.equal(migratedInspection.job.state, "succeeded");
+  assert.equal(migratedInspection.attempts[0]?.output.stdout.totalBytes, 0);
+  assert.equal(migratedInspection.attempts[0]?.output.stderr.totalBytes, 0);
+  assert.equal(
+    JSON.stringify(migratedInspection).includes(installation.root),
+    false,
+  );
+  assert.equal(
+    inspectDatabase(installation.databasePath).version,
+    CURRENT_QUEUE_SCHEMA_VERSION,
+  );
+  assert.deepEqual(inspectOutputSchema(installation.databasePath), {
+    outputColumns: true,
+    stdoutIndex: true,
+    stderrIndex: true,
+    associationUnique: true,
+  });
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const attempt = migrated
+      .prepare(
+        `
+        SELECT attempt_id, state, output_capture, stdout_artifact_id,
+               stderr_artifact_id, stdout_bytes, stderr_bytes
+          FROM attempts
+         WHERE attempt_id = 'version-8-attempt'
+      `,
+      )
+      .get() as Record<string, unknown>;
+    assert.equal(attempt.attempt_id, "version-8-attempt");
+    assert.equal(attempt.state, "succeeded");
+    assert.equal(attempt.output_capture, 0);
+    assert.equal(typeof attempt.stdout_artifact_id, "string");
+    assert.equal(typeof attempt.stderr_artifact_id, "string");
+    assert.notEqual(attempt.stdout_artifact_id, attempt.stderr_artifact_id);
+    assert.equal(attempt.stdout_bytes, 0);
+    assert.equal(attempt.stderr_bytes, 0);
+  } finally {
+    migrated.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 8);
+  assert.deepEqual(inspectOutputSchema(installation.backupPath), {
+    outputColumns: false,
+    stdoutIndex: false,
+    stderrIndex: false,
+    associationUnique: false,
+  });
+});
+
+test("a failed schema version 8 Output migration rolls back the complete Attempt table replacement", async (t) => {
+  const installation = await createInstallation();
+  await createVersion8Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 9) {
+          throw new Error("deterministic Output migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+
+  assert.equal(inspectDatabase(installation.databasePath).version, 8);
+  assert.deepEqual(inspectOutputSchema(installation.databasePath), {
+    outputColumns: false,
+    stdoutIndex: false,
+    stderrIndex: false,
+    associationUnique: false,
+  });
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(rolledBack
+          .prepare(
+            "SELECT attempt_id, state, outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        attempt_id: "version-8-attempt",
+        state: "succeeded",
+        outcome_code: "COMMAND_SUCCEEDED",
+      },
+    );
+  } finally {
+    rolledBack.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 8);
 });
 
 test("a failed schema version 6 Queue event migration rolls back indexes and preserves history", async (t) => {

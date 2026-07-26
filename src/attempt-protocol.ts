@@ -3,6 +3,12 @@ import { chmod, mkdir, open, readFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalJson } from "./canonical-json.js";
 import type { DefinitionCommand } from "./definition.js";
+import {
+  prepareOutputArtifactPaths,
+  type AttemptOutputArtifactIds,
+  type AttemptOutputArtifactPaths,
+  type TerminalAttemptOutput,
+} from "./output.js";
 
 export const COMMAND_PATH =
   "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -33,6 +39,7 @@ export interface AttemptLaunch {
   readonly startFailureDiagnostic: string | null;
   readonly canonicalTriggerInput: string;
   readonly environment: Readonly<Record<string, string>>;
+  readonly output: AttemptOutputArtifactPaths;
   readonly terminalPacketPath: string;
 }
 
@@ -46,6 +53,8 @@ export interface TerminalAttemptPacket {
   readonly exitCode: number | null;
   readonly exitSignal: string | null;
   readonly diagnostic: string;
+  /** Absent only for a terminal packet published by a pre-Output supervisor. */
+  readonly output?: TerminalAttemptOutput;
 }
 
 export interface ClaimedAttemptLaunchInput {
@@ -57,6 +66,7 @@ export interface ClaimedAttemptLaunchInput {
   readonly command: DefinitionCommand | null;
   readonly startFailureDiagnostic: string | null;
   readonly canonicalTriggerInput: string;
+  readonly outputArtifacts: AttemptOutputArtifactIds;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -159,6 +169,52 @@ function isCommandEnvironment(
   );
 }
 
+function isArtifactId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    Buffer.byteLength(value, "utf8") <= 256
+  );
+}
+
+function isOutputArtifactPaths(
+  value: unknown,
+): value is AttemptOutputArtifactPaths {
+  if (!isRecord(value) || !isRecord(value.stdout) || !isRecord(value.stderr)) {
+    return false;
+  }
+  const validStream = (stream: Record<string, unknown>): boolean =>
+    Object.keys(stream).length === 2 &&
+    isArtifactId(stream.artifactId) &&
+    typeof stream.path === "string" &&
+    stream.path.length > 0;
+  return (
+    Object.keys(value).length === 2 &&
+    validStream(value.stdout) &&
+    validStream(value.stderr) &&
+    value.stdout.artifactId !== value.stderr.artifactId
+  );
+}
+
+function isTerminalAttemptOutput(
+  value: unknown,
+): value is TerminalAttemptOutput {
+  if (!isRecord(value) || !isRecord(value.stdout) || !isRecord(value.stderr)) {
+    return false;
+  }
+  const validStream = (stream: Record<string, unknown>): boolean =>
+    Object.keys(stream).length === 2 &&
+    isArtifactId(stream.artifactId) &&
+    Number.isSafeInteger(stream.totalBytes) &&
+    (stream.totalBytes as number) >= 0;
+  return (
+    Object.keys(value).length === 2 &&
+    validStream(value.stdout) &&
+    validStream(value.stderr) &&
+    value.stdout.artifactId !== value.stderr.artifactId
+  );
+}
+
 function terminalOutcomeCode(value: unknown): value is AttemptOutcomeCode {
   return (
     value === "COMMAND_SUCCEEDED" ||
@@ -242,6 +298,10 @@ export async function writeAttemptLaunch(
   await mkdir(temporaryDirectory, { mode: 0o700 });
   await chmod(temporaryDirectory, 0o700);
   const terminalPath = terminalPacketPath(runtimeDirectory, attempt.attemptId);
+  const output = await prepareOutputArtifactPaths(
+    stateRoot,
+    attempt.outputArtifacts,
+  );
   const launch: AttemptLaunch = {
     formatVersion: 1,
     attemptId: attempt.attemptId,
@@ -253,6 +313,7 @@ export async function writeAttemptLaunch(
     startFailureDiagnostic: attempt.startFailureDiagnostic,
     canonicalTriggerInput: attempt.canonicalTriggerInput,
     environment: commandEnvironment(identity, attempt, temporaryDirectory),
+    output,
     terminalPacketPath: terminalPath,
   };
   const launchPath = join(
@@ -276,6 +337,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     "startFailureDiagnostic",
     "canonicalTriggerInput",
     "environment",
+    "output",
     "terminalPacketPath",
   ];
   if (
@@ -302,6 +364,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
       definitionId: value.definitionId,
       definitionRevision: value.definitionRevision as number,
     }) ||
+    !isOutputArtifactPaths(value.output) ||
     typeof value.terminalPacketPath !== "string" ||
     value.terminalPacketPath.length === 0
   ) {
@@ -318,6 +381,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     startFailureDiagnostic: value.startFailureDiagnostic as string | null,
     canonicalTriggerInput: value.canonicalTriggerInput,
     environment: value.environment,
+    output: value.output,
     terminalPacketPath: value.terminalPacketPath,
   };
 }
@@ -337,9 +401,12 @@ export function parseTerminalAttemptPacket(
     "exitSignal",
     "diagnostic",
   ];
+  const hasOutput = Object.hasOwn(value, "output");
   if (
-    Object.keys(value).length !== expectedFields.length ||
-    Object.keys(value).some((field) => !expectedFields.includes(field)) ||
+    Object.keys(value).length !== expectedFields.length + (hasOutput ? 1 : 0) ||
+    Object.keys(value).some(
+      (field) => field !== "output" && !expectedFields.includes(field),
+    ) ||
     value.formatVersion !== 1 ||
     !isUuid(value.attemptId) ||
     !isUuid(value.jobId) ||
@@ -354,7 +421,8 @@ export function parseTerminalAttemptPacket(
         value.exitSignal.length === 0)) ||
     typeof value.diagnostic !== "string" ||
     value.diagnostic.length === 0 ||
-    value.diagnostic.length > 1024
+    value.diagnostic.length > 1024 ||
+    (hasOutput && !isTerminalAttemptOutput(value.output))
   ) {
     return undefined;
   }
@@ -382,6 +450,7 @@ export function parseTerminalAttemptPacket(
     exitCode: value.exitCode as number | null,
     exitSignal: value.exitSignal as string | null,
     diagnostic: value.diagnostic,
+    ...(hasOutput ? { output: value.output as TerminalAttemptOutput } : {}),
   };
 }
 

@@ -28,6 +28,10 @@ import { openQueueState } from "../src/definition-store.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 import {
+  ensureOutputArtifactDirectory,
+  outputArtifactPath,
+} from "../src/output.js";
+import {
   captureProcessIdentity,
   inspectProcessIdentity,
   type ProcessIdentity,
@@ -262,7 +266,10 @@ async function writeProcessFixture(path: string): Promise<void> {
         {
           detached: mode === "escaped",
           env: process.env,
-          stdio: "ignore",
+          stdio:
+            mode === "escaped"
+              ? ["ignore", "inherit", "inherit"]
+              : "ignore",
         },
       );
       member.unref();
@@ -592,6 +599,19 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   assert.ok(admission.kind === "accepted");
   const claimed = state.claimNextQueuedJob();
   assert.ok(claimed !== undefined);
+  await ensureOutputArtifactDirectory(stateRoot);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      Buffer.alloc(0),
+      { mode: 0o600 },
+    ),
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stderr),
+      Buffer.alloc(0),
+      { mode: 0o600 },
+    ),
+  ]);
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,
     attemptId: claimed.attemptId,
@@ -602,10 +622,37 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     exitCode: 0,
     exitSignal: null,
     diagnostic: "Command exited successfully.",
+    output: {
+      stdout: {
+        artifactId: claimed.outputArtifacts.stdout,
+        totalBytes: 0,
+      },
+      stderr: {
+        artifactId: claimed.outputArtifacts.stderr,
+        totalBytes: 0,
+      },
+    },
   };
 
   assert.equal(
     state.finalizeAttempt({ ...packet, ownershipFence: randomUUID() }),
+    "ignored",
+  );
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  assert.equal(
+    state.finalizeAttempt({
+      ...packet,
+      output: {
+        stdout: {
+          artifactId: claimed.outputArtifacts.stdout,
+          totalBytes: 1,
+        },
+        stderr: {
+          artifactId: claimed.outputArtifacts.stderr,
+          totalBytes: 0,
+        },
+      },
+    }),
     "ignored",
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");

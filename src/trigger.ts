@@ -2,6 +2,7 @@ import { TextDecoder } from "node:util";
 import { Ajv2020, type AnySchema, type ErrorObject } from "ajv/dist/2020.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
+import type { AttemptOutput } from "./output.js";
 import type {
   DiagnosticFinding,
   DiagnosticSummaryEntry,
@@ -65,6 +66,7 @@ export interface DurableAttempt {
   readonly attemptNumber: number;
   readonly state: AttemptState;
   readonly claimedAt: string;
+  readonly output: AttemptOutput;
   readonly finishedAt?: string;
   readonly outcome?: {
     readonly code: AttemptOutcomeCode;
