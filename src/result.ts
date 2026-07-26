@@ -6,6 +6,8 @@ import {
   lstatSync,
   openSync,
   readSync,
+  rmdirSync,
+  unlinkSync,
   type BigIntStats,
   type Stats,
 } from "node:fs";
@@ -28,6 +30,12 @@ export interface ResultArtifactReference {
   readonly artifactId: string;
   readonly totalBytes: number;
   readonly sha256: string;
+}
+
+export interface ResultArtifactView extends ResultArtifactReference {
+  readonly availability: "available" | "expired";
+  readonly expiresAt: string;
+  readonly expiredAt: string | null;
 }
 
 export interface ResultPlaceholderIdentity {
@@ -322,6 +330,48 @@ export async function removeAbsentResultPublication(
     unlink(publication.stagingPath),
   ]);
   await rmdir(publication.publicationDirectory);
+}
+
+export async function removeResultArtifactBytes(
+  stateRoot: string,
+  artifactId: string,
+): Promise<void> {
+  const directory = resultArtifactDirectory(stateRoot, artifactId);
+  try {
+    await unlink(resultArtifactPath(stateRoot, artifactId));
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT"
+    )) {
+      throw error;
+    }
+  }
+  await rmdir(directory).catch(() => undefined);
+}
+
+export function removeResultArtifactBytesSync(
+  stateRoot: string,
+  artifactId: string,
+): void {
+  const directory = resultArtifactDirectory(stateRoot, artifactId);
+  try {
+    unlinkSync(resultArtifactPath(stateRoot, artifactId));
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT"
+    )) {
+      throw error;
+    }
+  }
+  try {
+    rmdirSync(directory);
+  } catch {
+    // Empty publication-directory cleanup is best effort after bytes are gone.
+  }
 }
 
 export function validateDurableResultArtifact(

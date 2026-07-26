@@ -59,10 +59,17 @@ heartbeats every `leaseHeartbeatMs`; no new verified heartbeat for
 `leaseStaleAfterMs` starts a `reconciliationWindowMs` reconnect window without
 authorizing redelivery. These values are loaded once at daemon startup.
 `resources` contains host-wide
-ceilings that later Job Definition behavior may only lower. `retention`
-contains the artifact lifetime and both Queue-event retention bounds. The Queue
-removes an event when either its age reaches `eventMs` or keeping it would
-exceed `eventCount`, whichever bound is reached first. Cleanup runs atomically
+ceilings that later Job Definition behavior may only lower. `retention` contains the artifact lifetime and both Queue-event retention
+bounds. `artifactMs` starts at terminal Attempt completion, or at the later
+release of an Execution hold, and defaults to seven days. The daemon removes
+eligible stdout, stderr, and present Result bytes at startup and hourly while
+excluding active Attempts and unresolved holds. Job inspection keeps explicit
+expired availability plus identity, size, SHA-256, expiry, and collection
+instants; structured Queue history and Idempotency bindings are not pruned. A
+failed artifact deletion remains available for a later run and does not block
+independent artifacts. The Queue removes an event when either its age reaches
+`eventMs` or keeping it would exceed `eventCount`, whichever bound is reached
+first. Cleanup runs atomically
 with event-producing transitions and before event catch-up reads; it never
 prunes structured Definition, Job, Trigger, or Idempotency history.
 `resources.triggerInputBytes` is measured from OMQueue's canonical UTF-8 JSON

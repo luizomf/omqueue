@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, open, stat } from "node:fs/promises";
+import { chmod, mkdir, open, unlink } from "node:fs/promises";
 import {
   closeSync,
   constants as fsConstants,
   fstatSync,
   openSync,
   readSync,
+  unlinkSync,
   type WriteStream,
 } from "node:fs";
 import { join } from "node:path";
@@ -23,7 +24,14 @@ export type LosslessOutputPayload =
   | { readonly encoding: "utf8"; readonly text: string }
   | { readonly encoding: "base64"; readonly base64: string };
 
-export interface OutputView {
+export interface ArtifactRetentionView {
+  readonly availability: "available" | "expired";
+  readonly sha256: string | null;
+  readonly expiresAt: string | null;
+  readonly expiredAt: string | null;
+}
+
+export interface OutputView extends ArtifactRetentionView {
   readonly artifactId: string;
   readonly totalBytes: number;
   readonly omittedBytes: number;
@@ -36,7 +44,7 @@ export interface AttemptOutput {
   readonly stderr: OutputView;
 }
 
-export interface OutputReadResult {
+export interface OutputReadResult extends ArtifactRetentionView {
   readonly artifactId: string;
   readonly startByte: number;
   /** The exclusive byte end of payload and the next zero-based cursor. */
@@ -57,9 +65,20 @@ export interface AttemptOutputArtifactPaths {
   readonly stderr: { readonly artifactId: string; readonly path: string };
 }
 
+export interface TerminalOutputArtifact {
+  readonly artifactId: string;
+  readonly totalBytes: number;
+  readonly sha256?: string;
+}
+
 export interface TerminalAttemptOutput {
-  readonly stdout: { readonly artifactId: string; readonly totalBytes: number };
-  readonly stderr: { readonly artifactId: string; readonly totalBytes: number };
+  readonly stdout: TerminalOutputArtifact;
+  readonly stderr: TerminalOutputArtifact;
+}
+
+export interface OutputArtifactMetadata {
+  readonly totalBytes: number;
+  readonly sha256: string;
 }
 
 function artifactUnavailable(
@@ -128,14 +147,6 @@ export async function createPrivateOutputCapture(
     await handle.close().catch(() => undefined);
     throw error;
   }
-}
-
-export async function outputFileByteLength(path: string): Promise<number> {
-  const metadata = await stat(path);
-  if (!metadata.isFile() || !Number.isSafeInteger(metadata.size)) {
-    throw new Error("Output artifact size is not a safe integer file size");
-  }
-  return metadata.size;
 }
 
 export function encodeLosslessOutput(bytes: Uint8Array): LosslessOutputPayload {
@@ -207,6 +218,91 @@ function openReadableArtifact(
   return { descriptor, totalBytes: metadata.size };
 }
 
+export function inspectOutputArtifact(
+  stateRoot: string,
+  artifactId: string,
+  terminalBytes: number | null,
+  allowMissingEmpty = false,
+): OutputArtifactMetadata {
+  const opened = openReadableArtifact(
+    stateRoot,
+    artifactId,
+    terminalBytes,
+    allowMissingEmpty,
+  );
+  try {
+    const hash = createHash("sha256");
+    if (opened.descriptor !== undefined) {
+      const before = fstatSync(opened.descriptor, { bigint: true });
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      let position = 0;
+      while (position < opened.totalBytes) {
+        const length = Math.min(buffer.length, opened.totalBytes - position);
+        const bytesRead = readSync(
+          opened.descriptor,
+          buffer,
+          0,
+          length,
+          position,
+        );
+        if (bytesRead === 0) {
+          throw artifactUnavailable(artifactId, "artifact ended during digest");
+        }
+        hash.update(buffer.subarray(0, bytesRead));
+        position += bytesRead;
+      }
+      const after = fstatSync(opened.descriptor, { bigint: true });
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.size !== after.size ||
+        before.ctimeNs !== after.ctimeNs ||
+        before.mtimeNs !== after.mtimeNs ||
+        after.size !== BigInt(opened.totalBytes)
+      ) {
+        throw artifactUnavailable(artifactId, "artifact changed during digest");
+      }
+    }
+    return { totalBytes: opened.totalBytes, sha256: hash.digest("hex") };
+  } finally {
+    if (opened.descriptor !== undefined) closeSync(opened.descriptor);
+  }
+}
+
+export async function removeOutputArtifactBytes(
+  stateRoot: string,
+  artifactId: string,
+): Promise<void> {
+  try {
+    await unlink(outputArtifactPath(stateRoot, artifactId));
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT"
+    )) {
+      throw error;
+    }
+  }
+}
+
+export function removeOutputArtifactBytesSync(
+  stateRoot: string,
+  artifactId: string,
+): void {
+  try {
+    unlinkSync(outputArtifactPath(stateRoot, artifactId));
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT"
+    )) {
+      throw error;
+    }
+  }
+}
+
 function readExact(
   descriptor: number,
   artifactId: string,
@@ -236,6 +332,12 @@ export function readOutputView(
   artifactId: string,
   terminalBytes: number | null,
   allowMissingEmpty = false,
+  retention: ArtifactRetentionView = {
+    availability: "available",
+    sha256: null,
+    expiresAt: null,
+    expiredAt: null,
+  },
 ): OutputView {
   const opened = openReadableArtifact(
     stateRoot,
@@ -264,10 +366,32 @@ export function readOutputView(
       omittedBytes: tailStart - firstBytes,
       first: encodeLosslessOutput(first),
       tail: encodeLosslessOutput(tail),
+      ...retention,
     };
   } finally {
     if (opened.descriptor !== undefined) closeSync(opened.descriptor);
   }
+}
+
+export function expiredOutputView(
+  artifactId: string,
+  totalBytes: number,
+  sha256: string,
+  expiresAt: string,
+  expiredAt: string,
+): OutputView {
+  const empty = encodeLosslessOutput(Buffer.alloc(0));
+  return {
+    artifactId,
+    totalBytes,
+    omittedBytes: totalBytes,
+    first: empty,
+    tail: empty,
+    availability: "expired",
+    sha256,
+    expiresAt,
+    expiredAt,
+  };
 }
 
 export function readOutputChunk(
@@ -276,6 +400,12 @@ export function readOutputChunk(
   cursor: number,
   terminalBytes: number | null,
   allowMissingEmpty = false,
+  retention: ArtifactRetentionView = {
+    availability: "available",
+    sha256: null,
+    expiresAt: null,
+    expiredAt: null,
+  },
 ): OutputReadResult {
   const opened = openReadableArtifact(
     stateRoot,
@@ -317,6 +447,7 @@ export function readOutputChunk(
       totalBytes: opened.totalBytes,
       nextCursor: endByte,
       payload: encodeLosslessOutput(bytes),
+      ...retention,
       nextAction:
         endByte < opened.totalBytes
           ? `Send ${JSON.stringify(nextRequest)} on a new connection to read the next Output chunk.`

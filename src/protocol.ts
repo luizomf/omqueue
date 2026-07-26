@@ -4311,9 +4311,26 @@ function losslessOutputPayloadBytes(value: unknown): Buffer | undefined {
   return undefined;
 }
 
+function isArtifactRetentionView(value: Record<string, unknown>): boolean {
+  return (
+    (value.availability === "available" || value.availability === "expired") &&
+    (value.sha256 === null ||
+      (typeof value.sha256 === "string" &&
+        /^[0-9a-f]{64}$/u.test(value.sha256))) &&
+    (value.expiresAt === null || isExactUtcInstant(value.expiresAt)) &&
+    (value.expiredAt === null || isExactUtcInstant(value.expiredAt)) &&
+    (value.availability === "available"
+      ? value.expiredAt === null
+      : value.sha256 !== null &&
+        value.expiresAt !== null &&
+        value.expiredAt !== null)
+  );
+}
+
 function isOutputView(value: unknown): value is OutputView {
   if (
     !isRecord(value) ||
+    !isArtifactRetentionView(value) ||
     typeof value.artifactId !== "string" ||
     value.artifactId.length === 0 ||
     !Number.isSafeInteger(value.totalBytes) ||
@@ -4338,6 +4355,8 @@ function isOutputView(value: unknown): value is OutputView {
 function isOutputReadResult(value: unknown): value is OutputReadResult {
   if (
     !isRecord(value) ||
+    !isArtifactRetentionView(value) ||
+    value.availability !== "available" ||
     typeof value.artifactId !== "string" ||
     value.artifactId.length === 0 ||
     !Number.isSafeInteger(value.startByte) ||
@@ -4362,6 +4381,8 @@ function isOutputReadResult(value: unknown): value is OutputReadResult {
 function isResultArtifactReference(value: unknown): boolean {
   return (
     isRecord(value) &&
+    isArtifactRetentionView(value) &&
+    value.expiresAt !== null &&
     typeof value.artifactId === "string" &&
     value.artifactId.length > 0 &&
     Buffer.byteLength(value.artifactId, "utf8") <= 256 &&
@@ -4451,6 +4472,8 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
 function isTerminalOutputMetadata(value: unknown): boolean {
   return (
     isRecord(value) &&
+    isArtifactRetentionView(value) &&
+    value.expiresAt !== null &&
     typeof value.artifactId === "string" &&
     value.artifactId.length > 0 &&
     Number.isSafeInteger(value.totalBytes) &&

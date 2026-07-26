@@ -257,10 +257,16 @@ function isTerminalAttemptOutput(
     return false;
   }
   const validStream = (stream: Record<string, unknown>): boolean =>
-    Object.keys(stream).length === 2 &&
+    (Object.keys(stream).length === 2 || Object.keys(stream).length === 3) &&
+    Object.keys(stream).every((field) =>
+      ["artifactId", "totalBytes", "sha256"].includes(field),
+    ) &&
     isArtifactId(stream.artifactId) &&
     Number.isSafeInteger(stream.totalBytes) &&
-    (stream.totalBytes as number) >= 0;
+    (stream.totalBytes as number) >= 0 &&
+    (stream.sha256 === undefined ||
+      (typeof stream.sha256 === "string" &&
+        /^[0-9a-f]{64}$/u.test(stream.sha256)));
   return (
     Object.keys(value).length === 2 &&
     validStream(value.stdout) &&

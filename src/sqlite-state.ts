@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 16;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 17;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1141,6 +1141,63 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (16, 15);
+      `);
+    },
+  },
+  {
+    fromVersion: 16,
+    toVersion: 17,
+    purpose:
+      "retain compact artifact metadata while expiring Output and Result bytes",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE attempts ADD COLUMN artifacts_expire_at TEXT;
+        CREATE INDEX attempts_by_artifact_expiry
+          ON attempts (artifacts_expire_at, attempt_id)
+          WHERE artifacts_expire_at IS NOT NULL;
+        CREATE TRIGGER attempts_artifact_expiry_immutable
+          BEFORE UPDATE OF artifacts_expire_at ON attempts
+          WHEN OLD.artifacts_expire_at IS NOT NULL
+          BEGIN
+            SELECT RAISE(ABORT, 'Attempt artifact expiry is immutable');
+          END;
+        CREATE TABLE attempt_artifacts (
+          artifact_id TEXT PRIMARY KEY CHECK (length(artifact_id) > 0),
+          attempt_id TEXT NOT NULL,
+          artifact_kind TEXT NOT NULL CHECK (
+            artifact_kind IN ('stdout', 'stderr', 'result')
+          ),
+          total_bytes INTEGER NOT NULL CHECK (total_bytes >= 0),
+          sha256 TEXT NOT NULL CHECK (
+            length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'
+          ),
+          expires_at TEXT NOT NULL,
+          collection_started_at TEXT,
+          expired_at TEXT,
+          UNIQUE (attempt_id, artifact_kind),
+          FOREIGN KEY (attempt_id) REFERENCES attempts(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          CHECK (expired_at IS NULL OR collection_started_at IS NOT NULL)
+        ) STRICT;
+        CREATE INDEX attempt_artifacts_by_expiry
+          ON attempt_artifacts (expires_at, artifact_id)
+          WHERE expired_at IS NULL;
+        CREATE TRIGGER attempt_artifacts_metadata_immutable
+          BEFORE UPDATE OF
+            artifact_id, attempt_id, artifact_kind, total_bytes, sha256,
+            expires_at
+          ON attempt_artifacts
+          BEGIN
+            SELECT RAISE(ABORT, 'Artifact metadata is immutable');
+          END;
+        CREATE TRIGGER attempt_artifacts_expiration_immutable
+          BEFORE UPDATE OF collection_started_at, expired_at ON attempt_artifacts
+          WHEN OLD.expired_at IS NOT NULL
+          BEGIN
+            SELECT RAISE(ABORT, 'Artifact expiration is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (17, 16);
       `);
     },
   },

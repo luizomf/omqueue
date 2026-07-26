@@ -416,11 +416,23 @@ async function waitForDead(identity: ProcessIdentity): Promise<void> {
   );
 }
 
-function expectedResult(bytes: Buffer, artifactId: string | undefined) {
+function expectedResult(
+  bytes: Buffer,
+  result:
+    | {
+        readonly artifactId: string;
+        readonly expiresAt: string;
+      }
+    | null
+    | undefined,
+) {
   return {
-    artifactId,
+    artifactId: result?.artifactId,
     totalBytes: bytes.length,
     sha256: createHash("sha256").update(bytes).digest("hex"),
+    availability: "available",
+    expiresAt: result?.expiresAt,
+    expiredAt: null,
   };
 }
 
@@ -706,10 +718,7 @@ test("an infinite writer is drained while graceful publication is preserved befo
     attempt.output.stdout.totalBytes + attempt.output.stderr.totalBytes,
     64,
   );
-  assert.deepEqual(
-    attempt.result,
-    expectedResult(resultBytes, attempt.result?.artifactId),
-  );
+  assert.deepEqual(attempt.result, expectedResult(resultBytes, attempt.result));
   const record = JSON.parse(await readFile(recordPath, "utf8")) as {
     readonly gracefulSignal?: boolean;
   };
@@ -753,7 +762,7 @@ test("Result exact-boundary publication succeeds while overflow fails mechanical
   assert.equal(exact.job.state, "succeeded");
   assert.deepEqual(
     exact.attempts[0]?.result,
-    expectedResult(exactResult, exact.attempts[0]?.result?.artifactId),
+    expectedResult(exactResult, exact.attempts[0]?.result),
   );
 
   const overflowResult = Buffer.from("123456X");

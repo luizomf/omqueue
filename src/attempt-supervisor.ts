@@ -21,7 +21,7 @@ import {
   terminateExclusiveProcessGroup,
   waitForExclusiveProcessGroupCompletion,
 } from "./process-identity.js";
-import { createPrivateOutputCapture, outputFileByteLength } from "./output.js";
+import { createPrivateOutputCapture, inspectOutputArtifact } from "./output.js";
 import {
   removeAbsentResultPublication,
   validateResultPublication,
@@ -363,6 +363,17 @@ async function main(): Promise<void> {
       outcome = execution.commandExit;
     }
 
+    const stateRoot = dirname(dirname(launch.output.stdout.path));
+    const stdout = inspectOutputArtifact(
+      stateRoot,
+      launch.output.stdout.artifactId,
+      null,
+    );
+    const stderr = inspectOutputArtifact(
+      stateRoot,
+      launch.output.stderr.artifactId,
+      null,
+    );
     const packet: TerminalAttemptPacket = {
       formatVersion: 1,
       attemptId: launch.attemptId,
@@ -373,11 +384,11 @@ async function main(): Promise<void> {
       output: {
         stdout: {
           artifactId: launch.output.stdout.artifactId,
-          totalBytes: await outputFileByteLength(launch.output.stdout.path),
+          ...stdout,
         },
         stderr: {
           artifactId: launch.output.stderr.artifactId,
-          totalBytes: await outputFileByteLength(launch.output.stderr.path),
+          ...stderr,
         },
       },
       result: retainedResult,

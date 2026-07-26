@@ -338,6 +338,9 @@ test("the Command Runner supervises no-output success and ordinary failure throu
     artifactId: successAttempt.result?.artifactId,
     totalBytes: expectedResult.length,
     sha256: createHash("sha256").update(expectedResult).digest("hex"),
+    availability: "available",
+    expiresAt: successAttempt.result?.expiresAt,
+    expiredAt: null,
   });
   assert.ok(successAttempt.result !== null);
   const durableResultPath = resultArtifactPath(
