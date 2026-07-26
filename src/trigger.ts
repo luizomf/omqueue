@@ -53,7 +53,7 @@ export interface DurableJob {
   readonly definitionSnapshotSha256: string;
 }
 
-export type AttemptState = "running" | "succeeded" | "failed";
+export type AttemptState = "running" | "succeeded" | "failed" | "unknown";
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -62,7 +62,30 @@ export type AttemptOutcomeCode =
   | "COMMAND_START_FAILED"
   | "OUTPUT_LIMIT_EXCEEDED"
   | "RESULT_LIMIT_EXCEEDED"
-  | "RESULT_PUBLICATION_INVALID";
+  | "RESULT_PUBLICATION_INVALID"
+  | "EXECUTION_OUTCOME_UNKNOWN";
+
+export interface LateTerminalEvidence {
+  readonly attachedAt: string;
+  readonly finishedAt: string;
+  readonly outcome: {
+    readonly code: Exclude<AttemptOutcomeCode, "EXECUTION_OUTCOME_UNKNOWN">;
+    readonly diagnostic: string;
+    readonly exitCode: number | null;
+    readonly exitSignal: string | null;
+  };
+  readonly output: {
+    readonly stdout: {
+      readonly artifactId: string;
+      readonly totalBytes: number;
+    };
+    readonly stderr: {
+      readonly artifactId: string;
+      readonly totalBytes: number;
+    };
+  } | null;
+  readonly result: ResultArtifactReference | null;
+}
 
 export interface DurableAttempt {
   readonly attemptId: string;
@@ -79,11 +102,33 @@ export interface DurableAttempt {
     readonly exitCode: number | null;
     readonly exitSignal: string | null;
   };
+  readonly lateEvidence?: LateTerminalEvidence;
+}
+
+export interface ExecutionHold {
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly definitionId: string;
+  readonly definitionRevision: number;
+  readonly concurrencyKey: string | null;
+  readonly status: "active" | "released";
+  readonly createdAt: string;
+  readonly releasedAt: string | null;
+  readonly releaseReason:
+    "late_terminal_evidence" | "duplicate_effects_acknowledged" | null;
+  readonly duplicateEffectsAcknowledged: boolean;
+}
+
+export interface ExecutionHoldReleaseResult {
+  readonly changed: boolean;
+  readonly job: DurableJob;
+  readonly executionHold: ExecutionHold;
 }
 
 export interface JobInspection {
   readonly job: DurableJob;
   readonly attempts: readonly DurableAttempt[];
+  readonly executionHold: ExecutionHold | null;
 }
 
 export interface TriggerValidationEvaluation {

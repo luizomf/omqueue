@@ -17,6 +17,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { connect } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,12 +27,16 @@ import {
   attemptSupervisorPath,
   ensureAttemptRuntimeDirectory,
   parseTerminalAttemptPacket,
+  publishAttemptSupervisorRecord,
   publishTerminalAttemptPacket,
   readAttemptSupervisorRecord,
   readTerminalAttemptPacket,
   type TerminalAttemptPacket,
 } from "../src/attempt-protocol.js";
-import { recoverAttemptSupervisors } from "../src/attempt-runner.js";
+import {
+  recoverAttemptSupervisors,
+  startAttemptRunner,
+} from "../src/attempt-runner.js";
 import { openQueueState } from "../src/definition-store.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
@@ -197,6 +202,31 @@ async function runCli(
       stdio: ["ignore", "pipe", "pipe"],
     }),
   );
+}
+
+async function exchangeProtocol(
+  socketPath: string,
+  request: Readonly<Record<string, unknown>>,
+): Promise<Record<string, unknown>> {
+  return await new Promise((resolve, reject) => {
+    const socket = connect(socketPath);
+    const chunks: Buffer[] = [];
+    socket.once("connect", () => socket.end(`${JSON.stringify(request)}\n`));
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.once("error", reject);
+    socket.once("close", () => {
+      try {
+        resolve(
+          JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
+            string,
+            unknown
+          >,
+        );
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
 }
 
 function startDaemon(installation: Installation): RunningDaemon {
@@ -878,6 +908,9 @@ test("terminal collection completes before the full controlled reconciliation wi
     heartbeatAttemptLease(): boolean {
       return false;
     },
+    reconcileAttemptUnknown(): boolean {
+      return true;
+    },
   } as unknown as ReturnType<typeof openQueueState>;
 
   await recoverAttemptSupervisors(
@@ -903,30 +936,123 @@ test("terminal collection completes before the full controlled reconciliation wi
   assert.equal(monotonic, 1_300);
 });
 
-test("a claim crash without a supervisor reconciles without redelivery", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "omq-claim-recovery-"));
+test("runtime reconciliation closes after an unacknowledged reconnect request", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omqueue-runtime-reconcile-"));
   const stateRoot = join(root, "state");
-  await mkdir(stateRoot, { mode: 0o700 });
-  const migration = await runQueueMigrationGate(stateRoot);
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  const attemptId = randomUUID();
+  const jobId = randomUUID();
+  const ownershipFence = randomUUID();
+  const identity = await captureProcessIdentity(process.pid);
+  const activeAttempt = {
+    attemptId,
+    jobId,
+    ownershipFence,
+    leaseHeartbeatAt: "2026-07-26T12:00:00.000Z",
+  };
+  let active = true;
+  let reconciliations = 0;
+  const state = {
+    finalizeAttempt(): "ignored" {
+      return "ignored";
+    },
+    listActiveAttemptLeases() {
+      return active ? [activeAttempt] : [];
+    },
+    heartbeatAttemptLease(): boolean {
+      return true;
+    },
+    reconcileAttemptUnknown(): boolean {
+      reconciliations += 1;
+      active = false;
+      return true;
+    },
+    claimNextQueuedJob(): undefined {
+      return undefined;
+    },
+  } as unknown as ReturnType<typeof openQueueState>;
+  const terminalPacketPath = join(
+    runtimeDirectory,
+    `${attemptId}.terminal.json`,
+  );
+  await publishAttemptSupervisorRecord(
+    attemptSupervisorPath(runtimeDirectory, attemptId),
+    {
+      formatVersion: 1,
+      attemptId,
+      jobId,
+      ownershipFence,
+      supervisorPid: identity.pid,
+      supervisorStartEvidence: identity.startEvidence,
+      heartbeatSequence: 1,
+      heartbeatAt: "2026-07-26T12:00:00.000Z",
+      terminalPacketPath,
+    },
+  );
+  const hostConfiguration = cloneConfiguration();
+  Object.assign(
+    hostConfiguration.supervision as {
+      leaseHeartbeatMs: number;
+      leaseStaleAfterMs: number;
+      reconciliationWindowMs: number;
+    },
+    {
+      leaseHeartbeatMs: 5,
+      leaseStaleAfterMs: 20,
+      reconciliationWindowMs: 30,
+    },
+  );
+  const runner = startAttemptRunner(
+    state,
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    {
+      hostConfiguration,
+      hostConfigurationFile: join(root, "config.json"),
+    },
+  );
+  t.after(async () => {
+    runner.stop();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await waitUntil("unacknowledged runtime reconciliation", () =>
+    Promise.resolve(reconciliations === 1),
+  );
+  assert.equal(active, false);
+  assert.equal(reconciliations, 1);
+});
+
+test("a claim crash becomes durable unknown and late packets attach through daemon recovery", async (t) => {
+  const installation = await createInstallation((configuration) => {
+    Object.assign(
+      configuration.supervision as { reconciliationWindowMs: number },
+      { reconciliationWindowMs: 25 },
+    );
+  });
+  const migration = await runQueueMigrationGate(installation.stateRoot);
   const hostConfiguration = cloneConfiguration();
   Object.assign(
     hostConfiguration.supervision as { reconciliationWindowMs: number },
     { reconciliationWindowMs: 25 },
   );
+  let stateOpen = true;
   const state = openQueueState(migration.databasePath, {
     hostConfiguration,
-    hostConfigurationFile: join(root, "host.json"),
+    hostConfigurationFile: join(installation.root, "host.json"),
   });
+  const daemons: RunningDaemon[] = [];
   t.after(async () => {
-    state.close();
-    await rm(root, { recursive: true, force: true });
+    if (stateOpen) state.close();
+    for (const daemon of daemons) await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
   });
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
       command: {
         executable: process.execPath,
         arguments: ["-e", "process.exit(0)"],
-        workingDirectory: root,
+        workingDirectory: installation.root,
       },
       triggerInputSchema: true,
       resourceLimits: {
@@ -950,15 +1076,143 @@ test("a claim crash without a supervisor reconciles without redelivery", async (
 
   await recoverAttemptSupervisors(
     state,
-    stateRoot,
+    installation.stateRoot,
     hostConfiguration.supervision,
   );
 
   const inspection = state.inspectJob(admission.job.jobId);
-  assert.equal(inspection.job.state, "running");
+  assert.equal(inspection.job.state, "unknown");
   assert.equal(inspection.attempts.length, 1);
   assert.equal(inspection.attempts[0]?.attemptId, claimed.attemptId);
+  assert.equal(inspection.attempts[0]?.state, "unknown");
+  assert.equal(inspection.executionHold?.status, "active");
+  assert.equal(state.listActiveExecutionHolds().length, 1);
   assert.equal(state.claimNextQueuedJob(), undefined);
+
+  await ensureOutputArtifactDirectory(installation.stateRoot);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(
+        installation.stateRoot,
+        claimed.outputArtifacts.stdout,
+      ),
+      "",
+      {
+        mode: 0o600,
+      },
+    ),
+    writeFile(
+      outputArtifactPath(
+        installation.stateRoot,
+        claimed.outputArtifacts.stderr,
+      ),
+      "",
+      {
+        mode: 0o600,
+      },
+    ),
+  ]);
+  const latePacket: TerminalAttemptPacket = {
+    formatVersion: 1,
+    attemptId: claimed.attemptId,
+    jobId: claimed.jobId,
+    ownershipFence: claimed.ownershipFence,
+    finishedAt: "2026-07-26T12:00:00.000Z",
+    outcomeCode: "COMMAND_SUCCEEDED",
+    exitCode: 0,
+    exitSignal: null,
+    diagnostic: "Command exited successfully.",
+    output: {
+      stdout: { artifactId: claimed.outputArtifacts.stdout, totalBytes: 0 },
+      stderr: { artifactId: claimed.outputArtifacts.stderr, totalBytes: 0 },
+    },
+    result: null,
+  };
+  assert.equal(
+    state.finalizeAttempt({ ...latePacket, ownershipFence: randomUUID() }),
+    "ignored",
+  );
+  assert.equal(state.inspectJob(claimed.jobId).executionHold?.status, "active");
+  state.close();
+  stateOpen = false;
+
+  const firstDaemon = startDaemon(installation);
+  daemons.push(firstDaemon);
+  await waitForSocket(installation, firstDaemon);
+  const persistedUnknown = await requestQueueJobInspect(
+    installation.env,
+    claimed.jobId,
+  );
+  assert.equal(persistedUnknown.job.state, "unknown");
+  assert.equal(persistedUnknown.attempts.length, 1);
+  assert.equal(persistedUnknown.attempts[0]?.state, "unknown");
+  assert.equal(persistedUnknown.executionHold?.status, "active");
+  await stopDaemon(firstDaemon);
+
+  const terminalPath = join(
+    attemptRuntimeDirectory(installation.stateRoot),
+    `${claimed.attemptId}.terminal.json`,
+  );
+  await publishTerminalAttemptPacket(terminalPath, latePacket);
+  const secondDaemon = startDaemon(installation);
+  daemons.push(secondDaemon);
+  await waitForSocket(installation, secondDaemon);
+  const withLateEvidence = await requestQueueJobInspect(
+    installation.env,
+    claimed.jobId,
+  );
+  assert.equal(withLateEvidence.job.state, "unknown");
+  assert.equal(withLateEvidence.attempts.length, 1);
+  assert.equal(withLateEvidence.attempts[0]?.state, "unknown");
+  assert.equal(
+    withLateEvidence.attempts[0]?.outcome?.code,
+    "EXECUTION_OUTCOME_UNKNOWN",
+  );
+  assert.equal(
+    withLateEvidence.attempts[0]?.lateEvidence?.outcome.code,
+    "COMMAND_SUCCEEDED",
+  );
+  assert.equal(withLateEvidence.executionHold?.status, "released");
+  assert.equal(
+    withLateEvidence.executionHold?.releaseReason,
+    "late_terminal_evidence",
+  );
+  await waitUntil(
+    "late terminal packet collection",
+    async () => !(await pathExists(terminalPath)),
+  );
+  await stopDaemon(secondDaemon);
+
+  await publishTerminalAttemptPacket(terminalPath, latePacket);
+  const thirdDaemon = startDaemon(installation);
+  daemons.push(thirdDaemon);
+  await waitForSocket(installation, thirdDaemon);
+  await waitUntil(
+    "duplicate late terminal packet collection",
+    async () => !(await pathExists(terminalPath)),
+  );
+  const replayed = await requestQueueJobInspect(
+    installation.env,
+    claimed.jobId,
+  );
+  assert.deepEqual(replayed, withLateEvidence);
+  const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  assert.equal(
+    events.filter(
+      (event) =>
+        event.jobId === claimed.jobId &&
+        event.eventCode === "JOB_EXECUTION_UNKNOWN",
+    ).length,
+    1,
+  );
+  assert.equal(
+    events.filter(
+      (event) =>
+        event.jobId === claimed.jobId &&
+        event.eventCode === "EXECUTION_HOLD_RELEASED",
+    ).length,
+    1,
+  );
 });
 
 test("an active supervisor reconnects across daemon restart without relaunch or duplicate finalization", async (t) => {
@@ -1156,8 +1410,10 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
     lastDurableHeartbeat,
   );
   const stale = await requestQueueJobInspect(installation.env, submitted.jobId);
-  assert.equal(stale.job.state, "running");
+  assert.equal(stale.job.state, "unknown");
   assert.equal(stale.attempts.length, 1);
+  assert.equal(stale.attempts[0]?.state, "unknown");
+  assert.equal(stale.executionHold?.status, "active");
   assert.deepEqual(
     (await readFile(`${recordPath}.launches`, "utf8")).trim().split("\n"),
     [String(processes.initialPid)],
@@ -1285,9 +1541,126 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
     installation.env,
     submitted.jobId,
   );
-  assert.equal(reconciled.job.state, "running");
+  assert.equal(reconciled.job.state, "unknown");
   assert.equal(reconciled.attempts.length, 1);
   assert.equal(reconciled.attempts[0]?.attemptId, attemptId);
+  assert.equal(reconciled.attempts[0]?.state, "unknown");
+  assert.equal(reconciled.executionHold?.status, "active");
+
+  const falseAcknowledgement = await exchangeProtocol(installation.socketPath, {
+    protocolVersion: 1,
+    operation: "job execution-hold release",
+    jobId: submitted.jobId,
+    acknowledgeDuplicateEffects: false,
+  });
+  assert.equal(falseAcknowledgement.ok, false);
+  assert.equal(
+    (falseAcknowledgement.error as { readonly code: string }).code,
+    "DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED",
+  );
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, submitted.jobId))
+      .executionHold?.status,
+    "active",
+  );
+
+  const missingAcknowledgement = await runCli(
+    ["job", "execution-hold", "release", submitted.jobId, "--json"],
+    installation.env,
+  );
+  assert.equal(missingAcknowledgement.code, 2);
+  assert.match(missingAcknowledgement.stderr, /CLI_USAGE_INVALID/u);
+
+  const released = await runCli(
+    [
+      "job",
+      "execution-hold",
+      "release",
+      submitted.jobId,
+      "--acknowledge-duplicate-effects",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(released.code, 0, released.stderr);
+  const releasedBody = JSON.parse(released.stdout) as {
+    readonly result: {
+      readonly changed: boolean;
+      readonly executionHold: {
+        readonly status: string;
+        readonly releasedAt: string;
+        readonly releaseReason: string;
+        readonly duplicateEffectsAcknowledged: boolean;
+      };
+    };
+  };
+  assert.equal(releasedBody.result.changed, true);
+  assert.deepEqual(releasedBody.result.executionHold, {
+    ...releasedBody.result.executionHold,
+    status: "released",
+    releaseReason: "duplicate_effects_acknowledged",
+    duplicateEffectsAcknowledged: true,
+  });
+  await stopDaemon(secondDaemon);
+  const thirdDaemon = startDaemon(installation);
+  daemons.push(thirdDaemon);
+  await waitForSocket(installation, thirdDaemon);
+  const afterRelease = await requestQueueJobInspect(
+    installation.env,
+    submitted.jobId,
+  );
+  assert.equal(afterRelease.job.state, "unknown");
+  assert.equal(afterRelease.attempts[0]?.state, "unknown");
+  assert.equal(afterRelease.executionHold?.status, "released");
+  assert.equal(
+    afterRelease.executionHold?.releasedAt,
+    releasedBody.result.executionHold.releasedAt,
+  );
+
+  const replay = await runCli(
+    [
+      "job",
+      "execution-hold",
+      "release",
+      submitted.jobId,
+      "--acknowledge-duplicate-effects",
+    ],
+    installation.env,
+  );
+  assert.equal(replay.code, 0, replay.stderr);
+  assert.match(replay.stdout, /Execution hold release: changed=false\./u);
+  const hold = afterRelease.executionHold;
+  assert.ok(hold !== null);
+  for (const evidence of [
+    submitted.jobId,
+    afterRelease.job.state,
+    afterRelease.job.definitionId,
+    String(afterRelease.job.definitionRevision),
+    afterRelease.job.createdAt,
+    afterRelease.job.queuedAt,
+    String(afterRelease.job.triggerInputBytes),
+    afterRelease.job.triggerInputSha256,
+    afterRelease.job.definitionSnapshotSha256,
+    hold.attemptId,
+    hold.definitionId,
+    String(hold.definitionRevision),
+    hold.createdAt,
+    hold.releasedAt,
+    hold.releaseReason,
+    String(hold.duplicateEffectsAcknowledged),
+  ]) {
+    assert.ok(evidence !== null);
+    assert.ok(replay.stdout.includes(evidence), evidence);
+  }
+  const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  assert.equal(
+    events.filter(
+      (event) =>
+        event.jobId === submitted.jobId &&
+        event.eventCode === "EXECUTION_HOLD_RELEASED",
+    ).length,
+    1,
+  );
 });
 
 test("terminal packets survive daemon downtime and exact duplicate replay is collected once", async (t) => {

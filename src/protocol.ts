@@ -41,6 +41,7 @@ import {
   pageTriggerDiagnosticFindingLimit,
   type DurableAttempt,
   type DurableJob,
+  type ExecutionHoldReleaseResult,
   type JobInspection,
   type TriggerValidationPage,
 } from "./trigger.js";
@@ -169,6 +170,14 @@ interface ProtocolJobInspectRequest {
   readonly jobId: string;
 }
 
+interface ProtocolExecutionHoldReleaseRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "job execution-hold release";
+  readonly jobId: string;
+  readonly acknowledgeDuplicateEffects: true;
+}
+
 interface ProtocolOutputReadRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -224,6 +233,7 @@ type ProtocolRequest =
   | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
   | ProtocolJobInspectRequest
+  | ProtocolExecutionHoldReleaseRequest
   | ProtocolOutputReadRequest
   | ProtocolTriggerRequest
   | ProtocolEventCatchUpRequest
@@ -290,6 +300,7 @@ type ProtocolSuccessResult =
   | DefinitionApplyExport
   | DurableJob
   | JobInspection
+  | ExecutionHoldReleaseResult
   | OutputReadResult
   | QueueEventCatchUpResponse;
 
@@ -1428,6 +1439,55 @@ function parseJobInspectRequest(
   };
 }
 
+function parseExecutionHoldReleaseRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolExecutionHoldReleaseRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "jobId",
+      "acknowledgeDuplicateEffects",
+    ],
+    requestId,
+  );
+  if (typeof parsed.jobId !== "string" || parsed.jobId.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Execution-hold release requires a valid Job identity.",
+        { path: "/jobId", reason: "expected non-empty string" },
+        "Set '/jobId' to the Job identity returned by Trigger or job inspect.",
+      ),
+      requestId,
+    );
+  }
+  if (parsed.acknowledgeDuplicateEffects !== true) {
+    throw requestError(
+      protocolError(
+        "DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED",
+        "Execution-hold release requires explicit duplicate-effect acknowledgement.",
+        {
+          path: "/acknowledgeDuplicateEffects",
+          reason: "expected literal true",
+        },
+        "Set '/acknowledgeDuplicateEffects' to literal true only after accepting that the original execution may still produce effects, then retry.",
+      ),
+      requestId,
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "job execution-hold release",
+    jobId: parsed.jobId,
+    acknowledgeDuplicateEffects: true,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseOutputReadRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -1816,6 +1876,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "job inspect") {
     return parseJobInspectRequest(parsed, requestId);
   }
+  if (parsed.operation === "job execution-hold release") {
+    return parseExecutionHoldReleaseRequest(parsed, requestId);
+  }
   if (parsed.operation === "output read") {
     return parseOutputReadRequest(parsed, requestId);
   }
@@ -1836,9 +1899,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | output read | trigger | event catch-up | watch",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | job execution-hold release | output read | trigger | event catch-up | watch",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | output read | trigger | event catch-up | watch.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | job inspect | job execution-hold release | output read | trigger | event catch-up | watch.",
     ),
     requestId,
   );
@@ -2092,7 +2155,8 @@ function dispatchOrdinaryRequest(
     request.operation === "definition enable" ||
     request.operation === "definition disable" ||
     request.operation === "definition archive" ||
-    request.operation === "definition restore";
+    request.operation === "definition restore" ||
+    request.operation === "job execution-hold release";
   if (status.queue.state === "recovering" && effectful) {
     throw new QueueDiagnosticError({
       code: "QUEUE_RECOVERING",
@@ -2257,6 +2321,8 @@ function dispatchOrdinaryRequest(
     );
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
+  } else if (request.operation === "job execution-hold release") {
+    result = definitionState.releaseExecutionHold(request.jobId);
   } else if (request.operation === "output read") {
     result = definitionState.readOutput(request.artifactId, request.cursor);
   } else if (request.operation === "event catch-up") {
@@ -3280,7 +3346,8 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
     !isPositiveSafeInteger(value.attemptNumber) ||
     (value.state !== "running" &&
       value.state !== "succeeded" &&
-      value.state !== "failed") ||
+      value.state !== "failed" &&
+      value.state !== "unknown") ||
     !isExactUtcInstant(value.claimedAt) ||
     !isRecord(value.output) ||
     !isOutputView(value.output.stdout) ||
@@ -3294,6 +3361,17 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
   }
   if (!isExactUtcInstant(value.finishedAt) || !isRecord(value.outcome)) {
     return false;
+  }
+  if (value.state === "unknown") {
+    return (
+      value.outcome.code === "EXECUTION_OUTCOME_UNKNOWN" &&
+      typeof value.outcome.diagnostic === "string" &&
+      value.outcome.diagnostic.length > 0 &&
+      value.outcome.exitCode === null &&
+      value.outcome.exitSignal === null &&
+      (value.lateEvidence === undefined ||
+        isLateTerminalEvidence(value.lateEvidence))
+    );
   }
   return (
     (value.outcome.code === "COMMAND_SUCCEEDED" ||
@@ -3334,12 +3412,82 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
   );
 }
 
+function isTerminalOutputMetadata(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.artifactId === "string" &&
+    value.artifactId.length > 0 &&
+    Number.isSafeInteger(value.totalBytes) &&
+    (value.totalBytes as number) >= 0
+  );
+}
+
+function isLateTerminalEvidence(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isExactUtcInstant(value.attachedAt) &&
+    isExactUtcInstant(value.finishedAt) &&
+    isRecord(value.outcome) &&
+    (value.outcome.code === "COMMAND_SUCCEEDED" ||
+      value.outcome.code === "COMMAND_EXITED_NONZERO" ||
+      value.outcome.code === "COMMAND_TERMINATED_BY_SIGNAL" ||
+      value.outcome.code === "COMMAND_START_FAILED" ||
+      value.outcome.code === "OUTPUT_LIMIT_EXCEEDED" ||
+      value.outcome.code === "RESULT_LIMIT_EXCEEDED" ||
+      value.outcome.code === "RESULT_PUBLICATION_INVALID") &&
+    typeof value.outcome.diagnostic === "string" &&
+    value.outcome.diagnostic.length > 0 &&
+    (value.outcome.exitCode === null ||
+      (Number.isSafeInteger(value.outcome.exitCode) &&
+        (value.outcome.exitCode as number) >= 0)) &&
+    (value.outcome.exitSignal === null ||
+      (typeof value.outcome.exitSignal === "string" &&
+        value.outcome.exitSignal.length > 0)) &&
+    (value.output === null ||
+      (isRecord(value.output) &&
+        isTerminalOutputMetadata(value.output.stdout) &&
+        isTerminalOutputMetadata(value.output.stderr))) &&
+    (value.result === null || isResultArtifactReference(value.result))
+  );
+}
+
+function isExecutionHold(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.attemptId === "string" &&
+    typeof value.jobId === "string" &&
+    typeof value.definitionId === "string" &&
+    isPositiveSafeInteger(value.definitionRevision) &&
+    (value.concurrencyKey === null ||
+      typeof value.concurrencyKey === "string") &&
+    (value.status === "active" || value.status === "released") &&
+    isExactUtcInstant(value.createdAt) &&
+    (value.releasedAt === null || isExactUtcInstant(value.releasedAt)) &&
+    (value.releaseReason === null ||
+      value.releaseReason === "late_terminal_evidence" ||
+      value.releaseReason === "duplicate_effects_acknowledged") &&
+    typeof value.duplicateEffectsAcknowledged === "boolean"
+  );
+}
+
 function isJobInspection(value: unknown): value is JobInspection {
   return (
     isRecord(value) &&
     isDurableJob(value.job) &&
     Array.isArray(value.attempts) &&
-    value.attempts.every((attempt) => isDurableAttempt(attempt))
+    value.attempts.every((attempt) => isDurableAttempt(attempt)) &&
+    (value.executionHold === null || isExecutionHold(value.executionHold))
+  );
+}
+
+function isExecutionHoldReleaseResult(
+  value: unknown,
+): value is ExecutionHoldReleaseResult {
+  return (
+    isRecord(value) &&
+    typeof value.changed === "boolean" &&
+    isDurableJob(value.job) &&
+    isExecutionHold(value.executionHold)
   );
 }
 
@@ -3749,6 +3897,22 @@ export async function requestQueueJobInspect(
       jobId,
     },
     isJobInspection,
+  );
+}
+
+export async function requestQueueExecutionHoldRelease(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<ExecutionHoldReleaseResult> {
+  return requestWithShape<ExecutionHoldReleaseResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "job execution-hold release",
+      jobId,
+      acknowledgeDuplicateEffects: true,
+    },
+    isExecutionHoldReleaseResult,
   );
 }
 

@@ -260,7 +260,19 @@ export async function recoverAttemptSupervisors(
     if (activeIds.size === 0) return;
     const remaining = Math.max(0, Math.ceil(deadline - monotonicNow()));
     options.onProgress?.(remaining);
-    if (remaining === 0) return;
+    if (remaining === 0) {
+      await collectTerminalPackets(state, runtimeDirectory);
+      const unresolved = state.listActiveAttemptLeases();
+      for (const attempt of unresolved) {
+        if (activeIds.has(attempt.attemptId)) {
+          state.reconcileAttemptUnknown(
+            attempt.attemptId,
+            attempt.ownershipFence,
+          );
+        }
+      }
+      return;
+    }
     await wait(Math.min(POLL_INTERVAL_MS, remaining));
   }
 }
@@ -335,8 +347,10 @@ export function startAttemptRunner(
           });
           pendingReconnects.delete(attempt.attemptId);
           reconciliationDeadlines.delete(attempt.attemptId);
+          continue;
         }
-        continue;
+        if (now < deadline) continue;
+        pendingReconnects.delete(attempt.attemptId);
       }
       if (
         now < deadline &&
@@ -348,8 +362,14 @@ export function startAttemptRunner(
           await requestReconnect(runtimeDirectory, attempt, record),
         );
       }
-      // Issue #17 owns the terminal unknown outcome and Execution hold when
-      // this reconciliation window closes without matching live evidence.
+      if (now >= deadline) {
+        state.reconcileAttemptUnknown(
+          attempt.attemptId,
+          attempt.ownershipFence,
+        );
+        pendingReconnects.delete(attempt.attemptId);
+        reconciliationDeadlines.delete(attempt.attemptId);
+      }
     }
   };
 
