@@ -24,4 +24,5 @@ node dist/src/bin.js status --json
 See [Host configuration](docs/host-configuration.md) for the strict versioned
 shape, defaults, XDG roots, and private-permission rules. See
 [Foreground Queue daemon and protocol](docs/queue-daemon-protocol.md) for
-ownership, socket privacy, framing, and current status evidence.
+ownership, startup migrations, socket privacy, framing, and current status
+evidence.

@@ -26,6 +26,7 @@ import {
   QUEUE_SOCKET_NAME,
   type QueueStatus,
 } from "./protocol.js";
+import { runQueueMigrationGate } from "./sqlite-state.js";
 
 const DAEMON_VERSION = "0.0.0";
 const OWNERSHIP_DIRECTORY_NAME = "daemon.lock";
@@ -50,6 +51,7 @@ export interface ForegroundDaemonReady {
 export interface ForegroundDaemonOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly onReady?: (ready: ForegroundDaemonReady) => void;
+  readonly migrationGate?: (stateRoot: string) => Promise<unknown>;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -697,6 +699,7 @@ export async function runForegroundDaemon(
 
   try {
     const loaded = await loadHostConfigurationFromRoots(roots);
+    await (options.migrationGate ?? runQueueMigrationGate)(roots.stateRoot);
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
     const status = makeStatus(loaded, identity, socketPath);
     listener = await listenOnPrivateSocket(socketPath, status);

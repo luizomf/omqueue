@@ -1,0 +1,538 @@
+import { randomUUID } from "node:crypto";
+import { chmod, lstat, open, readdir, rename, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { backup, DatabaseSync } from "node:sqlite";
+import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+
+export const QUEUE_DATABASE_NAME = "queue.sqlite3";
+export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
+export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 2;
+
+export interface QueueSchemaMigration {
+  readonly fromVersion: number;
+  readonly toVersion: number;
+  readonly purpose: string;
+}
+
+interface QueueSchemaMigrationStep extends QueueSchemaMigration {
+  readonly apply: (database: DatabaseSync) => void;
+}
+
+const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
+  {
+    fromVersion: 0,
+    toVersion: 1,
+    purpose: "initialize the oldest supported Queue schema baseline",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE omqueue_schema_migrations (
+          version INTEGER PRIMARY KEY CHECK (version > 0)
+        ) STRICT;
+        INSERT INTO omqueue_schema_migrations (version) VALUES (1);
+      `);
+    },
+  },
+  {
+    fromVersion: 1,
+    toVersion: 2,
+    purpose: "record the predecessor chain for forward-only migrations",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE omqueue_schema_migrations
+          ADD COLUMN predecessor_version INTEGER;
+        CREATE UNIQUE INDEX omqueue_schema_migrations_predecessor
+          ON omqueue_schema_migrations (predecessor_version)
+          WHERE predecessor_version IS NOT NULL;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (2, 1);
+      `);
+    },
+  },
+];
+
+export const QUEUE_SCHEMA_MIGRATIONS: readonly QueueSchemaMigration[] =
+  QUEUE_SCHEMA_MIGRATION_STEPS.map(({ fromVersion, toVersion, purpose }) => ({
+    fromVersion,
+    toVersion,
+    purpose,
+  }));
+
+export interface QueueMigrationGateResult {
+  readonly databasePath: string;
+  readonly schemaVersion: typeof CURRENT_QUEUE_SCHEMA_VERSION;
+  readonly migratedFrom?: number;
+  readonly backupPath?: string;
+}
+
+export interface QueueBackupProgress {
+  readonly totalPages: number;
+  readonly remainingPages: number;
+}
+
+export interface QueueMigrationGateOptions {
+  /** Narrow deterministic failure seam for transaction rollback tests. */
+  readonly afterStep?: (step: QueueSchemaMigration) => void;
+  /** Narrow deterministic interruption seam for backup crash tests. */
+  readonly backupProgress?: (progress: QueueBackupProgress) => void;
+}
+
+interface SchemaInspection {
+  readonly version: number;
+  readonly empty: boolean;
+}
+
+function isNodeError(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function isMissing(error: unknown): boolean {
+  return isNodeError(error) && error.code === "ENOENT";
+}
+
+function errorCode(error: unknown): string {
+  return isNodeError(error) ? (error.code ?? "UNKNOWN") : "UNKNOWN";
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+async function inspectPrivateFile(
+  path: string,
+  purpose: string,
+): Promise<void> {
+  const stat = await lstat(path);
+  const uid = process.getuid?.();
+  const actualType = stat.isFile() ? "file" : "other";
+  const actualMode = stat.mode & 0o7777;
+  if (
+    uid === undefined ||
+    !stat.isFile() ||
+    stat.isSymbolicLink() ||
+    stat.uid !== uid ||
+    actualMode !== 0o600
+  ) {
+    throw new QueueDiagnosticError({
+      code: "PRIVATE_PATH_UNSAFE",
+      message: `Queue ${purpose} is not an owner-private file.`,
+      evidence: {
+        path,
+        expectedType: "file",
+        actualType,
+        expectedUid: uid ?? "unavailable",
+        actualUid: stat.uid,
+        expectedMode: "0600",
+        actualMode: actualMode.toString(8).padStart(4, "0"),
+      },
+      nextAction: `Move ${JSON.stringify(path)} aside for inspection or run chmod 600 ${shellQuote(path)} as the installation owner, then rerun 'omqueue daemon run'.`,
+    });
+  }
+}
+
+async function syncPath(path: string): Promise<void> {
+  const handle = await open(path, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function prepareDatabaseFile(path: string): Promise<void> {
+  try {
+    await inspectPrivateFile(path, "database");
+    return;
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+
+  let handle;
+  try {
+    handle = await open(path, "wx", 0o600);
+    await handle.chmod(0o600);
+    await handle.sync();
+    await syncPath(dirname(path));
+  } catch (error) {
+    throw new QueueDiagnosticError(
+      {
+        code: "QUEUE_DATABASE_OPEN_FAILED",
+        message: "Queue database could not be created privately.",
+        evidence: { databasePath: path, errorCode: errorCode(error) },
+        nextAction: `Make the Queue state root writable with sufficient capacity, then rerun 'omqueue daemon run'.`,
+      },
+      { cause: error },
+    );
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function readSchemaInspection(database: DatabaseSync): SchemaInspection {
+  const versionRow = database.prepare("PRAGMA user_version").get() as
+    { readonly user_version?: unknown } | undefined;
+  const countRow = database
+    .prepare(
+      "SELECT count(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+    )
+    .get() as { readonly count?: unknown } | undefined;
+  const version = versionRow?.user_version;
+  const objectCount = countRow?.count;
+  if (
+    !Number.isSafeInteger(version) ||
+    (version as number) < 0 ||
+    !Number.isSafeInteger(objectCount) ||
+    (objectCount as number) < 0
+  ) {
+    throw new Error("SQLite returned invalid schema metadata");
+  }
+  return {
+    version: version as number,
+    empty: objectCount === 0,
+  };
+}
+
+function inspectDatabaseSchema(path: string): SchemaInspection {
+  let database: DatabaseSync | undefined;
+  try {
+    database = new DatabaseSync(path, { readOnly: true, timeout: 5_000 });
+    return readSchemaInspection(database);
+  } catch (error) {
+    throw new QueueDiagnosticError(
+      {
+        code: "QUEUE_DATABASE_OPEN_FAILED",
+        message: "Queue database schema could not be inspected safely.",
+        evidence: { databasePath: path, errorCode: errorCode(error) },
+        nextAction: `Inspect ${JSON.stringify(path)} with a compatible SQLite tool, repair or restore it if needed, then rerun 'omqueue daemon run'.`,
+      },
+      { cause: error },
+    );
+  } finally {
+    database?.close();
+  }
+}
+
+function newerSchemaDiagnostic(
+  databasePath: string,
+  observedVersion: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "QUEUE_DATABASE_SCHEMA_NEWER",
+    message: "Queue database schema is newer than this daemon supports.",
+    evidence: {
+      databasePath,
+      observedSchemaVersion: observedVersion,
+      supportedSchemaVersion: CURRENT_QUEUE_SCHEMA_VERSION,
+    },
+    nextAction: `Upgrade OMQueue to a daemon that supports Queue database schema ${observedVersion}, then rerun 'omqueue daemon run'.`,
+  });
+}
+
+function unsupportedOlderSchemaDiagnostic(
+  databasePath: string,
+  observedVersion: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "QUEUE_DATABASE_SCHEMA_UNSUPPORTED",
+    message: "Queue database schema is older than the supported baseline.",
+    evidence: {
+      databasePath,
+      observedSchemaVersion: observedVersion,
+      oldestSupportedSchemaVersion: OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION,
+      supportedSchemaVersion: CURRENT_QUEUE_SCHEMA_VERSION,
+    },
+    nextAction: `Use a compatible OMQueue version to migrate ${JSON.stringify(databasePath)} to schema ${OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION}, then rerun 'omqueue daemon run'.`,
+  });
+}
+
+async function readRawSchemaVersion(path: string): Promise<number | undefined> {
+  const handle = await open(path, "r");
+  try {
+    const header = Buffer.alloc(100);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead === 0) return 0;
+    if (
+      bytesRead < header.length ||
+      header.subarray(0, 16).toString("binary") !== "SQLite format 3\0"
+    ) {
+      return undefined;
+    }
+    return header.readUInt32BE(60);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function recoverInterruptedMigration(
+  databasePath: string,
+): Promise<void> {
+  const journalPath = `${databasePath}-journal`;
+  try {
+    await inspectPrivateFile(journalPath, "database rollback journal");
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+
+  const rawSchemaVersion = await readRawSchemaVersion(databasePath);
+  if (rawSchemaVersion === undefined) return;
+  if (rawSchemaVersion > CURRENT_QUEUE_SCHEMA_VERSION) {
+    throw newerSchemaDiagnostic(databasePath, rawSchemaVersion);
+  }
+
+  let database: DatabaseSync | undefined;
+  try {
+    database = new DatabaseSync(databasePath, { timeout: 5_000 });
+    readSchemaInspection(database);
+  } catch (error) {
+    throw new QueueDiagnosticError(
+      {
+        code: "QUEUE_DATABASE_OPEN_FAILED",
+        message: "Interrupted Queue database migration could not be recovered.",
+        evidence: { databasePath, errorCode: errorCode(error) },
+        nextAction: `Inspect ${JSON.stringify(databasePath)} and its rollback journal with a compatible SQLite tool, then rerun 'omqueue daemon run'.`,
+      },
+      { cause: error },
+    );
+  } finally {
+    database?.close();
+  }
+}
+
+const BACKUP_TEMPORARY_NAME_PATTERN =
+  /^\.queue\.pre-migration\.sqlite3\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp(?:-(?:journal|wal|shm))?$/u;
+
+async function removeInterruptedBackupFiles(stateRoot: string): Promise<void> {
+  const names = (await readdir(stateRoot)).filter((name) =>
+    BACKUP_TEMPORARY_NAME_PATTERN.test(name),
+  );
+  for (const name of names) {
+    const path = join(stateRoot, name);
+    await inspectPrivateFile(path, "interrupted pre-migration backup");
+    await unlink(path);
+  }
+  if (names.length > 0) await syncPath(stateRoot);
+}
+
+async function createPreMigrationBackup(
+  database: DatabaseSync,
+  stateRoot: string,
+  options: QueueMigrationGateOptions,
+): Promise<string> {
+  const backupPath = join(stateRoot, PRE_MIGRATION_BACKUP_NAME);
+  const temporaryPath = join(
+    stateRoot,
+    `.${PRE_MIGRATION_BACKUP_NAME}.${randomUUID()}.tmp`,
+  );
+
+  try {
+    await removeInterruptedBackupFiles(stateRoot);
+    try {
+      await inspectPrivateFile(backupPath, "pre-migration backup");
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+
+    const handle = await open(temporaryPath, "wx", 0o600);
+    try {
+      await handle.chmod(0o600);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+
+    if (options.backupProgress === undefined) {
+      await backup(database, temporaryPath);
+    } else {
+      await backup(database, temporaryPath, {
+        rate: 1,
+        progress: options.backupProgress,
+      });
+    }
+    const backupDatabase = new DatabaseSync(temporaryPath, { timeout: 5_000 });
+    try {
+      backupDatabase.exec("PRAGMA journal_mode = DELETE");
+    } finally {
+      backupDatabase.close();
+    }
+    await chmod(temporaryPath, 0o600);
+    await inspectPrivateFile(temporaryPath, "pre-migration backup");
+    await syncPath(temporaryPath);
+    await rename(temporaryPath, backupPath);
+    await inspectPrivateFile(backupPath, "pre-migration backup");
+    await syncPath(stateRoot);
+    return backupPath;
+  } catch (error) {
+    if (isQueueDiagnosticError(error)) throw error;
+    throw new QueueDiagnosticError(
+      {
+        code: "QUEUE_DATABASE_BACKUP_FAILED",
+        message: "Queue pre-migration backup could not be created.",
+        evidence: {
+          databasePath: join(stateRoot, QUEUE_DATABASE_NAME),
+          backupPath,
+          errorCode: errorCode(error),
+        },
+        nextAction: `Resolve the filesystem or SQLite error for ${JSON.stringify(backupPath)}, then rerun 'omqueue daemon run'.`,
+      },
+      { cause: error },
+    );
+  } finally {
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+      await unlink(`${temporaryPath}${suffix}`).catch(() => undefined);
+    }
+  }
+}
+
+function migrationStepsFrom(
+  version: number,
+): readonly QueueSchemaMigrationStep[] {
+  const steps: QueueSchemaMigrationStep[] = [];
+  let nextVersion = version;
+  while (nextVersion < CURRENT_QUEUE_SCHEMA_VERSION) {
+    const step = QUEUE_SCHEMA_MIGRATION_STEPS.find(
+      (candidate) => candidate.fromVersion === nextVersion,
+    );
+    if (step === undefined || step.toVersion <= nextVersion) {
+      throw new Error(`No forward Queue schema migration from ${nextVersion}`);
+    }
+    steps.push(step);
+    nextVersion = step.toVersion;
+  }
+  if (nextVersion !== CURRENT_QUEUE_SCHEMA_VERSION) {
+    throw new Error(`Queue schema migration ended at ${nextVersion}`);
+  }
+  return steps;
+}
+
+function migrateTransactionally(
+  database: DatabaseSync,
+  databasePath: string,
+  fromVersion: number,
+  backupPath: string | undefined,
+  options: QueueMigrationGateOptions,
+): void {
+  let transactionOpen = false;
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    transactionOpen = true;
+    for (const step of migrationStepsFrom(fromVersion)) {
+      step.apply(database);
+      database.exec(`PRAGMA user_version = ${step.toVersion}`);
+      options.afterStep?.({
+        fromVersion: step.fromVersion,
+        toVersion: step.toVersion,
+        purpose: step.purpose,
+      });
+    }
+    database.exec("COMMIT");
+    transactionOpen = false;
+  } catch (error) {
+    let rollbackSucceeded = true;
+    if (transactionOpen) {
+      try {
+        database.exec("ROLLBACK");
+      } catch {
+        rollbackSucceeded = false;
+      }
+    }
+    throw new QueueDiagnosticError(
+      {
+        code: "QUEUE_DATABASE_MIGRATION_FAILED",
+        message: "Queue database migration failed before daemon startup.",
+        evidence: {
+          databasePath,
+          fromSchemaVersion: fromVersion,
+          targetSchemaVersion: CURRENT_QUEUE_SCHEMA_VERSION,
+          preMigrationBackup: backupPath ?? "not required for fresh database",
+          rollbackSucceeded,
+        },
+        nextAction:
+          backupPath === undefined
+            ? `Inspect ${JSON.stringify(databasePath)}, then rerun 'omqueue daemon run' to initialize it again.`
+            : `Keep ${JSON.stringify(backupPath)} available, inspect the Queue database with a compatible OMQueue version, then rerun 'omqueue daemon run'.`,
+      },
+      { cause: error },
+    );
+  }
+}
+
+export async function runQueueMigrationGate(
+  stateRoot: string,
+  options: QueueMigrationGateOptions = {},
+): Promise<QueueMigrationGateResult> {
+  const databasePath = join(stateRoot, QUEUE_DATABASE_NAME);
+  await prepareDatabaseFile(databasePath);
+  await recoverInterruptedMigration(databasePath);
+  const inspection = inspectDatabaseSchema(databasePath);
+
+  if (inspection.version > CURRENT_QUEUE_SCHEMA_VERSION) {
+    throw newerSchemaDiagnostic(databasePath, inspection.version);
+  }
+  if (inspection.version === CURRENT_QUEUE_SCHEMA_VERSION) {
+    return {
+      databasePath,
+      schemaVersion: CURRENT_QUEUE_SCHEMA_VERSION,
+    };
+  }
+
+  const freshDatabase = inspection.version === 0 && inspection.empty;
+  if (
+    !freshDatabase &&
+    inspection.version < OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION
+  ) {
+    throw unsupportedOlderSchemaDiagnostic(databasePath, inspection.version);
+  }
+
+  let database: DatabaseSync | undefined;
+  try {
+    database = new DatabaseSync(databasePath, { timeout: 5_000 });
+    const repeatedInspection = readSchemaInspection(database);
+    if (
+      repeatedInspection.version !== inspection.version ||
+      repeatedInspection.empty !== inspection.empty
+    ) {
+      throw new QueueDiagnosticError({
+        code: "QUEUE_DATABASE_SCHEMA_CHANGED",
+        message: "Queue database schema changed during startup inspection.",
+        evidence: {
+          databasePath,
+          firstObservedSchemaVersion: inspection.version,
+          secondObservedSchemaVersion: repeatedInspection.version,
+        },
+        nextAction:
+          "Stop external SQLite writers, then rerun 'omqueue daemon run'.",
+      });
+    }
+
+    const backupPath = freshDatabase
+      ? undefined
+      : await createPreMigrationBackup(database, stateRoot, options);
+    migrateTransactionally(
+      database,
+      databasePath,
+      inspection.version,
+      backupPath,
+      options,
+    );
+    return {
+      databasePath,
+      schemaVersion: CURRENT_QUEUE_SCHEMA_VERSION,
+      ...(freshDatabase ? {} : { migratedFrom: inspection.version }),
+      ...(backupPath === undefined ? {} : { backupPath }),
+    };
+  } catch (error) {
+    if (isQueueDiagnosticError(error)) throw error;
+    throw new QueueDiagnosticError(
+      {
+        code: "QUEUE_DATABASE_OPEN_FAILED",
+        message: "Queue database could not be opened for migration.",
+        evidence: { databasePath, errorCode: errorCode(error) },
+        nextAction: `Inspect ${JSON.stringify(databasePath)} and stop external SQLite writers, then rerun 'omqueue daemon run'.`,
+      },
+      { cause: error },
+    );
+  } finally {
+    database?.close();
+  }
+}

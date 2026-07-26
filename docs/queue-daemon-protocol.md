@@ -16,6 +16,41 @@ and retry action.
 The daemon loads the strict Host configuration once during startup. Disk changes
 are not live-reloaded; stop and rerun `daemon run` to load them.
 
+## Startup database migration gate
+
+After acquiring installation ownership and loading Host configuration, the daemon
+opens the owner-private (`0600`) durable SQLite database at
+`<state-root>/queue.sqlite3` through one forward-only migration gate. The gate
+completes before stale-socket handling or
+listening, so no Queue-protocol request can be served against an unmigrated
+database. SQLite and migration files remain internal Queue state rather than a
+client interface.
+
+The current schema version is 2 and the oldest supported existing baseline is
+version 1. A new or empty Queue database is initialized through the ordered
+version 0-to-1 and 1-to-2 steps. An existing version 1 database is upgraded to
+version 2 in one transaction. A database already at version 2 is opened
+idempotently without another migration or backup.
+
+Before upgrading an existing supported older database, OMQueue uses SQLite's
+online backup mechanism to create one consistent owner-private snapshot at
+`<state-root>/queue.pre-migration.sqlite3`. Atomic replacement of that fixed
+path retains only the newest pre-migration backup. Startup removes private
+partial backup files left by an interrupted backup before retrying the supported
+upgrade. A failed migration rolls back its complete transaction, retains the
+newly created pre-migration backup, releases daemon ownership, and does not open
+the protocol socket. After an abrupt interruption, the next startup first lets
+SQLite recover the rollback journal, then retries the supported upgrade.
+
+A schema newer than version 2 fails before backup rotation, writable database
+open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
+observed and supported versions and directs the operator to install a daemon
+that supports the observed version; OMQueue never auto-downgrades. Other startup
+gate diagnostics include `QUEUE_DATABASE_BACKUP_FAILED`,
+`QUEUE_DATABASE_MIGRATION_FAILED`, `QUEUE_DATABASE_OPEN_FAILED`, and
+`QUEUE_DATABASE_SCHEMA_UNSUPPORTED`. `daemon run --json` emits these in the
+same stable error envelope used by other attached-daemon startup failures.
+
 ## Installation ownership and private socket
 
 The protocol is available only through `queue.sock` in the private Queue runtime
@@ -101,6 +136,6 @@ Both presentations contain the same current evidence:
 - protocol socket path and mode.
 
 This is the minimal read-only status tracer bullet. Locating an unavailable
-daemon does not create Queue roots. Scheduler, storage, migration, Queue-depth,
-Attempt-capacity, and recovery dimensions remain for the later complete Queue
-status work.
+daemon does not create Queue roots. The startup migration gate is active, but
+its complete status dimension remains deferred together with Scheduler, storage,
+Queue-depth, Attempt-capacity, and recovery dimensions.
