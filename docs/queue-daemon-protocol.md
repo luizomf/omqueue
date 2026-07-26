@@ -553,6 +553,28 @@ revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
 
+## Dispatcher admission
+
+After startup recovery and Schedule accounting, the Dispatcher claims eligible
+queued Jobs by `queuedAt` ascending and then stable `jobId` ascending. It has no
+priority or preemption. A queued Job whose captured literal Concurrency key is
+already reserved is skipped without preventing a later unrelated eligible Job
+from being claimed.
+
+The loaded `dispatcher.capacity` is one global bound over active Attempts plus
+unresolved Execution holds. Each SQLite claim rechecks that bound and the
+candidate Job snapshot's optional Concurrency key inside the same atomic
+transaction that creates its Attempt. At most one active Attempt or unresolved
+Execution hold may reserve a given key. Definitions still capture at most one
+fixed literal key into each immutable Job snapshot; Triggers cannot derive or
+override it.
+
+Host configuration is loaded only at daemon startup. Lowering capacity below
+current usage starts no new work until active Attempts finish or Execution holds
+are released; raising it permits future claims. Neither change terminates,
+cancels, or otherwise mutates active work, and disk changes require an explicit
+daemon restart before affecting admission.
+
 ## Command execution, Attempt inspection, Output, and Result
 
 The daemon claims queued Jobs into immutable Attempts and launches one detached,

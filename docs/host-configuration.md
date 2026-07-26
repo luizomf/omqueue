@@ -53,7 +53,14 @@ numeric values are the version 1 defaults from the Queue contract; the
 ```
 
 `dispatcher.capacity` bounds active Attempts plus unresolved Execution holds.
-The `supervision` values configure supervisor heartbeat, stale detection,
+The Dispatcher admits eligible queued Jobs by `queuedAt` ascending and then
+stable Job identity ascending. It skips Jobs blocked by a captured Concurrency
+key and does not prioritize or preempt work. The loaded capacity is rechecked atomically with
+Concurrency-key eligibility when each Attempt is claimed. Lowering it below
+current usage blocks future admission until usage falls below the limit; raising
+it allows future admission. Because Host configuration is startup-loaded only,
+capacity changes require a daemon restart and never terminate or mutate active
+work. The `supervision` values configure supervisor heartbeat, stale detection,
 reconciliation, and Cancellation grace periods. A matching supervisor
 heartbeats every `leaseHeartbeatMs`; no new verified heartbeat for
 `leaseStaleAfterMs` starts a `reconciliationWindowMs` reconnect window without
