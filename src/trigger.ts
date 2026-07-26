@@ -41,10 +41,21 @@ export function isWellFormedUnicode(value: string): boolean {
   return true;
 }
 
+export interface ScheduleJobOrigin {
+  readonly scheduleId: string;
+  readonly scheduleRevision: number;
+  readonly occurrenceId: string;
+  readonly scheduledAt: string;
+  readonly latenessMs: number;
+}
+
 export interface DurableJob {
   readonly jobId: string;
   readonly definitionId: string;
   readonly definitionRevision: number;
+  readonly origin:
+    | { readonly kind: "manual" }
+    | ({ readonly kind: "schedule" } & ScheduleJobOrigin);
   readonly state: JobState;
   readonly createdAt: string;
   readonly queuedAt: string;

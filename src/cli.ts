@@ -786,6 +786,12 @@ async function runScheduleInspect(
         ? `Cron: ${schedule.cron}\n`
         : `At: ${schedule.at}\n`,
     );
+    if (schedule.completion !== null) {
+      const occurrence = schedule.completion.occurrence;
+      context.io.stdout.write(
+        `Completed: ${schedule.completion.completedAt} Occurrence: ${occurrence.occurrenceId} ${occurrence.status} scheduledAt=${occurrence.scheduledAt} latenessMs=${occurrence.latenessMs}${occurrence.missReason === null ? "" : ` reason=${occurrence.missReason}`}${occurrence.jobId === null ? "" : ` job=${occurrence.jobId}`}\n`,
+      );
+    }
     context.io.stdout.write(
       `Trigger input: ${terminalSafeJson(schedule.triggerInput)}\n`,
     );
@@ -840,7 +846,7 @@ async function runScheduleList(
   } else {
     for (const schedule of response.schedules) {
       context.io.stdout.write(
-        `Schedule ${schedule.scheduleId} @ revision ${schedule.currentRevision} status=${schedule.status}\n`,
+        `Schedule ${schedule.scheduleId} @ revision ${schedule.currentRevision} status=${schedule.status}${schedule.completion === null ? "" : ` occurrence=${schedule.completion.occurrence.occurrenceId}${schedule.completion.occurrence.jobId === null ? "" : ` job=${schedule.completion.occurrence.jobId}`}`}\n`,
       );
     }
     context.io.stdout.write(`Has more: ${response.hasMore}\n`);
@@ -930,6 +936,11 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   const { job } = inspection;
   io.stdout.write(
     `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
+  );
+  io.stdout.write(
+    job.origin.kind === "manual"
+      ? "Origin: manual.\n"
+      : `Origin: Schedule ${job.origin.scheduleId} revision ${job.origin.scheduleRevision} Occurrence ${job.origin.occurrenceId} scheduledAt=${job.origin.scheduledAt} latenessMs=${job.origin.latenessMs}.\n`,
   );
   if (inspection.executionHold !== null) {
     const hold = inspection.executionHold;
@@ -1134,6 +1145,9 @@ function queueEventReferences(
     event.scheduleRevision === undefined
       ? undefined
       : `scheduleRevision=${event.scheduleRevision}`,
+    event.occurrenceId === undefined
+      ? undefined
+      : `occurrence=${event.occurrenceId}`,
     event.jobId === undefined ? undefined : `job=${event.jobId}`,
   ]
     .filter((reference): reference is string => reference !== undefined)

@@ -26,11 +26,11 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 14 and the oldest supported existing baseline is
+The current schema version is 15 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
-8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, and 13-to-14 steps. Existing
-supported databases are upgraded to version 14 in one transaction and gain
+8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, and 14-to-15 steps.
+Existing supported databases are upgraded to version 15 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -59,8 +59,10 @@ non-expiring Execution holds with captured Job, Definition revision, and
 Concurrency-key associations, and immutable late Terminal-packet evidence. The
 13-to-14 step preserves all prior state while adding empty stable Schedule
 identities, immutable Schedule revisions, administrative lifecycle, and
-Schedule references on Queue events. A database already at version 14 is opened
-idempotently without another migration or backup.
+Schedule references on Queue events. The 14-to-15 step preserves those records
+while adding immutable one-time Occurrences, completed Schedule links, and
+Schedule origin references on Jobs and Queue events. A database already at
+version 15 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -72,7 +74,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 14 fails before backup rotation, writable database
+A schema newer than version 15 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -409,9 +411,32 @@ omqueue schedule revisions <schedule-id> [--limit 50] [--cursor <cursor>] [--jso
 omqueue schedule export <schedule-id> [revision] [--json]
 ```
 
-Scheduler ticks, recurrence evaluation, DST due-time decisions, Occurrence
-creation, and Schedule-produced Jobs are not active in this delivery; Schedule
-administration remains inert.
+After Startup recovery completes, the daemon Scheduler immediately accounts for
+every due enabled one-time `at` Schedule before Dispatch begins, then continues
+ticking once per second while the daemon runs. An instant is on time throughout
+its UTC calendar minute; lateness begins at the next minute. The atomic decision
+creates one immutable Occurrence and completes the Schedule exactly once.
+
+An on-time instant fires one queued Schedule-originated Job. A late instant
+fires only under `fire_once`; `skip` records a missed Occurrence with reason
+`late_policy_skip`. A disabled or archived current Definition takes precedence
+and records `definition_disabled`. An enabled Definition is resolved at its
+current revision and the stored Trigger input is revalidated against that
+revision and the loaded effective input-byte ceiling. Revalidation records
+`trigger_input_invalid` or `trigger_input_too_large` without a Job. Every fired
+Job snapshots that current Definition revision and Trigger input, and directly
+identifies its Schedule revision, Occurrence, scheduled instant, and lateness.
+Schedule-originated Jobs do not use the manual Trigger Idempotency-key namespace.
+
+`schedule inspect` and `schedule list` expose `status: "completed"` plus a
+`completion` object containing the exact completion instant and direct
+Occurrence and optional Job links. The Occurrence carries `scheduledAt`,
+`accountedAt`, `timeZone`, `latenessMs`, fired-or-missed status, and its stable
+miss reason. `job inspect`, Queue events, and human and JSON CLI forms expose the
+same Schedule revision and Occurrence origin. A completed one-time Schedule
+cannot be edited, enabled, or archived; create a new Schedule for another
+intended instant. Recurring cron evaluation, DST recurrence, and overlap
+decisions remain deferred.
 
 ## Manual Trigger and canonical input
 

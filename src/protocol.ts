@@ -3952,7 +3952,12 @@ function isDefinitionApplyExport(
 }
 
 function isScheduleStatus(value: unknown): boolean {
-  return value === "disabled" || value === "enabled" || value === "archived";
+  return (
+    value === "disabled" ||
+    value === "enabled" ||
+    value === "completed" ||
+    value === "archived"
+  );
 }
 
 function isSchedulePayload(value: unknown): boolean {
@@ -3996,7 +4001,7 @@ function isScheduleEnableResult(value: unknown): value is ScheduleEnableResult {
 
 function isScheduleLifecycleResult(
   value: unknown,
-  statuses: readonly ("disabled" | "archived")[],
+  statuses: readonly ("disabled" | "completed" | "archived")[],
 ): value is
   ScheduleDisableResult | ScheduleArchiveResult | ScheduleRestoreResult {
   return (
@@ -4006,6 +4011,45 @@ function isScheduleLifecycleResult(
     isPositiveSafeInteger(value.revision) &&
     statuses.some((status) => value.status === status) &&
     typeof value.changed === "boolean"
+  );
+}
+
+function isScheduleOccurrence(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.occurrenceId === "string" &&
+    value.occurrenceId.length > 0 &&
+    typeof value.scheduleId === "string" &&
+    value.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.scheduleRevision) &&
+    isExactUtcInstant(value.scheduledAt) &&
+    isExactUtcInstant(value.accountedAt) &&
+    typeof value.timeZone === "string" &&
+    value.timeZone.length > 0 &&
+    (value.status === "fired" || value.status === "missed") &&
+    (value.missReason === null ||
+      value.missReason === "definition_disabled" ||
+      value.missReason === "late_policy_skip" ||
+      value.missReason === "trigger_input_invalid" ||
+      value.missReason === "trigger_input_too_large") &&
+    Number.isSafeInteger(value.latenessMs) &&
+    (value.latenessMs as number) >= 0 &&
+    (value.jobId === null ||
+      (typeof value.jobId === "string" && value.jobId.length > 0)) &&
+    ((value.status === "fired" &&
+      value.missReason === null &&
+      value.jobId !== null) ||
+      (value.status === "missed" &&
+        value.missReason !== null &&
+        value.jobId === null))
+  );
+}
+
+function isScheduleCompletion(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isExactUtcInstant(value.completedAt) &&
+    isScheduleOccurrence(value.occurrence)
   );
 }
 
@@ -4019,7 +4063,9 @@ function isScheduleInspectResult(
     !isPositiveSafeInteger(value.revision) ||
     !isPositiveSafeInteger(value.currentRevision) ||
     !isScheduleStatus(value.status) ||
-    !isExactUtcInstant(value.createdAt)
+    !isExactUtcInstant(value.createdAt) ||
+    (value.completion !== null && !isScheduleCompletion(value.completion)) ||
+    (value.status === "completed" && value.completion === null)
   ) {
     return false;
   }
@@ -4041,7 +4087,9 @@ function isScheduleSummary(value: unknown): boolean {
     isPositiveSafeInteger(value.currentRevision) &&
     isScheduleStatus(value.status) &&
     isExactUtcInstant(value.createdAt) &&
-    isExactUtcInstant(value.updatedAt)
+    isExactUtcInstant(value.updatedAt) &&
+    (value.completion === null || isScheduleCompletion(value.completion)) &&
+    (value.status !== "completed" || value.completion !== null)
   );
 }
 
@@ -4136,6 +4184,10 @@ function isQueueEvent(value: unknown): value is QueueEvent {
       (typeof value.scheduleId === "string" &&
         value.scheduleId.length > 0 &&
         isPositiveSafeInteger(value.scheduleRevision))) &&
+    (value.occurrenceId === undefined ||
+      (typeof value.occurrenceId === "string" &&
+        value.occurrenceId.length > 0 &&
+        value.scheduleId !== undefined)) &&
     (value.jobId === undefined ||
       (typeof value.jobId === "string" && value.jobId.length > 0)) &&
     isRecord(value.details)
@@ -4215,7 +4267,21 @@ function isDurableJob(value: unknown): value is DurableJob {
   ) {
     return false;
   }
-  return true;
+  if (!isRecord(value.origin)) return false;
+  if (value.origin.kind === "manual") {
+    return Object.keys(value.origin).length === 1;
+  }
+  return (
+    value.origin.kind === "schedule" &&
+    typeof value.origin.scheduleId === "string" &&
+    value.origin.scheduleId.length > 0 &&
+    isPositiveSafeInteger(value.origin.scheduleRevision) &&
+    typeof value.origin.occurrenceId === "string" &&
+    value.origin.occurrenceId.length > 0 &&
+    isExactUtcInstant(value.origin.scheduledAt) &&
+    Number.isSafeInteger(value.origin.latenessMs) &&
+    (value.origin.latenessMs as number) >= 0
+  );
 }
 
 function losslessOutputPayloadBytes(value: unknown): Buffer | undefined {
@@ -4918,7 +4984,7 @@ export async function requestQueueScheduleDisable(
       scheduleId,
     },
     (value): value is ScheduleDisableResult =>
-      isScheduleLifecycleResult(value, ["disabled", "archived"]),
+      isScheduleLifecycleResult(value, ["disabled", "completed", "archived"]),
   );
 }
 
