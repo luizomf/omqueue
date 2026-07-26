@@ -20,6 +20,7 @@ import {
   requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
+  requestQueueExecutionHoldRelease,
   requestQueueJobInspect,
   requestQueueOutputRead,
   requestQueueDefinitionList,
@@ -82,10 +83,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue job inspect', 'omqueue output read', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue job inspect', 'omqueue job execution-hold release', 'omqueue output read', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
   });
 }
 
@@ -618,6 +619,12 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   io.stdout.write(
     `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
   );
+  if (inspection.executionHold !== null) {
+    const hold = inspection.executionHold;
+    io.stdout.write(
+      `Execution hold: status=${hold.status} attemptId=${hold.attemptId} createdAt=${hold.createdAt} releasedAt=${hold.releasedAt ?? "none"} releaseReason=${hold.releaseReason ?? "none"} duplicateEffectsAcknowledged=${hold.duplicateEffectsAcknowledged} concurrencyKey=${hold.concurrencyKey ?? "none"}\n`,
+    );
+  }
   for (const attempt of inspection.attempts) {
     const outcome =
       attempt.outcome === undefined
@@ -628,6 +635,11 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
     );
     renderOutputView(io, "stdout", attempt.output.stdout);
     renderOutputView(io, "stderr", attempt.output.stderr);
+    if (attempt.lateEvidence !== undefined) {
+      io.stdout.write(
+        `  Late evidence: attachedAt=${attempt.lateEvidence.attachedAt} finishedAt=${attempt.lateEvidence.finishedAt} outcome=${attempt.lateEvidence.outcome.code} exitCode=${attempt.lateEvidence.outcome.exitCode ?? "none"} exitSignal=${attempt.lateEvidence.outcome.exitSignal ?? "none"} diagnostic=${JSON.stringify(attempt.lateEvidence.outcome.diagnostic)} output=${terminalSafeJson(attempt.lateEvidence.output)} result=${terminalSafeJson(attempt.lateEvidence.result)}\n`,
+      );
+    }
     io.stdout.write(
       attempt.result === null
         ? "  Result: none\n"
@@ -648,6 +660,50 @@ async function runJobInspect(
     renderJson(context.io, { ok: true, operation: "job inspect", job });
   } else {
     renderJobInspection(context.io, job);
+  }
+  return 0;
+}
+
+async function runExecutionHoldRelease(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const jobId = positional[3];
+  if (
+    positional.length !== 5 ||
+    positional[0] !== "job" ||
+    positional[1] !== "execution-hold" ||
+    positional[2] !== "release" ||
+    jobId === undefined ||
+    positional[4] !== "--acknowledge-duplicate-effects"
+  ) {
+    throw usageDiagnostic();
+  }
+  const result = await requestQueueExecutionHoldRelease(context.env, jobId);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "job execution-hold release",
+      result,
+    });
+  } else {
+    const { job, executionHold } = result;
+    context.io.stdout.write(
+      `Execution hold release: changed=${result.changed}.\n`,
+    );
+    context.io.stdout.write(
+      `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
+    );
+    context.io.stdout.write(
+      `Trigger input: bytes=${job.triggerInputBytes} sha256=${job.triggerInputSha256}.\n`,
+    );
+    context.io.stdout.write(
+      `Definition snapshot: sha256=${job.definitionSnapshotSha256}.\n`,
+    );
+    context.io.stdout.write(
+      `Execution hold: status=${executionHold.status} attemptId=${executionHold.attemptId} jobId=${executionHold.jobId} definitionId=${executionHold.definitionId} definitionRevision=${executionHold.definitionRevision} concurrencyKey=${executionHold.concurrencyKey ?? "none"} createdAt=${executionHold.createdAt} releasedAt=${executionHold.releasedAt ?? "none"} releaseReason=${executionHold.releaseReason ?? "none"} duplicateEffectsAcknowledged=${executionHold.duplicateEffectsAcknowledged}.\n`,
+    );
   }
   return 0;
 }
@@ -1101,6 +1157,15 @@ export async function runCli(
       positional[1] === "inspect"
     ) {
       return await runJobInspect(positional, context, json);
+    }
+
+    if (
+      positional.length >= 3 &&
+      positional[0] === "job" &&
+      positional[1] === "execution-hold" &&
+      positional[2] === "release"
+    ) {
+      return await runExecutionHoldRelease(positional, context, json);
     }
 
     if (

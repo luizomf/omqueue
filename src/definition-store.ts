@@ -41,8 +41,11 @@ import {
   type AttemptState,
   type DurableAttempt,
   type DurableJob,
+  type ExecutionHold,
+  type ExecutionHoldReleaseResult,
   type JobInspection,
   type JobState,
+  type LateTerminalEvidence,
   type TriggerValidationEvaluation,
 } from "./trigger.js";
 
@@ -233,6 +236,32 @@ interface OutputArtifactRow {
   readonly stderr_bytes: number | null;
 }
 
+interface UnknownOutcomeRow {
+  readonly attempt_id: string;
+  readonly job_id: string;
+  readonly unknown_at: string;
+  readonly outcome_code: "EXECUTION_OUTCOME_UNKNOWN";
+  readonly diagnostic: string;
+}
+
+interface ExecutionHoldRow {
+  readonly attempt_id: string;
+  readonly job_id: string;
+  readonly definition_id: string;
+  readonly definition_revision: number;
+  readonly concurrency_key: string | null;
+  readonly created_at: string;
+  readonly released_at: string | null;
+  readonly release_reason: string | null;
+  readonly duplicate_effects_acknowledged: number;
+}
+
+interface LateEvidenceRow {
+  readonly attempt_id: string;
+  readonly attached_at: string;
+  readonly packet_json: string;
+}
+
 interface AttemptFinalizationRow extends AttemptRow {
   readonly definition_id: string;
   readonly definition_revision: number;
@@ -342,13 +371,16 @@ export interface QueueState {
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
   inspectJob(jobId: string): JobInspection;
+  releaseExecutionHold(jobId: string): ExecutionHoldReleaseResult;
   readOutput(artifactId: string, cursor: number): OutputReadResult;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
   listActiveAttemptLeases(): readonly ActiveAttemptLease[];
+  listActiveExecutionHolds(): readonly ExecutionHold[];
   heartbeatAttemptLease(attemptId: string, ownershipFence: string): boolean;
+  reconcileAttemptUnknown(attemptId: string, ownershipFence: string): boolean;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
-  ): "finalized" | "already-finalized" | "ignored";
+  ): "finalized" | "late-evidence" | "already-finalized" | "ignored";
   catchUpEvents(
     limit: number,
     cursor?: QueueEventCursor,
@@ -755,8 +787,65 @@ function durableResult(row: AttemptRow): ResultArtifactReference | null {
   };
 }
 
-function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
-  const state = parseAttemptState(row.state);
+function durableExecutionHold(row: ExecutionHoldRow): ExecutionHold {
+  const releaseReason = row.release_reason;
+  if (
+    releaseReason !== null &&
+    releaseReason !== "late_terminal_evidence" &&
+    releaseReason !== "duplicate_effects_acknowledged"
+  ) {
+    throw malformedDefinitionState(
+      "executionHold/releaseReason",
+      "unknown release reason",
+    );
+  }
+  return {
+    attemptId: row.attempt_id,
+    jobId: row.job_id,
+    definitionId: row.definition_id,
+    definitionRevision: parsePositiveSafeInteger(
+      row.definition_revision,
+      "executionHold/definitionRevision",
+    ),
+    concurrencyKey: row.concurrency_key,
+    status: row.released_at === null ? "active" : "released",
+    createdAt: parseExactUtcInstant(row.created_at, "executionHold/createdAt"),
+    releasedAt:
+      row.released_at === null
+        ? null
+        : parseExactUtcInstant(row.released_at, "executionHold/releasedAt"),
+    releaseReason,
+    duplicateEffectsAcknowledged: row.duplicate_effects_acknowledged === 1,
+  };
+}
+
+function durableLateEvidence(row: LateEvidenceRow): LateTerminalEvidence {
+  const packet = JSON.parse(row.packet_json) as TerminalAttemptPacket;
+  return {
+    attachedAt: parseExactUtcInstant(
+      row.attached_at,
+      "attempt/lateEvidence/attachedAt",
+    ),
+    finishedAt: packet.finishedAt,
+    outcome: {
+      code: packet.outcomeCode,
+      diagnostic: packet.diagnostic,
+      exitCode: packet.exitCode,
+      exitSignal: packet.exitSignal,
+    },
+    output: packet.output ?? null,
+    result: packet.result ?? null,
+  };
+}
+
+function durableAttempt(
+  row: AttemptRow,
+  stateRoot: string,
+  unknown?: UnknownOutcomeRow,
+  lateEvidence?: LateEvidenceRow,
+): DurableAttempt {
+  const state =
+    unknown === undefined ? parseAttemptState(row.state) : "unknown";
   const attemptId = row.attempt_id;
   const jobId = row.job_id;
   const attemptNumber = parsePositiveSafeInteger(
@@ -802,6 +891,36 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
       outputCapture === 0,
     ),
   };
+  if (state === "unknown") {
+    if (unknown === undefined) {
+      throw malformedDefinitionState(
+        "attempt/outcome",
+        "unknown outcome evidence is missing",
+      );
+    }
+    return {
+      attemptId,
+      jobId,
+      attemptNumber,
+      state,
+      claimedAt,
+      output,
+      result,
+      finishedAt: parseExactUtcInstant(
+        unknown.unknown_at,
+        "attempt/finishedAt",
+      ),
+      outcome: {
+        code: "EXECUTION_OUTCOME_UNKNOWN",
+        diagnostic: unknown.diagnostic,
+        exitCode: null,
+        exitSignal: null,
+      },
+      ...(lateEvidence === undefined
+        ? {}
+        : { lateEvidence: durableLateEvidence(lateEvidence) }),
+    };
+  }
   if (state === "running") {
     if (
       row.finished_at !== null ||
@@ -1754,6 +1873,36 @@ export function openQueueState(
      ORDER BY attempt_number ASC
   `);
 
+  const inspectUnknownOutcomesSql = database.prepare(`
+    SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic
+      FROM attempt_unknown_outcomes
+     WHERE job_id = ?
+  `);
+
+  const findUnknownOutcomeSql = database.prepare(`
+    SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic
+      FROM attempt_unknown_outcomes
+     WHERE attempt_id = ?
+  `);
+
+  const inspectExecutionHoldSql = database.prepare(`
+    SELECT attempt_id, job_id, definition_id, definition_revision,
+           concurrency_key, created_at, released_at, release_reason,
+           duplicate_effects_acknowledged
+      FROM execution_holds
+     WHERE job_id = ?
+     ORDER BY released_at IS NOT NULL ASC, created_at DESC, attempt_id DESC
+     LIMIT 1
+  `);
+
+  const inspectLateEvidenceSql = database.prepare(`
+    SELECT attempt_id, attached_at, packet_json
+      FROM attempt_late_terminal_evidence
+     WHERE attempt_id IN (
+       SELECT attempt_id FROM attempts WHERE job_id = ?
+     )
+  `);
+
   const nextQueuedJobSql = database.prepare(`
     SELECT
       job_id,
@@ -1817,9 +1966,22 @@ export function openQueueState(
       job_id AS jobId,
       ownership_fence AS ownershipFence,
       lease_heartbeat_at AS leaseHeartbeatAt
-      FROM attempts
+      FROM attempts AS a
      WHERE state = 'running'
+       AND NOT EXISTS (
+         SELECT 1 FROM attempt_unknown_outcomes AS u
+          WHERE u.attempt_id = a.attempt_id
+       )
      ORDER BY claimed_at ASC, attempt_id ASC
+  `);
+
+  const activeExecutionHoldsSql = database.prepare(`
+    SELECT attempt_id, job_id, definition_id, definition_revision,
+           concurrency_key, created_at, released_at, release_reason,
+           duplicate_effects_acknowledged
+      FROM execution_holds
+     WHERE released_at IS NULL
+     ORDER BY created_at ASC, attempt_id ASC
   `);
 
   const heartbeatAttemptLeaseSql = database.prepare(`
@@ -1880,6 +2042,45 @@ export function openQueueState(
      WHERE attempt_id = :attemptId
        AND ownership_fence = :ownershipFence
        AND state = 'running'
+  `);
+
+  const insertUnknownOutcomeSql = database.prepare(`
+    INSERT INTO attempt_unknown_outcomes (
+      attempt_id, job_id, unknown_at, outcome_code, diagnostic
+    ) VALUES (
+      :attemptId, :jobId, :unknownAt, 'EXECUTION_OUTCOME_UNKNOWN', :diagnostic
+    )
+  `);
+
+  const insertExecutionHoldSql = database.prepare(`
+    INSERT INTO execution_holds (
+      attempt_id, job_id, definition_id, definition_revision,
+      concurrency_key, created_at
+    ) VALUES (
+      :attemptId, :jobId, :definitionId, :definitionRevision,
+      :concurrencyKey, :createdAt
+    )
+  `);
+
+  const findLateEvidenceSql = database.prepare(`
+    SELECT attempt_id, attached_at, packet_json
+      FROM attempt_late_terminal_evidence
+     WHERE attempt_id = ?
+  `);
+
+  const insertLateEvidenceSql = database.prepare(`
+    INSERT INTO attempt_late_terminal_evidence (
+      attempt_id, attached_at, packet_json
+    ) VALUES (:attemptId, :attachedAt, :packetJson)
+  `);
+
+  const releaseExecutionHoldSql = database.prepare(`
+    UPDATE execution_holds
+       SET released_at = :releasedAt,
+           release_reason = :releaseReason,
+           duplicate_effects_acknowledged = :acknowledged
+     WHERE attempt_id = :attemptId
+       AND released_at IS NULL
   `);
 
   const findOutputArtifactSql = database.prepare(`
@@ -2679,10 +2880,88 @@ export function openQueueState(
       const attempts = inspectJobAttemptsSql.all(
         jobId,
       ) as unknown as AttemptRow[];
+      const unknownOutcomes = new Map(
+        (
+          inspectUnknownOutcomesSql.all(jobId) as unknown as UnknownOutcomeRow[]
+        ).map((row) => [row.attempt_id, row]),
+      );
+      const lateEvidence = new Map(
+        (inspectLateEvidenceSql.all(jobId) as unknown as LateEvidenceRow[]).map(
+          (row) => [row.attempt_id, row],
+        ),
+      );
+      const hold = inspectExecutionHoldSql.get(jobId) as
+        ExecutionHoldRow | undefined;
       return {
         job: durableJob(job),
-        attempts: attempts.map((attempt) => durableAttempt(attempt, stateRoot)),
+        attempts: attempts.map((attempt) =>
+          durableAttempt(
+            attempt,
+            stateRoot,
+            unknownOutcomes.get(attempt.attempt_id),
+            lateEvidence.get(attempt.attempt_id),
+          ),
+        ),
+        executionHold: hold === undefined ? null : durableExecutionHold(hold),
       };
+    },
+    releaseExecutionHold(jobId) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const job = inspectJobSql.get(jobId) as JobRow | undefined;
+        if (job === undefined) throw missingJob(jobId);
+        const hold = inspectExecutionHoldSql.get(jobId) as
+          ExecutionHoldRow | undefined;
+        if (hold === undefined) {
+          throw new QueueDiagnosticError({
+            code: "EXECUTION_HOLD_NOT_FOUND",
+            message: "Job has no Execution hold.",
+            evidence: { jobId },
+            nextAction:
+              "Inspect the Job and release only an active unknown-execution hold.",
+          });
+        }
+        if (hold.released_at === null) {
+          releaseExecutionHoldSql.run({
+            attemptId: hold.attempt_id,
+            releasedAt: now,
+            releaseReason: "duplicate_effects_acknowledged",
+            acknowledged: 1,
+          });
+          appendEvent({
+            createdAt: now,
+            eventCode: "EXECUTION_HOLD_RELEASED",
+            definitionId: hold.definition_id,
+            definitionRevision: hold.definition_revision,
+            jobId,
+            details: {
+              attemptId: hold.attempt_id,
+              jobId,
+              releaseReason: "duplicate_effects_acknowledged",
+            },
+          });
+        }
+        const resultingHold = inspectExecutionHoldSql.get(
+          jobId,
+        ) as unknown as ExecutionHoldRow;
+        database.exec("COMMIT");
+        return {
+          changed: hold.released_at === null,
+          job: durableJob(job),
+          executionHold: durableExecutionHold(resultingHold),
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "EXECUTION_HOLD_RELEASE_FAILED",
+          "Could not atomically release the Execution hold.",
+          { jobId },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry the acknowledged hold release.",
+        );
+      }
     },
     readOutput(artifactId, cursor) {
       if (
@@ -2822,6 +3101,11 @@ export function openQueueState(
     listActiveAttemptLeases() {
       return activeAttemptLeasesSql.all() as unknown as readonly ActiveAttemptLease[];
     },
+    listActiveExecutionHolds() {
+      return (
+        activeExecutionHoldsSql.all() as unknown as ExecutionHoldRow[]
+      ).map(durableExecutionHold);
+    },
     heartbeatAttemptLease(attemptId, ownershipFence) {
       return (
         heartbeatAttemptLeaseSql.run({
@@ -2830,6 +3114,65 @@ export function openQueueState(
           heartbeatAt: nowIsoString(clock),
         }).changes === 1
       );
+    },
+    reconcileAttemptUnknown(attemptId, ownershipFence) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const attempt = findAttemptSql.get(attemptId) as
+          AttemptFinalizationRow | undefined;
+        if (
+          attempt === undefined ||
+          attempt.ownership_fence !== ownershipFence ||
+          attempt.state !== "running" ||
+          attempt.job_state !== "running"
+        ) {
+          database.exec("COMMIT");
+          return false;
+        }
+        const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+        insertUnknownOutcomeSql.run({
+          attemptId,
+          jobId: attempt.job_id,
+          unknownAt: now,
+          diagnostic:
+            "Attempt reconciliation closed without trustworthy terminal or matching live-supervisor evidence.",
+        });
+        insertExecutionHoldSql.run({
+          attemptId,
+          jobId: attempt.job_id,
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          concurrencyKey: payload.concurrencyKey ?? null,
+          createdAt: now,
+        });
+        finalizeJobSql.run({ jobId: attempt.job_id, state: "unknown" });
+        appendEvent({
+          createdAt: now,
+          eventCode: "JOB_EXECUTION_UNKNOWN",
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          jobId: attempt.job_id,
+          details: {
+            attemptId,
+            attemptNumber: attempt.attempt_number,
+            outcomeCode: "EXECUTION_OUTCOME_UNKNOWN",
+            state: "unknown",
+          },
+        });
+        database.exec("COMMIT");
+        return true;
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "ATTEMPT_RECONCILIATION_FAILED",
+          "Could not durably reconcile the uncertain Attempt.",
+          { attemptId },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry reconciliation without launching the Job.",
+        );
+      }
     },
     finalizeAttempt(packet) {
       try {
@@ -2843,6 +3186,62 @@ export function openQueueState(
         ) {
           database.exec("COMMIT");
           return "ignored";
+        }
+        const unknown = findUnknownOutcomeSql.get(packet.attemptId) as
+          UnknownOutcomeRow | undefined;
+        if (unknown !== undefined && unknown.attempt_id === packet.attemptId) {
+          const packetJson = canonicalJson(packet);
+          const existingLate = findLateEvidenceSql.get(packet.attemptId) as
+            LateEvidenceRow | undefined;
+          if (existingLate !== undefined) {
+            database.exec("COMMIT");
+            return existingLate.packet_json === packetJson
+              ? "already-finalized"
+              : "ignored";
+          }
+          const output = terminalPacketOutputBytes(attempt, packet, stateRoot);
+          const result = terminalPacketResult(attempt, packet, stateRoot);
+          if (
+            output === undefined ||
+            result === undefined ||
+            !terminalPacketRespectsResourceLimits(
+              attempt,
+              packet,
+              output,
+              result,
+            )
+          ) {
+            database.exec("COMMIT");
+            return "ignored";
+          }
+          const attachedAt = nowIsoString(clock);
+          insertLateEvidenceSql.run({
+            attemptId: packet.attemptId,
+            attachedAt,
+            packetJson,
+          });
+          const released = releaseExecutionHoldSql.run({
+            attemptId: packet.attemptId,
+            releasedAt: attachedAt,
+            releaseReason: "late_terminal_evidence",
+            acknowledged: 0,
+          }).changes;
+          if (released === 1) {
+            appendEvent({
+              createdAt: attachedAt,
+              eventCode: "EXECUTION_HOLD_RELEASED",
+              definitionId: attempt.definition_id,
+              definitionRevision: attempt.definition_revision,
+              jobId: packet.jobId,
+              details: {
+                attemptId: packet.attemptId,
+                jobId: packet.jobId,
+                releaseReason: "late_terminal_evidence",
+              },
+            });
+          }
+          database.exec("COMMIT");
+          return "late-evidence";
         }
         if (packetMatchesTerminalAttempt(attempt, packet)) {
           database.exec("COMMIT");

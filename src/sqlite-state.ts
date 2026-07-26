@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 12;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 13;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -788,6 +788,100 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           WHERE state = 'running';
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (12, 11);
+      `);
+    },
+  },
+  {
+    fromVersion: 12,
+    toVersion: 13,
+    purpose:
+      "add immutable unknown execution outcomes, non-expiring Execution holds, and late terminal evidence",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE attempt_unknown_outcomes (
+          attempt_id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          unknown_at TEXT NOT NULL,
+          outcome_code TEXT NOT NULL CHECK (outcome_code = 'EXECUTION_OUTCOME_UNKNOWN'),
+          diagnostic TEXT NOT NULL CHECK (length(diagnostic) > 0),
+          FOREIGN KEY (attempt_id) REFERENCES attempts(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+        ) STRICT;
+        CREATE INDEX attempt_unknown_outcomes_by_job
+          ON attempt_unknown_outcomes (job_id, attempt_id);
+        CREATE TRIGGER attempt_unknown_outcomes_immutable
+          BEFORE UPDATE ON attempt_unknown_outcomes
+          BEGIN
+            SELECT RAISE(ABORT, 'Unknown Attempt outcome is immutable');
+          END;
+        CREATE TABLE execution_holds (
+          attempt_id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          definition_id TEXT NOT NULL,
+          definition_revision INTEGER NOT NULL CHECK (definition_revision > 0),
+          concurrency_key TEXT,
+          created_at TEXT NOT NULL,
+          released_at TEXT,
+          release_reason TEXT CHECK (
+            release_reason IS NULL OR release_reason IN ('late_terminal_evidence', 'duplicate_effects_acknowledged')
+          ),
+          duplicate_effects_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (duplicate_effects_acknowledged IN (0, 1)),
+          CHECK (
+            (released_at IS NULL AND release_reason IS NULL AND duplicate_effects_acknowledged = 0) OR
+            (released_at IS NOT NULL AND release_reason = 'late_terminal_evidence' AND duplicate_effects_acknowledged = 0) OR
+            (released_at IS NOT NULL AND release_reason = 'duplicate_effects_acknowledged' AND duplicate_effects_acknowledged = 1)
+          ),
+          FOREIGN KEY (attempt_id) REFERENCES attempt_unknown_outcomes(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (definition_id, definition_revision)
+            REFERENCES definition_revisions(definition_id, revision)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+        ) STRICT;
+        CREATE UNIQUE INDEX execution_holds_one_active_per_job
+          ON execution_holds (job_id)
+          WHERE released_at IS NULL;
+        CREATE INDEX execution_holds_by_job
+          ON execution_holds (job_id, created_at, attempt_id);
+        CREATE INDEX execution_holds_active
+          ON execution_holds (created_at, attempt_id)
+          WHERE released_at IS NULL;
+        CREATE INDEX execution_holds_active_concurrency_key
+          ON execution_holds (concurrency_key, attempt_id)
+          WHERE released_at IS NULL AND concurrency_key IS NOT NULL;
+        CREATE TRIGGER execution_holds_association_immutable
+          BEFORE UPDATE OF
+            attempt_id, job_id, definition_id, definition_revision,
+            concurrency_key, created_at
+          ON execution_holds
+          BEGIN
+            SELECT RAISE(ABORT, 'Execution hold association is immutable');
+          END;
+        CREATE TRIGGER execution_holds_release_immutable
+          BEFORE UPDATE OF
+            released_at, release_reason, duplicate_effects_acknowledged
+          ON execution_holds
+          WHEN OLD.released_at IS NOT NULL
+          BEGIN
+            SELECT RAISE(ABORT, 'Execution hold release is immutable');
+          END;
+        CREATE TABLE attempt_late_terminal_evidence (
+          attempt_id TEXT PRIMARY KEY,
+          attached_at TEXT NOT NULL,
+          packet_json TEXT NOT NULL,
+          FOREIGN KEY (attempt_id) REFERENCES attempt_unknown_outcomes(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+        ) STRICT;
+        CREATE TRIGGER attempt_late_terminal_evidence_immutable
+          BEFORE UPDATE ON attempt_late_terminal_evidence
+          BEGIN
+            SELECT RAISE(ABORT, 'Late terminal evidence is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (13, 12);
       `);
     },
   },

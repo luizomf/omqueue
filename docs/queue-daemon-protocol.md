@@ -26,11 +26,11 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 12 and the oldest supported existing baseline is
+The current schema version is 13 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
-8-to-9, 9-to-10, 10-to-11, and 11-to-12 steps. Existing supported databases are upgraded
-to version 12 in one transaction and gain immutable Definition revisions,
+8-to-9, 9-to-10, 10-to-11, 11-to-12, and 12-to-13 steps. Existing supported databases are upgraded
+to version 13 in one transaction and gain immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
 retention, immutable Attempt outcomes, fenced Output metadata, and optional
@@ -52,8 +52,12 @@ Attempts receive ownership-fenced optional Result metadata. The 10-to-11 step
 preserves Attempt identities, outcomes, artifact metadata, Jobs, Definitions,
 and Queue events while admitting immutable `OUTPUT_LIMIT_EXCEEDED` and
 `RESULT_LIMIT_EXCEEDED` outcomes. The 11-to-12 step preserves all prior state
-while adding Queue-daemon-owned Attempt lease-heartbeat evidence. A database
-already at version 12 is opened idempotently without another migration or backup.
+while adding Queue-daemon-owned Attempt lease-heartbeat evidence. The 12-to-13
+step preserves all prior state while adding immutable unknown-outcome evidence,
+non-expiring Execution holds with captured Job, Definition revision, and
+Concurrency-key associations, and immutable late Terminal-packet evidence. A
+database already at version 13 is opened idempotently without another migration
+or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -65,7 +69,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 12 fails before backup rotation, writable database
+A schema newer than version 13 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -118,7 +122,8 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, manual `trigger`, `job inspect`, `output read`, `event catch-up`, and the
+support `status`, manual `trigger`, `job inspect`, `job execution-hold release`,
+`output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
 `definition list`, `definition revisions`, `definition readiness`, and
@@ -484,16 +489,24 @@ heartbeat from the verified matching supervisor into the durable lease instant.
 No new heartbeat for the loaded twenty-second default makes the lease stale and
 starts the loaded thirty-second reconciliation window, without authorizing
 another execution. A later matching heartbeat or reconnect acknowledgement
-renews the same fenced lease. Until issue #17 supplies immutable `unknown`
-outcomes and Execution holds, a window that closes without sufficient evidence
-leaves the existing Attempt and Job `running` and fenced against redelivery.
+renews the same fenced lease. If the window closes without a valid Terminal
+packet or matching live-supervisor evidence, the Queue atomically finalizes the
+Attempt and Job as immutable `unknown`, appends one `JOB_EXECUTION_UNKNOWN`
+event, and creates one non-expiring Execution hold. The hold preserves the
+captured Job, Definition revision, and Concurrency key for capacity, overlap,
+and artifact-retention consumers. Startup performs this transition before
+becoming ready; runtime stale-lease reconciliation performs the same transition.
+The Job is never redelivered.
 
 Retention, public Cancellation requests and outcomes, timeout, and Retry engines
 remain later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
-outcome code, diagnostic, exit code, and signal when terminal. Every Attempt,
+outcome code, diagnostic, exit code, and signal when terminal. For an uncertain
+Attempt it exposes `EXECUTION_OUTCOME_UNKNOWN`, the current Execution-hold
+status, creation and release timestamps, release reason, duplicate-effect
+acknowledgement, captured Concurrency key, and any attached late evidence. Every Attempt,
 including a running Attempt, has an `output` object with separate `stdout` and
 `stderr` views and a `result` field. `result` is normally `null` while absent,
 including ordinary successful commands that publish nothing. A valid published
@@ -512,6 +525,39 @@ currently available snapshot and does not claim terminal completion.
 ```sh
 omqueue job inspect <job-id> [--json]
 ```
+
+A valid ownership-fenced Terminal packet arriving after an unknown transition
+is attached atomically as late mechanical evidence, including terminal Output
+metadata and optional Result. It releases an active hold and appends one
+`EXECUTION_HOLD_RELEASED` event without changing the Attempt or Job from
+`unknown`. Duplicate, stale, fence-mismatched, or artifact-mismatched packets do
+not mutate evidence, release a hold, or append another event.
+
+An operator may instead accept possible duplicate effects and release the active
+hold explicitly:
+
+```json
+{
+  "protocolVersion": 1,
+  "operation": "job execution-hold release",
+  "jobId": "job-identity",
+  "acknowledgeDuplicateEffects": true
+}
+```
+
+```sh
+omqueue job execution-hold release <job-id> \
+  --acknowledge-duplicate-effects [--json]
+```
+
+The acknowledgement must be literal `true`. The first release records its exact
+UTC instant and reason `duplicate_effects_acknowledged`, appends one
+`EXECUTION_HOLD_RELEASED` event, and leaves all prior Attempt evidence and the
+Job's `unknown` state unchanged. Repeating a completed release is an idempotent
+no-op returning `changed: false`. Releasing a Job without an Execution hold
+fails with `EXECUTION_HOLD_NOT_FOUND`; missing or false acknowledgement fails
+before mutation with `DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED`. This operation
+is effectful and returns `QUEUE_RECOVERING` during startup recovery.
 
 `output read` accepts an opaque artifact identity and an optional non-negative
 safe-integer zero-based byte cursor, defaulting to zero:
