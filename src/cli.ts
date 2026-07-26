@@ -625,6 +625,11 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
     );
     renderOutputView(io, "stdout", attempt.output.stdout);
     renderOutputView(io, "stderr", attempt.output.stderr);
+    io.stdout.write(
+      attempt.result === null
+        ? "  Result: none\n"
+        : `  Result: artifactId=${attempt.result.artifactId} totalBytes=${attempt.result.totalBytes} sha256=${attempt.result.sha256}\n`,
+    );
   }
 }
 

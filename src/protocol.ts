@@ -3234,6 +3234,19 @@ function isOutputReadResult(value: unknown): value is OutputReadResult {
   );
 }
 
+function isResultArtifactReference(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.artifactId === "string" &&
+    value.artifactId.length > 0 &&
+    Buffer.byteLength(value.artifactId, "utf8") <= 256 &&
+    Number.isSafeInteger(value.totalBytes) &&
+    (value.totalBytes as number) >= 0 &&
+    typeof value.sha256 === "string" &&
+    /^[0-9a-f]{64}$/u.test(value.sha256)
+  );
+}
+
 function isDurableAttempt(value: unknown): value is DurableAttempt {
   if (
     !isRecord(value) ||
@@ -3248,7 +3261,8 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
     !isExactUtcInstant(value.claimedAt) ||
     !isRecord(value.output) ||
     !isOutputView(value.output.stdout) ||
-    !isOutputView(value.output.stderr)
+    !isOutputView(value.output.stderr) ||
+    (value.result !== null && !isResultArtifactReference(value.result))
   ) {
     return false;
   }
@@ -3262,7 +3276,8 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
     (value.outcome.code === "COMMAND_SUCCEEDED" ||
       value.outcome.code === "COMMAND_EXITED_NONZERO" ||
       value.outcome.code === "COMMAND_TERMINATED_BY_SIGNAL" ||
-      value.outcome.code === "COMMAND_START_FAILED") &&
+      value.outcome.code === "COMMAND_START_FAILED" ||
+      value.outcome.code === "RESULT_PUBLICATION_INVALID") &&
     typeof value.outcome.diagnostic === "string" &&
     value.outcome.diagnostic.length > 0 &&
     (value.outcome.exitCode === null ||
@@ -3281,9 +3296,14 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
           value.outcome.exitSignal === null
         : value.outcome.code === "COMMAND_TERMINATED_BY_SIGNAL"
           ? value.outcome.exitCode === null && value.outcome.exitSignal !== null
-          : value.outcome.code === "COMMAND_START_FAILED" &&
-            value.outcome.exitCode === null &&
-            value.outcome.exitSignal === null)
+          : value.outcome.code === "COMMAND_START_FAILED"
+            ? value.outcome.exitCode === null &&
+              value.outcome.exitSignal === null
+            : value.outcome.code === "RESULT_PUBLICATION_INVALID" &&
+              !(
+                value.outcome.exitCode !== null &&
+                value.outcome.exitSignal !== null
+              ))
   );
 }
 

@@ -31,6 +31,10 @@ import {
   type OutputReadResult,
 } from "./output.js";
 import {
+  validateDurableResultArtifact,
+  type ResultArtifactReference,
+} from "./result.js";
+import {
   evaluateTriggerInput,
   isWellFormedUnicode,
   type AttemptOutcomeCode,
@@ -211,6 +215,11 @@ interface AttemptRow {
   readonly stderr_artifact_id: string;
   readonly stdout_bytes: number | null;
   readonly stderr_bytes: number | null;
+  readonly result_capture: number;
+  readonly result_artifact_id: string | null;
+  readonly result_present: number | null;
+  readonly result_bytes: number | null;
+  readonly result_sha256: string | null;
 }
 
 interface OutputArtifactRow {
@@ -240,6 +249,7 @@ export interface ClaimedAttempt {
     readonly stdout: string;
     readonly stderr: string;
   };
+  readonly resultArtifact: string;
 }
 
 interface QueueEventRow {
@@ -614,7 +624,8 @@ function parseAttemptOutcomeCode(value: unknown): AttemptOutcomeCode {
     value === "COMMAND_SUCCEEDED" ||
     value === "COMMAND_EXITED_NONZERO" ||
     value === "COMMAND_TERMINATED_BY_SIGNAL" ||
-    value === "COMMAND_START_FAILED"
+    value === "COMMAND_START_FAILED" ||
+    value === "RESULT_PUBLICATION_INVALID"
   ) {
     return value;
   }
@@ -653,6 +664,79 @@ function parseOutputBytes(value: unknown, path: string): number {
   return value as number;
 }
 
+function parseCaptureMarker(value: unknown, path: string): 0 | 1 {
+  if (value === 0 || value === 1) return value;
+  throw malformedDefinitionState(
+    path,
+    "expected legacy or active capture marker",
+  );
+}
+
+function durableResult(row: AttemptRow): ResultArtifactReference | null {
+  const capture = parseCaptureMarker(
+    row.result_capture,
+    "attempt/result/capture",
+  );
+  if (
+    (capture === 0 && row.result_artifact_id !== null) ||
+    (capture === 1 && row.result_artifact_id === null)
+  ) {
+    throw malformedDefinitionState(
+      "attempt/result/artifactId",
+      "Result capture and artifact association are inconsistent",
+    );
+  }
+  if (row.result_artifact_id !== null) {
+    parseOutputArtifactId(row.result_artifact_id, "attempt/result/artifactId");
+  }
+  if (row.state === "running") {
+    if (
+      row.result_present !== null ||
+      row.result_bytes !== null ||
+      row.result_sha256 !== null
+    ) {
+      throw malformedDefinitionState(
+        "attempt/result",
+        "running Attempt contains terminal Result metadata",
+      );
+    }
+    return null;
+  }
+  const present = parseCaptureMarker(
+    row.result_present,
+    "attempt/result/present",
+  );
+  if (present === 0) {
+    if (row.result_bytes !== null || row.result_sha256 !== null) {
+      throw malformedDefinitionState(
+        "attempt/result",
+        "absent Result contains artifact metadata",
+      );
+    }
+    return null;
+  }
+  if (
+    capture !== 1 ||
+    row.result_artifact_id === null ||
+    row.result_bytes === null ||
+    row.result_sha256 === null ||
+    !/^[0-9a-f]{64}$/u.test(row.result_sha256)
+  ) {
+    throw malformedDefinitionState(
+      "attempt/result",
+      "published Result metadata is incomplete",
+    );
+  }
+  return {
+    artifactId: parseOutputArtifactId(
+      row.result_artifact_id,
+      "attempt/result/artifactId",
+    ),
+    totalBytes: parseOutputBytes(row.result_bytes, "attempt/result/totalBytes"),
+    sha256: row.result_sha256,
+  };
+}
+
 function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
   const state = parseAttemptState(row.state);
   const attemptId = row.attempt_id;
@@ -685,6 +769,7 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
     row.stderr_bytes === null
       ? null
       : parseOutputBytes(row.stderr_bytes, "attempt/output/stderr/totalBytes");
+  const result = durableResult(row);
   const output = {
     stdout: readOutputView(
       stateRoot,
@@ -714,7 +799,15 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
         "running Attempt contains terminal outcome fields",
       );
     }
-    return { attemptId, jobId, attemptNumber, state, claimedAt, output };
+    return {
+      attemptId,
+      jobId,
+      attemptNumber,
+      state,
+      claimedAt,
+      output,
+      result,
+    };
   }
   if (
     row.finished_at === null ||
@@ -741,7 +834,10 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
     (outcomeCode === "COMMAND_TERMINATED_BY_SIGNAL" &&
       (row.exit_code !== null || row.exit_signal === null)) ||
     (outcomeCode === "COMMAND_START_FAILED" &&
-      (row.exit_code !== null || row.exit_signal !== null))
+      (row.exit_code !== null || row.exit_signal !== null)) ||
+    (outcomeCode === "RESULT_PUBLICATION_INVALID" &&
+      row.exit_code !== null &&
+      row.exit_signal !== null)
   ) {
     throw malformedDefinitionState(
       "attempt/outcome",
@@ -755,6 +851,7 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
     state,
     claimedAt,
     output,
+    result,
     finishedAt: parseExactUtcInstant(row.finished_at, "attempt/finishedAt"),
     outcome: {
       code: outcomeCode,
@@ -763,6 +860,38 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
       exitSignal: row.exit_signal,
     },
   };
+}
+
+function packetResultMatches(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+): boolean {
+  const capture = parseCaptureMarker(
+    attempt.result_capture,
+    "attempt/result/capture",
+  );
+  if (capture === 0) {
+    return (
+      packet.result === undefined &&
+      attempt.result_present === 0 &&
+      attempt.result_bytes === null &&
+      attempt.result_sha256 === null
+    );
+  }
+  if (packet.result === undefined) return false;
+  if (packet.result === null) {
+    return (
+      attempt.result_present === 0 &&
+      attempt.result_bytes === null &&
+      attempt.result_sha256 === null
+    );
+  }
+  return (
+    packet.result.artifactId === attempt.result_artifact_id &&
+    attempt.result_present === 1 &&
+    packet.result.totalBytes === attempt.result_bytes &&
+    packet.result.sha256 === attempt.result_sha256
+  );
 }
 
 function packetMatchesTerminalAttempt(
@@ -791,7 +920,8 @@ function packetMatchesTerminalAttempt(
     attempt.exit_code === packet.exitCode &&
     attempt.exit_signal === packet.exitSignal &&
     attempt.diagnostic === packet.diagnostic &&
-    outputMatches
+    outputMatches &&
+    packetResultMatches(attempt, packet)
   );
 }
 
@@ -830,6 +960,50 @@ function terminalPacketOutputBytes(
   return {
     stdoutBytes: packet.output.stdout.totalBytes,
     stderrBytes: packet.output.stderr.totalBytes,
+  };
+}
+
+interface TerminalResultMetadata {
+  readonly present: 0 | 1;
+  readonly bytes: number | null;
+  readonly sha256: string | null;
+}
+
+function terminalPacketResult(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+  stateRoot: string,
+): TerminalResultMetadata | undefined {
+  if (
+    packet.outcomeCode === "RESULT_PUBLICATION_INVALID" &&
+    packet.result !== null
+  ) {
+    return undefined;
+  }
+  const capture = parseCaptureMarker(
+    attempt.result_capture,
+    "attempt/result/capture",
+  );
+  if (capture === 0) {
+    return packet.result === undefined
+      ? { present: 0, bytes: null, sha256: null }
+      : undefined;
+  }
+  if (packet.result === undefined) return undefined;
+  if (packet.result === null) {
+    return { present: 0, bytes: null, sha256: null };
+  }
+  if (
+    attempt.result_artifact_id === null ||
+    packet.result.artifactId !== attempt.result_artifact_id ||
+    !validateDurableResultArtifact(stateRoot, packet.result)
+  ) {
+    return undefined;
+  }
+  return {
+    present: 1,
+    bytes: packet.result.totalBytes,
+    sha256: packet.result.sha256,
   };
 }
 
@@ -1504,7 +1678,12 @@ export function openQueueState(
       stdout_artifact_id,
       stderr_artifact_id,
       stdout_bytes,
-      stderr_bytes
+      stderr_bytes,
+      result_capture,
+      result_artifact_id,
+      result_present,
+      result_bytes,
+      result_sha256
       FROM attempts
      WHERE job_id = ?
      ORDER BY attempt_number ASC
@@ -1543,7 +1722,9 @@ export function openQueueState(
       claimed_at,
       output_capture,
       stdout_artifact_id,
-      stderr_artifact_id
+      stderr_artifact_id,
+      result_capture,
+      result_artifact_id
     ) VALUES (
       :attemptId,
       :jobId,
@@ -1553,7 +1734,9 @@ export function openQueueState(
       :claimedAt,
       1,
       :stdoutArtifactId,
-      :stderrArtifactId
+      :stderrArtifactId,
+      1,
+      :resultArtifactId
     )
   `);
 
@@ -1575,6 +1758,11 @@ export function openQueueState(
       a.stderr_artifact_id,
       a.stdout_bytes,
       a.stderr_bytes,
+      a.result_capture,
+      a.result_artifact_id,
+      a.result_present,
+      a.result_bytes,
+      a.result_sha256,
       j.definition_id,
       j.definition_revision,
       j.state AS job_state
@@ -1592,7 +1780,10 @@ export function openQueueState(
            exit_signal = :exitSignal,
            diagnostic = :diagnostic,
            stdout_bytes = :stdoutBytes,
-           stderr_bytes = :stderrBytes
+           stderr_bytes = :stderrBytes,
+           result_present = :resultPresent,
+           result_bytes = :resultBytes,
+           result_sha256 = :resultSha256
      WHERE attempt_id = :attemptId
        AND ownership_fence = :ownershipFence
        AND state = 'running'
@@ -2475,6 +2666,7 @@ export function openQueueState(
         const ownershipFence = randomUUID();
         const stdoutArtifactId = randomUUID();
         const stderrArtifactId = randomUUID();
+        const resultArtifactId = randomUUID();
         claimJobSql.run(job.job_id);
         insertAttemptSql.run({
           attemptId,
@@ -2484,6 +2676,7 @@ export function openQueueState(
           claimedAt: now,
           stdoutArtifactId,
           stderrArtifactId,
+          resultArtifactId,
         });
         const payload = jobPayload(job);
         database.exec("COMMIT");
@@ -2502,6 +2695,7 @@ export function openQueueState(
             stdout: stdoutArtifactId,
             stderr: stderrArtifactId,
           },
+          resultArtifact: resultArtifactId,
         };
       } catch (error) {
         rollback(database);
@@ -2537,7 +2731,8 @@ export function openQueueState(
           return "ignored";
         }
         const output = terminalPacketOutputBytes(attempt, packet, stateRoot);
-        if (output === undefined) {
+        const result = terminalPacketResult(attempt, packet, stateRoot);
+        if (output === undefined || result === undefined) {
           database.exec("COMMIT");
           return "ignored";
         }
@@ -2554,6 +2749,9 @@ export function openQueueState(
           diagnostic: packet.diagnostic,
           stdoutBytes: output.stdoutBytes,
           stderrBytes: output.stderrBytes,
+          resultPresent: result.present,
+          resultBytes: result.bytes,
+          resultSha256: result.sha256,
         });
         finalizeJobSql.run({ jobId: packet.jobId, state });
         appendEvent({

@@ -9,6 +9,11 @@ import {
   type AttemptOutputArtifactPaths,
   type TerminalAttemptOutput,
 } from "./output.js";
+import {
+  prepareResultArtifactPath,
+  type AttemptResultArtifactPath,
+  type ResultArtifactReference,
+} from "./result.js";
 
 export const COMMAND_PATH =
   "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -20,7 +25,8 @@ export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
   | "COMMAND_EXITED_NONZERO"
   | "COMMAND_TERMINATED_BY_SIGNAL"
-  | "COMMAND_START_FAILED";
+  | "COMMAND_START_FAILED"
+  | "RESULT_PUBLICATION_INVALID";
 
 export interface AttemptCommandIdentity {
   readonly home: string;
@@ -40,6 +46,7 @@ export interface AttemptLaunch {
   readonly canonicalTriggerInput: string;
   readonly environment: Readonly<Record<string, string>>;
   readonly output: AttemptOutputArtifactPaths;
+  readonly result: AttemptResultArtifactPath;
   readonly terminalPacketPath: string;
 }
 
@@ -55,6 +62,8 @@ export interface TerminalAttemptPacket {
   readonly diagnostic: string;
   /** Absent only for a terminal packet published by a pre-Output supervisor. */
   readonly output?: TerminalAttemptOutput;
+  /** Absent only for a terminal packet published by a pre-Result supervisor. */
+  readonly result?: ResultArtifactReference | null;
 }
 
 export interface ClaimedAttemptLaunchInput {
@@ -67,6 +76,7 @@ export interface ClaimedAttemptLaunchInput {
   readonly startFailureDiagnostic: string | null;
   readonly canonicalTriggerInput: string;
   readonly outputArtifacts: AttemptOutputArtifactIds;
+  readonly resultArtifact: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -131,6 +141,7 @@ function isCommandEnvironment(
     "OMQUEUE_ATTEMPT_ID",
     "OMQUEUE_DEFINITION_ID",
     "OMQUEUE_DEFINITION_REVISION",
+    "OMQUEUE_RESULT_PATH",
     "OMQUEUE_TEMP_DIR",
     "TMPDIR",
     "TMP",
@@ -161,6 +172,8 @@ function isCommandEnvironment(
     environment.OMQUEUE_DEFINITION_ID === attempt.definitionId &&
     environment.OMQUEUE_DEFINITION_REVISION ===
       String(attempt.definitionRevision) &&
+    typeof environment.OMQUEUE_RESULT_PATH === "string" &&
+    environment.OMQUEUE_RESULT_PATH.length > 0 &&
     temporaryDirectory !== undefined &&
     temporaryDirectory.length > 0 &&
     environment.TMPDIR === temporaryDirectory &&
@@ -215,12 +228,56 @@ function isTerminalAttemptOutput(
   );
 }
 
+function isResultArtifactPath(
+  value: unknown,
+): value is AttemptResultArtifactPath {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 6 &&
+    isArtifactId(value.artifactId) &&
+    typeof value.path === "string" &&
+    value.path.length > 0 &&
+    typeof value.stagingPath === "string" &&
+    value.stagingPath === `${value.path}.atomic` &&
+    typeof value.publicationDirectory === "string" &&
+    value.publicationDirectory.length > 0 &&
+    dirname(value.path) === value.publicationDirectory &&
+    isRecord(value.placeholder) &&
+    isRecord(value.staging) &&
+    Object.keys(value.placeholder).length === 4 &&
+    Object.keys(value.staging).length === 4 &&
+    [value.placeholder, value.staging].every((identity) =>
+      [
+        identity.device,
+        identity.inode,
+        identity.changedAtNanoseconds,
+        identity.modifiedAtNanoseconds,
+      ].every((entry) => typeof entry === "string" && /^\d+$/u.test(entry)),
+    )
+  );
+}
+
+function isResultArtifactReference(
+  value: unknown,
+): value is ResultArtifactReference {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 3 &&
+    isArtifactId(value.artifactId) &&
+    Number.isSafeInteger(value.totalBytes) &&
+    (value.totalBytes as number) >= 0 &&
+    typeof value.sha256 === "string" &&
+    /^[0-9a-f]{64}$/u.test(value.sha256)
+  );
+}
+
 function terminalOutcomeCode(value: unknown): value is AttemptOutcomeCode {
   return (
     value === "COMMAND_SUCCEEDED" ||
     value === "COMMAND_EXITED_NONZERO" ||
     value === "COMMAND_TERMINATED_BY_SIGNAL" ||
-    value === "COMMAND_START_FAILED"
+    value === "COMMAND_START_FAILED" ||
+    value === "RESULT_PUBLICATION_INVALID"
   );
 }
 
@@ -271,6 +328,7 @@ export function commandEnvironment(
     "attemptId" | "jobId" | "definitionId" | "definitionRevision"
   >,
   temporaryDirectory: string,
+  resultPath: string,
 ): Readonly<Record<string, string>> {
   return {
     HOME: identity.home,
@@ -281,6 +339,7 @@ export function commandEnvironment(
     OMQUEUE_ATTEMPT_ID: launch.attemptId,
     OMQUEUE_DEFINITION_ID: launch.definitionId,
     OMQUEUE_DEFINITION_REVISION: String(launch.definitionRevision),
+    OMQUEUE_RESULT_PATH: resultPath,
     OMQUEUE_TEMP_DIR: temporaryDirectory,
     TMPDIR: temporaryDirectory,
     TMP: temporaryDirectory,
@@ -302,6 +361,10 @@ export async function writeAttemptLaunch(
     stateRoot,
     attempt.outputArtifacts,
   );
+  const result = await prepareResultArtifactPath(
+    stateRoot,
+    attempt.resultArtifact,
+  );
   const launch: AttemptLaunch = {
     formatVersion: 1,
     attemptId: attempt.attemptId,
@@ -312,8 +375,14 @@ export async function writeAttemptLaunch(
     command: attempt.command,
     startFailureDiagnostic: attempt.startFailureDiagnostic,
     canonicalTriggerInput: attempt.canonicalTriggerInput,
-    environment: commandEnvironment(identity, attempt, temporaryDirectory),
+    environment: commandEnvironment(
+      identity,
+      attempt,
+      temporaryDirectory,
+      result.path,
+    ),
     output,
+    result,
     terminalPacketPath: terminalPath,
   };
   const launchPath = join(
@@ -338,6 +407,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     "canonicalTriggerInput",
     "environment",
     "output",
+    "result",
     "terminalPacketPath",
   ];
   if (
@@ -365,6 +435,8 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
       definitionRevision: value.definitionRevision as number,
     }) ||
     !isOutputArtifactPaths(value.output) ||
+    !isResultArtifactPath(value.result) ||
+    value.environment.OMQUEUE_RESULT_PATH !== value.result.path ||
     typeof value.terminalPacketPath !== "string" ||
     value.terminalPacketPath.length === 0
   ) {
@@ -382,6 +454,7 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     canonicalTriggerInput: value.canonicalTriggerInput,
     environment: value.environment,
     output: value.output,
+    result: value.result,
     terminalPacketPath: value.terminalPacketPath,
   };
 }
@@ -402,10 +475,15 @@ export function parseTerminalAttemptPacket(
     "diagnostic",
   ];
   const hasOutput = Object.hasOwn(value, "output");
+  const hasResult = Object.hasOwn(value, "result");
   if (
-    Object.keys(value).length !== expectedFields.length + (hasOutput ? 1 : 0) ||
+    Object.keys(value).length !==
+      expectedFields.length + (hasOutput ? 1 : 0) + (hasResult ? 1 : 0) ||
     Object.keys(value).some(
-      (field) => field !== "output" && !expectedFields.includes(field),
+      (field) =>
+        field !== "output" &&
+        field !== "result" &&
+        !expectedFields.includes(field),
     ) ||
     value.formatVersion !== 1 ||
     !isUuid(value.attemptId) ||
@@ -422,7 +500,12 @@ export function parseTerminalAttemptPacket(
     typeof value.diagnostic !== "string" ||
     value.diagnostic.length === 0 ||
     value.diagnostic.length > 1024 ||
-    (hasOutput && !isTerminalAttemptOutput(value.output))
+    (hasOutput && !isTerminalAttemptOutput(value.output)) ||
+    (hasResult &&
+      value.result !== null &&
+      !isResultArtifactReference(value.result)) ||
+    (value.outcomeCode === "RESULT_PUBLICATION_INVALID" &&
+      (!hasResult || value.result !== null))
   ) {
     return undefined;
   }
@@ -436,7 +519,13 @@ export function parseTerminalAttemptPacket(
     (value.outcomeCode === "COMMAND_TERMINATED_BY_SIGNAL" &&
       (value.exitCode !== null || value.exitSignal === null)) ||
     (value.outcomeCode === "COMMAND_START_FAILED" &&
-      (value.exitCode !== null || value.exitSignal !== null))
+      (value.exitCode !== null || value.exitSignal !== null)) ||
+    (value.outcomeCode === "RESULT_PUBLICATION_INVALID" &&
+      !(
+        (value.exitCode === null && value.exitSignal === null) ||
+        (value.exitCode !== null && value.exitSignal === null) ||
+        (value.exitCode === null && value.exitSignal !== null)
+      ))
   ) {
     return undefined;
   }
@@ -451,6 +540,9 @@ export function parseTerminalAttemptPacket(
     exitSignal: value.exitSignal as string | null,
     diagnostic: value.diagnostic,
     ...(hasOutput ? { output: value.output as TerminalAttemptOutput } : {}),
+    ...(hasResult
+      ? { result: value.result as ResultArtifactReference | null }
+      : {}),
   };
 }
 

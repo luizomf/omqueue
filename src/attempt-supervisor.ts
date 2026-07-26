@@ -12,6 +12,10 @@ import {
   waitForExclusiveProcessGroupCompletion,
 } from "./process-identity.js";
 import { createPrivateOutputCapture, outputFileByteLength } from "./output.js";
+import {
+  removeAbsentResultPublication,
+  validateResultPublication,
+} from "./result.js";
 
 interface CommandExit {
   readonly outcomeCode: AttemptOutcomeCode;
@@ -158,7 +162,18 @@ async function main(): Promise<void> {
   }
   await unlink(launchPath).catch(() => undefined);
   const processGroup = await captureExclusiveProcessGroup();
-  const result = await execute(launch, processGroup);
+  const commandResult = await execute(launch, processGroup);
+  const publication = await validateResultPublication(launch.result);
+  if (publication.valid && publication.result === null) {
+    await removeAbsentResultPublication(launch.result).catch(() => undefined);
+  }
+  const result = publication.valid
+    ? commandResult
+    : {
+        ...commandResult,
+        outcomeCode: "RESULT_PUBLICATION_INVALID" as const,
+        diagnostic: publication.diagnostic,
+      };
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,
     attemptId: launch.attemptId,
@@ -176,6 +191,7 @@ async function main(): Promise<void> {
         totalBytes: await outputFileByteLength(launch.output.stderr.path),
       },
     },
+    result: publication.valid ? publication.result : null,
   };
   await publishTerminalAttemptPacket(launch.terminalPacketPath, packet);
 }
