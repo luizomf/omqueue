@@ -325,6 +325,7 @@ test("Output preserves separate arbitrary bytes through summaries, protocol curs
   const attempt = terminal.attempts[0];
   assert.ok(attempt !== undefined);
   assert.equal(attempt.state, "succeeded");
+  assert.equal(attempt.result, null);
 
   const prefix = Buffer.from(
     "visible\n\u001b[31mescaped-control\u001b[0m\n\u009b31mc1-control\n",

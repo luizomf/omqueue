@@ -32,6 +32,7 @@ import {
   requestQueueDefinitionReadiness,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
+  requestQueueJobInspect,
   requestQueueTrigger,
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
@@ -389,6 +390,23 @@ async function stopDaemon(
       resolve();
     });
   });
+}
+
+async function waitForJobTerminal(
+  environment: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const inspection = await requestQueueJobInspect(environment, jobId);
+    if (
+      inspection.job.state === "succeeded" ||
+      inspection.job.state === "failed"
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Job ${jobId} did not reach a terminal state`);
 }
 
 test("protocol returns stable diagnostics for malformed frames, shapes, and operations", async (t) => {
@@ -1993,6 +2011,12 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
   );
   assert.equal(largeJob.triggerInputBytes, 900_002);
   assert.ok(Buffer.byteLength(JSON.stringify(largeJob), "utf8") < 2048);
+
+  await Promise.all(
+    [original.jobId, current.jobId, cliBody.job.jobId, largeJob.jobId].map(
+      (jobId) => waitForJobTerminal(installation.env, jobId),
+    ),
+  );
 
   const database = new DatabaseSync(installation.databasePath, {
     readOnly: true,

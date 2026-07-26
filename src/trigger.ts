@@ -3,6 +3,7 @@ import { Ajv2020, type AnySchema, type ErrorObject } from "ajv/dist/2020.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
 import type { AttemptOutput } from "./output.js";
+import type { ResultArtifactReference } from "./result.js";
 import type {
   DiagnosticFinding,
   DiagnosticSummaryEntry,
@@ -58,7 +59,8 @@ export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
   | "COMMAND_EXITED_NONZERO"
   | "COMMAND_TERMINATED_BY_SIGNAL"
-  | "COMMAND_START_FAILED";
+  | "COMMAND_START_FAILED"
+  | "RESULT_PUBLICATION_INVALID";
 
 export interface DurableAttempt {
   readonly attemptId: string;
@@ -67,6 +69,7 @@ export interface DurableAttempt {
   readonly state: AttemptState;
   readonly claimedAt: string;
   readonly output: AttemptOutput;
+  readonly result: ResultArtifactReference | null;
   readonly finishedAt?: string;
   readonly outcome?: {
     readonly code: AttemptOutcomeCode;

@@ -646,6 +646,110 @@ async function createVersion8Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion9Database(path: string): Promise<void> {
+  await createVersion8Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE TABLE attempts_with_output (
+        attempt_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+        ownership_fence TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed')),
+        claimed_at TEXT NOT NULL,
+        finished_at TEXT,
+        outcome_code TEXT CHECK (outcome_code IN (
+          'COMMAND_SUCCEEDED', 'COMMAND_EXITED_NONZERO',
+          'COMMAND_TERMINATED_BY_SIGNAL', 'COMMAND_START_FAILED'
+        )),
+        exit_code INTEGER CHECK (exit_code IS NULL OR exit_code >= 0),
+        exit_signal TEXT CHECK (exit_signal IS NULL OR length(exit_signal) > 0),
+        diagnostic TEXT,
+        output_capture INTEGER NOT NULL CHECK (output_capture IN (0, 1)),
+        stdout_artifact_id TEXT NOT NULL CHECK (length(stdout_artifact_id) > 0),
+        stderr_artifact_id TEXT NOT NULL CHECK (length(stderr_artifact_id) > 0),
+        stdout_bytes INTEGER CHECK (stdout_bytes IS NULL OR stdout_bytes >= 0),
+        stderr_bytes INTEGER CHECK (stderr_bytes IS NULL OR stderr_bytes >= 0),
+        UNIQUE (job_id, attempt_number),
+        UNIQUE (stdout_artifact_id),
+        UNIQUE (stderr_artifact_id),
+        FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+          ON DELETE RESTRICT ON UPDATE CASCADE,
+        CHECK (stdout_artifact_id != stderr_artifact_id),
+        CHECK (
+          (state = 'running' AND finished_at IS NULL AND outcome_code IS NULL AND
+            exit_code IS NULL AND exit_signal IS NULL AND diagnostic IS NULL AND
+            stdout_bytes IS NULL AND stderr_bytes IS NULL) OR
+          (state IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND
+            outcome_code IS NOT NULL AND diagnostic IS NOT NULL AND
+            stdout_bytes IS NOT NULL AND stderr_bytes IS NOT NULL)
+        ),
+        CHECK (
+          state = 'running' OR
+          (state = 'succeeded' AND outcome_code = 'COMMAND_SUCCEEDED') OR
+          (state = 'failed' AND outcome_code != 'COMMAND_SUCCEEDED')
+        ),
+        CHECK (
+          outcome_code IS NULL OR
+          (outcome_code = 'COMMAND_SUCCEEDED' AND exit_code = 0 AND exit_signal IS NULL) OR
+          (outcome_code = 'COMMAND_EXITED_NONZERO' AND exit_code > 0 AND exit_signal IS NULL) OR
+          (outcome_code = 'COMMAND_TERMINATED_BY_SIGNAL' AND exit_code IS NULL AND exit_signal IS NOT NULL) OR
+          (outcome_code = 'COMMAND_START_FAILED' AND exit_code IS NULL AND exit_signal IS NULL)
+        )
+      ) STRICT;
+      INSERT INTO attempts_with_output (
+        attempt_id, job_id, attempt_number, ownership_fence, state,
+        claimed_at, finished_at, outcome_code, exit_code, exit_signal,
+        diagnostic, output_capture, stdout_artifact_id, stderr_artifact_id,
+        stdout_bytes, stderr_bytes
+      )
+      SELECT
+        attempt_id, job_id, attempt_number, ownership_fence, state,
+        claimed_at, finished_at, outcome_code, exit_code, exit_signal,
+        diagnostic, 0, 'version-9-stdout', 'version-9-stderr',
+        CASE WHEN state = 'running' THEN NULL ELSE 0 END,
+        CASE WHEN state = 'running' THEN NULL ELSE 0 END
+      FROM attempts;
+      DROP TABLE attempts;
+      ALTER TABLE attempts_with_output RENAME TO attempts;
+      CREATE INDEX attempts_by_job_attempt_number ON attempts (job_id, attempt_number);
+      CREATE INDEX attempts_by_stdout_artifact ON attempts (stdout_artifact_id);
+      CREATE INDEX attempts_by_stderr_artifact ON attempts (stderr_artifact_id);
+      CREATE TRIGGER attempts_output_artifacts_unique
+        BEFORE INSERT ON attempts
+        WHEN EXISTS (
+          SELECT 1 FROM attempts
+           WHERE stdout_artifact_id IN (NEW.stdout_artifact_id, NEW.stderr_artifact_id)
+              OR stderr_artifact_id IN (NEW.stdout_artifact_id, NEW.stderr_artifact_id)
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'Output artifact identity is already associated');
+        END;
+      CREATE TRIGGER attempts_identity_immutable
+        BEFORE UPDATE OF attempt_id, job_id, attempt_number, ownership_fence,
+          claimed_at, output_capture, stdout_artifact_id, stderr_artifact_id
+        ON attempts
+        BEGIN
+          SELECT RAISE(ABORT, 'Attempt identity is immutable');
+        END;
+      CREATE TRIGGER attempts_terminal_outcome_immutable
+        BEFORE UPDATE OF state, finished_at, outcome_code, exit_code,
+          exit_signal, diagnostic, stdout_bytes, stderr_bytes
+        ON attempts WHEN OLD.state != 'running'
+        BEGIN
+          SELECT RAISE(ABORT, 'Attempt outcome is immutable');
+        END;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (9, 8);
+      PRAGMA user_version = 9;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -798,10 +902,43 @@ function inspectOutputSchema(path: string): {
       ].every((column) => columns.includes(column)),
       stdoutIndex: schemaObjectExists("index", "attempts_by_stdout_artifact"),
       stderrIndex: schemaObjectExists("index", "attempts_by_stderr_artifact"),
-      associationUnique: schemaObjectExists(
-        "trigger",
-        "attempts_output_artifacts_unique",
-      ),
+      associationUnique:
+        schemaObjectExists("trigger", "attempts_output_artifacts_unique") ||
+        schemaObjectExists("trigger", "attempts_artifacts_unique"),
+    };
+  } finally {
+    database.close();
+  }
+}
+
+function inspectResultSchema(path: string): {
+  readonly resultColumns: boolean;
+  readonly resultIndex: boolean;
+  readonly associationUnique: boolean;
+} {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    const columns = tableExists(database, "attempts")
+      ? (
+          database
+            .prepare("PRAGMA table_info(attempts)")
+            .all() as unknown as ReadonlyArray<{ readonly name: string }>
+        ).map((column) => column.name)
+      : [];
+    const exists = (type: "index" | "trigger", name: string): boolean =>
+      database
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?")
+        .get(type, name) !== undefined;
+    return {
+      resultColumns: [
+        "result_capture",
+        "result_artifact_id",
+        "result_present",
+        "result_bytes",
+        "result_sha256",
+      ].every((column) => columns.includes(column)),
+      resultIndex: exists("index", "attempts_by_result_artifact"),
+      associationUnique: exists("trigger", "attempts_artifacts_unique"),
     };
   } finally {
     database.close();
@@ -880,6 +1017,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 8,
+        toVersion: 9,
+      },
+      {
+        fromVersion: 9,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -921,6 +1062,11 @@ test("fresh initialization and repeated attached startup are idempotent", async 
     outputColumns: true,
     stdoutIndex: true,
     stderrIndex: true,
+    associationUnique: true,
+  });
+  assert.deepEqual(inspectResultSchema(installation.databasePath), {
+    resultColumns: true,
+    resultIndex: true,
     associationUnique: true,
   });
   await assert.rejects(lstat(installation.backupPath), { code: "ENOENT" });
@@ -1029,7 +1175,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
   });
 });
 
@@ -1054,7 +1200,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -1175,7 +1321,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     );
   } finally {
     migrated.close();
@@ -1284,6 +1430,7 @@ test("populated schema version 8 gains fenced Output metadata without rewriting 
   assert.equal(migratedInspection.job.state, "succeeded");
   assert.equal(migratedInspection.attempts[0]?.output.stdout.totalBytes, 0);
   assert.equal(migratedInspection.attempts[0]?.output.stderr.totalBytes, 0);
+  assert.equal(migratedInspection.attempts[0]?.result, null);
   assert.equal(
     JSON.stringify(migratedInspection).includes(installation.root),
     false,
@@ -1296,6 +1443,11 @@ test("populated schema version 8 gains fenced Output metadata without rewriting 
     outputColumns: true,
     stdoutIndex: true,
     stderrIndex: true,
+    associationUnique: true,
+  });
+  assert.deepEqual(inspectResultSchema(installation.databasePath), {
+    resultColumns: true,
+    resultIndex: true,
     associationUnique: true,
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1330,6 +1482,130 @@ test("populated schema version 8 gains fenced Output metadata without rewriting 
     stderrIndex: false,
     associationUnique: false,
   });
+  assert.deepEqual(inspectResultSchema(installation.backupPath), {
+    resultColumns: false,
+    resultIndex: false,
+    associationUnique: false,
+  });
+});
+
+test("populated schema version 9 gains optional Result metadata without rewriting Attempt outcomes", async (t) => {
+  const installation = await createInstallation();
+  await createVersion9Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  const inspection = await requestQueueJobInspect(
+    installation.env,
+    "version-5-job",
+  );
+  await stopDaemon(daemon);
+
+  assert.equal(inspection.job.state, "succeeded");
+  assert.equal(inspection.attempts[0]?.outcome?.code, "COMMAND_SUCCEEDED");
+  assert.equal(inspection.attempts[0]?.result, null);
+  assert.deepEqual(inspectResultSchema(installation.databasePath), {
+    resultColumns: true,
+    resultIndex: true,
+    associationUnique: true,
+  });
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            `SELECT attempt_id, result_capture, result_artifact_id,
+                    result_present, result_bytes, result_sha256
+               FROM attempts WHERE attempt_id = 'version-8-attempt'`,
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        attempt_id: "version-8-attempt",
+        result_capture: 0,
+        result_artifact_id: null,
+        result_present: 0,
+        result_bytes: null,
+        result_sha256: null,
+      },
+    );
+  } finally {
+    migrated.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 9);
+  assert.deepEqual(inspectOutputSchema(installation.backupPath), {
+    outputColumns: true,
+    stdoutIndex: true,
+    stderrIndex: true,
+    associationUnique: true,
+  });
+  assert.deepEqual(inspectResultSchema(installation.backupPath), {
+    resultColumns: false,
+    resultIndex: false,
+    associationUnique: false,
+  });
+});
+
+test("a failed schema version 9 Result migration rolls back the complete Attempt table replacement", async (t) => {
+  const installation = await createInstallation();
+  await createVersion9Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 10) {
+          throw new Error("deterministic Result migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+
+  assert.equal(inspectDatabase(installation.databasePath).version, 9);
+  assert.deepEqual(inspectOutputSchema(installation.databasePath), {
+    outputColumns: true,
+    stdoutIndex: true,
+    stderrIndex: true,
+    associationUnique: true,
+  });
+  assert.deepEqual(inspectResultSchema(installation.databasePath), {
+    resultColumns: false,
+    resultIndex: false,
+    associationUnique: false,
+  });
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(rolledBack
+          .prepare(
+            "SELECT attempt_id, state, outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        attempt_id: "version-8-attempt",
+        state: "succeeded",
+        outcome_code: "COMMAND_SUCCEEDED",
+      },
+    );
+  } finally {
+    rolledBack.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 9);
 });
 
 test("a failed schema version 8 Output migration rolls back the complete Attempt table replacement", async (t) => {

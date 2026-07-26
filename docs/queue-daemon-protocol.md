@@ -26,15 +26,15 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 9 and the oldest supported existing baseline is
+The current schema version is 10 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8, and
-8-to-9 steps. Existing supported databases are upgraded to version 9 in one
-transaction and gain immutable Definition revisions, durable
+version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
+8-to-9, and 9-to-10 steps. Existing supported databases are upgraded to version
+10 in one transaction and gain immutable Definition revisions, durable
 `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
-retention, immutable Attempt outcomes, and fenced Output metadata. Existing
-version 3 Definitions become `disabled` without rewriting their revisions or
+retention, immutable Attempt outcomes, fenced Output metadata, and optional
+opaque Result references. Existing version 3 Definitions become `disabled` without rewriting their revisions or
 appending lifecycle events. The 4-to-5 step preserves populated Definition and
 Queue-event history while adding empty Job and Idempotency state. The 5-to-6
 step preserves all Definitions, revisions, Jobs, Idempotency bindings, and
@@ -45,8 +45,11 @@ preserves them while adding empty Attempt history and its immutability
 constraints. The 8-to-9 step preserves Attempt identities and outcomes while
 assigning separate stable stdout and stderr artifact identities; pre-Output
 Attempts retain zero-byte legacy artifacts, while newly claimed Attempts
-require ownership-fenced terminal byte metadata. A database already at version
-9 is opened idempotently without another migration or backup.
+require ownership-fenced terminal byte metadata. The 9-to-10 step preserves
+Attempt identities, outcomes, Output metadata, Jobs, Definitions, and Queue
+events while recording a normal absent Result for prior terminal Attempts; new
+Attempts receive ownership-fenced optional Result metadata. A database already
+at version 10 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -58,7 +61,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 9 fails before backup rotation, writable database
+A schema newer than version 10 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -368,7 +371,7 @@ revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
 
-## Command execution, Attempt inspection, and Output
+## Command execution, Attempt inspection, Output, and Result
 
 The daemon claims queued Jobs into immutable Attempts and launches one detached,
 independent supervisor per claimed Attempt. The supervisor never writes SQLite.
@@ -379,10 +382,10 @@ Queue socket proxy.
 
 The command receives the complete canonical Trigger input once on standard input
 followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
-`PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities, and
-`TMPDIR`, `TMP`, and `TEMP` pointing to the private per-Attempt temporary
-directory. Result capture remains deferred. The configured
-`attemptOutputBytes` limit is not enforced in this slice; Output is never
+`PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities,
+`OMQUEUE_RESULT_PATH`, and `TMPDIR`, `TMP`, and `TEMP` pointing to the private
+per-Attempt temporary directory. The configured `attemptOutputBytes` and
+`resultArtifactBytes` limits are not enforced in this slice; Output is never
 silently truncated.
 
 The supervisor owns one exclusive Attempt process group. After the initial
@@ -407,26 +410,47 @@ in process memory. The artifact directory remains private mode `0700` and each
 artifact file mode `0600`. Artifact filesystem paths are private implementation
 details and never appear in Queue-protocol responses or diagnostics.
 
+For Result publication, the supervisor places private empty placeholders at
+`OMQUEUE_RESULT_PATH` and its sibling `${OMQUEUE_RESULT_PATH}.atomic` before
+command launch. A publishing wrapper writes its complete bytes into the existing
+mode `0600` `.atomic` staging file without replacing that file, then atomically
+renames the staging file over `OMQUEUE_RESULT_PATH`. The supervisor accepts only
+the pre-recorded staging-file identity at the final path, so unlinking the final
+placeholder and writing directly there is not mistaken for atomic publication.
+Both unchanged placeholders mean no Result. A directly modified final
+placeholder, an unrenamed or replaced staging file, a leftover partial or
+misplaced entry, a symlink or non-regular file, a non-private mode, an ownership
+mismatch, or unstable metadata fails the Attempt mechanically as
+`RESULT_PUBLICATION_INVALID` with a bounded diagnostic and a null Result
+reference. The Queue reads bytes only to record size and SHA-256 metadata; it
+never parses contents or makes Result presence a condition of command success.
+Result byte-ceiling enforcement remains deferred.
+
 The supervisor atomically publishes one private ownership-fenced terminal packet
-for mechanical success or ordinary failure, including the two artifact
-identities and exact terminal byte counts. Only the daemon converts matching
-evidence into one immutable Attempt outcome, terminal Output metadata, terminal
-Job state, and one `JOB_SUCCEEDED` or `JOB_FAILED` Queue event. A stale or
-mismatched ownership fence or artifact association cannot finalize the Attempt.
+for mechanical success or ordinary failure, including the two Output artifact
+identities, exact terminal byte counts, and a null or validated Result reference.
+Only the daemon converts matching evidence into one immutable Attempt outcome,
+terminal Output and Result metadata, terminal Job state, and one `JOB_SUCCEEDED`
+or `JOB_FAILED` Queue event. A stale or mismatched ownership fence or artifact association cannot finalize the Attempt.
 An exact duplicate packet or a packet retained while the daemon was unavailable
 is collected idempotently: replay produces no second transition or terminal
 Queue event. The packet remains private mechanical evidence rather than Queue
 state or a client interface.
 
 Supervisor reconnect, recovery readiness barriers, leases and reconciliation,
-Result, Output-limit enforcement, retention, Cancellation, timeout, and Retry
+Output and Result limit enforcement, retention, Cancellation, timeout, and Retry
 remain later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
 outcome code, diagnostic, exit code, and signal when terminal. Every Attempt,
 including a running Attempt, has an `output` object with separate `stdout` and
-`stderr` views. Each view is one current byte snapshot containing its stable
+`stderr` views and a `result` field. `result` is normally `null` while absent,
+including ordinary successful commands that publish nothing. A valid published
+Result is exposed only as its opaque `artifactId`, exact `totalBytes`, and
+SHA-256 digest; private filesystem paths and Result bytes are not exposed.
+
+Each Output view is one current byte snapshot containing its stable
 opaque `artifactId`, exact `totalBytes` and `omittedBytes`, and `first` and
 `tail` payloads. The first payload preserves up to the first 2,048 bytes; the
 tail then preserves up to the last 6,144 bytes without overlap. Each payload is

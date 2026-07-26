@@ -11,6 +11,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -20,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   attemptRuntimeDirectory,
+  parseTerminalAttemptPacket,
   publishTerminalAttemptPacket,
   readTerminalAttemptPacket,
   type TerminalAttemptPacket,
@@ -31,6 +33,10 @@ import {
   ensureOutputArtifactDirectory,
   outputArtifactPath,
 } from "../src/output.js";
+import {
+  prepareResultArtifactPath,
+  validateResultPublication,
+} from "../src/result.js";
 import {
   captureProcessIdentity,
   inspectProcessIdentity,
@@ -612,6 +618,19 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
       { mode: 0o600 },
     ),
   ]);
+  const resultPublication = await prepareResultArtifactPath(
+    stateRoot,
+    claimed.resultArtifact,
+  );
+  const resultTemporaryPath = `${resultPublication.path}.atomic`;
+  await writeFile(resultTemporaryPath, Buffer.from([0, 1, 2, 255]), {
+    mode: 0o600,
+  });
+  await rename(resultTemporaryPath, resultPublication.path);
+  const publishedResult = await validateResultPublication(resultPublication);
+  assert.equal(publishedResult.valid, true);
+  assert.ok(publishedResult.valid);
+  assert.ok(publishedResult.result !== null);
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,
     attemptId: claimed.attemptId,
@@ -632,6 +651,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
         totalBytes: 0,
       },
     },
+    result: publishedResult.result,
   };
 
   assert.equal(
@@ -656,6 +676,29 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     "ignored",
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  assert.equal(
+    state.finalizeAttempt({
+      ...packet,
+      result: {
+        ...publishedResult.result,
+        totalBytes: publishedResult.result.totalBytes + 1,
+      },
+    }),
+    "ignored",
+  );
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  const invalidPublicationWithResult = {
+    ...packet,
+    outcomeCode: "RESULT_PUBLICATION_INVALID" as const,
+    diagnostic: "Result publication is mechanically invalid.",
+    result: publishedResult.result,
+  };
+  assert.equal(
+    parseTerminalAttemptPacket(invalidPublicationWithResult),
+    undefined,
+  );
+  assert.equal(state.finalizeAttempt(invalidPublicationWithResult), "ignored");
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
   assert.equal(state.finalizeAttempt(packet), "finalized");
   assert.equal(state.finalizeAttempt(packet), "already-finalized");
   assert.equal(
@@ -675,6 +718,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     exitCode: 0,
     exitSignal: null,
   });
+  assert.deepEqual(inspection.attempts[0]?.result, publishedResult.result);
   const terminalEvents = terminalEventsFor(
     state.catchUpEvents(200).events,
     claimed.jobId,

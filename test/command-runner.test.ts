@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   execFileSync,
   spawn,
@@ -30,6 +31,7 @@ import {
   requestQueueJobInspect,
   requestQueueTrigger,
 } from "../src/protocol.js";
+import { resultArtifactPath } from "../src/result.js";
 import type { JobInspection } from "../src/trigger.js";
 
 const cliPath = join(
@@ -212,7 +214,7 @@ async function writeFixture(path: string): Promise<void> {
     path,
     `
       import { execFileSync } from "node:child_process";
-      import { writeFile } from "node:fs/promises";
+      import { chmod, rename, symlink, unlink, writeFile } from "node:fs/promises";
 
       const [first, second, recordPath, exitCode] = process.argv.slice(2);
       process.stdin.setEncoding("utf8");
@@ -239,6 +241,29 @@ async function writeFixture(path: string): Promise<void> {
         }),
         "utf8",
       );
+      const resultPath = process.env.OMQUEUE_RESULT_PATH;
+      if (first === "literal argument") {
+        const temporaryPath = resultPath + ".atomic";
+        await writeFile(temporaryPath, Buffer.from([0, 255, 82, 101, 115, 117, 108, 116]), { mode: 0o600 });
+        await rename(temporaryPath, resultPath);
+      } else if (first === "invalid direct result") {
+        await writeFile(resultPath, "not atomic", "utf8");
+      } else if (first === "unlinked direct result") {
+        await unlink(resultPath);
+        await writeFile(resultPath, "new inode but not staged", { mode: 0o600 });
+      } else if (first === "invalid private result") {
+        const temporaryPath = resultPath + ".atomic";
+        await writeFile(temporaryPath, "public mode");
+        await chmod(temporaryPath, 0o644);
+        await rename(temporaryPath, resultPath);
+      } else if (first === "misplaced result") {
+        await writeFile(resultPath + ".partial", "misplaced", { mode: 0o600 });
+      } else if (first === "symlink result") {
+        const temporaryPath = resultPath + ".atomic";
+        await unlink(temporaryPath);
+        await symlink("unapproved-target", temporaryPath);
+        await rename(temporaryPath, resultPath);
+      }
       process.exit(Number(exitCode));
     `,
     { mode: 0o755 },
@@ -308,6 +333,21 @@ test("the Command Runner supervises no-output success and ordinary failure throu
     exitCode: 0,
     exitSignal: null,
   });
+  const expectedResult = Buffer.from([0, 255, 82, 101, 115, 117, 108, 116]);
+  assert.deepEqual(successAttempt.result, {
+    artifactId: successAttempt.result?.artifactId,
+    totalBytes: expectedResult.length,
+    sha256: createHash("sha256").update(expectedResult).digest("hex"),
+  });
+  assert.ok(successAttempt.result !== null);
+  const durableResultPath = resultArtifactPath(
+    dirname(installation.databasePath),
+    successAttempt.result.artifactId,
+  );
+  assert.deepEqual(await readFile(durableResultPath), expectedResult);
+  assert.equal((await lstat(durableResultPath)).mode & 0o7777, 0o600);
+  assert.equal((await lstat(dirname(durableResultPath))).mode & 0o7777, 0o700);
+  assert.equal(JSON.stringify(succeeded).includes(durableResultPath), false);
 
   const successCli = await runCommand(
     ["job", "inspect", submitted.jobId, "--json"],
@@ -341,7 +381,9 @@ test("the Command Runner supervises no-output success and ordinary failure throu
     await realpath(workingDirectory),
   );
   const temporaryDirectory = successRecord.environment.OMQUEUE_TEMP_DIR;
+  const resultPath = successRecord.environment.OMQUEUE_RESULT_PATH;
   assert.ok(temporaryDirectory !== undefined);
+  assert.ok(resultPath !== undefined);
   const expectedEnvironment = {
     HOME: installation.env.HOME ?? "",
     USER: installation.env.USER ?? "",
@@ -351,6 +393,7 @@ test("the Command Runner supervises no-output success and ordinary failure throu
     OMQUEUE_ATTEMPT_ID: successAttempt.attemptId,
     OMQUEUE_DEFINITION_ID: definition.definitionId,
     OMQUEUE_DEFINITION_REVISION: "1",
+    OMQUEUE_RESULT_PATH: resultPath,
     OMQUEUE_TEMP_DIR: temporaryDirectory,
     TMPDIR: temporaryDirectory,
     TMP: temporaryDirectory,
@@ -370,6 +413,7 @@ test("the Command Runner supervises no-output success and ordinary failure throu
         definitionRevision: 1,
       },
       temporaryDirectory,
+      resultPath,
     ),
     expectedEnvironment,
   );
@@ -439,6 +483,7 @@ test("the Command Runner supervises no-output success and ordinary failure throu
     exitCode: 17,
     exitSignal: null,
   });
+  assert.equal(failureAttempt.result, null);
 
   const failureRecord = JSON.parse(
     await readFile(failureRecordPath, "utf8"),
@@ -448,8 +493,83 @@ test("the Command Runner supervises no-output success and ordinary failure throu
   assert.notEqual(failureRecord.processGroupId, daemonGroupId);
   assert.notEqual(successRecord.processGroupId, failureRecord.processGroupId);
 
+  const invalidPublications = [
+    {
+      mode: "invalid direct result",
+      diagnostic:
+        "Result publication left a partial or non-atomic artifact entry.",
+    },
+    {
+      mode: "unlinked direct result",
+      diagnostic:
+        "Result publication left a partial or non-atomic artifact entry.",
+    },
+    {
+      mode: "invalid private result",
+      diagnostic: "Result artifact is not a stable owner-private regular file.",
+    },
+    {
+      mode: "misplaced result",
+      diagnostic:
+        "Result publication left a partial or misplaced artifact entry.",
+    },
+    {
+      mode: "symlink result",
+      diagnostic:
+        "Result artifact did not atomically replace the publication path from its supervisor-owned staging file.",
+    },
+  ] as const;
+  const invalidJobIds: string[] = [];
+  for (const invalid of invalidPublications) {
+    const recordPath = join(
+      installation.root,
+      `${invalid.mode.replaceAll(" ", "-")}.json`,
+    );
+    const invalidDefinition = await requestQueueDefinitionApply(
+      installation.env,
+      parseDefinitionApplyPayload({
+        command: {
+          executable: process.execPath,
+          arguments: [fixturePath, invalid.mode, "fixture", recordPath, "0"],
+          workingDirectory,
+        },
+        triggerInputSchema: true,
+        resourceLimits: {
+          triggerInputBytes: 1024,
+          attemptOutputBytes: 1024,
+          resultArtifactBytes: 1024,
+        },
+        retryPolicy: { maxAttempts: 1 },
+      }),
+    );
+    await requestQueueDefinitionEnable(
+      installation.env,
+      invalidDefinition.definitionId,
+    );
+    const invalidJob = await requestQueueTrigger(
+      installation.env,
+      invalidDefinition.definitionId,
+      `result-${invalid.mode}`,
+      null,
+    );
+    invalidJobIds.push(invalidJob.jobId);
+    const inspection = await waitForTerminal(
+      installation.env,
+      invalidJob.jobId,
+    );
+    assert.equal(inspection.job.state, "failed");
+    assert.deepEqual(inspection.attempts[0]?.outcome, {
+      code: "RESULT_PUBLICATION_INVALID",
+      diagnostic: invalid.diagnostic,
+      exitCode: 0,
+      exitSignal: null,
+    });
+    assert.equal(inspection.attempts[0]?.result, null);
+    assert.equal(JSON.stringify(inspection).includes(installation.root), false);
+  }
+
   const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
-  for (const jobId of [submitted.jobId, failed.job.jobId]) {
+  for (const jobId of [submitted.jobId, failed.job.jobId, ...invalidJobIds]) {
     const terminalEvents = events.filter(
       (event) =>
         event.jobId === jobId &&
@@ -470,6 +590,24 @@ test("the Command Runner supervises no-output success and ordinary failure throu
           )
           .run(successAttempt.attemptId),
       /Attempt outcome is immutable/u,
+    );
+    assert.throws(
+      () =>
+        database
+          .prepare(
+            "UPDATE attempts SET result_sha256 = lower(hex(randomblob(32))) WHERE attempt_id = ?",
+          )
+          .run(successAttempt.attemptId),
+      /Attempt outcome is immutable/u,
+    );
+    assert.throws(
+      () =>
+        database
+          .prepare(
+            "UPDATE attempts SET result_artifact_id = 'rewritten' WHERE attempt_id = ?",
+          )
+          .run(successAttempt.attemptId),
+      /Attempt identity is immutable/u,
     );
   } finally {
     database.close();
