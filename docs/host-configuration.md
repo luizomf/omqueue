@@ -63,9 +63,17 @@ with event-producing transitions and before event catch-up reads; it never
 prunes structured Definition, Job, Trigger, or Idempotency history.
 `resources.triggerInputBytes` is measured from OMQueue's canonical UTF-8 JSON
 serialization, not from source-file whitespace or object member order. A
-Definition may lower this ceiling; manual Trigger admission enforces the smaller
-of the loaded Host and selected Definition revision values before creating a Job
-or Idempotency binding.
+Definition may lower but never raise any Host resource ceiling. Manual Trigger
+admission enforces the smaller loaded-Host and selected-Definition value before
+creating a Job or Idempotency binding. At execution, each Attempt similarly uses
+the smaller loaded-Host and immutable Job-snapshot value for combined persisted
+stdout and stderr Output and for the optional Result artifact, so later Host
+drift cannot raise a captured Definition limit. Output persists exactly through
+its effective limit, then drains discarded bytes while gracefully and forcibly
+terminating the verified process group; the durable outcome is
+`OUTPUT_LIMIT_EXCEEDED`. An otherwise-valid oversized Result is not exposed and
+fails as `RESULT_LIMIT_EXCEEDED`. Both resource outcomes are deterministic and
+never automatically Retry.
 
 `pathRoots` maps non-empty names to non-empty declared path strings. Values are
 stored exactly as declared: OMQueue performs no shell-variable or tilde

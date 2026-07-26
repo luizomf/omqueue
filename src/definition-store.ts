@@ -220,6 +220,8 @@ interface AttemptRow {
   readonly result_present: number | null;
   readonly result_bytes: number | null;
   readonly result_sha256: string | null;
+  readonly attempt_output_byte_limit: number | null;
+  readonly result_artifact_byte_limit: number | null;
 }
 
 interface OutputArtifactRow {
@@ -234,6 +236,7 @@ interface OutputArtifactRow {
 interface AttemptFinalizationRow extends AttemptRow {
   readonly definition_id: string;
   readonly definition_revision: number;
+  readonly definition_snapshot_json: string;
   readonly job_state: string;
 }
 
@@ -245,6 +248,9 @@ export interface ClaimedAttempt {
   readonly ownershipFence: string;
   readonly command: DefinitionCommand;
   readonly canonicalTriggerInput: string;
+  readonly attemptOutputByteLimit: number;
+  readonly resultArtifactByteLimit: number;
+  readonly cancellationGraceMs: number;
   readonly outputArtifacts: {
     readonly stdout: string;
     readonly stderr: string;
@@ -625,6 +631,8 @@ function parseAttemptOutcomeCode(value: unknown): AttemptOutcomeCode {
     value === "COMMAND_EXITED_NONZERO" ||
     value === "COMMAND_TERMINATED_BY_SIGNAL" ||
     value === "COMMAND_START_FAILED" ||
+    value === "OUTPUT_LIMIT_EXCEEDED" ||
+    value === "RESULT_LIMIT_EXCEEDED" ||
     value === "RESULT_PUBLICATION_INVALID"
   ) {
     return value;
@@ -835,7 +843,9 @@ function durableAttempt(row: AttemptRow, stateRoot: string): DurableAttempt {
       (row.exit_code !== null || row.exit_signal === null)) ||
     (outcomeCode === "COMMAND_START_FAILED" &&
       (row.exit_code !== null || row.exit_signal !== null)) ||
-    (outcomeCode === "RESULT_PUBLICATION_INVALID" &&
+    ((outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+      outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+      outcomeCode === "RESULT_PUBLICATION_INVALID") &&
       row.exit_code !== null &&
       row.exit_signal !== null)
   ) {
@@ -975,7 +985,8 @@ function terminalPacketResult(
   stateRoot: string,
 ): TerminalResultMetadata | undefined {
   if (
-    packet.outcomeCode === "RESULT_PUBLICATION_INVALID" &&
+    (packet.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
+      packet.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
     packet.result !== null
   ) {
     return undefined;
@@ -1007,6 +1018,44 @@ function terminalPacketResult(
   };
 }
 
+function terminalPacketRespectsResourceLimits(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+  output: { readonly stdoutBytes: number; readonly stderrBytes: number },
+  result: TerminalResultMetadata,
+): boolean {
+  if (
+    attempt.attempt_output_byte_limit === null ||
+    attempt.result_artifact_byte_limit === null
+  ) {
+    return (
+      attempt.attempt_output_byte_limit === null &&
+      attempt.result_artifact_byte_limit === null &&
+      packet.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+      packet.outcomeCode !== "RESULT_LIMIT_EXCEEDED"
+    );
+  }
+  const outputLimit = parsePositiveSafeInteger(
+    attempt.attempt_output_byte_limit,
+    "attempt/output/byteLimit",
+  );
+  const resultLimit = parsePositiveSafeInteger(
+    attempt.result_artifact_byte_limit,
+    "attempt/result/byteLimit",
+  );
+  const outputAtOrBelowLimit =
+    output.stdoutBytes <= outputLimit &&
+    output.stderrBytes <= outputLimit - output.stdoutBytes;
+  if (!outputAtOrBelowLimit) return false;
+  if (
+    packet.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" &&
+    output.stdoutBytes + output.stderrBytes !== outputLimit
+  ) {
+    return false;
+  }
+  return result.bytes === null || result.bytes <= resultLimit;
+}
+
 function missingOutputArtifact(artifactId: string): QueueDiagnosticError {
   return new QueueDiagnosticError({
     code: "OUTPUT_ARTIFACT_NOT_FOUND",
@@ -1017,11 +1066,13 @@ function missingOutputArtifact(artifactId: string): QueueDiagnosticError {
   });
 }
 
-function jobPayload(row: JobRow): DefinitionApplyPayload {
+function jobSnapshotPayload(
+  definitionSnapshotJson: string,
+): DefinitionApplyPayload {
   let snapshot: DefinitionApplyDocument;
   try {
     snapshot = parseDefinitionApplyPayload(
-      parseJsonText(row.definition_snapshot_json, "job/definitionSnapshot"),
+      parseJsonText(definitionSnapshotJson, "job/definitionSnapshot"),
     );
   } catch {
     throw malformedDefinitionState(
@@ -1039,15 +1090,17 @@ function jobPayload(row: JobRow): DefinitionApplyPayload {
     );
   }
   const payload = extractDefinitionPayload(snapshot);
-  if (
-    canonicalDefinitionApplyPayload(payload) !== row.definition_snapshot_json
-  ) {
+  if (canonicalDefinitionApplyPayload(payload) !== definitionSnapshotJson) {
     throw malformedDefinitionState(
       "job/definitionSnapshot",
       "expected canonical OMQueue JSON",
     );
   }
   return payload;
+}
+
+function jobPayload(row: JobRow): DefinitionApplyPayload {
+  return jobSnapshotPayload(row.definition_snapshot_json);
 }
 
 function durableQueueEvent(row: QueueEventRow): QueueEvent {
@@ -1683,7 +1736,9 @@ export function openQueueState(
       result_artifact_id,
       result_present,
       result_bytes,
-      result_sha256
+      result_sha256,
+      attempt_output_byte_limit,
+      result_artifact_byte_limit
       FROM attempts
      WHERE job_id = ?
      ORDER BY attempt_number ASC
@@ -1724,7 +1779,9 @@ export function openQueueState(
       stdout_artifact_id,
       stderr_artifact_id,
       result_capture,
-      result_artifact_id
+      result_artifact_id,
+      attempt_output_byte_limit,
+      result_artifact_byte_limit
     ) VALUES (
       :attemptId,
       :jobId,
@@ -1736,7 +1793,9 @@ export function openQueueState(
       :stdoutArtifactId,
       :stderrArtifactId,
       1,
-      :resultArtifactId
+      :resultArtifactId,
+      :attemptOutputByteLimit,
+      :resultArtifactByteLimit
     )
   `);
 
@@ -1763,8 +1822,11 @@ export function openQueueState(
       a.result_present,
       a.result_bytes,
       a.result_sha256,
+      a.attempt_output_byte_limit,
+      a.result_artifact_byte_limit,
       j.definition_id,
       j.definition_revision,
+      j.definition_snapshot_json,
       j.state AS job_state
       FROM attempts AS a
       JOIN jobs AS j ON j.job_id = a.job_id
@@ -2667,6 +2729,15 @@ export function openQueueState(
         const stdoutArtifactId = randomUUID();
         const stderrArtifactId = randomUUID();
         const resultArtifactId = randomUUID();
+        const payload = jobPayload(job);
+        const attemptOutputByteLimit = Math.min(
+          payload.resourceLimits.attemptOutputBytes,
+          readinessContext.hostConfiguration.resources.attemptOutputBytes,
+        );
+        const resultArtifactByteLimit = Math.min(
+          payload.resourceLimits.resultArtifactBytes,
+          readinessContext.hostConfiguration.resources.resultArtifactBytes,
+        );
         claimJobSql.run(job.job_id);
         insertAttemptSql.run({
           attemptId,
@@ -2677,8 +2748,9 @@ export function openQueueState(
           stdoutArtifactId,
           stderrArtifactId,
           resultArtifactId,
+          attemptOutputByteLimit,
+          resultArtifactByteLimit,
         });
-        const payload = jobPayload(job);
         database.exec("COMMIT");
         return {
           attemptId,
@@ -2691,6 +2763,10 @@ export function openQueueState(
           ownershipFence,
           command: payload.command,
           canonicalTriggerInput: job.trigger_input_json,
+          attemptOutputByteLimit,
+          resultArtifactByteLimit,
+          cancellationGraceMs:
+            readinessContext.hostConfiguration.supervision.cancellationGraceMs,
           outputArtifacts: {
             stdout: stdoutArtifactId,
             stderr: stderrArtifactId,
@@ -2732,7 +2808,11 @@ export function openQueueState(
         }
         const output = terminalPacketOutputBytes(attempt, packet, stateRoot);
         const result = terminalPacketResult(attempt, packet, stateRoot);
-        if (output === undefined || result === undefined) {
+        if (
+          output === undefined ||
+          result === undefined ||
+          !terminalPacketRespectsResourceLimits(attempt, packet, output, result)
+        ) {
           database.exec("COMMIT");
           return "ignored";
         }

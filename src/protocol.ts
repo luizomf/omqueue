@@ -3277,6 +3277,8 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
       value.outcome.code === "COMMAND_EXITED_NONZERO" ||
       value.outcome.code === "COMMAND_TERMINATED_BY_SIGNAL" ||
       value.outcome.code === "COMMAND_START_FAILED" ||
+      value.outcome.code === "OUTPUT_LIMIT_EXCEEDED" ||
+      value.outcome.code === "RESULT_LIMIT_EXCEEDED" ||
       value.outcome.code === "RESULT_PUBLICATION_INVALID") &&
     typeof value.outcome.diagnostic === "string" &&
     value.outcome.diagnostic.length > 0 &&
@@ -3299,7 +3301,9 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
           : value.outcome.code === "COMMAND_START_FAILED"
             ? value.outcome.exitCode === null &&
               value.outcome.exitSignal === null
-            : value.outcome.code === "RESULT_PUBLICATION_INVALID" &&
+            : (value.outcome.code === "OUTPUT_LIMIT_EXCEEDED" ||
+                value.outcome.code === "RESULT_LIMIT_EXCEEDED" ||
+                value.outcome.code === "RESULT_PUBLICATION_INVALID") &&
               !(
                 value.outcome.exitCode !== null &&
                 value.outcome.exitSignal !== null

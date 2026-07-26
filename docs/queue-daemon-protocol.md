@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 10 and the oldest supported existing baseline is
+The current schema version is 11 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
-8-to-9, and 9-to-10 steps. Existing supported databases are upgraded to version
-10 in one transaction and gain immutable Definition revisions, durable
-`disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
+8-to-9, 9-to-10, and 10-to-11 steps. Existing supported databases are upgraded
+to version 11 in one transaction and gain immutable Definition revisions,
+durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
 retention, immutable Attempt outcomes, fenced Output metadata, and optional
 opaque Result references. Existing version 3 Definitions become `disabled` without rewriting their revisions or
@@ -48,8 +48,11 @@ Attempts retain zero-byte legacy artifacts, while newly claimed Attempts
 require ownership-fenced terminal byte metadata. The 9-to-10 step preserves
 Attempt identities, outcomes, Output metadata, Jobs, Definitions, and Queue
 events while recording a normal absent Result for prior terminal Attempts; new
-Attempts receive ownership-fenced optional Result metadata. A database already
-at version 10 is opened idempotently without another migration or backup.
+Attempts receive ownership-fenced optional Result metadata. The 10-to-11 step
+preserves Attempt identities, outcomes, artifact metadata, Jobs, Definitions,
+and Queue events while admitting immutable `OUTPUT_LIMIT_EXCEEDED` and
+`RESULT_LIMIT_EXCEEDED` outcomes. A database already at version 11 is opened
+idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -61,7 +64,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 10 fails before backup rotation, writable database
+A schema newer than version 11 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -384,9 +387,11 @@ The command receives the complete canonical Trigger input once on standard input
 followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
 `PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities,
 `OMQUEUE_RESULT_PATH`, and `TMPDIR`, `TMP`, and `TEMP` pointing to the private
-per-Attempt temporary directory. The configured `attemptOutputBytes` and
-`resultArtifactBytes` limits are not enforced in this slice; Output is never
-silently truncated.
+per-Attempt temporary directory. At execution, the supervisor enforces the lower
+of each immutable Job-snapshot limit and the loaded Host `attemptOutputBytes` or
+`resultArtifactBytes` ceiling.
+Later Host drift therefore may lower a queued Job's effective limit but cannot
+raise the limit captured by its Definition snapshot.
 
 The supervisor owns one exclusive Attempt process group. After the initial
 executable exits, the Attempt and Job remain `running` while any verified live
@@ -422,9 +427,12 @@ placeholder, an unrenamed or replaced staging file, a leftover partial or
 misplaced entry, a symlink or non-regular file, a non-private mode, an ownership
 mismatch, or unstable metadata fails the Attempt mechanically as
 `RESULT_PUBLICATION_INVALID` with a bounded diagnostic and a null Result
-reference. The Queue reads bytes only to record size and SHA-256 metadata; it
-never parses contents or makes Result presence a condition of command success.
-Result byte-ceiling enforcement remains deferred.
+reference. Only after all publication, identity, ownership, mode, regular-file,
+and stability checks pass does the supervisor enforce the effective Result byte
+ceiling. An oversized Result fails as `RESULT_LIMIT_EXCEEDED`, exposes a null
+Result reference, and preserves captured Output. The Queue reads bytes only to
+record size and SHA-256 metadata; it never parses contents or makes Result
+presence a condition of command success.
 
 The supervisor atomically publishes one private ownership-fenced terminal packet
 for mechanical success or ordinary failure, including the two Output artifact
@@ -437,9 +445,21 @@ is collected idempotently: replay produces no second transition or terminal
 Queue event. The packet remains private mechanical evidence rather than Queue
 state or a client interface.
 
+Stdout and stderr share one effective persisted-byte ceiling. The first byte
+beyond it fixes `OUTPUT_LIMIT_EXCEEDED`, preserves exactly the bytes through the
+ceiling, and starts graceful then forced termination of the verified owned
+Attempt process group using the loaded cancellation grace interval. Both pipes
+continue to be drained without persisting post-limit bytes until that process
+group terminates, preventing concurrent or infinite writers from deadlocking.
+A later zero exit cannot replace the resource failure. An independently valid
+Result at or below its effective ceiling remains attached, including one
+atomically published during graceful termination; an oversized Result remains
+null, while the earlier Output breach stays authoritative. Output and Result
+resource failures are deterministic and never automatically Retry.
+
 Supervisor reconnect, recovery readiness barriers, leases and reconciliation,
-Output and Result limit enforcement, retention, Cancellation, timeout, and Retry
-remain later delivery work.
+retention, general Cancellation requests, timeout, and Retry engines remain
+later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
