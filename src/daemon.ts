@@ -587,8 +587,13 @@ async function listenOnPrivateSocket(
   socketPath: string,
   status: QueueStatus,
   definitionState: QueueState,
+  clock?: QueueClock,
 ): Promise<PrivateSocketListener> {
-  const server = createQueueProtocolServer(status, definitionState);
+  const server = createQueueProtocolServer(
+    status,
+    definitionState,
+    clock === undefined ? {} : { clock },
+  );
   const connections = new Set<Socket>();
   const listener = { server, connections };
   server.on("connection", (connection) => {
@@ -736,7 +741,12 @@ export async function runForegroundDaemon(
     );
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
     const status = makeStatus(loaded, identity, socketPath);
-    listener = await listenOnPrivateSocket(socketPath, status, definitionState);
+    listener = await listenOnPrivateSocket(
+      socketPath,
+      status,
+      definitionState,
+      options.clock,
+    );
     options.onReady?.({ status });
     await waitForTermination(listener.server);
   } finally {

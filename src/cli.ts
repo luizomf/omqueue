@@ -22,12 +22,14 @@ import {
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
+  openQueueEventWatch,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
   requestQueueEventCatchUp,
   requestQueueStatus,
   requestQueueTrigger,
   type QueueEventCatchUpResponse,
+  type QueueEventWatchFrame,
   type QueueStatus,
 } from "./protocol.js";
 import {
@@ -69,10 +71,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', 'omqueue trigger', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run 'omqueue daemon run', 'omqueue status', 'omqueue watch', 'omqueue trigger', 'omqueue event catch-up', or use 'omqueue definition' / 'omqueue config' commands.",
   });
 }
 
@@ -565,22 +567,30 @@ async function runDefinitionExport(
   return 0;
 }
 
+function queueEventReferences(
+  event: QueueEventCatchUpResponse["events"][number],
+): string {
+  return [
+    event.definitionId === undefined
+      ? undefined
+      : `definition=${event.definitionId}`,
+    event.definitionRevision === undefined
+      ? undefined
+      : `revision=${event.definitionRevision}`,
+    event.jobId === undefined ? undefined : `job=${event.jobId}`,
+  ]
+    .filter((reference): reference is string => reference !== undefined)
+    .join(" ");
+}
+
 function renderEventCatchUp(
   io: CliIo,
   response: QueueEventCatchUpResponse,
 ): void {
   for (const event of response.events) {
-    const references = [
-      event.definitionId === undefined
-        ? undefined
-        : `definition=${event.definitionId}`,
-      event.definitionRevision === undefined
-        ? undefined
-        : `revision=${event.definitionRevision}`,
-      event.jobId === undefined ? undefined : `job=${event.jobId}`,
-    ].filter((reference): reference is string => reference !== undefined);
+    const references = queueEventReferences(event);
     io.stdout.write(
-      `Event ${event.sequence} ${event.eventCode} at ${event.createdAt}${references.length === 0 ? "" : ` ${references.join(" ")}`} details=${JSON.stringify(event.details)}\n`,
+      `Event ${event.sequence} ${event.eventCode} at ${event.createdAt}${references.length === 0 ? "" : ` ${references}`} details=${JSON.stringify(event.details)}\n`,
     );
   }
   io.stdout.write(
@@ -589,6 +599,20 @@ function renderEventCatchUp(
   io.stdout.write(`Has more: ${response.hasMore}\n`);
   io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
   io.stdout.write(`Next action: ${response.nextAction}\n`);
+}
+
+function renderWatchFrame(io: CliIo, frame: QueueEventWatchFrame): void {
+  if (frame.type === "heartbeat") {
+    io.stdout.write(
+      `Heartbeat at ${frame.sentAt} confirmedCursor=${frame.confirmedCursor}\n`,
+    );
+    return;
+  }
+  const references = queueEventReferences(frame.event);
+  io.stdout.write(
+    `Event ${frame.event.sequence} ${frame.event.eventCode} at ${frame.event.createdAt}${references.length === 0 ? "" : ` ${references}`} details=${JSON.stringify(frame.event.details)}\n`,
+  );
+  io.stdout.write(`Resume cursor: ${frame.cursor}\n`);
 }
 
 async function runEventCatchUp(
@@ -629,6 +653,79 @@ async function runEventCatchUp(
   }
   renderEventCatchUp(context.io, response);
   return 0;
+}
+
+async function runWatch(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (positional[0] !== "watch") {
+    throw usageDiagnostic();
+  }
+  let cursor: string | undefined;
+  for (let index = 1; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (
+      argument === "--cursor" &&
+      cursor === undefined &&
+      value !== undefined
+    ) {
+      if (value.length === 0) throw usageDiagnostic();
+      cursor = value;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+
+  const watch = await openQueueEventWatch(context.env, cursor);
+  let stopped = false;
+  let stopResolve!: () => void;
+  const stopSignal = new Promise<void>((resolve) => {
+    stopResolve = resolve;
+  });
+  const stop = (): void => {
+    stopped = true;
+    stopResolve();
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    while (!stopped) {
+      const nextFramePromise = watch.nextFrame();
+      const next = await Promise.race([
+        nextFramePromise.then(
+          (frame) => ({ kind: "frame" as const, frame }),
+          (error) => ({ kind: "error" as const, error }),
+        ),
+        stopSignal.then(() => ({ kind: "stop" as const })),
+      ]);
+      if (next.kind === "stop") {
+        void watch.close();
+        void nextFramePromise.catch(() => undefined);
+        return 0;
+      }
+      if (next.kind === "error") {
+        throw next.error;
+      }
+      const frame: QueueEventWatchFrame = next.frame;
+      if (json) {
+        renderJson(context.io, { ok: true, operation: "watch", ...frame });
+      } else {
+        renderWatchFrame(context.io, frame);
+      }
+      if (frame.type === "event") {
+        await watch.acknowledge(frame.cursor);
+      }
+    }
+    return 0;
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+    void watch.close();
+  }
 }
 
 async function runTrigger(
@@ -807,6 +904,10 @@ export async function runCli(
         );
       }
       return 0;
+    }
+
+    if (positional.length >= 1 && positional[0] === "watch") {
+      return await runWatch(positional, context, json);
     }
 
     if (positional.length >= 1 && positional[0] === "trigger") {

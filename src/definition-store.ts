@@ -123,6 +123,7 @@ export interface DefinitionRevisionsCursor {
 
 export interface QueueClock {
   now(): Date;
+  monotonicNow?(): number;
 }
 
 export interface QueueStateOptions {

@@ -1,4 +1,5 @@
 import { connect, createServer, type Server } from "node:net";
+import { performance } from "node:perf_hooks";
 import { TextDecoder } from "node:util";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import {
@@ -28,6 +29,7 @@ import type {
   DefinitionListCursor,
   DefinitionRevisionsCursor,
   DefinitionRestoreResult,
+  QueueClock,
   QueueState,
   QueueEvent,
   QueueEventCatchUpBatch,
@@ -47,6 +49,8 @@ export const QUEUE_SOCKET_NAME = "queue.sock";
 
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
+const WATCH_HEARTBEAT_MS = 5_000;
+const WATCH_POLL_INTERVAL_MS = 25;
 
 export interface QueueStatus {
   readonly queue: {
@@ -176,6 +180,13 @@ interface ProtocolEventCatchUpRequest {
   readonly cursor?: string;
 }
 
+interface ProtocolWatchRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "watch";
+  readonly cursor?: string;
+}
+
 type ProtocolRequest =
   | ProtocolStatusRequest
   | ProtocolDefinitionApplyRequest
@@ -189,7 +200,8 @@ type ProtocolRequest =
   | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
   | ProtocolTriggerRequest
-  | ProtocolEventCatchUpRequest;
+  | ProtocolEventCatchUpRequest
+  | ProtocolWatchRequest;
 
 interface DefinitionListResponse {
   readonly definitions: DefinitionListPage["definitions"];
@@ -213,6 +225,29 @@ export interface QueueEventCatchUpResponse {
   readonly hasMore: boolean;
   readonly nextCursor: string;
   readonly nextAction: string;
+}
+
+export interface QueueEventWatchEventFrame {
+  readonly type: "event";
+  readonly event: QueueEvent;
+  readonly cursor: string;
+  readonly requestId?: string;
+}
+
+export interface QueueEventWatchHeartbeatFrame {
+  readonly type: "heartbeat";
+  readonly sentAt: string;
+  readonly confirmedCursor: string;
+  readonly requestId?: string;
+}
+
+export type QueueEventWatchFrame =
+  QueueEventWatchEventFrame | QueueEventWatchHeartbeatFrame;
+
+export interface QueueEventWatchConnection {
+  nextFrame(): Promise<QueueEventWatchFrame>;
+  acknowledge(cursor: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 type ProtocolSuccessResult =
@@ -290,6 +325,14 @@ interface EventCatchUpCursorPayload {
   readonly schema: 1;
   readonly operation: "event catch-up";
   readonly limit: number;
+  readonly afterSequence: number;
+  readonly positionAt: string;
+  readonly throughSequence?: number;
+}
+
+interface WatchCursorPayload {
+  readonly schema: 1;
+  readonly operation: "watch";
   readonly afterSequence: number;
   readonly positionAt: string;
   readonly throughSequence?: number;
@@ -620,6 +663,64 @@ function assertDefinitionRevisionsCursor(
   return { lastRevision: cursor.afterRevision };
 }
 
+function assertWatchCursor(cursorText: string): QueueEventCursor {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    (cursor.operation !== "event catch-up" && cursor.operation !== "watch")
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "watch | event catch-up" },
+        "Use a cursor returned by watch or event catch-up.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    cursor.operation === "event catch-up" &&
+    !Number.isSafeInteger(cursor.limit)
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue event cursor contains an invalid page limit.",
+        { path: "/cursor" },
+        "Restart watch without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    !Number.isSafeInteger(cursor.afterSequence) ||
+    (cursor.afterSequence as number) < 0 ||
+    !isExactUtcInstant(cursor.positionAt) ||
+    (cursor.throughSequence !== undefined &&
+      (!Number.isSafeInteger(cursor.throughSequence) ||
+        (cursor.throughSequence as number) < (cursor.afterSequence as number)))
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue event cursor contains an invalid durable sequence anchor.",
+        { path: "/cursor" },
+        "Restart watch without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  return {
+    afterSequence: cursor.afterSequence as number,
+    positionAt: cursor.positionAt,
+    ...(cursor.throughSequence === undefined
+      ? {}
+      : { throughSequence: cursor.throughSequence as number }),
+  };
+}
+
 function assertEventCatchUpCursor(
   cursorText: string,
   limit: number,
@@ -718,6 +819,10 @@ function encodeTriggerValidationCursor(
 }
 
 function encodeEventCatchUpCursor(payload: EventCatchUpCursorPayload): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeWatchCursor(payload: WatchCursorPayload): string {
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
@@ -905,6 +1010,47 @@ function parseEventCatchUpRequest(
     protocolVersion: PROTOCOL_MAJOR,
     operation: "event catch-up",
     limit,
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseWatchRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolWatchRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "cursor"],
+    requestId,
+  );
+  const canonicalCursor = (() => {
+    if (!Object.hasOwn(parsed, "cursor")) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Queue watch cursor is invalid.",
+          { path: "/cursor", reason: "must be base64 token" },
+          "Provide a non-empty cursor previously returned by watch or event catch-up.",
+        ),
+        requestId,
+      );
+    }
+    const cursor = assertWatchCursor(parsed.cursor);
+    return encodeWatchCursor({
+      schema: 1,
+      operation: "watch",
+      afterSequence: cursor.afterSequence,
+      positionAt: cursor.positionAt,
+      ...(cursor.throughSequence === undefined
+        ? {}
+        : { throughSequence: cursor.throughSequence }),
+    });
+  })();
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "watch",
     ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
     ...(requestId === undefined ? {} : { requestId }),
   };
@@ -1567,6 +1713,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "event catch-up") {
     return parseEventCatchUpRequest(parsed, requestId);
   }
+  if (parsed.operation === "watch") {
+    return parseWatchRequest(parsed, requestId);
+  }
 
   throw requestError(
     protocolError(
@@ -1575,9 +1724,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up | watch",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger | event catch-up | watch.",
     ),
     requestId,
   );
@@ -1646,21 +1795,649 @@ function readinessContinuationAction(
   })} on a new connection to fetch the next readiness page.`;
 }
 
+interface QueueEventWatchSuccessLine {
+  readonly ok: true;
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly type: "event" | "heartbeat";
+}
+
+interface ActiveWatchStream {
+  handleClientFrame(frame: Buffer): void;
+  close(): void;
+}
+
+function ordinaryExtraRequestDiagnostic(): QueueDiagnosticError {
+  return protocolError(
+    "PROTOCOL_EXTRA_REQUEST",
+    "Ordinary Queue-protocol connection contains data after its request frame.",
+    { reason: "extra data after first NDJSON frame" },
+    "Open a new connection for each ordinary Queue-protocol request.",
+  );
+}
+
+function currentClockInstant(clock: QueueClock): string {
+  const instant = clock.now();
+  if (Number.isNaN(instant.getTime())) {
+    throw new QueueDiagnosticError({
+      code: "QUEUE_CLOCK_INVALID",
+      message: "Queue clock returned an invalid UTC instant.",
+      evidence: {},
+      nextAction: "Restore the Queue daemon's system clock, then retry.",
+    });
+  }
+  return instant.toISOString();
+}
+
+function sameEventCursor(
+  left: QueueEventCursor | undefined,
+  right: QueueEventCursor,
+): boolean {
+  return (
+    left !== undefined &&
+    left.afterSequence === right.afterSequence &&
+    left.positionAt === right.positionAt &&
+    left.throughSequence === right.throughSequence
+  );
+}
+
+function watchAckInvalid(
+  evidence: Readonly<Record<string, string | number | boolean>>,
+  nextAction = "Send one watch acknowledgement frame with the latest cursor previously returned by the stream, or reconnect using the last confirmed watch cursor.",
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "WATCH_ACK_INVALID",
+    message: "Watch acknowledgement is invalid.",
+    evidence,
+    nextAction,
+  });
+}
+
+function decodeWatchAcknowledgementCursor(
+  cursorText: string,
+): QueueEventCursor {
+  let cursor: unknown;
+  try {
+    cursor = JSON.parse(Buffer.from(cursorText, "base64").toString("utf8"));
+  } catch {
+    throw watchAckInvalid(
+      { path: "/cursor", reason: "invalid base64 JSON cursor" },
+      "Send '/cursor' as a non-empty watch or event catch-up cursor previously returned by the stream.",
+    );
+  }
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    (cursor.operation !== "watch" && cursor.operation !== "event catch-up")
+  ) {
+    throw watchAckInvalid(
+      { path: "/cursor", reason: "expected a watch or event catch-up cursor" },
+      "Acknowledge only a cursor previously returned by watch or event catch-up.",
+    );
+  }
+  if (
+    cursor.operation === "event catch-up" &&
+    !Number.isSafeInteger(cursor.limit)
+  ) {
+    throw watchAckInvalid({ path: "/cursor", reason: "invalid page limit" });
+  }
+  if (
+    !Number.isSafeInteger(cursor.afterSequence) ||
+    (cursor.afterSequence as number) < 0 ||
+    !isExactUtcInstant(cursor.positionAt) ||
+    (cursor.throughSequence !== undefined &&
+      (!Number.isSafeInteger(cursor.throughSequence) ||
+        (cursor.throughSequence as number) < (cursor.afterSequence as number)))
+  ) {
+    throw watchAckInvalid(
+      { path: "/cursor", reason: "invalid durable sequence anchor" },
+      "Acknowledge only a cursor previously returned by this watch stream.",
+    );
+  }
+  return {
+    afterSequence: cursor.afterSequence as number,
+    positionAt: cursor.positionAt,
+    ...(cursor.throughSequence === undefined
+      ? {}
+      : { throughSequence: cursor.throughSequence as number }),
+  };
+}
+
+function parseWatchAcknowledgementFrame(frame: Buffer): QueueEventCursor {
+  let text: string;
+  try {
+    text = utf8Decoder.decode(frame);
+  } catch (error) {
+    throw watchAckInvalid(
+      { path: "/", reason: "invalid UTF-8" },
+      "Send one UTF-8 JSON watch acknowledgement frame terminated by a newline.",
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    throw watchAckInvalid(
+      { path: "/", reason: "JSON syntax error" },
+      "Send one valid JSON watch acknowledgement object terminated by a newline.",
+    );
+  }
+
+  const duplicates = analyzeDuplicateObjectFields(text);
+  if (duplicates.first !== undefined) {
+    throw watchAckInvalid(
+      { field: duplicates.first, reason: "duplicate object field" },
+      `Keep exactly one '${duplicates.first}' field in the watch acknowledgement, then retry.`,
+    );
+  }
+  if (!isRecord(parsed)) {
+    throw watchAckInvalid(
+      { path: "/", reason: "expected an object" },
+      "Send one watch acknowledgement object with fields 'type' and 'cursor'.",
+    );
+  }
+  for (const key of Object.keys(parsed)) {
+    if (key !== "type" && key !== "cursor") {
+      throw watchAckInvalid(
+        { path: `/${key}`, reason: "unknown field" },
+        `Remove unknown field '/${key}' from the watch acknowledgement, then retry.`,
+      );
+    }
+  }
+  if (parsed.type !== "ack") {
+    throw watchAckInvalid(
+      { path: "/type", reason: "expected 'ack'" },
+      "Set '/type' to 'ack' in the watch acknowledgement frame, then retry.",
+    );
+  }
+  if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+    throw watchAckInvalid(
+      { path: "/cursor", reason: "must be non-empty base64 token" },
+      "Set '/cursor' to a non-empty watch cursor previously returned by the stream, then retry.",
+    );
+  }
+  return decodeWatchAcknowledgementCursor(parsed.cursor);
+}
+
+function ordinaryUnexpectedError(): QueueDiagnostic {
+  return {
+    code: "OMQUEUE_INTERNAL_ERROR",
+    message: "OMQueue encountered an unexpected protocol error.",
+    evidence: {},
+    nextAction: "Close the connection and retry the request.",
+  };
+}
+
+function dispatchOrdinaryRequest(
+  status: QueueStatus,
+  definitionState: QueueState,
+  request: Exclude<ProtocolRequest, ProtocolWatchRequest>,
+): ProtocolSuccessResult {
+  let result: ProtocolSuccessResult | undefined;
+
+  if (request.operation === "status") {
+    result = status;
+  } else if (request.operation === "definition apply") {
+    result = definitionState.applyDefinition(request.definition);
+  } else if (request.operation === "definition enable") {
+    result = definitionState.enableDefinition(request.definitionId);
+  } else if (request.operation === "definition disable") {
+    result = definitionState.disableDefinition(request.definitionId);
+  } else if (request.operation === "definition archive") {
+    result = definitionState.archiveDefinition(request.definitionId);
+  } else if (request.operation === "definition restore") {
+    result = definitionState.restoreDefinition(request.definitionId);
+  } else if (request.operation === "definition inspect") {
+    result = definitionState.inspectDefinition(
+      request.definitionId,
+      request.revision,
+    );
+  } else if (request.operation === "definition list") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const page = definitionState.listDefinitions(
+      limit,
+      request.cursor === undefined
+        ? undefined
+        : (() => {
+            const parsed = decodeCursor(
+              request.cursor,
+            ) as DefinitionListCursorPayload;
+            return parsed.afterDefinitionId;
+          })(),
+    );
+    const nextCursor =
+      page.hasMore && page.nextAfterDefinitionId !== undefined
+        ? encodeDefinitionListCursor({
+            schema: 1,
+            operation: "definition list",
+            limit,
+            afterDefinitionId: page.nextAfterDefinitionId,
+          })
+        : undefined;
+    result = {
+      definitions: page.definitions,
+      hasMore: page.hasMore,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+      nextAction: listContinuationAction("definition list", limit, nextCursor),
+    } as DefinitionListResponse;
+  } else if (request.operation === "definition revisions") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const page = definitionState.listDefinitionRevisions(
+      request.definitionId,
+      limit,
+      request.cursor === undefined
+        ? undefined
+        : (() => {
+            const parsed = decodeCursor(
+              request.cursor,
+            ) as DefinitionRevisionsCursorPayload;
+            return parsed.afterRevision;
+          })(),
+    );
+    const nextCursor =
+      page.hasMore && page.nextAfterRevision !== undefined
+        ? encodeDefinitionRevisionsCursor({
+            schema: 1,
+            operation: "definition revisions",
+            definitionId: request.definitionId,
+            limit,
+            afterRevision: page.nextAfterRevision,
+          })
+        : undefined;
+    result = {
+      definitionId: request.definitionId,
+      revisions: page.revisions,
+      hasMore: page.hasMore,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+      nextAction: listContinuationAction(
+        "definition revisions",
+        limit,
+        nextCursor,
+        request.definitionId,
+      ),
+    } as DefinitionRevisionsResponse;
+  } else if (request.operation === "definition readiness") {
+    const evaluation = definitionState.readDefinitionReadiness(
+      request.definitionId,
+      request.cursor === undefined
+        ? request.revision
+        : (() => {
+            const parsed = decodeCursor(
+              request.cursor,
+            ) as DefinitionReadinessCursorPayload;
+            return parsed.revision;
+          })(),
+    );
+    const limit = pageDiagnosticFindingLimit(request.limit);
+    const cursorPayload =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as DefinitionReadinessCursorPayload);
+    if (
+      cursorPayload !== undefined &&
+      cursorPayload.fingerprint !== evaluation.fingerprint
+    ) {
+      throw protocolError(
+        "PROTOCOL_CURSOR_STALE",
+        "Queue cursor refers to a stale readiness evaluation.",
+        {
+          path: "/cursor",
+          definitionId: request.definitionId,
+          revision: cursorPayload.revision,
+        },
+        "Restart the readiness request without the stale cursor to evaluate the current host state.",
+      );
+    }
+    const nextOffset =
+      (cursorPayload?.offset ?? 0) +
+      buildDefinitionReadinessPage(
+        evaluation,
+        limit,
+        cursorPayload?.offset ?? 0,
+      ).findings.length;
+    const hasMore = nextOffset < evaluation.findings.length;
+    const nextCursor = hasMore
+      ? encodeDefinitionReadinessCursor({
+          schema: 1,
+          operation: "definition readiness",
+          definitionId: request.definitionId,
+          revision: evaluation.revision,
+          limit,
+          offset: nextOffset,
+          fingerprint: evaluation.fingerprint,
+        })
+      : undefined;
+    result = buildDefinitionReadinessPage(
+      evaluation,
+      limit,
+      cursorPayload?.offset ?? 0,
+      nextCursor,
+      readinessContinuationAction(
+        request.definitionId,
+        evaluation.revision,
+        limit,
+        nextCursor,
+      ),
+    );
+  } else if (request.operation === "definition export") {
+    result = definitionState.exportDefinition(
+      request.definitionId,
+      request.revision,
+    );
+  } else if (request.operation === "event catch-up") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const cursorPayload =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as EventCatchUpCursorPayload);
+    const batch: QueueEventCatchUpBatch = definitionState.catchUpEvents(
+      limit,
+      cursorPayload === undefined
+        ? undefined
+        : {
+            afterSequence: cursorPayload.afterSequence,
+            positionAt: cursorPayload.positionAt,
+            ...(cursorPayload.throughSequence === undefined
+              ? {}
+              : { throughSequence: cursorPayload.throughSequence }),
+          },
+    );
+    const nextCursor = encodeEventCatchUpCursor({
+      schema: 1,
+      operation: "event catch-up",
+      limit,
+      afterSequence: batch.nextCursor.afterSequence,
+      positionAt: batch.nextCursor.positionAt,
+      ...(batch.nextCursor.throughSequence === undefined
+        ? {}
+        : { throughSequence: batch.nextCursor.throughSequence }),
+    });
+    result = {
+      events: batch.events,
+      availableFromSequence: batch.availableFromSequence,
+      availableThroughSequence: batch.availableThroughSequence,
+      hasMore: batch.hasMore,
+      nextCursor,
+      nextAction: eventCatchUpContinuationAction(
+        limit,
+        nextCursor,
+        batch.hasMore,
+      ),
+    };
+  } else if (request.operation === "trigger") {
+    const cursorPayload =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as TriggerValidationCursorPayload);
+    const admission = definitionState.triggerJob(
+      request.definitionId,
+      request.idempotencyKey,
+      request.input,
+      cursorPayload === undefined
+        ? undefined
+        : {
+            definitionRevision: cursorPayload.definitionRevision,
+            fingerprint: cursorPayload.fingerprint,
+          },
+    );
+    if (admission.kind === "accepted") {
+      result = admission.job;
+    } else {
+      const limit = pageTriggerDiagnosticFindingLimit(request.limit);
+      const offset = cursorPayload?.offset ?? 0;
+      const preliminaryPage = buildTriggerValidationPage(
+        admission.evaluation,
+        limit,
+        offset,
+      );
+      const nextOffset = offset + preliminaryPage.findings.length;
+      const nextCursor = preliminaryPage.hasMore
+        ? encodeTriggerValidationCursor({
+            schema: 1,
+            operation: "trigger validation",
+            definitionId: request.definitionId,
+            idempotencyKeyHash: hashUtf8(request.idempotencyKey),
+            inputHash: hashUtf8(canonicalJson(request.input)),
+            definitionRevision: admission.evaluation.definitionRevision,
+            limit,
+            offset: nextOffset,
+            fingerprint: admission.evaluation.fingerprint,
+          })
+        : undefined;
+      const validation = buildTriggerValidationPage(
+        admission.evaluation,
+        limit,
+        offset,
+        nextCursor,
+        triggerValidationContinuationAction(limit, nextCursor),
+      );
+      throw new QueueDiagnosticError({
+        code: "TRIGGER_INPUT_INVALID",
+        message:
+          "Trigger input does not satisfy the selected immutable Definition revision.",
+        evidence: {
+          definitionId: request.definitionId,
+          definitionRevision: admission.evaluation.definitionRevision,
+          findingCount: admission.evaluation.findings.length,
+          inputBytes: admission.evaluation.inputBytes,
+        },
+        nextAction: validation.hasMore
+          ? validation.nextAction
+          : "Correct every reported Trigger input path, then retry with the same Idempotency key.",
+        validation,
+      });
+    }
+  }
+
+  if (result === undefined) {
+    throw new QueueDiagnosticError({
+      code: "OMQUEUE_INTERNAL_ERROR",
+      message: "Queue protocol route was not resolved.",
+      evidence: { operation: request.operation },
+      nextAction: "Contact support with the request payload and operation.",
+    });
+  }
+
+  return result;
+}
+
+function createWatchStream(
+  definitionState: QueueState,
+  request: ProtocolWatchRequest,
+  clock: QueueClock,
+  sendFrame: (
+    frame:
+      | ({
+          readonly ok: true;
+          readonly protocolVersion: typeof PROTOCOL_MAJOR;
+          readonly requestId?: string;
+          readonly type: "event";
+          readonly event: QueueEvent;
+          readonly cursor: string;
+        } & QueueEventWatchSuccessLine)
+      | ({
+          readonly ok: true;
+          readonly protocolVersion: typeof PROTOCOL_MAJOR;
+          readonly requestId?: string;
+          readonly type: "heartbeat";
+          readonly sentAt: string;
+          readonly confirmedCursor: string;
+        } & QueueEventWatchSuccessLine),
+  ) => void,
+  reject: (diagnostic: QueueDiagnostic, requestId?: string) => void,
+): ActiveWatchStream {
+  let closed = false;
+  let timer: NodeJS.Timeout | undefined;
+  let confirmedCursor: QueueEventCursor | undefined =
+    request.cursor === undefined
+      ? undefined
+      : (() => {
+          const cursor = decodeCursor(request.cursor) as WatchCursorPayload;
+          return {
+            afterSequence: cursor.afterSequence,
+            positionAt: cursor.positionAt,
+            ...(cursor.throughSequence === undefined
+              ? {}
+              : { throughSequence: cursor.throughSequence }),
+          };
+        })();
+  let pendingEvent:
+    | { readonly event: QueueEvent; readonly cursor: QueueEventCursor }
+    | undefined;
+  const monotonicNow = (): number =>
+    clock.monotonicNow === undefined ? performance.now() : clock.monotonicNow();
+  let lastFrameAt = monotonicNow();
+
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    if (timer !== undefined) clearInterval(timer);
+  };
+
+  const fail = (error: unknown): void => {
+    close();
+    reject(
+      isQueueDiagnosticError(error)
+        ? error.diagnostic
+        : ordinaryUnexpectedError(),
+      request.requestId,
+    );
+  };
+
+  const poll = (): void => {
+    if (closed || pendingEvent !== undefined) {
+      return;
+    }
+    try {
+      const batch = definitionState.catchUpEvents(1, confirmedCursor);
+      if (batch.events.length > 0) {
+        const event = batch.events[0] as QueueEvent;
+        const windowThroughSequence =
+          confirmedCursor?.throughSequence ?? batch.availableThroughSequence;
+        const eventCursor: QueueEventCursor = {
+          afterSequence: event.sequence,
+          positionAt: event.createdAt,
+          ...(event.sequence < windowThroughSequence
+            ? { throughSequence: windowThroughSequence }
+            : {}),
+        };
+        pendingEvent = { event, cursor: eventCursor };
+        sendFrame({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          type: "event",
+          event,
+          cursor: encodeWatchCursor({
+            schema: 1,
+            operation: "watch",
+            afterSequence: eventCursor.afterSequence,
+            positionAt: eventCursor.positionAt,
+            ...(eventCursor.throughSequence === undefined
+              ? {}
+              : { throughSequence: eventCursor.throughSequence }),
+          }),
+        });
+        lastFrameAt = monotonicNow();
+        return;
+      }
+
+      confirmedCursor ??= batch.nextCursor;
+      const now = monotonicNow();
+      if (now - lastFrameAt >= WATCH_HEARTBEAT_MS) {
+        sendFrame({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          type: "heartbeat",
+          sentAt: currentClockInstant(clock),
+          confirmedCursor: encodeWatchCursor({
+            schema: 1,
+            operation: "watch",
+            afterSequence: confirmedCursor.afterSequence,
+            positionAt: confirmedCursor.positionAt,
+            ...(confirmedCursor.throughSequence === undefined
+              ? {}
+              : { throughSequence: confirmedCursor.throughSequence }),
+          }),
+        });
+        lastFrameAt = now;
+      }
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  timer = setInterval(() => {
+    poll();
+  }, WATCH_POLL_INTERVAL_MS);
+  poll();
+
+  return {
+    handleClientFrame(frame) {
+      const acknowledgement = parseWatchAcknowledgementFrame(frame);
+      if (pendingEvent !== undefined) {
+        if (sameEventCursor(pendingEvent.cursor, acknowledgement)) {
+          confirmedCursor = pendingEvent.cursor;
+          pendingEvent = undefined;
+          poll();
+          return;
+        }
+        if (sameEventCursor(confirmedCursor, acknowledgement)) return;
+        throw watchAckInvalid(
+          {
+            acknowledgedAfterSequence: acknowledgement.afterSequence,
+            confirmedAfterSequence: confirmedCursor?.afterSequence ?? 0,
+            pendingAfterSequence: pendingEvent.cursor.afterSequence,
+          },
+          "Acknowledge only the most recently delivered watch cursor, or reconnect using the last confirmed watch cursor.",
+        );
+      }
+      if (sameEventCursor(confirmedCursor, acknowledgement)) return;
+      throw watchAckInvalid(
+        {
+          acknowledgedAfterSequence: acknowledgement.afterSequence,
+          confirmedAfterSequence: confirmedCursor?.afterSequence ?? 0,
+        },
+        "Wait for the next watch event before acknowledging, or reconnect using the last confirmed watch cursor.",
+      );
+    },
+    close,
+  };
+}
+
 export function createQueueProtocolServer(
   status: QueueStatus,
   definitionState: QueueState,
+  options: { readonly clock?: QueueClock } = {},
 ): Server {
+  const clock: QueueClock = options.clock ?? { now: () => new Date() };
   return createServer({ allowHalfOpen: true }, (socket) => {
-    const chunks: Buffer[] = [];
-    let frameBytes = 0;
-    let terminated = false;
-    let responded = false;
+    let closed = false;
+    let mode: "undecided" | "ordinary" | "watch" = "undecided";
+    let buffer = Buffer.alloc(0);
+    let ordinaryRequest:
+      Exclude<ProtocolRequest, ProtocolWatchRequest> | undefined;
+    let ordinaryRequestIdentity: string | undefined;
+    let watchStream: ActiveWatchStream | undefined;
 
-    socket.on("error", () => socket.destroy());
+    const closeConnection = (line?: string): void => {
+      if (closed) return;
+      closed = true;
+      watchStream?.close();
+      if (line === undefined) {
+        socket.destroy();
+        return;
+      }
+      socket.end(line, () => socket.destroy());
+    };
 
-    const respond = (response: ProtocolResponse): void => {
-      if (responded) return;
-      responded = true;
+    const finish = (response: ProtocolResponse): void => {
       let line = responseLine(response);
       if (Buffer.byteLength(line, "utf8") > PROTOCOL_FRAME_BYTES + 1) {
         line = responseLine({
@@ -1678,387 +2455,241 @@ export function createQueueProtocolServer(
           },
         } satisfies ErrorResponse);
       }
-      socket.end(line, () => socket.destroy());
+      closeConnection(line);
     };
+
     const reject = (diagnostic: QueueDiagnostic, requestId?: string): void => {
-      respond({
+      finish({
         ok: false,
         protocolVersion: PROTOCOL_MAJOR,
         ...(requestId === undefined ? {} : { requestId }),
         error: diagnostic,
       });
     };
+
     const rejectError = (
-      error: QueueDiagnosticError,
+      error: unknown,
       requestId?: string,
+      fallbackRequestId?: string,
     ): void => {
-      reject(error.diagnostic, requestId);
+      if (error instanceof ProtocolRequestError) {
+        reject(
+          error.diagnostic,
+          error.requestId ?? requestId ?? fallbackRequestId,
+        );
+        return;
+      }
+      reject(
+        isQueueDiagnosticError(error)
+          ? error.diagnostic
+          : ordinaryUnexpectedError(),
+        requestId ?? fallbackRequestId,
+      );
     };
 
+    const sendWatchFrame = (
+      frame:
+        | {
+            readonly ok: true;
+            readonly protocolVersion: typeof PROTOCOL_MAJOR;
+            readonly requestId?: string;
+            readonly type: "event";
+            readonly event: QueueEvent;
+            readonly cursor: string;
+          }
+        | {
+            readonly ok: true;
+            readonly protocolVersion: typeof PROTOCOL_MAJOR;
+            readonly requestId?: string;
+            readonly type: "heartbeat";
+            readonly sentAt: string;
+            readonly confirmedCursor: string;
+          },
+    ): void => {
+      if (closed) return;
+      const line = responseLine(frame);
+      if (Buffer.byteLength(line, "utf8") > PROTOCOL_FRAME_BYTES + 1) {
+        reject(
+          {
+            code: "PROTOCOL_RESPONSE_TOO_LARGE",
+            message: "Queue watch frame exceeds the protocol frame limit.",
+            evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
+            nextAction:
+              "Reconnect watch after reducing the emitted Queue-event detail.",
+          },
+          frame.requestId,
+        );
+        return;
+      }
+      socket.write(line);
+    };
+
+    socket.on("error", () => {
+      closed = true;
+      watchStream?.close();
+      socket.destroy();
+    });
+    socket.once("close", () => {
+      closed = true;
+      watchStream?.close();
+    });
+
     socket.on("data", (chunk: Buffer) => {
-      if (responded) return;
-      if (terminated) {
-        rejectError(
-          protocolError(
-            "PROTOCOL_EXTRA_REQUEST",
-            "Ordinary Queue-protocol connection contains data after its request frame.",
-            { reason: "extra data after first NDJSON frame" },
-            "Open a new connection for each ordinary Queue-protocol request.",
-          ),
-          availableRequestIdentity(Buffer.concat(chunks, frameBytes)),
+      if (closed) return;
+      if (mode === "ordinary" && ordinaryRequest !== undefined) {
+        reject(
+          ordinaryExtraRequestDiagnostic().diagnostic,
+          ordinaryRequestIdentity,
         );
         return;
       }
 
-      const newline = chunk.indexOf(0x0a);
-      const framePart = newline < 0 ? chunk : chunk.subarray(0, newline);
-      if (frameBytes + framePart.length > PROTOCOL_FRAME_BYTES) {
-        rejectError(
-          protocolError(
-            "PROTOCOL_FRAME_TOO_LARGE",
-            "Queue-protocol request exceeds the 2 MiB frame limit.",
-            { maximumBytes: PROTOCOL_FRAME_BYTES },
-            "Reduce the request to at most 2 MiB and send it on a new connection.",
-          ),
-        );
-        return;
-      }
-      chunks.push(framePart);
-      frameBytes += framePart.length;
-
-      if (newline >= 0) {
-        terminated = true;
-        if (newline !== chunk.length - 1) {
-          rejectError(
-            protocolError(
-              "PROTOCOL_EXTRA_REQUEST",
-              "Ordinary Queue-protocol connection contains data after its request frame.",
-              { reason: "extra data after first NDJSON frame" },
-              "Open a new connection for each ordinary Queue-protocol request.",
-            ),
-            availableRequestIdentity(Buffer.concat(chunks, frameBytes)),
-          );
+      buffer = Buffer.concat([buffer, chunk]);
+      while (!closed) {
+        const newline = buffer.indexOf(0x0a);
+        if (newline < 0) {
+          if (buffer.length > PROTOCOL_FRAME_BYTES) {
+            reject(
+              protocolError(
+                "PROTOCOL_FRAME_TOO_LARGE",
+                mode === "watch"
+                  ? "Watch stream frame exceeds the 2 MiB limit."
+                  : "Queue-protocol request exceeds the 2 MiB frame limit.",
+                { maximumBytes: PROTOCOL_FRAME_BYTES },
+                mode === "watch"
+                  ? "Reduce the watch frame to at most 2 MiB and reconnect the stream."
+                  : "Reduce the request to at most 2 MiB and send it on a new connection.",
+              ).diagnostic,
+              ordinaryRequestIdentity,
+            );
+          }
+          break;
         }
+
+        const frame = buffer.subarray(0, newline);
+        buffer = buffer.subarray(newline + 1);
+        if (frame.length > PROTOCOL_FRAME_BYTES) {
+          reject(
+            protocolError(
+              "PROTOCOL_FRAME_TOO_LARGE",
+              mode === "watch"
+                ? "Watch stream frame exceeds the 2 MiB limit."
+                : "Queue-protocol request exceeds the 2 MiB frame limit.",
+              { maximumBytes: PROTOCOL_FRAME_BYTES },
+              mode === "watch"
+                ? "Reduce the watch frame to at most 2 MiB and reconnect the stream."
+                : "Reduce the request to at most 2 MiB and send it on a new connection.",
+            ).diagnostic,
+            ordinaryRequestIdentity,
+          );
+          break;
+        }
+
+        if (mode === "undecided") {
+          const requestIdentity = availableRequestIdentity(frame);
+          try {
+            const parsed = parseRequest(frame);
+            if (parsed.operation === "watch") {
+              ordinaryRequestIdentity = parsed.requestId ?? requestIdentity;
+              mode = "watch";
+              watchStream = createWatchStream(
+                definitionState,
+                parsed,
+                clock,
+                sendWatchFrame,
+                reject,
+              );
+              continue;
+            }
+            ordinaryRequest = parsed;
+            ordinaryRequestIdentity = parsed.requestId ?? requestIdentity;
+            mode = "ordinary";
+            if (buffer.length > 0) {
+              reject(
+                ordinaryExtraRequestDiagnostic().diagnostic,
+                ordinaryRequestIdentity,
+              );
+            }
+            break;
+          } catch (error) {
+            rejectError(error, undefined, requestIdentity);
+            break;
+          }
+        }
+
+        if (mode === "watch") {
+          try {
+            watchStream?.handleClientFrame(frame);
+          } catch (error) {
+            rejectError(error, ordinaryRequestIdentity);
+          }
+          continue;
+        }
+
+        reject(
+          ordinaryExtraRequestDiagnostic().diagnostic,
+          ordinaryRequestIdentity,
+        );
+        break;
       }
     });
 
     socket.once("end", () => {
-      if (responded) return;
-      if (!terminated) {
-        rejectError(
+      if (closed) return;
+      if (mode === "watch") {
+        if (buffer.length > 0) {
+          reject(
+            watchAckInvalid(
+              { path: "/", reason: "missing NDJSON newline" },
+              "Send one complete newline-terminated watch acknowledgement frame, or reconnect using the last confirmed watch cursor.",
+            ).diagnostic,
+            ordinaryRequestIdentity,
+          );
+          return;
+        }
+        closeConnection();
+        return;
+      }
+      if (mode === "undecided") {
+        reject(
           protocolError(
             "PROTOCOL_FRAME_MALFORMED",
             "Queue-protocol request is not one newline-terminated frame.",
             { reason: "missing NDJSON newline" },
             "Send one JSON request object followed by a newline, then close the request side of the connection.",
-          ),
-          availableRequestIdentity(Buffer.concat(chunks, frameBytes)),
+          ).diagnostic,
+          availableRequestIdentity(buffer),
         );
         return;
       }
+      if (buffer.length > 0) {
+        reject(
+          ordinaryExtraRequestDiagnostic().diagnostic,
+          ordinaryRequestIdentity,
+        );
+        return;
+      }
+      if (ordinaryRequest === undefined) {
+        reject(ordinaryUnexpectedError(), ordinaryRequestIdentity);
+        return;
+      }
 
-      const frame = Buffer.concat(chunks, frameBytes);
-      const requestIdentity = availableRequestIdentity(frame);
       try {
-        const request = parseRequest(frame);
-        let result: ProtocolSuccessResult | undefined;
-
-        if (request.operation === "status") {
-          result = status;
-        } else if (request.operation === "definition apply") {
-          result = definitionState.applyDefinition(request.definition);
-        } else if (request.operation === "definition enable") {
-          result = definitionState.enableDefinition(request.definitionId);
-        } else if (request.operation === "definition disable") {
-          result = definitionState.disableDefinition(request.definitionId);
-        } else if (request.operation === "definition archive") {
-          result = definitionState.archiveDefinition(request.definitionId);
-        } else if (request.operation === "definition restore") {
-          result = definitionState.restoreDefinition(request.definitionId);
-        } else if (request.operation === "definition inspect") {
-          result = definitionState.inspectDefinition(
-            request.definitionId,
-            request.revision,
-          );
-        } else if (request.operation === "definition list") {
-          const limit = request.limit ?? DEFAULT_LIST_LIMIT;
-          const page = definitionState.listDefinitions(
-            limit,
-            request.cursor === undefined
-              ? undefined
-              : (() => {
-                  const parsed = decodeCursor(
-                    request.cursor,
-                  ) as DefinitionListCursorPayload;
-                  return parsed.afterDefinitionId;
-                })(),
-          );
-          const nextCursor =
-            page.hasMore && page.nextAfterDefinitionId !== undefined
-              ? encodeDefinitionListCursor({
-                  schema: 1,
-                  operation: "definition list",
-                  limit,
-                  afterDefinitionId: page.nextAfterDefinitionId,
-                })
-              : undefined;
-          result = {
-            definitions: page.definitions,
-            hasMore: page.hasMore,
-            ...(nextCursor === undefined ? {} : { nextCursor }),
-            nextAction: listContinuationAction(
-              "definition list",
-              limit,
-              nextCursor,
-            ),
-          } as DefinitionListResponse;
-        } else if (request.operation === "definition revisions") {
-          const limit = request.limit ?? DEFAULT_LIST_LIMIT;
-          const page = definitionState.listDefinitionRevisions(
-            request.definitionId,
-            limit,
-            request.cursor === undefined
-              ? undefined
-              : (() => {
-                  const parsed = decodeCursor(
-                    request.cursor,
-                  ) as DefinitionRevisionsCursorPayload;
-                  return parsed.afterRevision;
-                })(),
-          );
-          const nextCursor =
-            page.hasMore && page.nextAfterRevision !== undefined
-              ? encodeDefinitionRevisionsCursor({
-                  schema: 1,
-                  operation: "definition revisions",
-                  definitionId: request.definitionId,
-                  limit,
-                  afterRevision: page.nextAfterRevision,
-                })
-              : undefined;
-          result = {
-            definitionId: request.definitionId,
-            revisions: page.revisions,
-            hasMore: page.hasMore,
-            ...(nextCursor === undefined ? {} : { nextCursor }),
-            nextAction: listContinuationAction(
-              "definition revisions",
-              limit,
-              nextCursor,
-              request.definitionId,
-            ),
-          } as DefinitionRevisionsResponse;
-        } else if (request.operation === "definition readiness") {
-          const evaluation = definitionState.readDefinitionReadiness(
-            request.definitionId,
-            request.cursor === undefined
-              ? request.revision
-              : (() => {
-                  const parsed = decodeCursor(
-                    request.cursor,
-                  ) as DefinitionReadinessCursorPayload;
-                  return parsed.revision;
-                })(),
-          );
-          const limit = pageDiagnosticFindingLimit(request.limit);
-          const cursorPayload =
-            request.cursor === undefined
-              ? undefined
-              : (decodeCursor(
-                  request.cursor,
-                ) as DefinitionReadinessCursorPayload);
-          if (
-            cursorPayload !== undefined &&
-            cursorPayload.fingerprint !== evaluation.fingerprint
-          ) {
-            throw protocolError(
-              "PROTOCOL_CURSOR_STALE",
-              "Queue cursor refers to a stale readiness evaluation.",
-              {
-                path: "/cursor",
-                definitionId: request.definitionId,
-                revision: cursorPayload.revision,
-              },
-              "Restart the readiness request without the stale cursor to evaluate the current host state.",
-            );
-          }
-          const nextOffset =
-            (cursorPayload?.offset ?? 0) +
-            buildDefinitionReadinessPage(
-              evaluation,
-              limit,
-              cursorPayload?.offset ?? 0,
-            ).findings.length;
-          const hasMore = nextOffset < evaluation.findings.length;
-          const nextCursor = hasMore
-            ? encodeDefinitionReadinessCursor({
-                schema: 1,
-                operation: "definition readiness",
-                definitionId: request.definitionId,
-                revision: evaluation.revision,
-                limit,
-                offset: nextOffset,
-                fingerprint: evaluation.fingerprint,
-              })
-            : undefined;
-          result = buildDefinitionReadinessPage(
-            evaluation,
-            limit,
-            cursorPayload?.offset ?? 0,
-            nextCursor,
-            readinessContinuationAction(
-              request.definitionId,
-              evaluation.revision,
-              limit,
-              nextCursor,
-            ),
-          );
-        } else if (request.operation === "definition export") {
-          result = definitionState.exportDefinition(
-            request.definitionId,
-            request.revision,
-          );
-        } else if (request.operation === "event catch-up") {
-          const limit = request.limit ?? DEFAULT_LIST_LIMIT;
-          const cursorPayload =
-            request.cursor === undefined
-              ? undefined
-              : (decodeCursor(request.cursor) as EventCatchUpCursorPayload);
-          const batch: QueueEventCatchUpBatch = definitionState.catchUpEvents(
-            limit,
-            cursorPayload === undefined
-              ? undefined
-              : {
-                  afterSequence: cursorPayload.afterSequence,
-                  positionAt: cursorPayload.positionAt,
-                  ...(cursorPayload.throughSequence === undefined
-                    ? {}
-                    : { throughSequence: cursorPayload.throughSequence }),
-                },
-          );
-          const nextCursor = encodeEventCatchUpCursor({
-            schema: 1,
-            operation: "event catch-up",
-            limit,
-            afterSequence: batch.nextCursor.afterSequence,
-            positionAt: batch.nextCursor.positionAt,
-            ...(batch.nextCursor.throughSequence === undefined
-              ? {}
-              : { throughSequence: batch.nextCursor.throughSequence }),
-          });
-          result = {
-            events: batch.events,
-            availableFromSequence: batch.availableFromSequence,
-            availableThroughSequence: batch.availableThroughSequence,
-            hasMore: batch.hasMore,
-            nextCursor,
-            nextAction: eventCatchUpContinuationAction(
-              limit,
-              nextCursor,
-              batch.hasMore,
-            ),
-          };
-        } else {
-          const cursorPayload =
-            request.cursor === undefined
-              ? undefined
-              : (decodeCursor(
-                  request.cursor,
-                ) as TriggerValidationCursorPayload);
-          const admission = definitionState.triggerJob(
-            request.definitionId,
-            request.idempotencyKey,
-            request.input,
-            cursorPayload === undefined
-              ? undefined
-              : {
-                  definitionRevision: cursorPayload.definitionRevision,
-                  fingerprint: cursorPayload.fingerprint,
-                },
-          );
-          if (admission.kind === "accepted") {
-            result = admission.job;
-          } else {
-            const limit = pageTriggerDiagnosticFindingLimit(request.limit);
-            const offset = cursorPayload?.offset ?? 0;
-            const preliminaryPage = buildTriggerValidationPage(
-              admission.evaluation,
-              limit,
-              offset,
-            );
-            const nextOffset = offset + preliminaryPage.findings.length;
-            const nextCursor = preliminaryPage.hasMore
-              ? encodeTriggerValidationCursor({
-                  schema: 1,
-                  operation: "trigger validation",
-                  definitionId: request.definitionId,
-                  idempotencyKeyHash: hashUtf8(request.idempotencyKey),
-                  inputHash: hashUtf8(canonicalJson(request.input)),
-                  definitionRevision: admission.evaluation.definitionRevision,
-                  limit,
-                  offset: nextOffset,
-                  fingerprint: admission.evaluation.fingerprint,
-                })
-              : undefined;
-            const validation = buildTriggerValidationPage(
-              admission.evaluation,
-              limit,
-              offset,
-              nextCursor,
-              triggerValidationContinuationAction(limit, nextCursor),
-            );
-            throw new QueueDiagnosticError({
-              code: "TRIGGER_INPUT_INVALID",
-              message:
-                "Trigger input does not satisfy the selected immutable Definition revision.",
-              evidence: {
-                definitionId: request.definitionId,
-                definitionRevision: admission.evaluation.definitionRevision,
-                findingCount: admission.evaluation.findings.length,
-                inputBytes: admission.evaluation.inputBytes,
-              },
-              nextAction: validation.hasMore
-                ? validation.nextAction
-                : "Correct every reported Trigger input path, then retry with the same Idempotency key.",
-              validation,
-            });
-          }
-        }
-
-        if (result === undefined) {
-          throw new QueueDiagnosticError({
-            code: "OMQUEUE_INTERNAL_ERROR",
-            message: "Queue protocol route was not resolved.",
-            evidence: { operation: request.operation },
-            nextAction:
-              "Contact support with the request payload and operation.",
-          });
-        }
-
-        respond({
+        const result = dispatchOrdinaryRequest(
+          status,
+          definitionState,
+          ordinaryRequest,
+        );
+        finish({
           ok: true,
           protocolVersion: PROTOCOL_MAJOR,
-          ...(request.requestId === undefined
+          ...(ordinaryRequest.requestId === undefined
             ? {}
-            : { requestId: request.requestId }),
+            : { requestId: ordinaryRequest.requestId }),
           result,
         });
       } catch (error) {
-        if (error instanceof ProtocolRequestError) {
-          reject(error.diagnostic, error.requestId ?? requestIdentity);
-        } else {
-          reject(
-            isQueueDiagnosticError(error)
-              ? error.diagnostic
-              : {
-                  code: "OMQUEUE_INTERNAL_ERROR",
-                  message: "OMQueue encountered an unexpected protocol error.",
-                  evidence: {},
-                  nextAction: "Close the connection and retry the request.",
-                },
-            requestIdentity,
-          );
-        }
+        rejectError(error, ordinaryRequest.requestId, ordinaryRequestIdentity);
       }
     });
   });
@@ -2364,6 +2995,38 @@ function isEventCatchUpResponse(
   );
 }
 
+function isQueueEventWatchEventFrame(
+  value: unknown,
+): value is QueueEventWatchEventFrame {
+  return (
+    isRecord(value) &&
+    value.type === "event" &&
+    isQueueEvent(value.event) &&
+    typeof value.cursor === "string" &&
+    value.cursor.length > 0 &&
+    (value.requestId === undefined ||
+      (typeof value.requestId === "string" &&
+        value.requestId.length > 0 &&
+        Buffer.byteLength(value.requestId, "utf8") <= REQUEST_ID_BYTES))
+  );
+}
+
+function isQueueEventWatchHeartbeatFrame(
+  value: unknown,
+): value is QueueEventWatchHeartbeatFrame {
+  return (
+    isRecord(value) &&
+    value.type === "heartbeat" &&
+    isExactUtcInstant(value.sentAt) &&
+    typeof value.confirmedCursor === "string" &&
+    value.confirmedCursor.length > 0 &&
+    (value.requestId === undefined ||
+      (typeof value.requestId === "string" &&
+        value.requestId.length > 0 &&
+        Buffer.byteLength(value.requestId, "utf8") <= REQUEST_ID_BYTES))
+  );
+}
+
 function isDurableJob(value: unknown): value is DurableJob {
   if (
     !isRecord(value) ||
@@ -2456,6 +3119,104 @@ function malformedResponse(reason: string): QueueDiagnosticError {
     { reason },
     "Restart the Queue daemon and retry the command.",
   );
+}
+
+function parseWatchFrame(input: Buffer): QueueEventWatchFrame {
+  if (input.length > PROTOCOL_FRAME_BYTES + 1) {
+    throw malformedResponse("response exceeds protocol frame limit");
+  }
+  const newline = input.indexOf(0x0a);
+  if (newline < 0 || newline !== input.length - 1) {
+    throw malformedResponse(
+      newline < 0 ? "missing NDJSON newline" : "extra response frame data",
+    );
+  }
+
+  let text: string;
+  let parsed: unknown;
+  try {
+    text = utf8Decoder.decode(input.subarray(0, -1));
+    parsed = JSON.parse(text) as unknown;
+  } catch (error) {
+    throw new QueueDiagnosticError(
+      malformedResponse("invalid UTF-8 JSON").diagnostic,
+      { cause: error },
+    );
+  }
+  if (
+    analyzeDuplicateObjectFields(text).first !== undefined ||
+    !isRecord(parsed)
+  ) {
+    throw malformedResponse("expected an unambiguous response object");
+  }
+  if (parsed.protocolVersion !== PROTOCOL_MAJOR) {
+    throw malformedResponse("unexpected response protocolVersion");
+  }
+
+  let requestId: string | undefined;
+  if (Object.hasOwn(parsed, "requestId")) {
+    if (
+      typeof parsed.requestId !== "string" ||
+      parsed.requestId.length === 0 ||
+      Buffer.byteLength(parsed.requestId, "utf8") > REQUEST_ID_BYTES
+    ) {
+      throw malformedResponse("invalid response requestId");
+    }
+    requestId = parsed.requestId;
+  }
+
+  if (parsed.ok === false && isQueueDiagnostic(parsed.error)) {
+    throw new QueueDiagnosticError(parsed.error);
+  }
+  if (parsed.ok !== true) {
+    throw malformedResponse("invalid response result or error shape");
+  }
+  if (isQueueEventWatchEventFrame(parsed)) {
+    return {
+      type: "event",
+      event: parsed.event,
+      cursor: parsed.cursor,
+      ...(requestId === undefined ? {} : { requestId }),
+    };
+  }
+  if (isQueueEventWatchHeartbeatFrame(parsed)) {
+    return {
+      type: "heartbeat",
+      sentAt: parsed.sentAt,
+      confirmedCursor: parsed.confirmedCursor,
+      ...(requestId === undefined ? {} : { requestId }),
+    };
+  }
+  throw malformedResponse("invalid watch frame shape");
+}
+
+function queueDaemonUnavailableDiagnostic(
+  socketPath: string,
+  error: NodeJS.ErrnoException,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError(
+    {
+      code: "QUEUE_DAEMON_UNAVAILABLE",
+      message: "Queue daemon is unavailable.",
+      evidence: {
+        socketPath,
+        errorCode: error.code ?? "UNKNOWN",
+      },
+      nextAction:
+        "Start the Queue with 'omqueue daemon run', then retry 'omqueue status'.",
+    },
+    { cause: error },
+  );
+}
+
+function watchClosedDiagnostic(): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "QUEUE_WATCH_CLOSED",
+    message: "Queue watch stream closed.",
+    evidence: {},
+    nextAction:
+      "Reconnect watch using the last confirmed watch cursor to resume observation.",
+  });
 }
 
 function parseResponse<T extends ProtocolSuccessResult>(
@@ -2558,21 +3319,7 @@ async function requestWithShape<T extends ProtocolSuccessResult>(
       receivedBytes += chunk.length;
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
-      reject(
-        new QueueDiagnosticError(
-          {
-            code: "QUEUE_DAEMON_UNAVAILABLE",
-            message: "Queue daemon is unavailable.",
-            evidence: {
-              socketPath,
-              errorCode: error.code ?? "UNKNOWN",
-            },
-            nextAction:
-              "Start the Queue with 'omqueue daemon run', then retry 'omqueue status'.",
-          },
-          { cause: error },
-        ),
-      );
+      reject(queueDaemonUnavailableDiagnostic(socketPath, error));
     });
     socket.once("close", () => {
       try {
@@ -2792,6 +3539,159 @@ export async function requestQueueEventCatchUp(
     },
     isEventCatchUpResponse,
   );
+}
+
+export async function openQueueEventWatch(
+  env: NodeJS.ProcessEnv,
+  cursor?: string,
+): Promise<QueueEventWatchConnection> {
+  const roots = await locateXdgRoots(env);
+  const socketPath = `${roots.runtimeRoot}/${QUEUE_SOCKET_NAME}`;
+  return await new Promise<QueueEventWatchConnection>((resolve, reject) => {
+    const socket = connect(socketPath);
+    let settled = false;
+    let closed = false;
+    let userClosed = false;
+    let buffer = Buffer.alloc(0);
+    let terminalError: QueueDiagnosticError | undefined;
+    const queuedFrames: QueueEventWatchFrame[] = [];
+    const waiters: Array<{
+      readonly resolve: (frame: QueueEventWatchFrame) => void;
+      readonly reject: (error: unknown) => void;
+    }> = [];
+
+    const rejectWaiters = (error: QueueDiagnosticError): void => {
+      while (waiters.length > 0) {
+        waiters.shift()?.reject(error);
+      }
+    };
+
+    const fail = (error: QueueDiagnosticError): void => {
+      if (terminalError !== undefined) return;
+      terminalError = error;
+      rejectWaiters(error);
+      socket.destroy();
+    };
+
+    const connection: QueueEventWatchConnection = {
+      nextFrame(): Promise<QueueEventWatchFrame> {
+        const frame = queuedFrames.shift();
+        if (frame !== undefined) return Promise.resolve(frame);
+        if (terminalError !== undefined) return Promise.reject(terminalError);
+        return new Promise<QueueEventWatchFrame>(
+          (resolveFrame, rejectFrame) => {
+            waiters.push({ resolve: resolveFrame, reject: rejectFrame });
+          },
+        );
+      },
+      acknowledge(cursorText): Promise<void> {
+        if (terminalError !== undefined) return Promise.reject(terminalError);
+        if (closed || socket.destroyed) {
+          return Promise.reject(watchClosedDiagnostic());
+        }
+        const line = `${JSON.stringify({ type: "ack", cursor: cursorText })}\n`;
+        if (Buffer.byteLength(line, "utf8") > PROTOCOL_FRAME_BYTES + 1) {
+          return Promise.reject(
+            watchAckInvalid(
+              {
+                path: "/cursor",
+                reason: "acknowledgement exceeds frame limit",
+              },
+              "Shorten the acknowledgement cursor frame below 2 MiB, or reconnect watch using the last confirmed cursor.",
+            ),
+          );
+        }
+        return new Promise<void>((resolveWrite) => {
+          socket.write(line, () => resolveWrite());
+        });
+      },
+      close(): Promise<void> {
+        userClosed = true;
+        if (closed || socket.destroyed) {
+          return Promise.resolve();
+        }
+        return new Promise<void>((resolveClose) => {
+          socket.once("close", () => resolveClose());
+          socket.end();
+        });
+      },
+    };
+
+    socket.once("connect", () => {
+      const line = `${JSON.stringify({
+        protocolVersion: PROTOCOL_MAJOR,
+        operation: "watch",
+        ...(cursor === undefined ? {} : { cursor }),
+      })}\n`;
+      socket.write(line, () => {
+        if (!settled) {
+          settled = true;
+          resolve(connection);
+        }
+      });
+    });
+
+    socket.on("data", (chunk: Buffer) => {
+      if (terminalError !== undefined) return;
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        const newline = buffer.indexOf(0x0a);
+        if (newline < 0) {
+          if (buffer.length > PROTOCOL_FRAME_BYTES) {
+            fail(
+              protocolError(
+                "PROTOCOL_RESPONSE_TOO_LARGE",
+                "Queue watch frame exceeds the protocol frame limit.",
+                { maximumBytes: PROTOCOL_FRAME_BYTES },
+                "Reconnect watch after reducing the emitted Queue-event detail.",
+              ),
+            );
+          }
+          return;
+        }
+        const frame = buffer.subarray(0, newline + 1);
+        buffer = buffer.subarray(newline + 1);
+        try {
+          const parsed = parseWatchFrame(frame);
+          const waiter = waiters.shift();
+          if (waiter !== undefined) {
+            waiter.resolve(parsed);
+          } else {
+            queuedFrames.push(parsed);
+          }
+        } catch (error) {
+          fail(
+            isQueueDiagnosticError(error)
+              ? error
+              : new QueueDiagnosticError(ordinaryUnexpectedError()),
+          );
+          return;
+        }
+      }
+    });
+
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      const diagnostic = queueDaemonUnavailableDiagnostic(socketPath, error);
+      if (!settled) {
+        settled = true;
+        reject(diagnostic);
+        return;
+      }
+      fail(diagnostic);
+    });
+
+    socket.once("close", () => {
+      closed = true;
+      if (!settled) {
+        settled = true;
+        reject(terminalError ?? watchClosedDiagnostic());
+        return;
+      }
+      if (terminalError !== undefined || userClosed) return;
+      terminalError = watchClosedDiagnostic();
+      rejectWaiters(terminalError);
+    });
+  });
 }
 
 export async function requestQueueDefinitionExport(

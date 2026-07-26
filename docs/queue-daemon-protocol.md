@@ -105,11 +105,12 @@ server bounds memory while reading and rejects a larger frame as
 newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
-Every request has an integer `protocolVersion`. Version 1 supports `status`,
-manual `trigger`, `event catch-up`, and the Definition operations `definition
-apply`, `definition enable`, `definition disable`, `definition archive`,
-`definition restore`, `definition inspect`, `definition list`, `definition
-revisions`, `definition readiness`, and `definition export`.
+Every request has an integer `protocolVersion`. Version 1 ordinary requests
+support `status`, manual `trigger`, `event catch-up`, and the Definition
+operations `definition apply`, `definition enable`, `definition disable`,
+`definition archive`, `definition restore`, `definition inspect`, `definition
+list`, `definition revisions`, `definition readiness`, and `definition export`.
+`watch` uses its own dedicated acknowledged stream on a separate connection.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -412,8 +413,90 @@ The production CLI exposes both deterministic human output and stable JSON:
 omqueue event catch-up [--limit 50] [--cursor <cursor>] [--json]
 ```
 
-This operation is finite catch-up only. Acknowledged live watching and
-heartbeats are not part of this delivery.
+## Acknowledged live Queue-event watch stream
+
+`watch` uses a dedicated Queue-protocol connection rather than the ordinary
+request/response pattern. The client sends one newline-terminated JSON request
+object and keeps the connection open for acknowledgements; the daemon starts
+streaming without waiting for request-side EOF. Both client-to-daemon and
+daemon-to-client watch frames use the same 2 MiB UTF-8 NDJSON bound as ordinary
+requests.
+
+A watch request accepts an optional cursor returned by either `event catch-up`
+or a prior `watch` event or heartbeat frame:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "watch-1",
+  "operation": "watch",
+  "cursor": "server-issued-opaque-cursor"
+}
+```
+
+The stream first replays retained Queue events in ascending durable `sequence`
+order, then continues with newly published events on the same ordered stream.
+Concurrent publication between finite catch-up and live delivery therefore
+appears with no gap or duplicate. Each event frame contains the Queue event and
+one resumable cursor for the exact durable position after that event:
+
+```json
+{
+  "ok": true,
+  "protocolVersion": 1,
+  "requestId": "watch-1",
+  "type": "event",
+  "event": {
+    "sequence": 42,
+    "createdAt": "2026-08-01T00:00:00.000Z",
+    "eventCode": "JOB_QUEUED",
+    "jobId": "job-123",
+    "details": { "jobId": "job-123", "state": "queued", "trigger": "manual" }
+  },
+  "cursor": "server-issued-opaque-cursor"
+}
+```
+
+The client acknowledges processed durable progress on the same connection with
+one newline-terminated frame:
+
+```json
+{ "type": "ack", "cursor": "server-issued-opaque-cursor" }
+```
+
+Only acknowledgements advance that stream's resumable position; delivery alone
+does not. Reconnect explicitly with the last confirmed cursor. Re-acknowledging
+that confirmed cursor is idempotent. A malformed or invalid acknowledgement
+fails the stream with `WATCH_ACK_INVALID` and an exact retry action.
+
+When no event is ready, the daemon emits a heartbeat every five seconds measured
+with monotonic time. Its `sentAt` evidence is the exact UTC instant from the
+loaded Clock:
+
+```json
+{
+  "ok": true,
+  "protocolVersion": 1,
+  "requestId": "watch-1",
+  "type": "heartbeat",
+  "sentAt": "2026-08-01T00:00:05.000Z",
+  "confirmedCursor": "server-issued-opaque-cursor"
+}
+```
+
+An expired starting cursor fails as `EVENT_CURSOR_EXPIRED` with the same lost
+sequence and time-interval evidence as finite catch-up. Queue events may report
+Output availability with offsets or references, but Queue events never embed
+Output bytes.
+
+The production CLI exposes the same dedicated stream with deterministic human
+output by default and explicit stable NDJSON under `--json`:
+
+```sh
+omqueue watch [--cursor <cursor>] [--json]
+```
+
+The command never chooses its format from TTY state and never opens a pager.
 
 ## Minimal status
 
