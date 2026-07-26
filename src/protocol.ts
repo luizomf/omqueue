@@ -6,10 +6,27 @@ import {
   type QueueDiagnostic,
 } from "./diagnostic.js";
 import { locateXdgRoots } from "./host-config.js";
+import {
+  parseDefinitionApplyPayload,
+  type DefinitionApplyDocument,
+} from "./definition.js";
+import type {
+  DefinitionApplyExport,
+  DefinitionApplyResult,
+  DefinitionInspectResult,
+  DefinitionListPage,
+  DefinitionRevisionListPage,
+  DefinitionListCursor,
+  DefinitionRevisionsCursor,
+  DefinitionState,
+} from "./definition-store.js";
 
 export const PROTOCOL_MAJOR = 1 as const;
 export const PROTOCOL_FRAME_BYTES = 2 * 1024 * 1024;
 export const QUEUE_SOCKET_NAME = "queue.sock";
+
+const DEFAULT_LIST_LIMIT = 50;
+const MAX_LIST_LIMIT = 200;
 
 export interface QueueStatus {
   readonly queue: {
@@ -36,17 +53,90 @@ export interface QueueStatus {
   };
 }
 
-interface ProtocolRequest {
+interface ProtocolStatusRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
   readonly operation: "status";
 }
 
-interface SuccessResponse {
+interface ProtocolDefinitionApplyRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition apply";
+  readonly definition: DefinitionApplyDocument;
+}
+
+interface ProtocolDefinitionInspectRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition inspect";
+  readonly definitionId: string;
+  readonly revision?: number;
+}
+
+interface ProtocolDefinitionListRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition list";
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+interface ProtocolDefinitionRevisionsRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition revisions";
+  readonly definitionId: string;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+interface ProtocolDefinitionExportRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition export";
+  readonly definitionId: string;
+  readonly revision?: number;
+}
+
+type ProtocolRequest =
+  | ProtocolStatusRequest
+  | ProtocolDefinitionApplyRequest
+  | ProtocolDefinitionInspectRequest
+  | ProtocolDefinitionListRequest
+  | ProtocolDefinitionRevisionsRequest
+  | ProtocolDefinitionExportRequest;
+
+interface DefinitionListResponse {
+  readonly definitions: DefinitionListPage["definitions"];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly nextAction: string;
+}
+
+interface DefinitionRevisionsResponse {
+  readonly definitionId: string;
+  readonly revisions: DefinitionRevisionListPage["revisions"];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly nextAction: string;
+}
+
+type ProtocolSuccessResult =
+  | QueueStatus
+  | DefinitionApplyResult
+  | DefinitionInspectResult
+  | DefinitionListResponse
+  | DefinitionRevisionsResponse
+  | DefinitionApplyExport;
+
+interface QueueProtocolResponse<
+  T extends ProtocolSuccessResult = ProtocolSuccessResult,
+> {
   readonly ok: true;
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
-  readonly result: QueueStatus;
+  readonly result: T;
 }
 
 interface ErrorResponse {
@@ -56,7 +146,23 @@ interface ErrorResponse {
   readonly error: QueueDiagnostic;
 }
 
-type ProtocolResponse = SuccessResponse | ErrorResponse;
+type ProtocolResponse<T extends ProtocolSuccessResult = ProtocolSuccessResult> =
+  QueueProtocolResponse<T> | ErrorResponse;
+
+interface DefinitionListCursorPayload {
+  readonly schema: 1;
+  readonly operation: "definition list";
+  readonly limit: number;
+  readonly afterDefinitionId: string;
+}
+
+interface DefinitionRevisionsCursorPayload {
+  readonly schema: 1;
+  readonly operation: "definition revisions";
+  readonly definitionId: string;
+  readonly limit: number;
+  readonly afterRevision: number;
+}
 
 class ProtocolRequestError extends QueueDiagnosticError {
   readonly requestId: string | undefined;
@@ -181,6 +287,457 @@ function availableRequestIdentity(frame: Buffer): string | undefined {
   }
 }
 
+function strictUnknownRootFields(
+  parsed: Record<string, unknown>,
+  allowedFields: readonly string[],
+  requestId: string | undefined,
+): void {
+  const unknownField = Object.keys(parsed).find(
+    (field) => !allowedFields.includes(field),
+  );
+  if (unknownField !== undefined) {
+    const bounded =
+      Buffer.byteLength(unknownField, "utf8") <= REQUEST_NAME_BYTES;
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue-protocol request contains an unknown field.",
+        {
+          path: bounded ? `/${unknownField}` : "/",
+          reason: bounded
+            ? "unknown field"
+            : "unknown field name exceeds diagnostic limit",
+        },
+        bounded
+          ? `Remove unknown field '/${unknownField}', then retry.`
+          : "Remove the unrecognized root field, shorten field names, then retry.",
+      ),
+      requestId,
+    );
+  }
+}
+
+function decodeCursor(text: string): unknown {
+  try {
+    return JSON.parse(Buffer.from(text, "base64").toString("utf8"));
+  } catch (error) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is not decodable.",
+        {
+          reason: "invalid base64 JSON cursor",
+        },
+        "Provide a cursor previously returned by this endpoint.",
+      ),
+      undefined,
+    );
+  }
+}
+
+function assertDefinitionListCursor(
+  cursorText: string,
+  limit: number,
+): DefinitionListCursor {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "definition list"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "definition list" },
+        "Use a cursor returned by list Definitions on a request with the same operation and query.",
+      ),
+      undefined,
+    );
+  }
+  if (typeof cursor.limit !== "number" || !Number.isSafeInteger(cursor.limit)) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor contains an invalid list limit anchor.",
+        {
+          path: "/cursor",
+          cursorLimit: -1,
+        },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current list query.",
+        {
+          path: "/cursor",
+          cursorLimit: cursor.limit,
+          requestedLimit: limit,
+        },
+        "Repeat the request with the same limit and operation as when the cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    cursor.afterDefinitionId === undefined ||
+    typeof cursor.afterDefinitionId !== "string"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a list anchor.",
+        {
+          path: "/cursor",
+        },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  return { lastDefinitionId: cursor.afterDefinitionId };
+}
+
+function assertDefinitionRevisionsCursor(
+  cursorText: string,
+  definitionId: string,
+  limit: number,
+): DefinitionRevisionsCursor {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "definition revisions"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "definition revisions" },
+        "Use a cursor returned by definition revisions on the same query.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.definitionId !== definitionId) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor is bound to another Definition identity.",
+        {
+          path: "/cursor",
+          cursorDefinitionId:
+            typeof cursor.definitionId === "string" ? cursor.definitionId : "",
+          requestedDefinitionId: definitionId,
+        },
+        "Request a fresh cursor for this Definition identity.",
+      ),
+      undefined,
+    );
+  }
+  if (typeof cursor.limit !== "number" || !Number.isSafeInteger(cursor.limit)) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor contains an invalid revision list limit anchor.",
+        {
+          path: "/cursor",
+          cursorLimit: -1,
+          requestedLimit: limit,
+        },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current list query.",
+        {
+          path: "/cursor",
+          cursorLimit: cursor.limit,
+          requestedLimit: limit,
+        },
+        "Repeat the request with the same limit and operation as when the cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    cursor.afterRevision === undefined ||
+    typeof cursor.afterRevision !== "number" ||
+    !Number.isSafeInteger(cursor.afterRevision) ||
+    cursor.afterRevision <= 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a revision anchor.",
+        { path: "/cursor" },
+        "Request a new cursor from this endpoint.",
+      ),
+      undefined,
+    );
+  }
+  return { lastRevision: cursor.afterRevision };
+}
+
+function encodeDefinitionListCursor(
+  payload: DefinitionListCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeDefinitionRevisionsCursor(
+  payload: DefinitionRevisionsCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function parseLimit(value: unknown, path: string): number {
+  if (value === undefined) return DEFAULT_LIST_LIMIT;
+  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue list page limit is invalid.",
+        {
+          path,
+          reason: "expected a positive safe integer",
+        },
+        `Set '${path}' to a positive safe integer.`,
+      ),
+      undefined,
+    );
+  }
+  const requested = value as number;
+  if (requested > MAX_LIST_LIMIT) {
+    return MAX_LIST_LIMIT;
+  }
+  return requested;
+}
+
+function parseApplyRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionApplyRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "definition"],
+    requestId,
+  );
+  if (!Object.hasOwn(parsed, "definition")) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue definition apply request is missing definition content.",
+        { path: "/definition", reason: "missing required field" },
+        "Include the full apply document under '/definition'.",
+      ),
+      requestId,
+    );
+  }
+
+  const definition = parseDefinitionApplyPayload(parsed.definition);
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition apply",
+    definition,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseDefinitionId(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue request is missing a valid definitionId.",
+        { path, reason: "expected non-empty string" },
+        `Set '${path}' to a known Definition identity string.`,
+      ),
+      undefined,
+    );
+  }
+  return value;
+}
+
+function parseRevision(value: unknown, path: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue request revision is invalid.",
+        { path, reason: "expected positive safe integer" },
+        `Set '${path}' to a positive safe integer.`,
+      ),
+      undefined,
+    );
+  }
+  return value as number;
+}
+
+function parseInspectRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionInspectRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "definitionId", "revision"],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  const revision = parseRevision(parsed.revision, "/revision");
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition inspect",
+    definitionId,
+    ...(revision === undefined ? {} : { revision }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseListRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionListRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    requestId,
+  );
+  const limit = parseLimit(parsed.limit, "/limit");
+  const canonicalCursor = (() => {
+    if (!Object.hasOwn(parsed, "cursor")) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Definition list cursor is invalid.",
+          { path: "/cursor", reason: "must be base64 token" },
+          "Provide a non-empty cursor previously returned by this endpoint.",
+        ),
+        requestId,
+      );
+    }
+    const cursor = assertDefinitionListCursor(parsed.cursor, limit);
+    return encodeDefinitionListCursor({
+      schema: 1,
+      operation: "definition list",
+      limit,
+      afterDefinitionId: cursor.lastDefinitionId,
+    });
+  })();
+
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition list",
+    limit,
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+  };
+}
+
+function parseRevisionsRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionRevisionsRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "definitionId",
+      "limit",
+      "cursor",
+    ],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  const limit = parseLimit(parsed.limit, "/limit");
+
+  const canonicalCursor = (() => {
+    if (!Object.hasOwn(parsed, "cursor")) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Definition revision cursor is invalid.",
+          { path: "/cursor", reason: "must be base64 token" },
+          "Provide a non-empty cursor previously returned by this endpoint.",
+        ),
+        requestId,
+      );
+    }
+    const cursor = assertDefinitionRevisionsCursor(
+      parsed.cursor,
+      definitionId,
+      limit,
+    );
+    return encodeDefinitionRevisionsCursor({
+      schema: 1,
+      operation: "definition revisions",
+      definitionId,
+      limit,
+      afterRevision: cursor.lastRevision,
+    });
+  })();
+
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition revisions",
+    definitionId,
+    limit,
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+  };
+}
+
+function parseExportRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionExportRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "definitionId", "revision"],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  const revision = parseRevision(parsed.revision, "/revision");
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition export",
+    definitionId,
+    ...(revision === undefined ? {} : { revision }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function parseStatusRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolStatusRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation"],
+    requestId,
+  );
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "status",
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseRequest(frame: Buffer): ProtocolRequest {
   let text: string;
   try {
@@ -291,31 +848,6 @@ function parseRequest(frame: Buffer): ProtocolRequest {
     );
   }
 
-  const allowedFields = ["protocolVersion", "requestId", "operation"];
-  const unknownField = Object.keys(parsed).find(
-    (field) => !allowedFields.includes(field),
-  );
-  if (unknownField !== undefined) {
-    const unknownFieldIsBounded =
-      Buffer.byteLength(unknownField, "utf8") <= REQUEST_NAME_BYTES;
-    throw requestError(
-      protocolError(
-        "PROTOCOL_REQUEST_INVALID",
-        "Queue-protocol request contains an unknown field.",
-        {
-          path: unknownFieldIsBounded ? `/${unknownField}` : "/",
-          reason: unknownFieldIsBounded
-            ? "unknown field"
-            : "unknown field name exceeds diagnostic limit",
-        },
-        unknownFieldIsBounded
-          ? `Remove unknown field '/${unknownField}', then retry.`
-          : "Remove the unrecognized root field, shorten field names, then retry.",
-      ),
-      requestId,
-    );
-  }
-
   if (typeof parsed.operation !== "string" || parsed.operation.length === 0) {
     throw requestError(
       protocolError(
@@ -341,30 +873,68 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       requestId,
     );
   }
-  if (parsed.operation !== "status") {
-    throw requestError(
-      protocolError(
-        "PROTOCOL_OPERATION_UNSUPPORTED",
-        "Queue-protocol operation is unsupported.",
-        { operation: parsed.operation, supportedOperation: "status" },
-        "Set 'operation' to 'status', then retry on a new connection.",
-      ),
-      requestId,
-    );
+
+  if (parsed.operation === "status") {
+    return parseStatusRequest(parsed, requestId);
+  }
+  if (parsed.operation === "definition apply") {
+    return parseApplyRequest(parsed, requestId);
+  }
+  if (parsed.operation === "definition inspect") {
+    return parseInspectRequest(parsed, requestId);
+  }
+  if (parsed.operation === "definition list") {
+    return parseListRequest(parsed, requestId);
+  }
+  if (parsed.operation === "definition revisions") {
+    return parseRevisionsRequest(parsed, requestId);
+  }
+  if (parsed.operation === "definition export") {
+    return parseExportRequest(parsed, requestId);
   }
 
-  return {
-    protocolVersion: PROTOCOL_MAJOR,
-    operation: "status",
-    ...(requestId === undefined ? {} : { requestId }),
-  };
+  throw requestError(
+    protocolError(
+      "PROTOCOL_OPERATION_UNSUPPORTED",
+      "Queue-protocol operation is unsupported.",
+      {
+        operation: parsed.operation,
+        supportedOperation:
+          "status | definition apply | definition inspect | definition list | definition revisions | definition export",
+      },
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition export.",
+    ),
+    requestId,
+  );
 }
 
-function responseLine(response: ProtocolResponse): string {
+function responseLine(response: unknown): string {
   return `${JSON.stringify(response)}\n`;
 }
 
-export function createQueueProtocolServer(status: QueueStatus): Server {
+function listContinuationAction(
+  operation: "definition list" | "definition revisions",
+  limit: number,
+  nextCursor: string | undefined,
+  definitionId?: string,
+): string {
+  if (nextCursor === undefined) {
+    return `No further '${operation}' page is available; this result is complete.`;
+  }
+  const nextRequest = {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation,
+    ...(definitionId === undefined ? {} : { definitionId }),
+    limit,
+    cursor: nextCursor,
+  };
+  return `Send ${JSON.stringify(nextRequest)} on a new connection to fetch the next page.`;
+}
+
+export function createQueueProtocolServer(
+  status: QueueStatus,
+  definitionState: DefinitionState,
+): Server {
   return createServer({ allowHalfOpen: true }, (socket) => {
     const chunks: Buffer[] = [];
     let frameBytes = 0;
@@ -376,7 +946,24 @@ export function createQueueProtocolServer(status: QueueStatus): Server {
     const respond = (response: ProtocolResponse): void => {
       if (responded) return;
       responded = true;
-      socket.end(responseLine(response), () => socket.destroy());
+      let line = responseLine(response);
+      if (Buffer.byteLength(line, "utf8") > PROTOCOL_FRAME_BYTES + 1) {
+        line = responseLine({
+          ok: false,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(response.requestId === undefined
+            ? {}
+            : { requestId: response.requestId }),
+          error: {
+            code: "PROTOCOL_RESPONSE_TOO_LARGE",
+            message: "Queue operation result exceeds the protocol frame limit.",
+            evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
+            nextAction:
+              "Request a smaller page or reduce the Definition document before retrying.",
+          },
+        } satisfies ErrorResponse);
+      }
+      socket.end(line, () => socket.destroy());
     };
     const reject = (diagnostic: QueueDiagnostic, requestId?: string): void => {
       respond({
@@ -439,6 +1026,7 @@ export function createQueueProtocolServer(status: QueueStatus): Server {
         }
       }
     });
+
     socket.once("end", () => {
       if (responded) return;
       if (!terminated) {
@@ -454,19 +1042,117 @@ export function createQueueProtocolServer(status: QueueStatus): Server {
         return;
       }
 
+      const frame = Buffer.concat(chunks, frameBytes);
+      const requestIdentity = availableRequestIdentity(frame);
       try {
-        const request = parseRequest(Buffer.concat(chunks, frameBytes));
+        const request = parseRequest(frame);
+        let result: ProtocolSuccessResult | undefined;
+
+        if (request.operation === "status") {
+          result = status;
+        } else if (request.operation === "definition apply") {
+          result = definitionState.applyDefinition(request.definition);
+        } else if (request.operation === "definition inspect") {
+          result = definitionState.inspectDefinition(
+            request.definitionId,
+            request.revision,
+          );
+        } else if (request.operation === "definition list") {
+          const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+          const page = definitionState.listDefinitions(
+            limit,
+            request.cursor === undefined
+              ? undefined
+              : (() => {
+                  const parsed = decodeCursor(
+                    request.cursor,
+                  ) as DefinitionListCursorPayload;
+                  return parsed.afterDefinitionId;
+                })(),
+          );
+          const nextCursor =
+            page.hasMore && page.nextAfterDefinitionId !== undefined
+              ? encodeDefinitionListCursor({
+                  schema: 1,
+                  operation: "definition list",
+                  limit,
+                  afterDefinitionId: page.nextAfterDefinitionId,
+                })
+              : undefined;
+          result = {
+            definitions: page.definitions,
+            hasMore: page.hasMore,
+            ...(nextCursor === undefined ? {} : { nextCursor }),
+            nextAction: listContinuationAction(
+              "definition list",
+              limit,
+              nextCursor,
+            ),
+          } as DefinitionListResponse;
+        } else if (request.operation === "definition revisions") {
+          const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+          const page = definitionState.listDefinitionRevisions(
+            request.definitionId,
+            limit,
+            request.cursor === undefined
+              ? undefined
+              : (() => {
+                  const parsed = decodeCursor(
+                    request.cursor,
+                  ) as DefinitionRevisionsCursorPayload;
+                  return parsed.afterRevision;
+                })(),
+          );
+          const nextCursor =
+            page.hasMore && page.nextAfterRevision !== undefined
+              ? encodeDefinitionRevisionsCursor({
+                  schema: 1,
+                  operation: "definition revisions",
+                  definitionId: request.definitionId,
+                  limit,
+                  afterRevision: page.nextAfterRevision,
+                })
+              : undefined;
+          result = {
+            definitionId: request.definitionId,
+            revisions: page.revisions,
+            hasMore: page.hasMore,
+            ...(nextCursor === undefined ? {} : { nextCursor }),
+            nextAction: listContinuationAction(
+              "definition revisions",
+              limit,
+              nextCursor,
+              request.definitionId,
+            ),
+          } as DefinitionRevisionsResponse;
+        } else {
+          result = definitionState.exportDefinition(
+            request.definitionId,
+            request.revision,
+          );
+        }
+
+        if (result === undefined) {
+          throw new QueueDiagnosticError({
+            code: "OMQUEUE_INTERNAL_ERROR",
+            message: "Queue protocol route was not resolved.",
+            evidence: { operation: request.operation },
+            nextAction:
+              "Contact support with the request payload and operation.",
+          });
+        }
+
         respond({
           ok: true,
           protocolVersion: PROTOCOL_MAJOR,
           ...(request.requestId === undefined
             ? {}
             : { requestId: request.requestId }),
-          result: status,
+          result,
         });
       } catch (error) {
         if (error instanceof ProtocolRequestError) {
-          reject(error.diagnostic, error.requestId);
+          reject(error.diagnostic, error.requestId ?? requestIdentity);
         } else {
           reject(
             isQueueDiagnosticError(error)
@@ -477,6 +1163,7 @@ export function createQueueProtocolServer(status: QueueStatus): Server {
                   evidence: {},
                   nextAction: "Close the connection and retry the request.",
                 },
+            requestIdentity,
           );
         }
       }
@@ -527,6 +1214,143 @@ function isQueueStatus(value: unknown): value is QueueStatus {
   );
 }
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+function isDefinitionApplyResult(
+  value: unknown,
+): value is DefinitionApplyResult {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    typeof value.changed === "boolean" &&
+    typeof value.created === "boolean" &&
+    (!value.created || value.changed)
+  );
+}
+
+function isDefinitionPayload(value: unknown): boolean {
+  try {
+    const parsed = parseDefinitionApplyPayload(value);
+    return (
+      parsed.definitionId === undefined && parsed.baseRevision === undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isDefinitionInspectResult(
+  value: unknown,
+): value is DefinitionInspectResult {
+  if (
+    !isRecord(value) ||
+    typeof value.definitionId !== "string" ||
+    value.definitionId.length === 0 ||
+    !isPositiveSafeInteger(value.revision) ||
+    !isExactUtcInstant(value.createdAt) ||
+    (value.executionTimeoutMs !== null &&
+      !isPositiveSafeInteger(value.executionTimeoutMs)) ||
+    (value.concurrencyKey !== null &&
+      (typeof value.concurrencyKey !== "string" ||
+        value.concurrencyKey.length === 0))
+  ) {
+    return false;
+  }
+
+  return isDefinitionPayload({
+    command: value.command,
+    triggerInputSchema: value.triggerInputSchema,
+    resourceLimits: value.resourceLimits,
+    retryPolicy: value.retryPolicy,
+    ...(value.executionTimeoutMs === null
+      ? {}
+      : { executionTimeoutMs: value.executionTimeoutMs }),
+    ...(value.concurrencyKey === null
+      ? {}
+      : { concurrencyKey: value.concurrencyKey }),
+  });
+}
+
+function isDefinitionSummary(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.currentRevision) &&
+    isExactUtcInstant(value.createdAt) &&
+    isExactUtcInstant(value.updatedAt)
+  );
+}
+
+function isDefinitionRevisionSummary(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPositiveSafeInteger(value.revision) &&
+    isExactUtcInstant(value.createdAt)
+  );
+}
+
+function hasValidContinuation(value: Record<string, unknown>): value is Record<
+  string,
+  unknown
+> & {
+  readonly hasMore: boolean;
+  readonly nextAction: string;
+  readonly nextCursor?: string;
+} {
+  if (
+    typeof value.hasMore !== "boolean" ||
+    typeof value.nextAction !== "string" ||
+    value.nextAction.length === 0
+  ) {
+    return false;
+  }
+  if (value.hasMore) {
+    return typeof value.nextCursor === "string" && value.nextCursor.length > 0;
+  }
+  return !Object.hasOwn(value, "nextCursor");
+}
+
+function isDefinitionListResponse(
+  value: unknown,
+): value is DefinitionListResponse {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.definitions) &&
+    value.definitions.every((entry) => isDefinitionSummary(entry)) &&
+    hasValidContinuation(value)
+  );
+}
+
+function isDefinitionRevisionsResponse(
+  value: unknown,
+): value is DefinitionRevisionsResponse {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    Array.isArray(value.revisions) &&
+    value.revisions.every((entry) => isDefinitionRevisionSummary(entry)) &&
+    hasValidContinuation(value)
+  );
+}
+
+function isDefinitionApplyExport(
+  value: unknown,
+): value is DefinitionApplyExport {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    isDefinitionPayload(value.definition)
+  );
+}
+
 function isQueueDiagnostic(value: unknown): value is QueueDiagnostic {
   if (!isRecord(value) || !isRecord(value.evidence)) return false;
   return (
@@ -554,14 +1378,12 @@ function malformedResponse(reason: string): QueueDiagnosticError {
   );
 }
 
-function parseResponse(input: Buffer): ProtocolResponse {
+function parseResponse<T extends ProtocolSuccessResult>(
+  input: Buffer,
+  resultValidator?: (value: unknown) => value is T,
+): ProtocolResponse<T> {
   if (input.length > PROTOCOL_FRAME_BYTES + 1) {
-    throw protocolError(
-      "PROTOCOL_RESPONSE_TOO_LARGE",
-      "Queue daemon response exceeds the 2 MiB frame limit.",
-      { maximumBytes: PROTOCOL_FRAME_BYTES },
-      "Restart the Queue daemon and retry the command.",
-    );
+    throw malformedResponse("response exceeds protocol frame limit");
   }
   const newline = input.indexOf(0x0a);
   if (newline < 0 || newline !== input.length - 1) {
@@ -603,12 +1425,15 @@ function parseResponse(input: Buffer): ProtocolResponse {
     requestId = parsed.requestId;
   }
 
-  if (parsed.ok === true && isQueueStatus(parsed.result)) {
+  if (parsed.ok === true) {
+    if (resultValidator && !resultValidator(parsed.result)) {
+      throw malformedResponse("invalid response result shape");
+    }
     return {
       ok: true,
       protocolVersion: PROTOCOL_MAJOR,
       ...(requestId === undefined ? {} : { requestId }),
-      result: parsed.result,
+      result: parsed.result as T,
     };
   }
   if (parsed.ok === false && isQueueDiagnostic(parsed.error)) {
@@ -622,20 +1447,20 @@ function parseResponse(input: Buffer): ProtocolResponse {
   throw malformedResponse("invalid response result or error shape");
 }
 
-export async function requestQueueStatus(
+async function requestWithShape<T extends ProtocolSuccessResult>(
   env: NodeJS.ProcessEnv,
-): Promise<QueueStatus> {
+  request: object,
+  resultValidator?: (value: unknown) => value is T,
+): Promise<T> {
   const roots = await locateXdgRoots(env);
   const socketPath = `${roots.runtimeRoot}/${QUEUE_SOCKET_NAME}`;
-  const response = await new Promise<ProtocolResponse>((resolve, reject) => {
+  const response = await new Promise<ProtocolResponse<T>>((resolve, reject) => {
     const socket = connect(socketPath);
     const chunks: Buffer[] = [];
     let receivedBytes = 0;
     let responseLimitError: QueueDiagnosticError | undefined;
     socket.once("connect", () => {
-      socket.end(
-        `${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "status" })}\n`,
-      );
+      socket.end(`${JSON.stringify(request)}\n`);
     });
     socket.on("data", (chunk: Buffer) => {
       if (responseLimitError !== undefined) return;
@@ -672,7 +1497,9 @@ export async function requestQueueStatus(
     socket.once("close", () => {
       try {
         if (responseLimitError !== undefined) throw responseLimitError;
-        resolve(parseResponse(Buffer.concat(chunks, receivedBytes)));
+        resolve(
+          parseResponse(Buffer.concat(chunks, receivedBytes), resultValidator),
+        );
       } catch (error) {
         reject(error);
       }
@@ -683,4 +1510,99 @@ export async function requestQueueStatus(
     throw new QueueDiagnosticError(response.error);
   }
   return response.result;
+}
+
+export async function requestQueueStatus(
+  env: NodeJS.ProcessEnv,
+): Promise<QueueStatus> {
+  return requestWithShape<QueueStatus>(
+    env,
+    { protocolVersion: PROTOCOL_MAJOR, operation: "status" },
+    isQueueStatus,
+  );
+}
+
+export async function requestQueueDefinitionApply(
+  env: NodeJS.ProcessEnv,
+  definition: DefinitionApplyDocument,
+): Promise<DefinitionApplyResult> {
+  return requestWithShape<DefinitionApplyResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition apply",
+      definition,
+    },
+    isDefinitionApplyResult,
+  );
+}
+
+export async function requestQueueDefinitionInspect(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  revision?: number,
+): Promise<DefinitionInspectResult> {
+  return requestWithShape<DefinitionInspectResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition inspect",
+      definitionId,
+      ...(revision === undefined ? {} : { revision }),
+    },
+    isDefinitionInspectResult,
+  );
+}
+
+export async function requestQueueDefinitionList(
+  env: NodeJS.ProcessEnv,
+  limit?: number,
+  cursor?: string,
+): Promise<DefinitionListResponse> {
+  return requestWithShape<DefinitionListResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition list",
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isDefinitionListResponse,
+  );
+}
+
+export async function requestQueueDefinitionRevisions(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  limit?: number,
+  cursor?: string,
+): Promise<DefinitionRevisionsResponse> {
+  return requestWithShape<DefinitionRevisionsResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition revisions",
+      definitionId,
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isDefinitionRevisionsResponse,
+  );
+}
+
+export async function requestQueueDefinitionExport(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  revision?: number,
+): Promise<DefinitionApplyExport> {
+  return requestWithShape<DefinitionApplyExport>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition export",
+      definitionId,
+      ...(revision === undefined ? {} : { revision }),
+    },
+    isDefinitionApplyExport,
+  );
 }

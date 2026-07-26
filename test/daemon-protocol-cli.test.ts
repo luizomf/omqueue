@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { connect } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { chmod, lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,6 +11,15 @@ import {
   DEFAULT_HOST_CONFIGURATION,
   type HostConfiguration,
 } from "../src/host-config.js";
+import { isQueueDiagnosticError } from "../src/diagnostic.js";
+import {
+  requestQueueDefinitionApply,
+  requestQueueDefinitionExport,
+  requestQueueDefinitionInspect,
+  requestQueueDefinitionList,
+  requestQueueDefinitionRevisions,
+} from "../src/protocol.js";
+import { parseDefinitionApplyPayload } from "../src/definition.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -29,12 +39,80 @@ interface Installation {
   readonly env: NodeJS.ProcessEnv;
   readonly socketPath: string;
   readonly ownershipPath: string;
+  readonly databasePath: string;
 }
 
 function cloneConfiguration(): HostConfiguration {
   return JSON.parse(
     JSON.stringify(DEFAULT_HOST_CONFIGURATION),
   ) as HostConfiguration;
+}
+
+function definitionDocument(
+  overrides: {
+    readonly definitionId?: string;
+    readonly baseRevision?: number;
+    readonly command?: {
+      readonly executable: string;
+      readonly arguments: readonly string[];
+      readonly workingDirectory: string;
+    };
+    readonly triggerInputSchema?: unknown;
+    readonly resourceLimits?: {
+      readonly triggerInputBytes: number;
+      readonly attemptOutputBytes: number;
+      readonly resultArtifactBytes: number;
+    };
+    readonly retryPolicy?: { readonly maxAttempts: number };
+    readonly executionTimeoutMs?: number;
+    readonly concurrencyKey?: string;
+  } = {},
+) {
+  return parseDefinitionApplyPayload({
+    command: {
+      executable: "echo",
+      arguments: ["hello"],
+      workingDirectory: "/tmp",
+      ...(overrides.command === undefined ? {} : overrides.command),
+    },
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        message: { type: "string" },
+        metadata: {
+          const: { $ref: "https://example.invalid/literal-instance-value" },
+        },
+      },
+    },
+    resourceLimits: {
+      triggerInputBytes: 1024,
+      attemptOutputBytes: 2048,
+      resultArtifactBytes: 4096,
+    },
+    retryPolicy: { maxAttempts: 3 },
+    ...(overrides.definitionId === undefined
+      ? {}
+      : { definitionId: overrides.definitionId }),
+    ...(overrides.baseRevision === undefined
+      ? {}
+      : { baseRevision: overrides.baseRevision }),
+    ...(overrides.triggerInputSchema === undefined
+      ? {}
+      : { triggerInputSchema: overrides.triggerInputSchema }),
+    ...(overrides.resourceLimits === undefined
+      ? {}
+      : { resourceLimits: overrides.resourceLimits }),
+    ...(overrides.retryPolicy === undefined
+      ? {}
+      : { retryPolicy: overrides.retryPolicy }),
+    ...(overrides.executionTimeoutMs === undefined
+      ? {}
+      : { executionTimeoutMs: overrides.executionTimeoutMs }),
+    ...(overrides.concurrencyKey === undefined
+      ? {}
+      : { concurrencyKey: overrides.concurrencyKey }),
+  });
 }
 
 async function runCommand(
@@ -104,7 +182,59 @@ async function createInstallation(): Promise<Installation> {
     env,
     socketPath: join(runtimeHome, "omqueue", "queue.sock"),
     ownershipPath: join(stateHome, "omqueue", "run", "daemon.lock"),
+    databasePath: join(stateHome, "omqueue", "queue.sqlite3"),
   };
+}
+
+function inspectDefinitionPersistence(
+  databasePath: string,
+  definitionId: string,
+): {
+  readonly definitions: number;
+  readonly revisions: number;
+  readonly events: number;
+  readonly currentRevision: number;
+  readonly definitionEventRevisions: readonly number[];
+  readonly jobsTableExists: boolean;
+} {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const count = (table: string): number => {
+      const row = database
+        .prepare(`SELECT count(*) AS count FROM ${table}`)
+        .get() as {
+        readonly count: number;
+      };
+      return row.count;
+    };
+    const current = database
+      .prepare(
+        "SELECT current_revision FROM definitions WHERE definition_id = ?",
+      )
+      .get(definitionId) as { readonly current_revision: number };
+    const eventRows = database
+      .prepare(
+        "SELECT definition_revision FROM queue_events WHERE definition_id = ? ORDER BY event_id",
+      )
+      .all(definitionId) as unknown as ReadonlyArray<{
+      readonly definition_revision: number;
+    }>;
+    const jobsTable = database
+      .prepare(
+        "SELECT count(*) AS count FROM sqlite_schema WHERE type = 'table' AND name = 'jobs'",
+      )
+      .get() as { readonly count: number };
+    return {
+      definitions: count("definitions"),
+      revisions: count("definition_revisions"),
+      events: count("queue_events"),
+      currentRevision: current.current_revision,
+      definitionEventRevisions: eventRows.map((row) => row.definition_revision),
+      jobsTableExists: jobsTable.count > 0,
+    };
+  } finally {
+    database.close();
+  }
 }
 
 function startDaemon(installation: Installation): {
@@ -268,6 +398,38 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       requestId: "operation",
     },
     {
+      name: "invalid Definition revision preserves request identity",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "definition-revision", operation: "definition inspect", definitionId: "missing", revision: 0 })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: "definition-revision",
+    },
+    {
+      name: "invalid Definition cursor preserves request identity",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "definition-cursor", operation: "definition list", cursor: "not-base64-json" })}\n`,
+      ),
+      code: "PROTOCOL_CURSOR_INVALID",
+      requestId: "definition-cursor",
+    },
+    {
+      name: "invalid Draft 2020-12 schema preserves request identity",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "definition-schema", operation: "definition apply", definition: { ...definitionDocument(), triggerInputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "not-a-json-schema-type" } } })}\n`,
+      ),
+      code: "DEFINITION_APPLY_INVALID",
+      requestId: "definition-schema",
+    },
+    {
+      name: "external JSON Schema reference is rejected",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "definition-external-ref", operation: "definition apply", definition: { ...definitionDocument(), triggerInputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", $ref: "https://example.invalid/schema.json" } } })}\n`,
+      ),
+      code: "DEFINITION_APPLY_INVALID",
+      requestId: "definition-external-ref",
+    },
+    {
       name: "missing newline",
       input: Buffer.from(
         JSON.stringify({
@@ -299,6 +461,444 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       assert.ok(response.error.nextAction.length > 0);
     });
   }
+});
+
+test("definition protocol supports immutable revisions, pagination, and export", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const first = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  const createdId = first.definitionId;
+  const firstCreated = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  const third = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+
+  const created = [first, firstCreated, third]
+    .map((entry) => entry.definitionId)
+    .sort();
+
+  const paged = await requestQueueDefinitionList(installation.env, 2);
+  assert.equal(paged.definitions.length, 2);
+  assert.equal(paged.hasMore, true);
+  assert.equal(typeof paged.nextCursor, "string");
+  assert.ok(paged.nextAction.length > 0);
+
+  const next = await requestQueueDefinitionList(
+    installation.env,
+    2,
+    paged.nextCursor,
+  );
+  assert.equal(next.definitions.length, 1);
+  assert.equal(next.hasMore, false);
+  assert.equal(next.nextCursor, undefined);
+  assert.match(next.nextAction, /result is complete/u);
+  const listed = [...paged.definitions, ...next.definitions].map(
+    (entry) => entry.definitionId,
+  );
+  assert.deepEqual(listed, created);
+  await assert.rejects(
+    requestQueueDefinitionList(installation.env, 1, paged.nextCursor),
+    (error: unknown) => {
+      if (
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH"
+      ) {
+        return true;
+      }
+      return false;
+    },
+  );
+
+  const inspect1 = await requestQueueDefinitionInspect(
+    installation.env,
+    createdId,
+    1,
+  );
+  assert.equal(inspect1.revision, 1);
+
+  const secondRevision = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      definitionId: createdId,
+      baseRevision: 1,
+      command: {
+        executable: "echo",
+        arguments: ["updated"],
+        workingDirectory: "/tmp",
+      },
+    }),
+  );
+  assert.equal(secondRevision.changed, true);
+  assert.equal(secondRevision.revision, 2);
+
+  const thirdRevision = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      definitionId: createdId,
+      baseRevision: 2,
+      command: {
+        executable: "echo",
+        arguments: ["updated-again"],
+        workingDirectory: "/tmp",
+      },
+    }),
+  );
+  assert.equal(thirdRevision.revision, 3);
+
+  const idempotent = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      definitionId: createdId,
+      baseRevision: 3,
+      command: {
+        executable: "echo",
+        arguments: ["updated-again"],
+        workingDirectory: "/tmp",
+      },
+    }),
+  );
+  assert.equal(idempotent.changed, false);
+  assert.equal(idempotent.revision, 3);
+
+  const staleIdentical = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      definitionId: createdId,
+      baseRevision: 1,
+      command: {
+        executable: "echo",
+        arguments: ["updated-again"],
+        workingDirectory: "/tmp",
+      },
+    }),
+  );
+  assert.equal(staleIdentical.changed, false);
+  assert.equal(staleIdentical.revision, 3);
+
+  await assert.rejects(
+    requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument({
+        definitionId: createdId,
+        baseRevision: 1,
+        command: {
+          executable: "echo",
+          arguments: ["conflict"],
+          workingDirectory: "/tmp",
+        },
+      }),
+    ),
+    (error: unknown) => {
+      if (
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "DEFINITION_UPDATE_REJECTED"
+      ) {
+        return true;
+      }
+      return false;
+    },
+  );
+
+  assert.deepEqual(
+    inspectDefinitionPersistence(installation.databasePath, createdId),
+    {
+      definitions: 3,
+      revisions: 5,
+      events: 5,
+      currentRevision: 3,
+      definitionEventRevisions: [1, 2, 3],
+      jobsTableExists: false,
+    },
+  );
+
+  const revisionsPage1 = await requestQueueDefinitionRevisions(
+    installation.env,
+    createdId,
+    1,
+  );
+  assert.equal(revisionsPage1.revisions.length, 1);
+  const revision1 = revisionsPage1.revisions[0];
+  assert.ok(revision1 !== undefined);
+  assert.equal(revision1.revision, 1);
+  assert.equal(revisionsPage1.hasMore, true);
+  assert.equal(typeof revisionsPage1.nextCursor, "string");
+
+  const revisionsPage2 = await requestQueueDefinitionRevisions(
+    installation.env,
+    createdId,
+    1,
+    revisionsPage1.nextCursor,
+  );
+  assert.equal(revisionsPage2.revisions.length, 1);
+  const revision2 = revisionsPage2.revisions[0];
+  assert.ok(revision2 !== undefined);
+  assert.equal(revision2.revision, 2);
+
+  const revisionsPage3 = await requestQueueDefinitionRevisions(
+    installation.env,
+    createdId,
+    1,
+    revisionsPage2.nextCursor,
+  );
+  assert.equal(revisionsPage3.revisions.length, 1);
+  const revision3 = revisionsPage3.revisions[0];
+  assert.ok(revision3 !== undefined);
+  assert.equal(revision3.revision, 3);
+  assert.equal(revisionsPage3.hasMore, false);
+  assert.equal(revisionsPage3.nextCursor, undefined);
+
+  const latest = await requestQueueDefinitionExport(
+    installation.env,
+    createdId,
+  );
+  assert.equal(latest.revision, 3);
+  assert.equal(latest.definition.command.arguments[0], "updated-again");
+
+  const reverted = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({ definitionId: createdId, baseRevision: 3 }),
+  );
+  assert.equal(reverted.changed, true);
+  assert.equal(reverted.revision, 4);
+  const revertedExport = await requestQueueDefinitionExport(
+    installation.env,
+    createdId,
+  );
+  assert.equal(revertedExport.revision, 4);
+  assert.deepEqual(revertedExport.definition.command.arguments, ["hello"]);
+  assert.deepEqual(
+    inspectDefinitionPersistence(installation.databasePath, createdId),
+    {
+      definitions: 3,
+      revisions: 6,
+      events: 6,
+      currentRevision: 4,
+      definitionEventRevisions: [1, 2, 3, 4],
+      jobsTableExists: false,
+    },
+  );
+
+  await assert.rejects(
+    requestQueueDefinitionInspect(installation.env, createdId, 99),
+    (error: unknown) => {
+      if (
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "DEFINITION_REVISION_NOT_FOUND"
+      ) {
+        return true;
+      }
+      return false;
+    },
+  );
+});
+
+test("definition list defaults to 50 records and caps pages at 200", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  for (let index = 0; index < 201; index += 1) {
+    await requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument({
+        command: {
+          executable: "echo",
+          arguments: [`definition-${index}`],
+          workingDirectory: "/tmp",
+        },
+      }),
+    );
+  }
+
+  const defaultPage = await requestQueueDefinitionList(installation.env);
+  assert.equal(defaultPage.definitions.length, 50);
+  assert.equal(defaultPage.hasMore, true);
+
+  const cappedPage = await requestQueueDefinitionList(installation.env, 999);
+  assert.equal(cappedPage.definitions.length, 200);
+  assert.equal(cappedPage.hasMore, true);
+  assert.ok(cappedPage.nextCursor !== undefined);
+  assert.match(cappedPage.nextAction, /"limit":200/u);
+
+  const finalPage = await requestQueueDefinitionList(
+    installation.env,
+    999,
+    cappedPage.nextCursor,
+  );
+  assert.equal(finalPage.definitions.length, 1);
+  assert.equal(finalPage.hasMore, false);
+  assert.equal(finalPage.nextCursor, undefined);
+});
+
+test("definition CLI supports apply, inspect, list, revisions, and export operations", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const definitionPath = join(installation.root, "definition.json");
+  const createdPayload = definitionDocument();
+  const duplicateDocument = JSON.stringify(createdPayload).replace(
+    '"maxAttempts":3',
+    '"maxAttempts":3,"maxAttempts":4',
+  );
+  const duplicatePath = join(installation.root, "definition-duplicate.json");
+  await writeFile(duplicatePath, duplicateDocument, "utf8");
+  const duplicateApply = await runCommand(
+    ["definition", "apply", duplicatePath, "--json"],
+    installation.env,
+  );
+  assert.equal(duplicateApply.code, 2, duplicateApply.stderr);
+  const duplicateError = JSON.parse(duplicateApply.stderr) as {
+    readonly error: { readonly code: string };
+  };
+  assert.equal(duplicateError.error.code, "DEFINITION_APPLY_INVALID");
+
+  await writeFile(definitionPath, JSON.stringify(createdPayload), "utf8");
+  const humanCreate = await runCommand(
+    ["definition", "apply", definitionPath],
+    installation.env,
+  );
+  assert.equal(humanCreate.code, 0, humanCreate.stderr);
+  assert.match(humanCreate.stdout, /revision 1 created\./u);
+
+  const created = await runCommand(
+    ["definition", "apply", definitionPath, "--json"],
+    installation.env,
+  );
+  assert.equal(created.code, 0, created.stderr);
+  const createBody = JSON.parse(created.stdout) as {
+    ok: boolean;
+    operation: string;
+    result: { definitionId: string; revision: number; changed: boolean };
+  };
+  assert.equal(createBody.ok, true);
+  assert.equal(createBody.operation, "definition apply");
+  const definitionId = createBody.result.definitionId;
+  assert.equal(createBody.result.revision, 1);
+
+  const updateBodyPayload = definitionDocument({
+    definitionId,
+    baseRevision: 1,
+    concurrencyKey: "queue-identity",
+  });
+  await writeFile(definitionPath, JSON.stringify(updateBodyPayload), "utf8");
+  const updated = await runCommand(
+    ["definition", "apply", definitionPath, "--json"],
+    installation.env,
+  );
+  assert.equal(updated.code, 0, updated.stderr);
+  const updateBody = JSON.parse(updated.stdout) as {
+    ok: boolean;
+    operation: string;
+    result: { definitionId: string; revision: number; changed: boolean };
+  };
+  assert.equal(updateBody.operation, "definition apply");
+  assert.equal(updateBody.result.changed, true);
+  assert.equal(updateBody.result.revision, 2);
+
+  const secondBodyPayload = definitionDocument({ concurrencyKey: "second" });
+  await writeFile(definitionPath, JSON.stringify(secondBodyPayload), "utf8");
+  const secondCreate = await runCommand(
+    ["definition", "apply", definitionPath, "--json"],
+    installation.env,
+  );
+  assert.equal(secondCreate.code, 0, secondCreate.stderr);
+
+  const inspect = await runCommand(
+    ["definition", "inspect", definitionId, "--json"],
+    installation.env,
+  );
+  assert.equal(inspect.code, 0, inspect.stderr);
+  const inspectBody = JSON.parse(inspect.stdout) as {
+    ok: boolean;
+    operation: string;
+    definition: { definitionId: string; revision: number };
+  };
+  assert.equal(inspectBody.operation, "definition inspect");
+  assert.equal(inspectBody.definition.definitionId, definitionId);
+
+  const list = await runCommand(
+    ["definition", "list", "--limit", "1", "--json"],
+    installation.env,
+  );
+  assert.equal(list.code, 0, list.stderr);
+  const listBody = JSON.parse(list.stdout) as {
+    ok: boolean;
+    operation: string;
+    definitions: ReadonlyArray<{ definitionId: string }>;
+    hasMore: boolean;
+  };
+  assert.equal(listBody.operation, "definition list");
+  assert.ok(listBody.definitions.length > 0);
+  assert.equal(listBody.hasMore, true);
+  const firstDefinition = listBody.definitions[0];
+  assert.ok(firstDefinition !== undefined);
+  assert.equal(typeof firstDefinition.definitionId, "string");
+
+  const nextCursor = (listBody as { nextCursor?: string }).nextCursor;
+  assert.equal(typeof nextCursor, "string");
+  assert.ok(nextCursor !== undefined);
+  const nextList = await runCommand(
+    ["definition", "list", "--limit", "1", "--cursor", nextCursor, "--json"],
+    installation.env,
+  );
+  assert.equal(nextList.code, 0, nextList.stderr);
+  const nextListBody = JSON.parse(nextList.stdout) as {
+    ok: boolean;
+    operation: string;
+    definitions: ReadonlyArray<{ definitionId: string }>;
+  };
+  assert.equal(nextListBody.operation, "definition list");
+
+  const revisions = await runCommand(
+    ["definition", "revisions", definitionId, "--limit", "2", "--json"],
+    installation.env,
+  );
+  assert.equal(revisions.code, 0, revisions.stderr);
+  const revisionsBody = JSON.parse(revisions.stdout) as {
+    ok: boolean;
+    operation: string;
+    definitionId: string;
+    revisions: ReadonlyArray<{ revision: number }>;
+  };
+  assert.equal(revisionsBody.operation, "definition revisions");
+  assert.equal(revisionsBody.definitionId, definitionId);
+  assert.equal(revisionsBody.revisions.length, 2);
+
+  const exported = await runCommand(
+    ["definition", "export", definitionId, "--json"],
+    installation.env,
+  );
+  assert.equal(exported.code, 0, exported.stderr);
+  const exportBody = JSON.parse(exported.stdout) as {
+    ok: boolean;
+    operation: string;
+    definition: { definitionId: string; revision: number };
+  };
+  assert.equal(exportBody.operation, "definition export");
+  assert.equal(exportBody.definition.definitionId, definitionId);
+  assert.equal(exportBody.definition.revision, 2);
 });
 
 test("ordinary protocol dispatch waits for the client write-side EOF", async (t) => {

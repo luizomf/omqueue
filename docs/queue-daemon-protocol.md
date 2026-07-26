@@ -26,10 +26,11 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 2 and the oldest supported existing baseline is
+The current schema version is 3 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1 and 1-to-2 steps. An existing version 1 database is upgraded to
-version 2 in one transaction. A database already at version 2 is opened
+version 0-to-1, 1-to-2, and 2-to-3 steps. Existing version 1 and version 2
+databases are upgraded to version 3 in one transaction and gain immutable
+Definitions with revision history. A database already at version 3 is opened
 idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
@@ -42,7 +43,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 2 fails before backup rotation, writable database
+A schema newer than version 3 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -94,12 +95,9 @@ server bounds memory while reading and rejects a larger frame as
 newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
-Every request has an integer `protocolVersion`. Version 1 currently accepts only
-these fields:
-
-```json
-{ "protocolVersion": 1, "requestId": "example-1", "operation": "status" }
-```
+Every request has an integer `protocolVersion`. Version 1 supports `status` and
+the inert Definition operations `definition apply`, `definition inspect`,
+`definition list`, `definition revisions`, and `definition export`.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -115,6 +113,88 @@ A successful response has this envelope:
 
 A failed response has `ok: false` and an `error` containing a stable `code`,
 concise `message`, bounded `evidence`, and exact `nextAction`.
+
+## Inert Job Definition revisions
+
+Applying a Definition stores configuration only. Apply, inspect, list, revision
+history, and export never create a Job or execute the command. A new apply omits
+`definitionId` and `baseRevision`:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "definition-create-1",
+  "operation": "definition apply",
+  "definition": {
+    "command": {
+      "executable": "/usr/bin/example",
+      "arguments": ["--mode", "batch"],
+      "workingDirectory": "/srv/example"
+    },
+    "triggerInputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "subject": { "type": "string" }
+      },
+      "required": ["subject"]
+    },
+    "resourceLimits": {
+      "triggerInputBytes": 1048576,
+      "attemptOutputBytes": 67108864,
+      "resultArtifactBytes": 16777216
+    },
+    "retryPolicy": { "maxAttempts": 1 },
+    "executionTimeoutMs": 60000,
+    "concurrencyKey": "example-resource"
+  }
+}
+```
+
+The command is always an executable plus an argument vector and working
+directory, never shell text. An object Trigger schema must declare Draft 2020-12,
+be valid against that dialect, and use only internal `$ref` and `$dynamicRef`
+targets. Boolean Draft 2020-12 schemas are also valid. Every shown command,
+schema, resource-limit, and Retry field is required; timeout and one literal
+Concurrency key are optional.
+
+Creation returns a generated stable `definitionId` at revision 1. An update sends
+that identity and `baseRevision` inside `definition`. If its content is already
+identical to the current revision, apply returns the current revision with
+`changed: false`, even when `baseRevision` is stale. Different content with a
+stale base fails with `DEFINITION_UPDATE_REJECTED` and no mutation. Different
+content with the current base appends the next immutable revision. Applying
+content from an older revision likewise appends a new revision rather than
+rewriting history. Each creating or revision-appending transition atomically
+adds one Queue event; no-op and rejected apply requests add none. Event retrieval
+remains deferred.
+
+`definition inspect` and `definition export` accept a stable `definitionId` and
+an optional positive `revision`; omission selects the current revision. Inspect
+returns the complete immutable snapshot and its UTC creation instant. Export
+returns the selected identity and revision plus a portable `definition` document
+without installation-local identity fields; its human CLI form can be passed to
+`definition apply` in another Queue installation.
+
+`definition list` lists stable identities in ascending identity order.
+`definition revisions` also requires `definitionId` and lists revision numbers in
+ascending order. Both accept an optional `limit` and opaque `cursor`. The limit
+defaults to 50 and is capped at 200. A cursor is bound to its operation and the
+complete query, including the Definition identity and effective limit; continue
+with the exact limit returned in `nextAction`. Query mismatch fails explicitly.
+A partial result includes `hasMore: true`, `nextCursor`, and a `nextAction` that
+contains the exact next request fields. A complete result has `hasMore: false`,
+omits `nextCursor`, and states that no further page is available.
+
+The CLI exposes the same operations without a pager or TTY-dependent output:
+
+```sh
+omqueue definition apply definition.json [--json]
+omqueue definition inspect <definition-id> [revision] [--json]
+omqueue definition list [--limit 50] [--cursor <cursor>] [--json]
+omqueue definition revisions <definition-id> [--limit 50] [--cursor <cursor>] [--json]
+omqueue definition export <definition-id> [revision] [--json]
+```
 
 ## Minimal status
 

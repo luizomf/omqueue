@@ -26,7 +26,14 @@ import {
   QUEUE_SOCKET_NAME,
   type QueueStatus,
 } from "./protocol.js";
-import { runQueueMigrationGate } from "./sqlite-state.js";
+import {
+  runQueueMigrationGate,
+  type QueueMigrationGateResult,
+} from "./sqlite-state.js";
+import {
+  openDefinitionState,
+  type DefinitionState,
+} from "./definition-store.js";
 
 const DAEMON_VERSION = "0.0.0";
 const OWNERSHIP_DIRECTORY_NAME = "daemon.lock";
@@ -577,8 +584,9 @@ async function closePrivateSocketListener(
 async function listenOnPrivateSocket(
   socketPath: string,
   status: QueueStatus,
+  definitionState: DefinitionState,
 ): Promise<PrivateSocketListener> {
-  const server = createQueueProtocolServer(status);
+  const server = createQueueProtocolServer(status, definitionState);
   const connections = new Set<Socket>();
   const listener = { server, connections };
   server.on("connection", (connection) => {
@@ -696,13 +704,30 @@ export async function runForegroundDaemon(
   const ownership = await acquireOwnership(ownershipRoot, identity);
   const socketPath = join(roots.runtimeRoot, QUEUE_SOCKET_NAME);
   let listener: Awaited<ReturnType<typeof listenOnPrivateSocket>> | undefined;
+  let definitionState: ReturnType<typeof openDefinitionState> | undefined;
 
   try {
     const loaded = await loadHostConfigurationFromRoots(roots);
-    await (options.migrationGate ?? runQueueMigrationGate)(roots.stateRoot);
+    const migration = (await (options.migrationGate ?? runQueueMigrationGate)(
+      roots.stateRoot,
+    )) as QueueMigrationGateResult | undefined;
+    if (migration === undefined || typeof migration.databasePath !== "string") {
+      throw new QueueDiagnosticError({
+        code: "QUEUE_DATABASE_OPEN_FAILED",
+        message: "Queue migration did not return a usable database path.",
+        evidence: {
+          stateRoot: roots.stateRoot,
+          migrationResultType:
+            migration === undefined ? "undefined" : typeof migration,
+        },
+        nextAction:
+          "Relaunch with the standard migration gate and verify the daemon integration.",
+      });
+    }
+    definitionState = openDefinitionState(migration.databasePath);
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
     const status = makeStatus(loaded, identity, socketPath);
-    listener = await listenOnPrivateSocket(socketPath, status);
+    listener = await listenOnPrivateSocket(socketPath, status, definitionState);
     options.onReady?.({ status });
     await waitForTermination(listener.server);
   } finally {
@@ -710,6 +735,7 @@ export async function runForegroundDaemon(
       await closePrivateSocketListener(listener);
       await unlink(socketPath).catch(() => undefined);
     }
+    definitionState?.close();
     await releaseOwnership(ownership.lockPath, identity);
   }
 }

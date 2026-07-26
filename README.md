@@ -19,6 +19,11 @@ In another process, query the production owner-private protocol through the CLI:
 ```sh
 node dist/src/bin.js status
 node dist/src/bin.js status --json
+node dist/src/bin.js definition apply definition.json --json
+node dist/src/bin.js definition inspect <definition-id> --json
+node dist/src/bin.js definition list --limit 25 --json
+node dist/src/bin.js definition revisions <definition-id> --json
+node dist/src/bin.js definition export <definition-id> [revision]
 ```
 
 See [Host configuration](docs/host-configuration.md) for the strict versioned

@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
+import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
   applyHostConfiguration,
   DEFAULT_HOST_CONFIGURATION,
@@ -292,6 +293,56 @@ async function createVersion1Database(
   return undefined;
 }
 
+async function createVersion2Database(path: string): Promise<void> {
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE TABLE omqueue_schema_migrations (
+        version INTEGER PRIMARY KEY CHECK (version > 0),
+        predecessor_version INTEGER
+      ) STRICT;
+      CREATE UNIQUE INDEX omqueue_schema_migrations_predecessor
+        ON omqueue_schema_migrations (predecessor_version)
+        WHERE predecessor_version IS NOT NULL;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (1, NULL), (2, 1);
+      PRAGMA user_version = 2;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
+function tableExists(database: DatabaseSync, tableName: string): boolean {
+  const row = database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+    .get(tableName) as { readonly "1"?: unknown } | undefined;
+  return row !== undefined;
+}
+
+function inspectDefinitionTables(path: string): {
+  readonly definitions: boolean;
+  readonly definitionRevisions: boolean;
+  readonly queueEvents: boolean;
+  readonly migrationVersions: readonly number[];
+} {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    const migrationRows = database
+      .prepare("SELECT version FROM omqueue_schema_migrations ORDER BY version")
+      .all() as unknown as ReadonlyArray<{ readonly version: number }>;
+    return {
+      definitions: tableExists(database, "definitions"),
+      definitionRevisions: tableExists(database, "definition_revisions"),
+      queueEvents: tableExists(database, "queue_events"),
+      migrationVersions: migrationRows.map((row) => row.version),
+    };
+  } finally {
+    database.close();
+  }
+}
+
 function createRollbackJournalVersion1Database(path: string): void {
   const database = new DatabaseSync(path);
   try {
@@ -335,7 +386,11 @@ test("fresh initialization and repeated attached startup are idempotent", async 
         toVersion: OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION,
       },
       {
-        fromVersion: OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION,
+        fromVersion: 1,
+        toVersion: 2,
+      },
+      {
+        fromVersion: 2,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -439,6 +494,72 @@ test("the supported older schema upgrades with one newest private consistent bac
   assert.deepEqual(await readFile(installation.backupPath), backupBeforeRepeat);
   assert.equal(backupStatAfterRepeat.ino, backupStatBeforeRepeat.ino);
   assert.equal(backupStatAfterRepeat.mtimeMs, backupStatBeforeRepeat.mtimeMs);
+});
+
+test("schema version 2 databases upgrade to immutable Definition state schema", async (t) => {
+  const installation = await createInstallation();
+  await createVersion2Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  await stopDaemon(daemon);
+
+  assert.deepEqual(inspectDatabase(installation.databasePath), {
+    version: CURRENT_QUEUE_SCHEMA_VERSION,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectDefinitionTables(installation.databasePath), {
+    definitions: true,
+    definitionRevisions: true,
+    queueEvents: true,
+    migrationVersions: [1, 2, 3],
+  });
+});
+
+test("a failed version 2 Definition migration rolls back its schema and history row", async (t) => {
+  const installation = await createInstallation();
+  await createVersion2Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 3) {
+          throw new Error("deterministic Definition migration failure");
+        }
+      },
+    }),
+    (error: unknown) => {
+      assert.equal(
+        isQueueDiagnosticError(error) ? error.diagnostic.code : undefined,
+        "QUEUE_DATABASE_MIGRATION_FAILED",
+      );
+      return true;
+    },
+  );
+
+  assert.deepEqual(inspectDatabase(installation.databasePath), {
+    version: 2,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectDefinitionTables(installation.databasePath), {
+    definitions: false,
+    definitionRevisions: false,
+    queueEvents: false,
+    migrationVersions: [1, 2],
+  });
+  assert.deepEqual(inspectDatabase(installation.backupPath), {
+    version: 2,
+    integrity: "ok",
+    fixtureRows: [],
+  });
 });
 
 test("a failed migration rolls back, keeps prior data usable, and never opens the socket", async (t) => {

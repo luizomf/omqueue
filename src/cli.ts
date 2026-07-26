@@ -11,7 +11,16 @@ import {
   QueueDiagnosticError,
   type QueueDiagnostic,
 } from "./diagnostic.js";
-import { requestQueueStatus, type QueueStatus } from "./protocol.js";
+import { parseDefinitionApplyDocument } from "./definition.js";
+import {
+  requestQueueDefinitionApply,
+  requestQueueDefinitionExport,
+  requestQueueDefinitionInspect,
+  requestQueueDefinitionList,
+  requestQueueDefinitionRevisions,
+  requestQueueStatus,
+  type QueueStatus,
+} from "./protocol.js";
 
 interface CliIo {
   readonly stdout: { write(chunk: string): unknown };
@@ -47,10 +56,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|inspect|list|revisions|export> ... [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', or 'omqueue config <validate|apply> <document.json>'.",
+      "Run 'omqueue daemon run', 'omqueue status', or use 'omqueue definition' / 'omqueue config' commands.",
   });
 }
 
@@ -96,20 +105,268 @@ function renderStatus(io: CliIo, status: QueueStatus): void {
 async function readInput(
   path: string,
   context: CliContext,
+  code: string,
+  nextAction: string,
 ): Promise<Uint8Array> {
   try {
     return await context.readDocument(path);
   } catch (error) {
     throw new QueueDiagnosticError(
       {
-        code: "HOST_CONFIG_READ_FAILED",
-        message: "Host configuration document could not be read.",
+        code,
+        message: "Document could not be read.",
         evidence: { path },
-        nextAction: `Make ${JSON.stringify(path)} readable, then rerun the command.`,
+        nextAction,
       },
       { cause: error },
     );
   }
+}
+
+function parseIntArg(value: string, path: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new QueueDiagnosticError({
+      code: "CLI_USAGE_INVALID",
+      message: "Expected a positive integer argument.",
+      evidence: { path, value },
+      nextAction: "Use a positive safe integer and retry the command.",
+    });
+  }
+  return parsed;
+}
+
+async function runDefinitionApply(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const documentPath = positional[2];
+  if (documentPath === undefined || positional.length !== 3) {
+    throw usageDiagnostic();
+  }
+  const input = await readInput(
+    documentPath,
+    context,
+    "DEFINITION_DOCUMENT_READ_FAILED",
+    `Make ${JSON.stringify(documentPath)} readable for omqueue definition apply.`,
+  );
+  const definition = parseDefinitionApplyDocument(input);
+  const result = await requestQueueDefinitionApply(context.env, definition);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition apply",
+      result,
+    });
+    return 0;
+  }
+  const outcome = result.created
+    ? "created"
+    : result.changed
+      ? "updated"
+      : "unchanged";
+  context.io.stdout.write(
+    `Definition ${result.definitionId} at revision ${result.revision} ${outcome}.\n`,
+  );
+  return 0;
+}
+
+async function runDefinitionInspect(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (positional.length < 3 || positional.length > 4) {
+    throw usageDiagnostic();
+  }
+  const definitionId = positional[2];
+  if (definitionId === undefined) throw usageDiagnostic();
+  const revisionArg = positional[3];
+  const revision =
+    revisionArg === undefined
+      ? undefined
+      : parseIntArg(revisionArg, "/revision");
+
+  const definition = await requestQueueDefinitionInspect(
+    context.env,
+    definitionId,
+    revision,
+  );
+
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition inspect",
+      definition,
+    });
+    return 0;
+  }
+  context.io.stdout.write(
+    `Definition ${definition.definitionId}: revision ${definition.revision}\n`,
+  );
+  context.io.stdout.write(
+    `Command: ${definition.command.executable} ${definition.command.arguments.join(" ")}\n`,
+  );
+  context.io.stdout.write(
+    `Workdir: ${definition.command.workingDirectory} TimeoutMs: ${definition.executionTimeoutMs ?? "unset"}\n`,
+  );
+  context.io.stdout.write(
+    `Concurrency key: ${definition.concurrencyKey ?? "unset"}\n`,
+  );
+  context.io.stdout.write(
+    `Resource limits: ${JSON.stringify(definition.resourceLimits)}\n`,
+  );
+  context.io.stdout.write(
+    `Retry policy: ${JSON.stringify(definition.retryPolicy)}\n`,
+  );
+  return 0;
+}
+
+async function runDefinitionList(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  let limit = 50;
+  let cursor: string | undefined;
+  for (let index = 2; index < positional.length; index += 1) {
+    const argument = positional[index];
+    if (argument === "--limit") {
+      if (index + 1 >= positional.length) throw usageDiagnostic();
+      const limitArg = positional[index + 1];
+      if (limitArg === undefined) throw usageDiagnostic();
+      limit = parseIntArg(limitArg, "/limit");
+      index += 1;
+      continue;
+    }
+    if (argument === "--cursor") {
+      if (index + 1 >= positional.length) throw usageDiagnostic();
+      const cursorArg = positional[index + 1];
+      if (cursorArg === undefined) throw usageDiagnostic();
+      cursor = cursorArg;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+
+  const response = await requestQueueDefinitionList(context.env, limit, cursor);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition list",
+      ...response,
+    });
+    return 0;
+  }
+
+  for (const definition of response.definitions) {
+    context.io.stdout.write(
+      `Definition ${definition.definitionId} @ revision ${definition.currentRevision}\n`,
+    );
+  }
+  context.io.stdout.write(`Has more: ${response.hasMore}\n`);
+  if (response.hasMore && response.nextCursor !== undefined) {
+    context.io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
+  }
+  context.io.stdout.write(`Next action: ${response.nextAction}\n`);
+  return 0;
+}
+
+async function runDefinitionRevisions(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const definitionId = positional[2];
+  if (definitionId === undefined || positional.length < 3) {
+    throw usageDiagnostic();
+  }
+
+  let limit = 50;
+  let cursor: string | undefined;
+  for (let index = 3; index < positional.length; index += 1) {
+    const argument = positional[index];
+    if (argument === "--limit") {
+      if (index + 1 >= positional.length) throw usageDiagnostic();
+      const limitArg = positional[index + 1];
+      if (limitArg === undefined) throw usageDiagnostic();
+      limit = parseIntArg(limitArg, "/limit");
+      index += 1;
+      continue;
+    }
+    if (argument === "--cursor") {
+      if (index + 1 >= positional.length) throw usageDiagnostic();
+      const cursorArg = positional[index + 1];
+      if (cursorArg === undefined) throw usageDiagnostic();
+      cursor = cursorArg;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+
+  const response = await requestQueueDefinitionRevisions(
+    context.env,
+    definitionId,
+    limit,
+    cursor,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition revisions",
+      ...response,
+    });
+    return 0;
+  }
+
+  for (const revision of response.revisions) {
+    context.io.stdout.write(
+      `Revision ${revision.revision}: createdAt ${revision.createdAt}\n`,
+    );
+  }
+  context.io.stdout.write(`Has more: ${response.hasMore}\n`);
+  if (response.hasMore && response.nextCursor !== undefined) {
+    context.io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
+  }
+  context.io.stdout.write(`Next action: ${response.nextAction}\n`);
+  return 0;
+}
+
+async function runDefinitionExport(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (positional.length < 3 || positional.length > 4) {
+    throw usageDiagnostic();
+  }
+  const definitionId = positional[2];
+  if (definitionId === undefined) throw usageDiagnostic();
+  const revisionArg = positional[3];
+  const revision =
+    revisionArg === undefined
+      ? undefined
+      : parseIntArg(revisionArg, "/revision");
+
+  const definition = await requestQueueDefinitionExport(
+    context.env,
+    definitionId,
+    revision,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "definition export",
+      definition,
+    });
+    return 0;
+  }
+
+  context.io.stdout.write(`${JSON.stringify(definition.definition)}\n`);
+  return 0;
 }
 
 export async function runCli(
@@ -154,66 +411,89 @@ export async function runCli(
     }
 
     if (
-      positional.length !== 3 ||
-      positional[0] !== "config" ||
-      (positional[1] !== "validate" && positional[1] !== "apply")
+      positional.length === 3 &&
+      positional[0] === "config" &&
+      (positional[1] === "validate" || positional[1] === "apply")
     ) {
-      throw usageDiagnostic();
-    }
+      const operation = positional[1];
+      const documentPath = positional[2];
+      if (documentPath === undefined) throw usageDiagnostic();
+      const input = await readInput(
+        documentPath,
+        context,
+        "HOST_CONFIG_READ_FAILED",
+        `Make ${JSON.stringify(documentPath)} readable for omqueue config ${operation}.`,
+      );
 
-    const operation = positional[1];
-    const documentPath = positional[2];
-    if (!documentPath) throw usageDiagnostic();
-    const input = await readInput(documentPath, context);
+      if (operation === "validate") {
+        const configuration = context.validate(input);
+        if (json) {
+          renderJson(context.io, {
+            ok: true,
+            operation: "validate",
+            configVersion: configuration.configVersion,
+          });
+        } else {
+          context.io.stdout.write(
+            `Host configuration is valid (version ${configuration.configVersion}).\n`,
+          );
+        }
+        return 0;
+      }
 
-    if (operation === "validate") {
-      const configuration = context.validate(input);
+      const result = await context.apply(input, context.env);
       if (json) {
         renderJson(context.io, {
           ok: true,
-          operation: "validate",
-          configVersion: configuration.configVersion,
+          operation: "apply",
+          changed: result.changed,
+          configVersion: result.configuration.configVersion,
+          configFile: result.roots.configFile,
+          stateRoot: result.roots.stateRoot,
+          runtimeRoot: result.roots.runtimeRoot,
+          runtimeSource: result.roots.runtimeSource,
+          nextAction: result.changed
+            ? "Restart the installed daemon explicitly before expecting it to load this disk configuration."
+            : "No action is required; disk configuration was already identical.",
         });
       } else {
         context.io.stdout.write(
-          `Host configuration is valid (version ${configuration.configVersion}).\n`,
+          result.changed
+            ? `Host configuration version ${result.configuration.configVersion} written to ${result.roots.configFile}.\n`
+            : `Host configuration version ${result.configuration.configVersion} at ${result.roots.configFile} is unchanged.\n`,
+        );
+        context.io.stdout.write(`State root: ${result.roots.stateRoot}\n`);
+        context.io.stdout.write(
+          `Runtime root: ${result.roots.runtimeRoot} (${result.roots.runtimeSource})\n`,
+        );
+        context.io.stdout.write(
+          result.changed
+            ? "Next action: Restart the installed daemon explicitly before expecting it to load this disk configuration.\n"
+            : "Next action: No action is required; disk configuration was already identical.\n",
         );
       }
       return 0;
     }
 
-    const result = await context.apply(input, context.env);
-    if (json) {
-      renderJson(context.io, {
-        ok: true,
-        operation: "apply",
-        changed: result.changed,
-        configVersion: result.configuration.configVersion,
-        configFile: result.roots.configFile,
-        stateRoot: result.roots.stateRoot,
-        runtimeRoot: result.roots.runtimeRoot,
-        runtimeSource: result.roots.runtimeSource,
-        nextAction: result.changed
-          ? "Restart the installed daemon explicitly before expecting it to load this disk configuration."
-          : "No action is required; disk configuration was already identical.",
-      });
-    } else {
-      context.io.stdout.write(
-        result.changed
-          ? `Host configuration version ${result.configuration.configVersion} written to ${result.roots.configFile}.\n`
-          : `Host configuration version ${result.configuration.configVersion} at ${result.roots.configFile} is unchanged.\n`,
-      );
-      context.io.stdout.write(`State root: ${result.roots.stateRoot}\n`);
-      context.io.stdout.write(
-        `Runtime root: ${result.roots.runtimeRoot} (${result.roots.runtimeSource})\n`,
-      );
-      context.io.stdout.write(
-        result.changed
-          ? "Next action: Restart the installed daemon explicitly before expecting it to load this disk configuration.\n"
-          : "Next action: No action is required; disk configuration was already identical.\n",
-      );
+    if (positional.length >= 2 && positional[0] === "definition") {
+      if (positional[1] === "apply") {
+        return await runDefinitionApply(positional, context, json);
+      }
+      if (positional[1] === "inspect") {
+        return await runDefinitionInspect(positional, context, json);
+      }
+      if (positional[1] === "list") {
+        return await runDefinitionList(positional, context, json);
+      }
+      if (positional[1] === "revisions") {
+        return await runDefinitionRevisions(positional, context, json);
+      }
+      if (positional[1] === "export") {
+        return await runDefinitionExport(positional, context, json);
+      }
     }
-    return 0;
+
+    throw usageDiagnostic();
   } catch (error) {
     const diagnostic = isQueueDiagnosticError(error)
       ? error.diagnostic

@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 2;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 3;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -46,6 +46,59 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           WHERE predecessor_version IS NOT NULL;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (2, 1);
+      `);
+    },
+  },
+  {
+    fromVersion: 2,
+    toVersion: 3,
+    purpose:
+      "add immutable Job Definition identities, revision history, and event log",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE definitions (
+          definition_id TEXT PRIMARY KEY,
+          current_revision INTEGER NOT NULL CHECK (current_revision > 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE definition_revisions (
+          definition_id TEXT NOT NULL,
+          revision INTEGER NOT NULL CHECK (revision > 0),
+          created_at TEXT NOT NULL,
+          command_executable TEXT NOT NULL,
+          command_arguments_json TEXT NOT NULL,
+          command_working_directory TEXT NOT NULL,
+          trigger_input_schema_json TEXT NOT NULL,
+          trigger_input_byte_limit INTEGER NOT NULL CHECK (trigger_input_byte_limit > 0),
+          attempt_output_byte_limit INTEGER NOT NULL CHECK (attempt_output_byte_limit > 0),
+          result_artifact_byte_limit INTEGER NOT NULL CHECK (result_artifact_byte_limit > 0),
+          retry_policy_json TEXT NOT NULL,
+          execution_timeout_ms INTEGER CHECK (execution_timeout_ms IS NULL OR execution_timeout_ms > 0),
+          concurrency_key TEXT CHECK (concurrency_key IS NULL OR length(concurrency_key) > 0),
+          definition_snapshot_hash TEXT NOT NULL,
+          PRIMARY KEY (definition_id, revision),
+          FOREIGN KEY (definition_id) REFERENCES definitions(definition_id)
+            ON DELETE RESTRICT
+            ON UPDATE CASCADE
+        ) STRICT;
+        CREATE INDEX definition_revisions_by_definition
+          ON definition_revisions (definition_id, revision);
+        CREATE TABLE queue_events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          created_at TEXT NOT NULL,
+          event_code TEXT NOT NULL,
+          definition_id TEXT,
+          definition_revision INTEGER,
+          details_json TEXT NOT NULL,
+          CHECK ((definition_id IS NULL) = (definition_revision IS NULL)),
+          FOREIGN KEY (definition_id, definition_revision)
+            REFERENCES definition_revisions(definition_id, revision)
+            ON DELETE RESTRICT
+            ON UPDATE CASCADE
+        ) STRICT;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (3, 2);
       `);
     },
   },
