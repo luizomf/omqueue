@@ -219,10 +219,17 @@ filesystem-unready revision. Resource limits are a compatibility boundary, not
 portable staging: every new or updated Definition must keep each requested limit
 at or below the daemon's loaded Host configuration ceiling. Updating an enabled
 Definition additionally requires complete readiness for the candidate revision
-at that instant. When either required check fails, apply returns
-`DEFINITION_NOT_READY` with no new identity or revision, no status change, and no
-Queue event. Each creating, revision-appending, or successful enable transition
-atomically adds one Queue event; no-op and rejected requests add none. Retained
+at that instant. When that check fails, apply returns `DEFINITION_NOT_READY`
+before evaluating Schedule compatibility, with no new identity or revision, no
+status change, and no Queue event. After readiness succeeds, every enabled
+Schedule whose current revision references the Definition is validated against
+the candidate schema and the lower of the candidate Definition and loaded Host
+Trigger-input byte ceilings. Any violation rejects the complete apply as
+`SCHEDULE_INPUT_INCOMPATIBLE`; disabled and archived Schedules do not
+participate. Identical-content convergence and stale-different-base rejection
+still occur before these candidate checks. Each creating, revision-appending, or
+successful enable transition atomically adds one Queue event; no-op and rejected
+requests add none. Retained
 events are available through `event catch-up`.
 
 `definition inspect` and `definition export` accept a stable `definitionId` and
@@ -272,9 +279,11 @@ silently rewrites or disables the durable Definition state.
 future Triggers without cancelling or mutating accepted Jobs in any state.
 `definition archive` changes either a disabled or enabled Definition to
 `archived`, removes it from `definition list`, and preserves its stable identity,
-immutable revisions, direct references, Jobs, and Queue history. `definition
-restore` changes an archived Definition to `disabled`; it never enables the
-Definition or performs readiness as a side effect. A later separate `definition
+immutable revisions, direct references, Jobs, and Queue history. An enabled
+Schedule reference rejects archive atomically as `DEFINITION_IN_USE`; disabled
+or archived Schedules do not block. `definition restore` changes an archived
+Definition to `disabled`; it never enables the Definition or performs readiness
+as a side effect. A later separate `definition
 enable` performs the required fresh readiness check before future Triggers can
 succeed. Repeating a completed lifecycle request returns `changed: false` and
 appends no duplicate transition event. Each actual disable, archive, or restore
@@ -284,10 +293,10 @@ same SQLite transaction. There is no Definition or revision deletion operation.
 The CLI exposes the same operations without a pager or TTY-dependent output:
 
 ```sh
-omqueue definition apply definition.json [--json]
+omqueue definition apply definition.json [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition enable <definition-id> [--json]
 omqueue definition disable <definition-id> [--json]
-omqueue definition archive <definition-id> [--json]
+omqueue definition archive <definition-id> [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition restore <definition-id> [--json]
 omqueue definition inspect <definition-id> [revision] [--json]
 omqueue definition list [--limit 50] [--cursor <cursor>] [--json]
@@ -295,6 +304,23 @@ omqueue definition revisions <definition-id> [--limit 50] [--cursor <cursor>] [-
 omqueue definition readiness <definition-id> [revision] [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition export <definition-id> [revision] [--json]
 ```
+
+`DEFINITION_IN_USE` and `SCHEDULE_INPUT_INCOMPATIBLE` carry a Definition
+protection Diagnostic page. Findings are ordered by Schedule identity and then
+validation path, identify the Schedule and current Schedule revision plus the
+Definition candidate revision, never copy raw Trigger input values, and give an
+exact repair action. Pages default to 50 findings and 64 KiB, accept an effective
+finding limit up to 200, and remain below the absolute 1 MiB diagnostic bound.
+Partial pages expose `hasMore`, an opaque `nextCursor`, and an exact continuation
+action. Continue by repeating the rejected apply or archive with the same
+effective limit, cursor, and otherwise identical request. A query change returns
+`PROTOCOL_CURSOR_MISMATCH`; changed Definition state or changed enabled current
+Schedule references, revisions, or inputs returns `PROTOCOL_CURSOR_STALE`.
+Every first or continuation rejection occurs inside the same SQLite transaction
+and appends no revision, lifecycle transition, Job, or Queue event.
+
+`definition disable` remains admission-only. It does not edit Schedule state or
+revision history and does not mutate or cancel existing Jobs.
 
 ## Inert Schedule revisions and administration
 

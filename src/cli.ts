@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import type { DefinitionProtectionPage } from "./definition-protection.js";
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
 import { runForegroundDaemon } from "./daemon.js";
 import {
@@ -93,7 +94,7 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
       "Run a supported daemon, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
@@ -173,6 +174,32 @@ function renderTriggerValidationPage(
   stream.write(`Next action: ${validation.nextAction}\n`);
 }
 
+function renderDefinitionProtectionPage(
+  io: CliIo,
+  protection: DefinitionProtectionPage,
+): void {
+  io.stderr.write(
+    `Definition protection: operation=${protection.operation} definition=${protection.definitionId} status=${protection.definitionStatus} currentRevision=${protection.currentRevision} candidateRevision=${protection.candidateRevision} checkedAt=${protection.checkedAt}\n`,
+  );
+  if (protection.summary.length > 0) {
+    io.stderr.write(
+      `Summary: ${protection.summary
+        .map((entry) => `${entry.code}:${entry.severity}=${entry.count}`)
+        .join(", ")}\n`,
+    );
+  }
+  for (const finding of protection.findings) {
+    io.stderr.write(
+      `${finding.code} [${finding.severity}]: ${finding.message} Evidence=${JSON.stringify(finding.evidence)} Next=${finding.nextAction}\n`,
+    );
+  }
+  io.stderr.write(`Has more: ${protection.hasMore}\n`);
+  if (protection.nextCursor !== undefined) {
+    io.stderr.write(`Next cursor: ${protection.nextCursor}\n`);
+  }
+  io.stderr.write(`Next action: ${protection.nextAction}\n`);
+}
+
 function renderDiagnostic(
   io: CliIo,
   diagnostic: QueueDiagnostic,
@@ -191,6 +218,9 @@ function renderDiagnostic(
   }
   if (diagnostic.validation !== undefined) {
     renderTriggerValidationPage(io, diagnostic.validation, true);
+  }
+  if (diagnostic.protection !== undefined) {
+    renderDefinitionProtectionPage(io, diagnostic.protection);
   }
   io.stderr.write(`Next action: ${diagnostic.nextAction}\n`);
 }
@@ -260,15 +290,39 @@ function parseByteCursor(value: string): number {
   return parsed;
 }
 
+function parseDefinitionProtectionArguments(
+  positional: readonly string[],
+  startIndex: number,
+): { readonly limit: number; readonly cursor?: string } {
+  let limit = 50;
+  let cursor: string | undefined;
+  for (let index = startIndex; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (value === undefined) throw usageDiagnostic();
+    if (argument === "--limit") {
+      limit = parseIntArg(value, "/limit");
+      index += 1;
+      continue;
+    }
+    if (argument === "--cursor" && cursor === undefined && value.length > 0) {
+      cursor = value;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+  return { limit, ...(cursor === undefined ? {} : { cursor }) };
+}
+
 async function runDefinitionApply(
   positional: readonly string[],
   context: CliContext,
   json: boolean,
 ): Promise<number> {
   const documentPath = positional[2];
-  if (documentPath === undefined || positional.length !== 3) {
-    throw usageDiagnostic();
-  }
+  if (documentPath === undefined) throw usageDiagnostic();
+  const page = parseDefinitionProtectionArguments(positional, 3);
   const input = await readInput(
     documentPath,
     context,
@@ -276,7 +330,12 @@ async function runDefinitionApply(
     `Make ${JSON.stringify(documentPath)} readable for omqueue definition apply.`,
   );
   const definition = parseDefinitionApplyDocument(input);
-  const result = await requestQueueDefinitionApply(context.env, definition);
+  const result = await requestQueueDefinitionApply(
+    context.env,
+    definition,
+    page.limit,
+    page.cursor,
+  );
   if (json) {
     renderJson(context.io, {
       ok: true,
@@ -329,16 +388,27 @@ async function runDefinitionLifecycle(
   operation: "disable" | "archive" | "restore",
 ): Promise<number> {
   const definitionId = positional[2];
-  if (definitionId === undefined || positional.length !== 3) {
-    throw usageDiagnostic();
-  }
+  if (definitionId === undefined) throw usageDiagnostic();
+  const page =
+    operation === "archive"
+      ? parseDefinitionProtectionArguments(positional, 3)
+      : positional.length === 3
+        ? undefined
+        : (() => {
+            throw usageDiagnostic();
+          })();
   const request =
     operation === "disable"
       ? requestQueueDefinitionDisable
       : operation === "archive"
         ? requestQueueDefinitionArchive
         : requestQueueDefinitionRestore;
-  const result = await request(context.env, definitionId);
+  const result = await request(
+    context.env,
+    definitionId,
+    page?.limit,
+    page?.cursor,
+  );
   if (json) {
     renderJson(context.io, {
       ok: true,

@@ -35,6 +35,8 @@ import {
   requestQueueEventCatchUp,
   requestQueueJobInspect,
   requestQueueScheduleApply,
+  requestQueueScheduleDisable,
+  requestQueueScheduleEnable,
   requestQueueScheduleExport,
   requestQueueScheduleInspect,
   requestQueueScheduleList,
@@ -3027,4 +3029,415 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
   } finally {
     database.close();
   }
+});
+
+test("Definition protection Diagnostic pages enforce count and byte bounds", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: created.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "0 * * * *",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+
+  const rejectCandidate = async (
+    candidate: ReturnType<typeof definitionDocument>,
+    limit?: number,
+    cursor?: string,
+  ) => {
+    try {
+      await requestQueueDefinitionApply(
+        installation.env,
+        candidate,
+        limit,
+        cursor,
+      );
+      assert.fail("incompatible Definition apply unexpectedly succeeded");
+    } catch (error) {
+      assert.ok(isQueueDiagnosticError(error));
+      assert.equal(error.diagnostic.code, "SCHEDULE_INPUT_INCOMPATIBLE");
+      assert.ok(error.diagnostic.protection !== undefined);
+      return error.diagnostic.protection;
+    }
+  };
+
+  const shortRequired = Array.from(
+    { length: 250 },
+    (_, index) => `required-${index.toString().padStart(3, "0")}`,
+  );
+  const countCandidate = definitionDocument({
+    definitionId: created.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: shortRequired,
+    },
+  });
+  const capped = await rejectCandidate(countCandidate, 999);
+  assert.equal(capped.findings.length, 200);
+  assert.equal(capped.summary[0]?.count, 250);
+  assert.equal(capped.hasMore, true);
+
+  const longRequired = Array.from(
+    { length: 150 },
+    (_, index) =>
+      `required-${index.toString().padStart(3, "0")}-${"x".repeat(9_000)}`,
+  );
+  const byteCandidate = definitionDocument({
+    definitionId: created.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: longRequired,
+    },
+  });
+  const defaultPage = await rejectCandidate(byteCandidate);
+  assert.ok(defaultPage.findings.length <= 50);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(defaultPage), "utf8") <= 64 * 1024,
+  );
+  assert.equal(defaultPage.hasMore, true);
+
+  const expandedPages = [await rejectCandidate(byteCandidate, 200)];
+  while (expandedPages.at(-1)?.nextCursor !== undefined) {
+    expandedPages.push(
+      await rejectCandidate(
+        byteCandidate,
+        200,
+        expandedPages.at(-1)?.nextCursor,
+      ),
+    );
+  }
+  assert.ok(
+    expandedPages.every(
+      (page) =>
+        page.findings.length <= 200 &&
+        Buffer.byteLength(JSON.stringify(page), "utf8") <= 1024 * 1024,
+    ),
+  );
+  const expandedFindings = expandedPages.flatMap((page) => page.findings);
+  assert.equal(expandedFindings.length, longRequired.length);
+  assert.equal(
+    new Set(expandedFindings.map(({ evidence }) => evidence.path)).size,
+    longRequired.length,
+  );
+});
+
+test("Definition protection diagnostics paginate through protocol and CLI without effects", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { message: { type: "string" } },
+        required: ["message"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+  const scheduleIds: string[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    const schedule = await requestQueueScheduleApply(installation.env, {
+      definitionId: created.definitionId,
+      triggerInput: { message: `value-${index}` },
+      timeZone: "UTC",
+      cron: `${index} * * * *`,
+    });
+    scheduleIds.push(schedule.scheduleId);
+    await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  }
+
+  const candidate = definitionDocument({
+    definitionId: created.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: { replacement: { type: "integer" } },
+      required: ["replacement"],
+      additionalProperties: false,
+    },
+    resourceLimits: {
+      triggerInputBytes: 4,
+      attemptOutputBytes: 2048,
+      resultArtifactBytes: 4096,
+    },
+  });
+  const before = inspectDefinitionPersistence(
+    installation.databasePath,
+    created.definitionId,
+  );
+
+  const rejectedApply = async (limit: number, cursor?: string) => {
+    try {
+      await requestQueueDefinitionApply(
+        installation.env,
+        candidate,
+        limit,
+        cursor,
+      );
+      assert.fail("incompatible Definition apply unexpectedly succeeded");
+    } catch (error) {
+      assert.ok(isQueueDiagnosticError(error));
+      return error.diagnostic;
+    }
+  };
+  const first = await rejectedApply(2);
+  assert.equal(first.code, "SCHEDULE_INPUT_INCOMPATIBLE");
+  assert.equal(first.protection?.findings.length, 2);
+  assert.equal(first.protection?.hasMore, true);
+  assert.equal(typeof first.protection?.nextCursor, "string");
+  assert.deepEqual(
+    first.protection?.summary.map(({ code, count }) => [code, count]),
+    [
+      ["SCHEDULE_TRIGGER_INPUT_SCHEMA_VIOLATION", 6],
+      ["SCHEDULE_TRIGGER_INPUT_TOO_LARGE", 3],
+    ],
+  );
+  assert.ok(
+    first.protection?.findings.every(
+      ({ evidence }) =>
+        typeof evidence.scheduleId === "string" &&
+        evidence.scheduleRevision === 1 &&
+        evidence.definitionId === created.definitionId &&
+        evidence.candidateRevision === 2,
+    ),
+  );
+  assert.ok(
+    first.protection?.findings.every(
+      (finding) =>
+        finding.nextAction.length > 0 &&
+        !JSON.stringify(finding).includes("value-"),
+    ),
+  );
+  assert.ok(
+    first.protection?.findings
+      .filter(({ code }) => code === "SCHEDULE_TRIGGER_INPUT_SCHEMA_VIOLATION")
+      .every(
+        ({ evidence }) =>
+          (typeof evidence.path === "string" ||
+            typeof evidence.inputPathCanonicalJsonSha256 === "string") &&
+          (typeof evidence.schemaPath === "string" ||
+            typeof evidence.schemaPathCanonicalJsonSha256 === "string") &&
+          typeof evidence.keyword === "string",
+      ),
+  );
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    before,
+  );
+
+  const applyCursor = first.protection?.nextCursor;
+  assert.ok(applyCursor !== undefined);
+  const applyPages = [first];
+  let continuation: string | undefined = applyCursor;
+  while (continuation !== undefined) {
+    const page = await rejectedApply(2, continuation);
+    assert.equal(page.code, "SCHEDULE_INPUT_INCOMPATIBLE");
+    applyPages.push(page);
+    continuation = page.protection?.nextCursor;
+  }
+  const allApplyFindings = applyPages.flatMap(
+    (page) => page.protection?.findings ?? [],
+  );
+  assert.equal(allApplyFindings.length, 9);
+  assert.deepEqual(
+    new Set(allApplyFindings.map(({ evidence }) => evidence.scheduleId)),
+    new Set(scheduleIds),
+  );
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    before,
+  );
+  assert.equal(
+    (await rejectedApply(3, applyCursor)).code,
+    "PROTOCOL_CURSOR_MISMATCH",
+  );
+  try {
+    await requestQueueDefinitionApply(
+      installation.env,
+      { ...candidate, concurrencyKey: "changed-query" },
+      2,
+      applyCursor,
+    );
+    assert.fail("changed Definition query unexpectedly reused a cursor");
+  } catch (error) {
+    assert.ok(isQueueDiagnosticError(error));
+    assert.equal(error.diagnostic.code, "PROTOCOL_CURSOR_MISMATCH");
+  }
+
+  await requestQueueScheduleApply(installation.env, {
+    scheduleId: scheduleIds[0] as string,
+    baseRevision: 1,
+    definitionId: created.definitionId,
+    triggerInput: { message: "changed-input" },
+    timeZone: "UTC",
+    cron: "0 * * * *",
+  });
+  const beforeStaleApply = inspectDefinitionPersistence(
+    installation.databasePath,
+    created.definitionId,
+  );
+  assert.equal(
+    (await rejectedApply(2, applyCursor)).code,
+    "PROTOCOL_CURSOR_STALE",
+  );
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    beforeStaleApply,
+  );
+
+  const currentStatePage = await rejectedApply(2);
+  const currentStateCursor = currentStatePage.protection?.nextCursor;
+  assert.ok(currentStateCursor !== undefined);
+  await requestQueueDefinitionDisable(installation.env, created.definitionId);
+  assert.equal(
+    (await rejectedApply(2, currentStateCursor)).code,
+    "PROTOCOL_CURSOR_STALE",
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+
+  const candidatePath = join(installation.root, "candidate-definition.json");
+  await writeFile(candidatePath, JSON.stringify(candidate), "utf8");
+  const cli = await runCommand(
+    ["definition", "apply", candidatePath, "--limit", "2", "--json"],
+    installation.env,
+  );
+  assert.equal(cli.code, 2);
+  const cliError = JSON.parse(cli.stderr) as {
+    readonly error: {
+      readonly code: string;
+      readonly protection: { readonly hasMore: boolean };
+    };
+  };
+  assert.equal(cliError.error.code, "SCHEDULE_INPUT_INCOMPATIBLE");
+  assert.equal(cliError.error.protection.hasMore, true);
+
+  const humanCli = await runCommand(
+    ["definition", "apply", candidatePath, "--limit", "2"],
+    installation.env,
+  );
+  assert.equal(humanCli.code, 2);
+  assert.match(humanCli.stderr, /SCHEDULE_INPUT_INCOMPATIBLE/u);
+  assert.match(
+    humanCli.stderr,
+    /Definition protection: operation=definition apply/u,
+  );
+  assert.match(humanCli.stderr, /SCHEDULE_TRIGGER_INPUT_/u);
+  assert.match(humanCli.stderr, /Next cursor:/u);
+
+  const rejectedArchive = async (limit: number, cursor?: string) => {
+    try {
+      await requestQueueDefinitionArchive(
+        installation.env,
+        created.definitionId,
+        limit,
+        cursor,
+      );
+      assert.fail("referenced Definition archive unexpectedly succeeded");
+    } catch (error) {
+      assert.ok(isQueueDiagnosticError(error));
+      return error.diagnostic;
+    }
+  };
+  const archiveCli = await runCommand(
+    ["definition", "archive", created.definitionId, "--limit", "1", "--json"],
+    installation.env,
+  );
+  assert.equal(archiveCli.code, 2);
+  const archiveCliError = JSON.parse(archiveCli.stderr) as {
+    readonly error: { readonly code: string };
+  };
+  assert.equal(archiveCliError.error.code, "DEFINITION_IN_USE");
+
+  const archiveFirst = await rejectedArchive(1);
+  assert.equal(archiveFirst.code, "DEFINITION_IN_USE");
+  assert.equal(archiveFirst.protection?.summary[0]?.count, 3);
+  assert.equal(archiveFirst.protection?.findings.length, 1);
+  assert.equal(archiveFirst.protection?.hasMore, true);
+  const archiveCursor = archiveFirst.protection?.nextCursor;
+  assert.ok(archiveCursor !== undefined);
+  const archivePages = [archiveFirst];
+  let archiveContinuation: string | undefined = archiveCursor;
+  while (archiveContinuation !== undefined) {
+    const page = await rejectedArchive(1, archiveContinuation);
+    archivePages.push(page);
+    archiveContinuation = page.protection?.nextCursor;
+  }
+  assert.deepEqual(
+    new Set(
+      archivePages.flatMap((page) =>
+        (page.protection?.findings ?? []).map(
+          ({ evidence }) => evidence.scheduleId,
+        ),
+      ),
+    ),
+    new Set(scheduleIds),
+  );
+  assert.equal(
+    (await rejectedArchive(2, archiveCursor)).code,
+    "PROTOCOL_CURSOR_MISMATCH",
+  );
+
+  await requestQueueScheduleDisable(installation.env, scheduleIds[1] as string);
+  assert.equal(
+    (await rejectedArchive(1, archiveCursor)).code,
+    "PROTOCOL_CURSOR_STALE",
+  );
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        created.definitionId,
+      )
+    ).status,
+    "enabled",
+  );
+
+  await requestQueueScheduleDisable(installation.env, scheduleIds[0] as string);
+  await requestQueueScheduleDisable(installation.env, scheduleIds[2] as string);
+  const archived = await requestQueueDefinitionArchive(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(archived.changed, true);
 });
