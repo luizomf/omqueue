@@ -928,7 +928,7 @@ function renderOutputView(
   output: OutputView,
 ): void {
   io.stdout.write(
-    `Output ${stream}: artifactId=${output.artifactId} totalBytes=${output.totalBytes} omittedBytes=${output.omittedBytes} first=${terminalSafeJson(output.first)} tail=${terminalSafeJson(output.tail)}\n`,
+    `Output ${stream}: artifactId=${output.artifactId} availability=${output.availability} totalBytes=${output.totalBytes} sha256=${output.sha256 ?? "pending"} expiresAt=${output.expiresAt ?? "pending"} expiredAt=${output.expiredAt ?? "none"} omittedBytes=${output.omittedBytes} first=${terminalSafeJson(output.first)} tail=${terminalSafeJson(output.tail)}${output.availability === "expired" ? " next=Trigger a new Job only if fresh Output is required." : ""}\n`,
   );
 }
 
@@ -966,7 +966,7 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
     io.stdout.write(
       attempt.result === null
         ? "  Result: none\n"
-        : `  Result: artifactId=${attempt.result.artifactId} totalBytes=${attempt.result.totalBytes} sha256=${attempt.result.sha256}\n`,
+        : `  Result: artifactId=${attempt.result.artifactId} availability=${attempt.result.availability} totalBytes=${attempt.result.totalBytes} sha256=${attempt.result.sha256} expiresAt=${attempt.result.expiresAt} expiredAt=${attempt.result.expiredAt ?? "none"}${attempt.result.availability === "expired" ? " next=Trigger a new Job only if fresh Result bytes are required." : ""}\n`,
     );
   }
 }
@@ -1039,7 +1039,7 @@ function outputPayloadBytes(payload: LosslessOutputPayload): Buffer {
 
 function renderOutputRead(io: CliIo, output: OutputReadResult): void {
   io.stdout.write(
-    `Output ${output.artifactId}: bytes=${output.startByte}..${output.endByte} totalBytes=${output.totalBytes} nextCursor=${output.nextCursor} payload=${terminalSafeJson(output.payload)}\n`,
+    `Output ${output.artifactId}: availability=${output.availability} bytes=${output.startByte}..${output.endByte} totalBytes=${output.totalBytes} sha256=${output.sha256 ?? "pending"} expiresAt=${output.expiresAt ?? "pending"} expiredAt=${output.expiredAt ?? "none"} nextCursor=${output.nextCursor} payload=${terminalSafeJson(output.payload)}\n`,
   );
   io.stdout.write(`Next action: ${output.nextAction}\n`);
 }

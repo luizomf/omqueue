@@ -2,8 +2,8 @@ import { TextDecoder } from "node:util";
 import { Ajv2020, type AnySchema, type ErrorObject } from "ajv/dist/2020.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
-import type { AttemptOutput } from "./output.js";
-import type { ResultArtifactReference } from "./result.js";
+import type { ArtifactRetentionView, AttemptOutput } from "./output.js";
+import type { ResultArtifactView } from "./result.js";
 import type {
   DiagnosticFinding,
   DiagnosticSummaryEntry,
@@ -91,13 +91,13 @@ export interface LateTerminalEvidence {
     readonly stdout: {
       readonly artifactId: string;
       readonly totalBytes: number;
-    };
+    } & ArtifactRetentionView;
     readonly stderr: {
       readonly artifactId: string;
       readonly totalBytes: number;
-    };
+    } & ArtifactRetentionView;
   } | null;
-  readonly result: ResultArtifactReference | null;
+  readonly result: ResultArtifactView | null;
 }
 
 export interface DurableAttempt {
@@ -107,7 +107,7 @@ export interface DurableAttempt {
   readonly state: AttemptState;
   readonly claimedAt: string;
   readonly output: AttemptOutput;
-  readonly result: ResultArtifactReference | null;
+  readonly result: ResultArtifactView | null;
   readonly finishedAt?: string;
   readonly outcome?: {
     readonly code: AttemptOutcomeCode;

@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 16 and the oldest supported existing baseline is
+The current schema version is 17 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
-8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, and
-15-to-16 steps. Existing supported databases are upgraded to version 16 in one
-transaction and gain
+8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
+and 16-to-17 steps. Existing supported databases are upgraded to version 17 in
+one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -62,11 +62,13 @@ Concurrency-key associations, and immutable late Terminal-packet evidence. The
 identities, immutable Schedule revisions, administrative lifecycle, and
 Schedule references on Queue events. The 14-to-15 step preserves those records
 while adding immutable one-time Occurrences, completed Schedule links, and
-Schedule origin references on Jobs and Queue events. The 15-to-16 step preserves
-populated Occurrences while adding their immutable local calendar minute and a
-unique Schedule/local-minute/time-zone identity for recurring DST decisions. A
-database already at version 16 is opened idempotently without another migration
-or backup.
+Schedule origin references on Jobs and Queue events. The 15-to-16 step preserves populated Occurrences while adding their immutable
+local calendar minute and a unique Schedule/local-minute/time-zone identity for
+recurring DST decisions. The 16-to-17 step preserves all structured history and
+Idempotency bindings while adding durable artifact expiry and compact retained
+size and digest metadata. Startup derives that metadata for existing attached
+late Terminal evidence before serving inspection. A database already at version 17 is opened
+idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -78,7 +80,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 16 fails before backup rotation, writable database
+A schema newer than version 17 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -669,8 +671,8 @@ and artifact-retention consumers. Startup performs this transition before
 becoming ready; runtime stale-lease reconciliation performs the same transition.
 The Job is never redelivered.
 
-Retention, public Cancellation requests and outcomes, timeout, and Retry engines
-remain later delivery work.
+Public Cancellation requests and outcomes, timeout, and Retry engines remain
+later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
@@ -680,13 +682,18 @@ status, creation and release timestamps, release reason, duplicate-effect
 acknowledgement, captured Concurrency key, and any attached late evidence. Every Attempt,
 including a running Attempt, has an `output` object with separate `stdout` and
 `stderr` views and a `result` field. `result` is normally `null` while absent,
-including ordinary successful commands that publish nothing. A valid published
-Result is exposed only as its opaque `artifactId`, exact `totalBytes`, and
-SHA-256 digest; private filesystem paths and Result bytes are not exposed.
+including ordinary successful commands that publish nothing. A valid published Result is exposed only as its opaque `artifactId`, exact
+`totalBytes`, SHA-256 digest, `availability`, `expiresAt`, and `expiredAt`;
+private filesystem paths and Result bytes are not exposed. After collection the
+same compact metadata remains with `availability: "expired"`.
 
-Each Output view is one current byte snapshot containing its stable
-opaque `artifactId`, exact `totalBytes` and `omittedBytes`, and `first` and
-`tail` payloads. The first payload preserves up to the first 2,048 bytes; the
+Each Output view is one current byte snapshot containing its stable opaque
+`artifactId`, exact `totalBytes` and `omittedBytes`, `availability`, SHA-256 when
+terminal, exact `expiresAt` and `expiredAt` retention evidence, and `first` and
+`tail` payloads. Active Output uses `availability: "available"` with pending
+null digest and expiry fields. Expired Output keeps its identity, byte count,
+digest, and exact retention instants while returning empty previews whose
+`omittedBytes` equals the retained historical total. The first payload preserves up to the first 2,048 bytes; the
 tail then preserves up to the last 6,144 bytes without overlap. Each payload is
 `{"encoding":"utf8","text":"..."}` only when all of its bytes pass fatal
 UTF-8 validation, or `{"encoding":"base64","base64":"..."}` otherwise.
@@ -772,7 +779,32 @@ omqueue output read <artifact-id> [--cursor <byte-offset>] --raw
 ```
 
 Starting at the endpoint writes zero bytes and succeeds. Diagnostics go to CLI
-stderr and never become raw stdout bytes.
+stderr and never become raw stdout bytes. Reading collected Output fails as
+`OUTPUT_ARTIFACT_EXPIRED`, with the retained identity, size, digest, expiry and
+collection instants, and an action to inspect structured Job history or Trigger
+new work only when fresh Output is required. Expected collection is never
+reported as Queue storage corruption.
+
+## Artifact retention and garbage collection
+
+The daemon uses the loaded Host configuration's `retention.artifactMs`. A
+terminal Attempt starts that clock at `finishedAt`; an `unknown` Attempt starts
+it only when late evidence or explicit duplicate-effect acknowledgement releases
+its Execution hold. Collection runs after startup recovery and every hour while
+the daemon remains running. Active Attempts and unresolved Execution holds are
+excluded.
+
+Each eligible stdout, stderr, and present Result is deleted independently. A
+filesystem failure leaves that artifact available and retryable without blocking
+other eligible artifacts. The Queue durably records collection intent before
+unlinking bytes; startup reconciles an interrupted unlink and metadata transition
+before opening the protocol socket, so expected collection never reappears as a
+broken artifact after restart. Successful collection preserves the artifact identity,
+size, SHA-256, exact expiry and collection instants, Job and Attempt outcomes,
+Trigger input, Definition and Schedule revisions, Queue history, and Trigger
+Idempotency bindings. OMQueue does not automatically prune structured history or
+any Idempotency namespace. Human and JSON `job inspect` output expose Result and
+Output availability and retention evidence without filesystem paths.
 
 ## Durable Queue-event catch-up and retention
 

@@ -836,7 +836,12 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     exitCode: 0,
     exitSignal: null,
   });
-  assert.deepEqual(inspection.attempts[0]?.result, publishedResult.result);
+  assert.deepEqual(inspection.attempts[0]?.result, {
+    ...publishedResult.result,
+    availability: "available",
+    expiresAt: "2026-08-02T12:00:00.000Z",
+    expiredAt: null,
+  });
   const terminalEvents = terminalEventsFor(
     state.catchUpEvents(200).events,
     claimed.jobId,

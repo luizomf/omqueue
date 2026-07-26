@@ -44,6 +44,7 @@ import {
 } from "./definition-store.js";
 
 const DAEMON_VERSION = "0.0.0";
+const ARTIFACT_COLLECTION_INTERVAL_MS = 60 * 60 * 1_000;
 const OWNERSHIP_DIRECTORY_NAME = "daemon.lock";
 const OWNER_FILE_NAME = "owner.json";
 
@@ -69,6 +70,8 @@ export interface ForegroundDaemonOptions {
   readonly migrationGate?: (stateRoot: string) => Promise<unknown>;
   readonly recoverAttempts?: typeof recoverAttemptSupervisors;
   readonly clock?: QueueClock;
+  /** Narrow deterministic seam; production collection remains hourly. */
+  readonly artifactCollectionIntervalMs?: number;
   readonly stopSignal?: AbortSignal;
 }
 
@@ -543,6 +546,23 @@ interface SchedulerRunner {
   stop(): void;
 }
 
+function startArtifactCollector(
+  state: QueueState,
+  intervalMs: number,
+): SchedulerRunner {
+  let collecting = false;
+  const timer = setInterval(() => {
+    if (collecting) return;
+    collecting = true;
+    void state
+      .collectExpiredArtifacts()
+      .catch(() => undefined)
+      .finally(() => (collecting = false));
+  }, intervalMs);
+  timer.unref();
+  return { stop: () => clearInterval(timer) };
+}
+
 function startScheduler(
   state: QueueState,
   onError: (error: Error) => void,
@@ -712,6 +732,7 @@ export async function runForegroundDaemon(
   let listener: Awaited<ReturnType<typeof listenOnPrivateSocket>> | undefined;
   let definitionState: ReturnType<typeof openQueueState> | undefined;
   let scheduler: SchedulerRunner | undefined;
+  let artifactCollector: SchedulerRunner | undefined;
   let attemptRunner: AttemptRunner | undefined;
 
   try {
@@ -741,6 +762,7 @@ export async function runForegroundDaemon(
       readinessContext,
       options.clock === undefined ? {} : { clock: options.clock },
     );
+    await definitionState.reconcileInterruptedArtifactCollection();
     await ensureSocketAbsent(socketPath, ownership.previousOwner);
     const status = makeStatus(loaded, identity, socketPath);
     listener = await listenOnPrivateSocket(
@@ -771,6 +793,11 @@ export async function runForegroundDaemon(
         },
       },
     );
+    await definitionState.collectExpiredArtifacts();
+    artifactCollector = startArtifactCollector(
+      definitionState,
+      options.artifactCollectionIntervalMs ?? ARTIFACT_COLLECTION_INTERVAL_MS,
+    );
     scheduler = startScheduler(definitionState, (error) => {
       listener?.server.emit("error", error);
     });
@@ -787,6 +814,7 @@ export async function runForegroundDaemon(
     await waitForTermination(listener.server, options.stopSignal);
   } finally {
     attemptRunner?.stop();
+    artifactCollector?.stop();
     scheduler?.stop();
     if (listener !== undefined) {
       await closePrivateSocketListener(listener);

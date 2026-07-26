@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type TerminalAttemptPacket } from "./attempt-protocol.js";
+import {
+  parseTerminalAttemptPacket,
+  type TerminalAttemptPacket,
+} from "./attempt-protocol.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import type {
   DefinitionApplyDocument,
@@ -34,13 +37,19 @@ import {
 } from "./definition-protection.js";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 import {
+  expiredOutputView,
+  inspectOutputArtifact,
   readOutputChunk,
   readOutputView,
+  removeOutputArtifactBytesSync,
+  type ArtifactRetentionView,
   type OutputReadResult,
+  type OutputView,
 } from "./output.js";
 import {
+  removeResultArtifactBytesSync,
   validateDurableResultArtifact,
-  type ResultArtifactReference,
+  type ResultArtifactView,
 } from "./result.js";
 import {
   buildTriggerValidationPage,
@@ -284,8 +293,21 @@ export interface QueueClock {
   monotonicNow?(): number;
 }
 
+export interface ArtifactDeletion {
+  readonly artifactId: string;
+  readonly kind: "stdout" | "stderr" | "result";
+}
+
 export interface QueueStateOptions {
   readonly clock?: QueueClock;
+  /** Narrow deterministic seam for partial filesystem cleanup tests. */
+  readonly removeArtifactBytes?: (artifact: ArtifactDeletion) => Promise<void>;
+}
+
+export interface ArtifactCollectionResult {
+  readonly eligible: number;
+  readonly expired: number;
+  readonly failed: number;
 }
 
 export interface QueueEvent {
@@ -419,17 +441,30 @@ interface AttemptRow {
   readonly result_present: number | null;
   readonly result_bytes: number | null;
   readonly result_sha256: string | null;
+  readonly artifacts_expire_at: string | null;
   readonly attempt_output_byte_limit: number | null;
   readonly result_artifact_byte_limit: number | null;
 }
 
 interface OutputArtifactRow {
+  readonly attempt_id: string;
   readonly state: string;
   readonly output_capture: number;
   readonly stdout_artifact_id: string;
   readonly stderr_artifact_id: string;
   readonly stdout_bytes: number | null;
   readonly stderr_bytes: number | null;
+  readonly artifacts_expire_at: string | null;
+}
+
+interface ArtifactRow {
+  readonly artifact_id: string;
+  readonly attempt_id: string;
+  readonly artifact_kind: "stdout" | "stderr" | "result";
+  readonly total_bytes: number;
+  readonly sha256: string;
+  readonly expires_at: string;
+  readonly expired_at: string | null;
 }
 
 interface UnknownOutcomeRow {
@@ -685,6 +720,8 @@ export interface QueueState {
   finalizeAttempt(
     packet: TerminalAttemptPacket,
   ): "finalized" | "late-evidence" | "already-finalized" | "ignored";
+  reconcileInterruptedArtifactCollection(): Promise<ArtifactCollectionResult>;
+  collectExpiredArtifacts(): Promise<ArtifactCollectionResult>;
   catchUpEvents(
     limit: number,
     cursor?: QueueEventCursor,
@@ -1349,7 +1386,51 @@ function parseCaptureMarker(value: unknown, path: string): 0 | 1 {
   );
 }
 
-function durableResult(row: AttemptRow): ResultArtifactReference | null {
+function parseArtifactRow(row: ArtifactRow): ArtifactRow {
+  parseOutputArtifactId(row.artifact_id, "attempt/artifact/artifactId");
+  parseOutputBytes(row.total_bytes, "attempt/artifact/totalBytes");
+  if (!/^[0-9a-f]{64}$/u.test(row.sha256)) {
+    throw malformedDefinitionState(
+      "attempt/artifact/sha256",
+      "expected lowercase SHA-256 digest",
+    );
+  }
+  parseExactUtcInstant(row.expires_at, "attempt/artifact/expiresAt");
+  if (row.expired_at !== null) {
+    parseExactUtcInstant(row.expired_at, "attempt/artifact/expiredAt");
+  }
+  return row;
+}
+
+function retentionView(
+  artifact: ArtifactRow | undefined,
+  fallbackSha256: string | null,
+  fallbackExpiresAt: string | null,
+): ArtifactRetentionView {
+  if (artifact !== undefined) {
+    parseArtifactRow(artifact);
+    return {
+      availability: artifact.expired_at === null ? "available" : "expired",
+      sha256: artifact.sha256,
+      expiresAt: artifact.expires_at,
+      expiredAt: artifact.expired_at,
+    };
+  }
+  return {
+    availability: "available",
+    sha256: fallbackSha256,
+    expiresAt:
+      fallbackExpiresAt === null
+        ? null
+        : parseExactUtcInstant(fallbackExpiresAt, "attempt/artifact/expiresAt"),
+    expiredAt: null,
+  };
+}
+
+function durableResult(
+  row: AttemptRow,
+  artifact: ArtifactRow | undefined,
+): ResultArtifactView | null {
   const capture = parseCaptureMarker(
     row.result_capture,
     "attempt/result/capture",
@@ -1397,20 +1478,42 @@ function durableResult(row: AttemptRow): ResultArtifactReference | null {
     row.result_artifact_id === null ||
     row.result_bytes === null ||
     row.result_sha256 === null ||
-    !/^[0-9a-f]{64}$/u.test(row.result_sha256)
+    !/^[0-9a-f]{64}$/u.test(row.result_sha256) ||
+    row.artifacts_expire_at === null
   ) {
     throw malformedDefinitionState(
       "attempt/result",
       "published Result metadata is incomplete",
     );
   }
+  const totalBytes = parseOutputBytes(
+    row.result_bytes,
+    "attempt/result/totalBytes",
+  );
+  if (
+    artifact !== undefined &&
+    (artifact.artifact_kind !== "result" ||
+      artifact.artifact_id !== row.result_artifact_id ||
+      artifact.total_bytes !== totalBytes ||
+      artifact.sha256 !== row.result_sha256)
+  ) {
+    throw malformedDefinitionState(
+      "attempt/result",
+      "Result retention metadata is inconsistent",
+    );
+  }
+  const retention = retentionView(
+    artifact,
+    row.result_sha256,
+    row.artifacts_expire_at,
+  );
   return {
-    artifactId: parseOutputArtifactId(
-      row.result_artifact_id,
-      "attempt/result/artifactId",
-    ),
-    totalBytes: parseOutputBytes(row.result_bytes, "attempt/result/totalBytes"),
+    artifactId: row.result_artifact_id,
+    totalBytes,
     sha256: row.result_sha256,
+    availability: retention.availability,
+    expiresAt: retention.expiresAt as string,
+    expiredAt: retention.expiredAt,
   };
 }
 
@@ -1446,8 +1549,62 @@ function durableExecutionHold(row: ExecutionHoldRow): ExecutionHold {
   };
 }
 
-function durableLateEvidence(row: LateEvidenceRow): LateTerminalEvidence {
+function durableLateEvidence(
+  row: LateEvidenceRow,
+  artifacts: ReadonlyMap<string, ArtifactRow>,
+): LateTerminalEvidence {
   const packet = JSON.parse(row.packet_json) as TerminalAttemptPacket;
+  const retainedArtifact = (
+    reference: { readonly artifactId: string; readonly totalBytes: number },
+    kind: ArtifactRow["artifact_kind"],
+  ): ArtifactRow => {
+    const artifact = artifacts.get(reference.artifactId);
+    if (
+      artifact === undefined ||
+      artifact.artifact_kind !== kind ||
+      artifact.total_bytes !== reference.totalBytes
+    ) {
+      throw malformedDefinitionState(
+        "attempt/lateEvidence/artifact",
+        "late evidence retention metadata is incomplete",
+      );
+    }
+    return parseArtifactRow(artifact);
+  };
+  const output =
+    packet.output === undefined
+      ? null
+      : {
+          stdout: (() => {
+            const artifact = retainedArtifact(packet.output!.stdout, "stdout");
+            return {
+              artifactId: artifact.artifact_id,
+              totalBytes: artifact.total_bytes,
+              ...retentionView(artifact, artifact.sha256, artifact.expires_at),
+            };
+          })(),
+          stderr: (() => {
+            const artifact = retainedArtifact(packet.output!.stderr, "stderr");
+            return {
+              artifactId: artifact.artifact_id,
+              totalBytes: artifact.total_bytes,
+              ...retentionView(artifact, artifact.sha256, artifact.expires_at),
+            };
+          })(),
+        };
+  const result =
+    packet.result === undefined || packet.result === null
+      ? null
+      : (() => {
+          const artifact = retainedArtifact(packet.result!, "result");
+          return {
+            ...packet.result!,
+            availability:
+              artifact.expired_at === null ? "available" : "expired",
+            expiresAt: artifact.expires_at,
+            expiredAt: artifact.expired_at,
+          } as const;
+        })();
   return {
     attachedAt: parseExactUtcInstant(
       row.attached_at,
@@ -1460,14 +1617,15 @@ function durableLateEvidence(row: LateEvidenceRow): LateTerminalEvidence {
       exitCode: packet.exitCode,
       exitSignal: packet.exitSignal,
     },
-    output: packet.output ?? null,
-    result: packet.result ?? null,
+    output,
+    result,
   };
 }
 
 function durableAttempt(
   row: AttemptRow,
   stateRoot: string,
+  artifacts: ReadonlyMap<string, ArtifactRow>,
   unknown?: UnknownOutcomeRow,
   lateEvidence?: LateEvidenceRow,
 ): DurableAttempt {
@@ -1503,20 +1661,61 @@ function durableAttempt(
     row.stderr_bytes === null
       ? null
       : parseOutputBytes(row.stderr_bytes, "attempt/output/stderr/totalBytes");
-  const result = durableResult(row);
+  const result = durableResult(
+    row,
+    row.result_artifact_id === null
+      ? undefined
+      : artifacts.get(row.result_artifact_id),
+  );
+  const outputView = (
+    artifactId: string,
+    terminalBytes: number | null,
+    kind: "stdout" | "stderr",
+  ): OutputView => {
+    const artifact = artifacts.get(artifactId);
+    if (
+      artifact !== undefined &&
+      (artifact.artifact_kind !== kind ||
+        (terminalBytes !== null && artifact.total_bytes !== terminalBytes))
+    ) {
+      throw malformedDefinitionState(
+        `attempt/output/${kind}`,
+        "Output retention metadata is inconsistent",
+      );
+    }
+    if (artifact?.expired_at !== null && artifact?.expired_at !== undefined) {
+      return expiredOutputView(
+        artifact.artifact_id,
+        artifact.total_bytes,
+        artifact.sha256,
+        artifact.expires_at,
+        artifact.expired_at,
+      );
+    }
+    let digest = artifact?.sha256 ?? null;
+    if (
+      digest === null &&
+      terminalBytes !== null &&
+      row.artifacts_expire_at !== null
+    ) {
+      digest = inspectOutputArtifact(
+        stateRoot,
+        artifactId,
+        terminalBytes,
+        outputCapture === 0,
+      ).sha256;
+    }
+    return readOutputView(
+      stateRoot,
+      artifactId,
+      terminalBytes,
+      outputCapture === 0,
+      retentionView(artifact, digest, row.artifacts_expire_at),
+    );
+  };
   const output = {
-    stdout: readOutputView(
-      stateRoot,
-      stdoutArtifactId,
-      terminalStdoutBytes,
-      outputCapture === 0,
-    ),
-    stderr: readOutputView(
-      stateRoot,
-      stderrArtifactId,
-      terminalStderrBytes,
-      outputCapture === 0,
-    ),
+    stdout: outputView(stdoutArtifactId, terminalStdoutBytes, "stdout"),
+    stderr: outputView(stderrArtifactId, terminalStderrBytes, "stderr"),
   };
   if (state === "unknown") {
     if (unknown === undefined) {
@@ -1545,7 +1744,7 @@ function durableAttempt(
       },
       ...(lateEvidence === undefined
         ? {}
-        : { lateEvidence: durableLateEvidence(lateEvidence) }),
+        : { lateEvidence: durableLateEvidence(lateEvidence, artifacts) }),
     };
   }
   if (state === "running") {
@@ -1691,15 +1890,29 @@ function packetMatchesTerminalAttempt(
   );
 }
 
-function terminalPacketOutputBytes(
+interface TerminalOutputMetadata {
+  readonly stdoutBytes: number;
+  readonly stdoutSha256: string;
+  readonly stderrBytes: number;
+  readonly stderrSha256: string;
+}
+
+function terminalPacketOutputMetadata(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
   stateRoot: string,
-): { readonly stdoutBytes: number; readonly stderrBytes: number } | undefined {
+  retainedArtifacts: ReadonlyMap<string, ArtifactRow> = new Map(),
+): TerminalOutputMetadata | undefined {
   const capture = parseOutputCapture(attempt.output_capture);
   if (capture === 0) {
+    const emptySha256 = hashUtf8("");
     return packet.output === undefined
-      ? { stdoutBytes: 0, stderrBytes: 0 }
+      ? {
+          stdoutBytes: 0,
+          stdoutSha256: emptySha256,
+          stderrBytes: 0,
+          stderrSha256: emptySha256,
+        }
       : undefined;
   }
   if (
@@ -1709,23 +1922,50 @@ function terminalPacketOutputBytes(
   ) {
     return undefined;
   }
-  try {
-    readOutputView(
-      stateRoot,
-      attempt.stdout_artifact_id,
-      packet.output.stdout.totalBytes,
-    );
-    readOutputView(
-      stateRoot,
-      attempt.stderr_artifact_id,
-      packet.output.stderr.totalBytes,
-    );
-  } catch {
-    return undefined;
-  }
+  const metadata = (
+    artifactId: string,
+    totalBytes: number,
+    packetSha256: string | undefined,
+  ): { readonly totalBytes: number; readonly sha256: string } | undefined => {
+    const retained = retainedArtifacts.get(artifactId);
+    if (retained !== undefined) {
+      if (
+        retained.total_bytes !== totalBytes ||
+        (packetSha256 !== undefined && packetSha256 !== retained.sha256)
+      ) {
+        return undefined;
+      }
+      return { totalBytes: retained.total_bytes, sha256: retained.sha256 };
+    }
+    try {
+      const inspected = inspectOutputArtifact(
+        stateRoot,
+        artifactId,
+        totalBytes,
+      );
+      return packetSha256 === undefined || packetSha256 === inspected.sha256
+        ? inspected
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const stdout = metadata(
+    attempt.stdout_artifact_id,
+    packet.output.stdout.totalBytes,
+    packet.output.stdout.sha256,
+  );
+  const stderr = metadata(
+    attempt.stderr_artifact_id,
+    packet.output.stderr.totalBytes,
+    packet.output.stderr.sha256,
+  );
+  if (stdout === undefined || stderr === undefined) return undefined;
   return {
-    stdoutBytes: packet.output.stdout.totalBytes,
-    stderrBytes: packet.output.stderr.totalBytes,
+    stdoutBytes: stdout.totalBytes,
+    stdoutSha256: stdout.sha256,
+    stderrBytes: stderr.totalBytes,
+    stderrSha256: stderr.sha256,
   };
 }
 
@@ -1739,6 +1979,7 @@ function terminalPacketResult(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
   stateRoot: string,
+  retainedArtifact?: ArtifactRow,
 ): TerminalResultMetadata | undefined {
   if (
     (packet.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
@@ -1760,10 +2001,17 @@ function terminalPacketResult(
   if (packet.result === null) {
     return { present: 0, bytes: null, sha256: null };
   }
+  const retainedMatches =
+    retainedArtifact !== undefined &&
+    retainedArtifact.artifact_kind === "result" &&
+    retainedArtifact.artifact_id === packet.result.artifactId &&
+    retainedArtifact.total_bytes === packet.result.totalBytes &&
+    retainedArtifact.sha256 === packet.result.sha256;
   if (
     attempt.result_artifact_id === null ||
     packet.result.artifactId !== attempt.result_artifact_id ||
-    !validateDurableResultArtifact(stateRoot, packet.result)
+    (!retainedMatches &&
+      !validateDurableResultArtifact(stateRoot, packet.result))
   ) {
     return undefined;
   }
@@ -1777,7 +2025,7 @@ function terminalPacketResult(
 function terminalPacketRespectsResourceLimits(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
-  output: { readonly stdoutBytes: number; readonly stderrBytes: number },
+  output: TerminalOutputMetadata,
   result: TerminalResultMetadata,
 ): boolean {
   if (
@@ -2114,6 +2362,19 @@ function nowIsoString(clock: QueueClock): string {
 const SYSTEM_QUEUE_CLOCK: QueueClock = {
   now: () => new Date(),
 };
+
+function artifactExpiry(anchor: string, artifactMs: number): string {
+  const anchorMilliseconds = Date.parse(anchor);
+  if (Number.isNaN(anchorMilliseconds)) {
+    throw malformedDefinitionState(
+      "attempt/artifact/expiresAt",
+      "retention anchor is not an exact UTC instant",
+    );
+  }
+  return new Date(
+    Math.min(anchorMilliseconds + artifactMs, 8_640_000_000_000_000),
+  ).toISOString();
+}
 
 function statementInsertRevision(database: DatabaseSync) {
   return database.prepare(`
@@ -2627,7 +2888,65 @@ export function openQueueState(
   const database = new DatabaseSync(databasePath, { timeout: 5_000 });
   const stateRoot = dirname(databasePath);
   const clock = options.clock ?? SYSTEM_QUEUE_CLOCK;
+  const removeArtifactBytes =
+    options.removeArtifactBytes ??
+    (async (artifact: ArtifactDeletion): Promise<void> => {
+      if (artifact.kind === "result") {
+        removeResultArtifactBytesSync(stateRoot, artifact.artifactId);
+      } else {
+        removeOutputArtifactBytesSync(stateRoot, artifact.artifactId);
+      }
+    });
   database.exec("PRAGMA foreign_keys = ON");
+
+  const missingExpiryRows = database
+    .prepare(
+      `
+      SELECT a.attempt_id,
+             CASE
+               WHEN u.attempt_id IS NOT NULL THEN h.released_at
+               ELSE a.finished_at
+             END AS retention_anchor
+        FROM attempts AS a
+        LEFT JOIN attempt_unknown_outcomes AS u
+          ON u.attempt_id = a.attempt_id
+        LEFT JOIN execution_holds AS h
+          ON h.attempt_id = a.attempt_id
+       WHERE a.artifacts_expire_at IS NULL
+         AND (
+           (u.attempt_id IS NULL AND a.state IN ('succeeded', 'failed')) OR
+           (u.attempt_id IS NOT NULL AND h.released_at IS NOT NULL)
+         )
+      `,
+    )
+    .all() as unknown as readonly {
+    readonly attempt_id: string;
+    readonly retention_anchor: string;
+  }[];
+  if (missingExpiryRows.length > 0) {
+    const backfillExpiry = database.prepare(`
+      UPDATE attempts
+         SET artifacts_expire_at = ?
+       WHERE attempt_id = ? AND artifacts_expire_at IS NULL
+    `);
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of missingExpiryRows) {
+        backfillExpiry.run(
+          artifactExpiry(
+            row.retention_anchor,
+            readinessContext.hostConfiguration.retention.artifactMs,
+          ),
+          row.attempt_id,
+        );
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      rollback(database);
+      database.close();
+      throw error;
+    }
+  }
 
   const insertRevision = statementInsertRevision(database);
   const insertScheduleRevision = insertScheduleRevisionStatement(database);
@@ -2934,6 +3253,7 @@ export function openQueueState(
       result_present,
       result_bytes,
       result_sha256,
+      artifacts_expire_at,
       attempt_output_byte_limit,
       result_artifact_byte_limit
       FROM attempts
@@ -3091,6 +3411,7 @@ export function openQueueState(
       a.result_present,
       a.result_bytes,
       a.result_sha256,
+      a.artifacts_expire_at,
       a.attempt_output_byte_limit,
       a.result_artifact_byte_limit,
       j.definition_id,
@@ -3114,7 +3435,8 @@ export function openQueueState(
            stderr_bytes = :stderrBytes,
            result_present = :resultPresent,
            result_bytes = :resultBytes,
-           result_sha256 = :resultSha256
+           result_sha256 = :resultSha256,
+           artifacts_expire_at = :artifactsExpireAt
      WHERE attempt_id = :attemptId
        AND ownership_fence = :ownershipFence
        AND state = 'running'
@@ -3150,6 +3472,13 @@ export function openQueueState(
     ) VALUES (:attemptId, :attachedAt, :packetJson)
   `);
 
+  const setAttemptArtifactExpirySql = database.prepare(`
+    UPDATE attempts
+       SET artifacts_expire_at = :artifactsExpireAt
+     WHERE attempt_id = :attemptId
+       AND artifacts_expire_at IS NULL
+  `);
+
   const releaseExecutionHoldSql = database.prepare(`
     UPDATE execution_holds
        SET released_at = :releasedAt,
@@ -3161,14 +3490,108 @@ export function openQueueState(
 
   const findOutputArtifactSql = database.prepare(`
     SELECT
+      attempt_id,
       state,
       output_capture,
       stdout_artifact_id,
       stderr_artifact_id,
       stdout_bytes,
-      stderr_bytes
+      stderr_bytes,
+      artifacts_expire_at
       FROM attempts
      WHERE stdout_artifact_id = ? OR stderr_artifact_id = ?
+  `);
+
+  const artifactsForJobSql = database.prepare(`
+    SELECT artifact_id, attempt_id, artifact_kind, total_bytes, sha256,
+           expires_at, expired_at
+      FROM attempt_artifacts
+     WHERE attempt_id IN (SELECT attempt_id FROM attempts WHERE job_id = ?)
+  `);
+
+  const findArtifactSql = database.prepare(`
+    SELECT artifact_id, attempt_id, artifact_kind, total_bytes, sha256,
+           expires_at, expired_at
+      FROM attempt_artifacts
+     WHERE artifact_id = ?
+  `);
+
+  const insertArtifactSql = database.prepare(`
+    INSERT OR IGNORE INTO attempt_artifacts (
+      artifact_id, attempt_id, artifact_kind, total_bytes, sha256, expires_at
+    ) VALUES (
+      :artifactId, :attemptId, :artifactKind, :totalBytes, :sha256, :expiresAt
+    )
+  `);
+
+  const artifactPreparationSql = database.prepare(`
+    SELECT
+      a.attempt_id, a.job_id, a.attempt_number, a.ownership_fence, a.state,
+      a.claimed_at, a.finished_at, a.outcome_code, a.exit_code,
+      a.exit_signal, a.diagnostic, a.output_capture, a.stdout_artifact_id,
+      a.stderr_artifact_id, a.stdout_bytes, a.stderr_bytes, a.result_capture,
+      a.result_artifact_id, a.result_present, a.result_bytes,
+      a.result_sha256, a.artifacts_expire_at, a.attempt_output_byte_limit,
+      a.result_artifact_byte_limit
+      FROM attempts AS a
+      LEFT JOIN attempt_unknown_outcomes AS u ON u.attempt_id = a.attempt_id
+      LEFT JOIN execution_holds AS h ON h.attempt_id = a.attempt_id
+     WHERE a.artifacts_expire_at IS NOT NULL
+       AND (
+         (u.attempt_id IS NULL AND a.state IN ('succeeded', 'failed')) OR
+         (u.attempt_id IS NOT NULL AND h.released_at IS NOT NULL)
+       )
+     ORDER BY a.attempt_id ASC
+  `);
+
+  const interruptedArtifactCollectionSql = database.prepare(`
+    SELECT ar.artifact_id, ar.attempt_id, ar.artifact_kind, ar.total_bytes,
+           ar.sha256, ar.expires_at, ar.expired_at, a.output_capture
+      FROM attempt_artifacts AS ar
+      JOIN attempts AS a ON a.attempt_id = ar.attempt_id
+     WHERE ar.expired_at IS NULL
+       AND ar.collection_started_at IS NOT NULL
+     ORDER BY ar.collection_started_at ASC, ar.artifact_id ASC
+  `);
+
+  const eligibleArtifactsSql = database.prepare(`
+    SELECT ar.artifact_id, ar.attempt_id, ar.artifact_kind, ar.total_bytes,
+           ar.sha256, ar.expires_at, ar.expired_at, a.output_capture
+      FROM attempt_artifacts AS ar
+      JOIN attempts AS a ON a.attempt_id = ar.attempt_id
+      LEFT JOIN attempt_unknown_outcomes AS u ON u.attempt_id = a.attempt_id
+      LEFT JOIN execution_holds AS h ON h.attempt_id = a.attempt_id
+     WHERE ar.expired_at IS NULL
+       AND ar.collection_started_at IS NULL
+       AND ar.expires_at <= ?
+       AND (
+         (u.attempt_id IS NULL AND a.state IN ('succeeded', 'failed')) OR
+         (u.attempt_id IS NOT NULL AND h.released_at IS NOT NULL)
+       )
+     ORDER BY ar.expires_at ASC, ar.artifact_id ASC
+  `);
+
+  const beginArtifactCollectionSql = database.prepare(`
+    UPDATE attempt_artifacts
+       SET collection_started_at = :collectionStartedAt
+     WHERE artifact_id = :artifactId
+       AND collection_started_at IS NULL
+       AND expired_at IS NULL
+  `);
+
+  const cancelArtifactCollectionSql = database.prepare(`
+    UPDATE attempt_artifacts
+       SET collection_started_at = NULL
+     WHERE artifact_id = :artifactId
+       AND expired_at IS NULL
+  `);
+
+  const markArtifactExpiredSql = database.prepare(`
+    UPDATE attempt_artifacts
+       SET expired_at = :expiredAt
+     WHERE artifact_id = :artifactId
+       AND collection_started_at IS NOT NULL
+       AND expired_at IS NULL
   `);
 
   const finalizeJobSql = database.prepare(`
@@ -3525,6 +3948,139 @@ export function openQueueState(
       });
     }
   };
+
+  const prepareLateEvidenceArtifacts = (): void => {
+    const attempts = artifactPreparationSql.all() as unknown as AttemptRow[];
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const attempt of attempts) {
+        const late = findLateEvidenceSql.get(attempt.attempt_id) as
+          LateEvidenceRow | undefined;
+        if (late === undefined) continue;
+        const packet = parseTerminalAttemptPacket(JSON.parse(late.packet_json));
+        if (packet === undefined || attempt.artifacts_expire_at === null) {
+          throw malformedDefinitionState(
+            "attempt/lateEvidence",
+            "late terminal evidence cannot be prepared for retention",
+          );
+        }
+        const retainedArtifacts = new Map<string, ArtifactRow>();
+        for (const reference of [
+          packet.output?.stdout,
+          packet.output?.stderr,
+          packet.result ?? undefined,
+        ]) {
+          if (reference === undefined) continue;
+          const retained = findArtifactSql.get(reference.artifactId) as
+            ArtifactRow | undefined;
+          if (retained !== undefined) {
+            retainedArtifacts.set(
+              retained.artifact_id,
+              parseArtifactRow(retained),
+            );
+          }
+        }
+        const output = terminalPacketOutputMetadata(
+          attempt as AttemptFinalizationRow,
+          packet,
+          stateRoot,
+          retainedArtifacts,
+        );
+        const result = terminalPacketResult(
+          attempt as AttemptFinalizationRow,
+          packet,
+          stateRoot,
+          packet.result === undefined || packet.result === null
+            ? undefined
+            : retainedArtifacts.get(packet.result.artifactId),
+        );
+        if (output === undefined || result === undefined) {
+          throw malformedDefinitionState(
+            "attempt/lateEvidence/artifact",
+            "late evidence retention metadata is incomplete",
+          );
+        }
+        insertArtifactSql.run({
+          artifactId: attempt.stdout_artifact_id,
+          attemptId: attempt.attempt_id,
+          artifactKind: "stdout",
+          totalBytes: output.stdoutBytes,
+          sha256: output.stdoutSha256,
+          expiresAt: attempt.artifacts_expire_at,
+        });
+        insertArtifactSql.run({
+          artifactId: attempt.stderr_artifact_id,
+          attemptId: attempt.attempt_id,
+          artifactKind: "stderr",
+          totalBytes: output.stderrBytes,
+          sha256: output.stderrSha256,
+          expiresAt: attempt.artifacts_expire_at,
+        });
+        if (packet.result !== undefined && packet.result !== null) {
+          insertArtifactSql.run({
+            artifactId: packet.result.artifactId,
+            attemptId: attempt.attempt_id,
+            artifactKind: "result",
+            totalBytes: packet.result.totalBytes,
+            sha256: packet.result.sha256,
+            expiresAt: attempt.artifacts_expire_at,
+          });
+        }
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      rollback(database);
+      database.close();
+      throw error;
+    }
+  };
+
+  type CollectableArtifact = ArtifactRow & { readonly output_capture: number };
+  const finishArtifactCollection = async (
+    artifact: CollectableArtifact,
+    expiredAt: string,
+  ): Promise<boolean> => {
+    try {
+      if (!(
+        artifact.artifact_kind !== "result" &&
+        artifact.output_capture === 0 &&
+        artifact.total_bytes === 0
+      )) {
+        await removeArtifactBytes({
+          artifactId: artifact.artifact_id,
+          kind: artifact.artifact_kind,
+        });
+      }
+    } catch {
+      cancelArtifactCollectionSql.run({ artifactId: artifact.artifact_id });
+      return false;
+    }
+    return (
+      markArtifactExpiredSql.run({
+        artifactId: artifact.artifact_id,
+        expiredAt,
+      }).changes === 1
+    );
+  };
+
+  const reconcileInterruptedArtifactCollection =
+    async (): Promise<ArtifactCollectionResult> => {
+      const now = nowIsoString(clock);
+      const interrupted =
+        interruptedArtifactCollectionSql.all() as unknown as CollectableArtifact[];
+      let expired = 0;
+      let failed = 0;
+      for (const artifact of interrupted) {
+        if (await finishArtifactCollection(artifact, now)) {
+          expired += 1;
+        } else {
+          failed += 1;
+        }
+      }
+      return { eligible: interrupted.length, expired, failed };
+    };
+
+  prepareLateEvidenceArtifacts();
 
   const state: QueueState = {
     applyDefinition(
@@ -5064,6 +5620,11 @@ export function openQueueState(
           (row) => [row.attempt_id, row],
         ),
       );
+      const artifacts = new Map(
+        (artifactsForJobSql.all(jobId) as unknown as ArtifactRow[]).map(
+          (row) => [row.artifact_id, parseArtifactRow(row)],
+        ),
+      );
       const hold = inspectExecutionHoldSql.get(jobId) as
         ExecutionHoldRow | undefined;
       return {
@@ -5072,6 +5633,7 @@ export function openQueueState(
           durableAttempt(
             attempt,
             stateRoot,
+            artifacts,
             unknownOutcomes.get(attempt.attempt_id),
             lateEvidence.get(attempt.attempt_id),
           ),
@@ -5102,6 +5664,13 @@ export function openQueueState(
             releasedAt: now,
             releaseReason: "duplicate_effects_acknowledged",
             acknowledged: 1,
+          });
+          setAttemptArtifactExpirySql.run({
+            attemptId: hold.attempt_id,
+            artifactsExpireAt: artifactExpiry(
+              now,
+              readinessContext.hostConfiguration.retention.artifactMs,
+            ),
           });
           appendEvent({
             createdAt: now,
@@ -5159,6 +5728,9 @@ export function openQueueState(
       if (row === undefined) throw missingOutputArtifact(artifactId);
       const state = parseAttemptState(row.state);
       const outputCapture = parseOutputCapture(row.output_capture);
+      const artifact = findArtifactSql.get(artifactId) as
+        ArtifactRow | undefined;
+      if (artifact !== undefined) parseArtifactRow(artifact);
       const stdoutArtifactId = parseOutputArtifactId(
         row.stdout_artifact_id,
         "attempt/output/stdout/artifactId",
@@ -5176,24 +5748,56 @@ export function openQueueState(
           "Output artifact association is inconsistent",
         );
       }
+      if (artifact?.expired_at !== null && artifact?.expired_at !== undefined) {
+        throw new QueueDiagnosticError({
+          code: "OUTPUT_ARTIFACT_EXPIRED",
+          message:
+            "Output artifact bytes expired under the configured retention policy.",
+          evidence: {
+            artifactId,
+            totalBytes: artifact.total_bytes,
+            sha256: artifact.sha256,
+            expiresAt: artifact.expires_at,
+            expiredAt: artifact.expired_at,
+          },
+          nextAction:
+            "Inspect the owning Job for preserved structured outcome and artifact metadata; rerun the work with a new Trigger only if fresh Output is required.",
+        });
+      }
       const terminalBytes =
-        state === "running"
-          ? null
-          : artifactId === stdoutArtifactId
-            ? parseOutputBytes(
-                row.stdout_bytes,
-                "attempt/output/stdout/totalBytes",
-              )
-            : parseOutputBytes(
-                row.stderr_bytes,
-                "attempt/output/stderr/totalBytes",
-              );
+        artifact !== undefined
+          ? artifact.total_bytes
+          : state === "running"
+            ? null
+            : artifactId === stdoutArtifactId
+              ? parseOutputBytes(
+                  row.stdout_bytes,
+                  "attempt/output/stdout/totalBytes",
+                )
+              : parseOutputBytes(
+                  row.stderr_bytes,
+                  "attempt/output/stderr/totalBytes",
+                );
+      let digest = artifact?.sha256 ?? null;
+      if (
+        digest === null &&
+        terminalBytes !== null &&
+        row.artifacts_expire_at !== null
+      ) {
+        digest = inspectOutputArtifact(
+          stateRoot,
+          artifactId,
+          terminalBytes,
+          outputCapture === 0,
+        ).sha256;
+      }
       return readOutputChunk(
         stateRoot,
         artifactId,
         cursor,
         terminalBytes,
         outputCapture === 0,
+        retentionView(artifact, digest, row.artifacts_expire_at),
       );
     },
     claimNextQueuedJob() {
@@ -5373,8 +5977,36 @@ export function openQueueState(
               ? "already-finalized"
               : "ignored";
           }
-          const output = terminalPacketOutputBytes(attempt, packet, stateRoot);
-          const result = terminalPacketResult(attempt, packet, stateRoot);
+          const retainedArtifacts = new Map<string, ArtifactRow>();
+          for (const reference of [
+            packet.output?.stdout,
+            packet.output?.stderr,
+            packet.result ?? undefined,
+          ]) {
+            if (reference === undefined) continue;
+            const retained = findArtifactSql.get(reference.artifactId) as
+              ArtifactRow | undefined;
+            if (retained !== undefined) {
+              retainedArtifacts.set(
+                retained.artifact_id,
+                parseArtifactRow(retained),
+              );
+            }
+          }
+          const output = terminalPacketOutputMetadata(
+            attempt,
+            packet,
+            stateRoot,
+            retainedArtifacts,
+          );
+          const result = terminalPacketResult(
+            attempt,
+            packet,
+            stateRoot,
+            packet.result === undefined || packet.result === null
+              ? undefined
+              : retainedArtifacts.get(packet.result.artifactId),
+          );
           if (
             output === undefined ||
             result === undefined ||
@@ -5389,6 +6021,42 @@ export function openQueueState(
             return "ignored";
           }
           const attachedAt = nowIsoString(clock);
+          const artifactsExpireAt =
+            attempt.artifacts_expire_at ??
+            artifactExpiry(
+              attachedAt,
+              readinessContext.hostConfiguration.retention.artifactMs,
+            );
+          setAttemptArtifactExpirySql.run({
+            attemptId: packet.attemptId,
+            artifactsExpireAt,
+          });
+          insertArtifactSql.run({
+            artifactId: attempt.stdout_artifact_id,
+            attemptId: packet.attemptId,
+            artifactKind: "stdout",
+            totalBytes: output.stdoutBytes,
+            sha256: output.stdoutSha256,
+            expiresAt: artifactsExpireAt,
+          });
+          insertArtifactSql.run({
+            artifactId: attempt.stderr_artifact_id,
+            attemptId: packet.attemptId,
+            artifactKind: "stderr",
+            totalBytes: output.stderrBytes,
+            sha256: output.stderrSha256,
+            expiresAt: artifactsExpireAt,
+          });
+          if (packet.result !== undefined && packet.result !== null) {
+            insertArtifactSql.run({
+              artifactId: packet.result.artifactId,
+              attemptId: packet.attemptId,
+              artifactKind: "result",
+              totalBytes: packet.result.totalBytes,
+              sha256: packet.result.sha256,
+              expiresAt: artifactsExpireAt,
+            });
+          }
           insertLateEvidenceSql.run({
             attemptId: packet.attemptId,
             attachedAt,
@@ -5425,7 +6093,7 @@ export function openQueueState(
           database.exec("COMMIT");
           return "ignored";
         }
-        const output = terminalPacketOutputBytes(attempt, packet, stateRoot);
+        const output = terminalPacketOutputMetadata(attempt, packet, stateRoot);
         const result = terminalPacketResult(attempt, packet, stateRoot);
         if (
           output === undefined ||
@@ -5437,6 +6105,36 @@ export function openQueueState(
         }
         const state =
           packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
+        const artifactsExpireAt = artifactExpiry(
+          packet.finishedAt,
+          readinessContext.hostConfiguration.retention.artifactMs,
+        );
+        insertArtifactSql.run({
+          artifactId: attempt.stdout_artifact_id,
+          attemptId: packet.attemptId,
+          artifactKind: "stdout",
+          totalBytes: output.stdoutBytes,
+          sha256: output.stdoutSha256,
+          expiresAt: artifactsExpireAt,
+        });
+        insertArtifactSql.run({
+          artifactId: attempt.stderr_artifact_id,
+          attemptId: packet.attemptId,
+          artifactKind: "stderr",
+          totalBytes: output.stderrBytes,
+          sha256: output.stderrSha256,
+          expiresAt: artifactsExpireAt,
+        });
+        if (packet.result !== undefined && packet.result !== null) {
+          insertArtifactSql.run({
+            artifactId: packet.result.artifactId,
+            attemptId: packet.attemptId,
+            artifactKind: "result",
+            totalBytes: packet.result.totalBytes,
+            sha256: packet.result.sha256,
+            expiresAt: artifactsExpireAt,
+          });
+        }
         finalizeAttemptSql.run({
           attemptId: packet.attemptId,
           ownershipFence: packet.ownershipFence,
@@ -5451,6 +6149,7 @@ export function openQueueState(
           resultPresent: result.present,
           resultBytes: result.bytes,
           resultSha256: result.sha256,
+          artifactsExpireAt,
         });
         finalizeJobSql.run({ jobId: packet.jobId, state });
         appendEvent({
@@ -5485,6 +6184,96 @@ export function openQueueState(
           "Stop external SQLite writers, verify Queue storage health, then retry terminal packet collection.",
         );
       }
+    },
+    async reconcileInterruptedArtifactCollection() {
+      return reconcileInterruptedArtifactCollection();
+    },
+    async collectExpiredArtifacts() {
+      const now = nowIsoString(clock);
+      const preparationRows =
+        artifactPreparationSql.all() as unknown as AttemptRow[];
+      for (const attempt of preparationRows) {
+        const expiresAt = attempt.artifacts_expire_at;
+        if (expiresAt === null) continue;
+        if (attempt.state === "running" && expiresAt > now) {
+          // A released unknown Attempt may still have a live supervisor. Avoid
+          // freezing its final byte metadata until collection is actually due.
+          continue;
+        }
+        const prepareOutput = (
+          artifactId: string,
+          kind: "stdout" | "stderr",
+          terminalBytes: number | null,
+        ): void => {
+          if (findArtifactSql.get(artifactId) !== undefined) return;
+          try {
+            const metadata = inspectOutputArtifact(
+              stateRoot,
+              artifactId,
+              terminalBytes,
+              attempt.output_capture === 0,
+            );
+            insertArtifactSql.run({
+              artifactId,
+              attemptId: attempt.attempt_id,
+              artifactKind: kind,
+              totalBytes: metadata.totalBytes,
+              sha256: metadata.sha256,
+              expiresAt,
+            });
+          } catch {
+            // Unsafe, missing, or changing bytes remain unexpired and retryable.
+          }
+        };
+        prepareOutput(
+          attempt.stdout_artifact_id,
+          "stdout",
+          attempt.stdout_bytes,
+        );
+        prepareOutput(
+          attempt.stderr_artifact_id,
+          "stderr",
+          attempt.stderr_bytes,
+        );
+        if (
+          attempt.result_present === 1 &&
+          attempt.result_artifact_id !== null &&
+          attempt.result_bytes !== null &&
+          attempt.result_sha256 !== null &&
+          findArtifactSql.get(attempt.result_artifact_id) === undefined
+        ) {
+          insertArtifactSql.run({
+            artifactId: attempt.result_artifact_id,
+            attemptId: attempt.attempt_id,
+            artifactKind: "result",
+            totalBytes: attempt.result_bytes,
+            sha256: attempt.result_sha256,
+            expiresAt,
+          });
+        }
+      }
+
+      const eligible = eligibleArtifactsSql.all(
+        now,
+      ) as unknown as CollectableArtifact[];
+      let expired = 0;
+      let failed = 0;
+      for (const artifact of eligible) {
+        if (
+          beginArtifactCollectionSql.run({
+            artifactId: artifact.artifact_id,
+            collectionStartedAt: now,
+          }).changes !== 1
+        ) {
+          continue;
+        }
+        if (await finishArtifactCollection(artifact, now)) {
+          expired += 1;
+        } else {
+          failed += 1;
+        }
+      }
+      return { eligible: eligible.length, expired, failed };
     },
     catchUpEvents(limit, cursor) {
       const safeLimit = Math.min(limit, 200);
