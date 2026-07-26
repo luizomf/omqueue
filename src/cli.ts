@@ -186,6 +186,9 @@ function renderDiagnostic(
 
 function renderStatus(io: CliIo, status: QueueStatus): void {
   io.stdout.write(`Queue state: ${status.queue.state}\n`);
+  if (status.queue.retryAfterMs !== undefined) {
+    io.stdout.write(`Recovery retry after: ${status.queue.retryAfterMs} ms\n`);
+  }
   io.stdout.write(`Protocol major: ${status.protocol.major}\n`);
   io.stdout.write(
     `Daemon: version=${status.daemon.version} ownerId=${status.daemon.ownerId} pid=${status.daemon.pid} startedAt=${status.daemon.startedAt} processStartEvidence=${JSON.stringify(status.daemon.processStartEvidence)}\n`,

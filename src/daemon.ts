@@ -14,7 +14,11 @@ import {
 import { join } from "node:path";
 import type { Server, Socket } from "node:net";
 import { type AttemptCommandIdentity } from "./attempt-protocol.js";
-import { startAttemptRunner, type AttemptRunner } from "./attempt-runner.js";
+import {
+  recoverAttemptSupervisors,
+  startAttemptRunner,
+  type AttemptRunner,
+} from "./attempt-runner.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
 import {
   loadHostConfigurationFromRoots,
@@ -631,7 +635,7 @@ function makeStatus(
   socketPath: string,
 ): QueueStatus {
   return {
-    queue: { state: "ready" },
+    queue: { state: "recovering" },
     protocol: { major: PROTOCOL_MAJOR },
     daemon: {
       version: DAEMON_VERSION,
@@ -717,11 +721,36 @@ export async function runForegroundDaemon(
       definitionState,
       options.clock,
     );
+    const recoveryQueue = status.queue as {
+      state: "ready" | "recovering";
+      retryAfterMs?: number;
+    };
+    recoveryQueue.retryAfterMs =
+      loaded.configuration.supervision.reconciliationWindowMs;
+    const recoveryMonotonicNow = options.clock?.monotonicNow?.bind(
+      options.clock,
+    );
+    await recoverAttemptSupervisors(
+      definitionState,
+      roots.stateRoot,
+      loaded.configuration.supervision,
+      {
+        ...(recoveryMonotonicNow === undefined
+          ? {}
+          : { monotonicNow: recoveryMonotonicNow }),
+        onProgress: (retryAfterMs) => {
+          recoveryQueue.retryAfterMs = retryAfterMs;
+        },
+      },
+    );
+    recoveryQueue.state = "ready";
+    delete recoveryQueue.retryAfterMs;
     attemptRunner = startAttemptRunner(
       definitionState,
       roots.stateRoot,
       commandIdentity(options.env),
       readinessContext,
+      options.clock,
     );
     options.onReady?.({ status });
     await waitForTermination(listener.server);

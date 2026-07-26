@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 11;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 12;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -771,6 +771,23 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (11, 10);
+      `);
+    },
+  },
+  {
+    fromVersion: 11,
+    toVersion: 12,
+    purpose:
+      "record Queue-daemon-owned Attempt lease heartbeats for supervisor recovery",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE attempts
+          ADD COLUMN lease_heartbeat_at TEXT;
+        CREATE INDEX attempts_running_lease
+          ON attempts (state, lease_heartbeat_at)
+          WHERE state = 'running';
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (12, 11);
       `);
     },
   },

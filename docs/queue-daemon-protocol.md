@@ -26,11 +26,11 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 11 and the oldest supported existing baseline is
+The current schema version is 12 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
-8-to-9, 9-to-10, and 10-to-11 steps. Existing supported databases are upgraded
-to version 11 in one transaction and gain immutable Definition revisions,
+8-to-9, 9-to-10, 10-to-11, and 11-to-12 steps. Existing supported databases are upgraded
+to version 12 in one transaction and gain immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
 retention, immutable Attempt outcomes, fenced Output metadata, and optional
@@ -51,8 +51,9 @@ events while recording a normal absent Result for prior terminal Attempts; new
 Attempts receive ownership-fenced optional Result metadata. The 10-to-11 step
 preserves Attempt identities, outcomes, artifact metadata, Jobs, Definitions,
 and Queue events while admitting immutable `OUTPUT_LIMIT_EXCEEDED` and
-`RESULT_LIMIT_EXCEEDED` outcomes. A database already at version 11 is opened
-idempotently without another migration or backup.
+`RESULT_LIMIT_EXCEEDED` outcomes. The 11-to-12 step preserves all prior state
+while adding Queue-daemon-owned Attempt lease-heartbeat evidence. A database
+already at version 12 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -64,7 +65,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 11 fails before backup rotation, writable database
+A schema newer than version 12 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -457,9 +458,38 @@ atomically published during graceful termination; an oversized Result remains
 null, while the earlier Output breach stays authoritative. Output and Result
 resource failures are deterministic and never automatically Retry.
 
-Supervisor reconnect, recovery readiness barriers, leases and reconciliation,
-retention, general Cancellation requests, timeout, and Retry engines remain
-later delivery work.
+## Startup recovery barrier
+
+After migration, the daemon opens the private protocol socket in `recovering`
+state and first collects valid pending Terminal packets. It then gives every
+remaining active Attempt the loaded reconciliation window to acknowledge a
+fenced reconnect request through its private structured control boundary. The
+acknowledgement carries the supervisor's verified PID and operating-system
+process-start evidence; a PID alone, a stale fence, a corrupt record, or an
+unacknowledged request cannot refresh ownership. Dispatch starts only after all
+prior Attempts reconnect or the one global reconciliation window closes.
+
+During this barrier, `status` remains available and reports `recovering` plus
+the current `retryAfterMs`. Effectful operations (`trigger` and Definition
+mutations) fail before mutation with `QUEUE_RECOVERING`, the same bounded retry
+timing, and an exact retry action. Read-only inspection, Output, events, and
+watch remain available. Matching supervisors continue their existing process
+groups, byte-exact Output capture, terminal packet publication, and private
+control boundary; daemon restart, stale lease, or invalid evidence never
+relaunches or redelivers an Attempt.
+
+Each supervisor publishes a private heartbeat immediately and then at the
+loaded interval, five seconds by default. The daemon converts only a new
+heartbeat from the verified matching supervisor into the durable lease instant.
+No new heartbeat for the loaded twenty-second default makes the lease stale and
+starts the loaded thirty-second reconciliation window, without authorizing
+another execution. A later matching heartbeat or reconnect acknowledgement
+renews the same fenced lease. Until issue #17 supplies immutable `unknown`
+outcomes and Execution holds, a window that closes without sufficient evidence
+leaves the existing Attempt and Job `running` and fenced against redelivery.
+
+Retention, public Cancellation requests and outcomes, timeout, and Retry engines
+remain later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
@@ -676,13 +706,14 @@ Human output is the deterministic default. Stable structured output is emitted
 only for explicit `--json`; OMQueue does not inspect TTY state or invoke a pager.
 Both presentations contain the same current evidence:
 
-- Queue state (`ready`) and protocol major;
+- Queue state (`recovering` or `ready`), current recovery retry milliseconds
+  while recovering, and protocol major;
 - daemon version, owner ID, PID, exact UTC start instant, and process-start
   evidence;
 - loaded Host configuration version, exact load instant, and file path; and
 - protocol socket path and mode.
 
 This is the minimal read-only status tracer bullet. Locating an unavailable
-daemon does not create Queue roots. The startup migration gate is active, but
-its complete status dimension remains deferred together with Scheduler, storage,
-Queue-depth, Attempt-capacity, and recovery dimensions.
+daemon does not create Queue roots. The startup migration and Attempt-recovery
+gates are active; Scheduler, storage, Queue-depth, Attempt-capacity, and other
+status dimensions remain deferred.

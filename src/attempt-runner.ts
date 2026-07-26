@@ -1,19 +1,39 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readdir, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
+  attemptControlAcknowledgementPath,
+  attemptControlRequestPath,
+  attemptSupervisorPath,
   COMMAND_PATH,
   ensureAttemptRuntimeDirectory,
+  isSupervisorRecordFileName,
   isTerminalPacketFileName,
+  publishAttemptControlRequest,
+  readAttemptControlAcknowledgement,
+  readAttemptSupervisorRecord,
   readTerminalAttemptPacket,
   writeAttemptLaunch,
   type AttemptCommandIdentity,
+  type AttemptSupervisorRecord,
 } from "./attempt-protocol.js";
 import {
   resolveDefinitionCommand,
   type DefinitionReadinessContext,
 } from "./definition-readiness.js";
-import type { QueueState } from "./definition-store.js";
+import type { HostConfiguration } from "./host-config.js";
+import {
+  inspectProcessIdentity,
+  type ProcessIdentity,
+} from "./process-identity.js";
+import type {
+  ActiveAttemptLease,
+  QueueClock,
+  QueueState,
+} from "./definition-store.js";
 
 const SUPERVISOR_PATH = fileURLToPath(
   new URL("./attempt-supervisor.js", import.meta.url),
@@ -24,26 +44,312 @@ export interface AttemptRunner {
   stop(): void;
 }
 
+interface ObservedHeartbeat {
+  readonly sequence: number;
+  readonly observedAt: number;
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function terminalPacketPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}.terminal.json`);
+}
+
+async function collectTerminalPackets(
+  state: QueueState,
+  runtimeDirectory: string,
+): Promise<void> {
+  for (const name of await readdir(runtimeDirectory)) {
+    if (!isTerminalPacketFileName(name)) continue;
+    const path = join(runtimeDirectory, name);
+    const packet = await readTerminalAttemptPacket(path);
+    if (packet === undefined) continue;
+    if (state.finalizeAttempt(packet) !== "ignored") {
+      await Promise.all([
+        unlink(path).catch(() => undefined),
+        unlink(attemptSupervisorPath(runtimeDirectory, packet.attemptId)).catch(
+          () => undefined,
+        ),
+        unlink(
+          attemptControlRequestPath(runtimeDirectory, packet.attemptId),
+        ).catch(() => undefined),
+        unlink(
+          attemptControlAcknowledgementPath(runtimeDirectory, packet.attemptId),
+        ).catch(() => undefined),
+      ]);
+    }
+  }
+}
+
+async function readSupervisorRecords(
+  runtimeDirectory: string,
+): Promise<ReadonlyMap<string, AttemptSupervisorRecord>> {
+  const records = new Map<string, AttemptSupervisorRecord>();
+  for (const name of await readdir(runtimeDirectory)) {
+    if (!isSupervisorRecordFileName(name)) continue;
+    const record = await readAttemptSupervisorRecord(
+      join(runtimeDirectory, name),
+    );
+    if (
+      record !== undefined &&
+      name === `${record.attemptId}.supervisor.json` &&
+      record.terminalPacketPath ===
+        terminalPacketPath(runtimeDirectory, record.attemptId)
+    ) {
+      records.set(record.attemptId, record);
+    }
+  }
+  return records;
+}
+
+function matchingSupervisor(
+  attempt: ActiveAttemptLease,
+  record: AttemptSupervisorRecord | undefined,
+): record is AttemptSupervisorRecord {
+  return (
+    record !== undefined &&
+    record.jobId === attempt.jobId &&
+    record.ownershipFence === attempt.ownershipFence
+  );
+}
+
+async function supervisorIsAlive(
+  record: AttemptSupervisorRecord,
+): Promise<boolean> {
+  const identity: ProcessIdentity = {
+    pid: record.supervisorPid,
+    startEvidence: record.supervisorStartEvidence,
+  };
+  return (await inspectProcessIdentity(identity)).state === "alive";
+}
+
+interface PendingReconnect {
+  readonly requestId: string;
+  readonly attempt: ActiveAttemptLease;
+  readonly identity: ProcessIdentity;
+}
+
+async function requestReconnect(
+  runtimeDirectory: string,
+  attempt: ActiveAttemptLease,
+  record: AttemptSupervisorRecord,
+): Promise<PendingReconnect> {
+  const requestId = randomUUID();
+  const acknowledgementPath = attemptControlAcknowledgementPath(
+    runtimeDirectory,
+    attempt.attemptId,
+  );
+  await unlink(acknowledgementPath).catch(() => undefined);
+  await publishAttemptControlRequest(
+    attemptControlRequestPath(runtimeDirectory, attempt.attemptId),
+    {
+      formatVersion: 1,
+      operation: "reconnect",
+      requestId,
+      attemptId: attempt.attemptId,
+      jobId: attempt.jobId,
+      ownershipFence: attempt.ownershipFence,
+    },
+  );
+  return {
+    requestId,
+    attempt,
+    identity: {
+      pid: record.supervisorPid,
+      startEvidence: record.supervisorStartEvidence,
+    },
+  };
+}
+
+async function reconnectAcknowledged(
+  runtimeDirectory: string,
+  pending: PendingReconnect,
+): Promise<boolean> {
+  const acknowledgement = await readAttemptControlAcknowledgement(
+    attemptControlAcknowledgementPath(
+      runtimeDirectory,
+      pending.attempt.attemptId,
+    ),
+  );
+  if (
+    acknowledgement === undefined ||
+    acknowledgement.requestId !== pending.requestId ||
+    acknowledgement.attemptId !== pending.attempt.attemptId ||
+    acknowledgement.jobId !== pending.attempt.jobId ||
+    acknowledgement.ownershipFence !== pending.attempt.ownershipFence ||
+    acknowledgement.supervisorPid !== pending.identity.pid ||
+    acknowledgement.supervisorStartEvidence !== pending.identity.startEvidence
+  ) {
+    return false;
+  }
+  return (await inspectProcessIdentity(pending.identity)).state === "alive";
+}
+
+export interface AttemptRecoveryOptions {
+  readonly monotonicNow?: () => number;
+  readonly wait?: (milliseconds: number) => Promise<void>;
+  readonly onProgress?: (retryAfterMs: number) => void;
+}
+
+export async function recoverAttemptSupervisors(
+  state: QueueState,
+  stateRoot: string,
+  supervision: HostConfiguration["supervision"],
+  options: AttemptRecoveryOptions = {},
+): Promise<void> {
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const wait = options.wait ?? delay;
+  await collectTerminalPackets(state, runtimeDirectory);
+  const deadline = monotonicNow() + supervision.reconciliationWindowMs;
+  const pending = new Map<string, PendingReconnect>();
+  const reconnected = new Set<string>();
+
+  for (;;) {
+    await collectTerminalPackets(state, runtimeDirectory);
+    const active = state.listActiveAttemptLeases();
+    if (active.length === 0) return;
+    const currentActiveIds = new Set(
+      active.map((attempt) => attempt.attemptId),
+    );
+    for (const attemptId of pending.keys()) {
+      if (!currentActiveIds.has(attemptId)) pending.delete(attemptId);
+    }
+    for (const attemptId of reconnected) {
+      if (!currentActiveIds.has(attemptId)) reconnected.delete(attemptId);
+    }
+    const activeIds = new Set(
+      active
+        .map((attempt) => attempt.attemptId)
+        .filter((attemptId) => !reconnected.has(attemptId)),
+    );
+
+    const records = await readSupervisorRecords(runtimeDirectory);
+    for (const attempt of active) {
+      if (reconnected.has(attempt.attemptId)) continue;
+      const existing = pending.get(attempt.attemptId);
+      if (existing !== undefined) {
+        if (await reconnectAcknowledged(runtimeDirectory, existing)) {
+          state.heartbeatAttemptLease(
+            attempt.attemptId,
+            attempt.ownershipFence,
+          );
+          pending.delete(attempt.attemptId);
+          reconnected.add(attempt.attemptId);
+          activeIds.delete(attempt.attemptId);
+        }
+        continue;
+      }
+      const record = records.get(attempt.attemptId);
+      if (
+        matchingSupervisor(attempt, record) &&
+        (await supervisorIsAlive(record))
+      ) {
+        pending.set(
+          attempt.attemptId,
+          await requestReconnect(runtimeDirectory, attempt, record),
+        );
+      }
+    }
+
+    if (activeIds.size === 0) return;
+    const remaining = Math.max(0, Math.ceil(deadline - monotonicNow()));
+    options.onProgress?.(remaining);
+    if (remaining === 0) return;
+    await wait(Math.min(POLL_INTERVAL_MS, remaining));
+  }
+}
+
 export function startAttemptRunner(
   state: QueueState,
   stateRoot: string,
   commandIdentity: AttemptCommandIdentity,
   readinessContext: DefinitionReadinessContext,
+  clock?: QueueClock,
 ): AttemptRunner {
   let stopped = false;
   let ticking = false;
+  const monotonicNow =
+    clock?.monotonicNow?.bind(clock) ?? (() => performance.now());
+  const observedHeartbeats = new Map<string, ObservedHeartbeat>();
+  const pendingReconnects = new Map<string, PendingReconnect>();
+  const reconciliationDeadlines = new Map<string, number>();
 
-  const collectTerminalPackets = async (): Promise<void> => {
-    const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
-    const names = await readdir(runtimeDirectory);
-    for (const name of names) {
-      if (!isTerminalPacketFileName(name)) continue;
-      const path = `${runtimeDirectory}/${name}`;
-      const packet = await readTerminalAttemptPacket(path);
-      if (packet === undefined) continue;
-      if (state.finalizeAttempt(packet) !== "ignored") {
-        await unlink(path).catch(() => undefined);
+  const reconcileSupervisors = async (
+    runtimeDirectory: string,
+  ): Promise<void> => {
+    const records = await readSupervisorRecords(runtimeDirectory);
+    const active = state.listActiveAttemptLeases();
+    const activeIds = new Set(active.map((attempt) => attempt.attemptId));
+    for (const attemptId of observedHeartbeats.keys()) {
+      if (activeIds.has(attemptId)) continue;
+      observedHeartbeats.delete(attemptId);
+      pendingReconnects.delete(attemptId);
+      reconciliationDeadlines.delete(attemptId);
+    }
+    const now = monotonicNow();
+    const supervision = readinessContext.hostConfiguration.supervision;
+    for (const attempt of active) {
+      const record = records.get(attempt.attemptId);
+      const observed = observedHeartbeats.get(attempt.attemptId) ?? {
+        sequence: 0,
+        observedAt: now,
+      };
+      observedHeartbeats.set(attempt.attemptId, observed);
+
+      if (
+        matchingSupervisor(attempt, record) &&
+        record.heartbeatSequence !== observed.sequence &&
+        (await supervisorIsAlive(record))
+      ) {
+        state.heartbeatAttemptLease(attempt.attemptId, attempt.ownershipFence);
+        observedHeartbeats.set(attempt.attemptId, {
+          sequence: record.heartbeatSequence,
+          observedAt: now,
+        });
+        pendingReconnects.delete(attempt.attemptId);
+        reconciliationDeadlines.delete(attempt.attemptId);
+        continue;
       }
+
+      if (now - observed.observedAt < supervision.leaseStaleAfterMs) continue;
+      const deadline =
+        reconciliationDeadlines.get(attempt.attemptId) ??
+        now + supervision.reconciliationWindowMs;
+      reconciliationDeadlines.set(attempt.attemptId, deadline);
+      const pending = pendingReconnects.get(attempt.attemptId);
+      if (pending !== undefined) {
+        if (await reconnectAcknowledged(runtimeDirectory, pending)) {
+          state.heartbeatAttemptLease(
+            attempt.attemptId,
+            attempt.ownershipFence,
+          );
+          observedHeartbeats.set(attempt.attemptId, {
+            sequence: record?.heartbeatSequence ?? observed.sequence,
+            observedAt: now,
+          });
+          pendingReconnects.delete(attempt.attemptId);
+          reconciliationDeadlines.delete(attempt.attemptId);
+        }
+        continue;
+      }
+      if (
+        now < deadline &&
+        matchingSupervisor(attempt, record) &&
+        (await supervisorIsAlive(record))
+      ) {
+        pendingReconnects.set(
+          attempt.attemptId,
+          await requestReconnect(runtimeDirectory, attempt, record),
+        );
+      }
+      // Issue #17 owns the terminal unknown outcome and Execution hold when
+      // this reconciliation window closes without matching live evidence.
     }
   };
 
@@ -87,19 +393,20 @@ export function startAttemptRunner(
     if (stopped || ticking) return;
     ticking = true;
     try {
-      await collectTerminalPackets();
+      const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+      await collectTerminalPackets(state, runtimeDirectory);
+      await reconcileSupervisors(runtimeDirectory);
       await launchOne();
     } catch {
-      // Durable launch and recovery diagnostics are introduced with reconciliation.
+      // A claimed Job remains running and fenced. A later tick or daemon
+      // restart retries evidence collection without launching it again.
     } finally {
       ticking = false;
     }
   };
 
   void tick();
-  const timer = setInterval(() => {
-    void tick();
-  }, POLL_INTERVAL_MS);
+  const timer = setInterval(() => void tick(), POLL_INTERVAL_MS);
   timer.unref();
 
   return {

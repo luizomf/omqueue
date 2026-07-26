@@ -905,6 +905,22 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+async function createVersion11Database(path: string): Promise<void> {
+  await createVersion10Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      DROP INDEX attempts_running_lease;
+      ALTER TABLE attempts DROP COLUMN lease_heartbeat_at;
+      DELETE FROM omqueue_schema_migrations WHERE version = 12;
+      PRAGMA user_version = 11;
+    `);
+  } finally {
+    database.close();
+  }
+}
+
 function inspectDefinitionTables(path: string): {
   readonly definitions: boolean;
   readonly definitionRevisions: boolean;
@@ -1173,6 +1189,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 10,
+        toVersion: 11,
+      },
+      {
+        fromVersion: 11,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1327,7 +1347,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   });
 });
 
@@ -1352,7 +1372,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -1473,7 +1493,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     );
   } finally {
     migrated.close();
@@ -1791,6 +1811,126 @@ test("populated schema version 10 gains immutable resource-limit outcomes withou
     );
   } finally {
     migrated.close();
+  }
+});
+
+test("populated schema version 11 gains durable Attempt leases without rewriting history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion11Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const before = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  let original: Record<string, unknown>;
+  try {
+    original = {
+      ...(before
+        .prepare(
+          "SELECT attempt_id, job_id, state, outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+        )
+        .get() as Record<string, unknown>),
+    };
+  } finally {
+    before.close();
+  }
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 11);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 11);
+
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            "SELECT attempt_id, job_id, state, outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+          )
+          .get() as Record<string, unknown>),
+      },
+      original,
+    );
+    const columns = (
+      migrated.prepare("PRAGMA table_info(attempts)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map((column) => column.name);
+    assert.ok(columns.includes("lease_heartbeat_at"));
+    assert.equal(
+      (
+        migrated
+          .prepare(
+            "SELECT lease_heartbeat_at AS heartbeat FROM attempts WHERE attempt_id = 'version-8-attempt'",
+          )
+          .get() as { readonly heartbeat: string | null }
+      ).heartbeat,
+      null,
+    );
+    assert.ok(
+      migrated
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'attempts_running_lease'",
+        )
+        .get() !== undefined,
+    );
+  } finally {
+    migrated.close();
+  }
+});
+
+test("a failed schema version 11 lease migration rolls back without changing Attempt history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion11Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 12) {
+          throw new Error("deterministic lease migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+
+  assert.equal(inspectDatabase(installation.databasePath).version, 11);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const columns = (
+      rolledBack.prepare("PRAGMA table_info(attempts)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map((column) => column.name);
+    assert.equal(columns.includes("lease_heartbeat_at"), false);
+    assert.deepEqual(
+      {
+        ...(rolledBack
+          .prepare(
+            "SELECT attempt_id, state, outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        attempt_id: "version-8-attempt",
+        state: "succeeded",
+        outcome_code: "COMMAND_SUCCEEDED",
+      },
+    );
+  } finally {
+    rolledBack.close();
   }
 });
 

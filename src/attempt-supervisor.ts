@@ -1,15 +1,23 @@
 import { spawn } from "node:child_process";
 import { readFile, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import { finished } from "node:stream/promises";
 import { Transform } from "node:stream";
 import {
+  attemptControlAcknowledgementPath,
+  attemptControlRequestPath,
+  attemptSupervisorPath,
   parseAttemptLaunch,
+  publishAttemptControlAcknowledgement,
+  publishAttemptSupervisorRecord,
   publishTerminalAttemptPacket,
+  readAttemptControlRequest,
   type AttemptOutcomeCode,
   type TerminalAttemptPacket,
 } from "./attempt-protocol.js";
 import {
   captureExclusiveProcessGroup,
+  captureProcessIdentity,
   terminateExclusiveProcessGroup,
   waitForExclusiveProcessGroupCompletion,
 } from "./process-identity.js";
@@ -252,61 +260,141 @@ async function main(): Promise<void> {
     return;
   }
   await unlink(launchPath).catch(() => undefined);
-  const execution = await execute(launch);
-  const publication = await validateResultPublication(launch.result);
-  if (publication.valid && publication.result === null) {
-    await removeAbsentResultPublication(launch.result).catch(() => undefined);
-  }
-  const oversizedResult =
-    publication.valid &&
-    publication.result !== null &&
-    publication.result.totalBytes > launch.resultArtifactByteLimit;
-  const retainedResult =
-    publication.valid && !oversizedResult ? publication.result : null;
-
-  let outcome: CommandExit;
-  if (execution.outputLimitExceeded) {
-    outcome = {
-      ...execution.commandExit,
-      outcomeCode: "OUTPUT_LIMIT_EXCEEDED",
-      diagnostic: `Combined stdout and stderr exceeded the ${launch.attemptOutputByteLimit}-byte Output limit.`,
-    };
-  } else if (!publication.valid) {
-    outcome = {
-      ...execution.commandExit,
-      outcomeCode: "RESULT_PUBLICATION_INVALID",
-      diagnostic: publication.diagnostic,
-    };
-  } else if (oversizedResult) {
-    outcome = {
-      ...execution.commandExit,
-      outcomeCode: "RESULT_LIMIT_EXCEEDED",
-      diagnostic: `Result artifact exceeds the ${launch.resultArtifactByteLimit}-byte Result limit.`,
-    };
-  } else {
-    outcome = execution.commandExit;
-  }
-
-  const packet: TerminalAttemptPacket = {
-    formatVersion: 1,
-    attemptId: launch.attemptId,
-    jobId: launch.jobId,
-    ownershipFence: launch.ownershipFence,
-    finishedAt: new Date().toISOString(),
-    ...outcome,
-    output: {
-      stdout: {
-        artifactId: launch.output.stdout.artifactId,
-        totalBytes: await outputFileByteLength(launch.output.stdout.path),
-      },
-      stderr: {
-        artifactId: launch.output.stderr.artifactId,
-        totalBytes: await outputFileByteLength(launch.output.stderr.path),
-      },
-    },
-    result: retainedResult,
+  const runtimeDirectory = dirname(launch.terminalPacketPath);
+  const supervisorPath = attemptSupervisorPath(
+    runtimeDirectory,
+    launch.attemptId,
+  );
+  const controlPath = attemptControlRequestPath(
+    runtimeDirectory,
+    launch.attemptId,
+  );
+  const acknowledgementPath = attemptControlAcknowledgementPath(
+    runtimeDirectory,
+    launch.attemptId,
+  );
+  const supervisorIdentity = await captureProcessIdentity(process.pid);
+  let heartbeatSequence = 0;
+  let heartbeatWork: Promise<void> | undefined;
+  const publishHeartbeat = async (): Promise<void> => {
+    const nextSequence = heartbeatSequence + 1;
+    await publishAttemptSupervisorRecord(supervisorPath, {
+      formatVersion: 1,
+      attemptId: launch.attemptId,
+      jobId: launch.jobId,
+      ownershipFence: launch.ownershipFence,
+      supervisorPid: supervisorIdentity.pid,
+      supervisorStartEvidence: supervisorIdentity.startEvidence,
+      heartbeatSequence: nextSequence,
+      heartbeatAt: new Date().toISOString(),
+      terminalPacketPath: launch.terminalPacketPath,
+    });
+    heartbeatSequence = nextSequence;
   };
-  await publishTerminalAttemptPacket(launch.terminalPacketPath, packet);
+  await publishHeartbeat();
+  const heartbeatTimer = setInterval(() => {
+    if (heartbeatWork !== undefined) return;
+    heartbeatWork = publishHeartbeat()
+      .catch(() => undefined)
+      .finally(() => (heartbeatWork = undefined));
+  }, launch.leaseHeartbeatMs);
+  heartbeatTimer.unref();
+
+  let controlWork: Promise<void> | undefined;
+  const processControlRequest = async (): Promise<void> => {
+    const request = await readAttemptControlRequest(controlPath);
+    if (
+      request === undefined ||
+      request.attemptId !== launch.attemptId ||
+      request.jobId !== launch.jobId ||
+      request.ownershipFence !== launch.ownershipFence
+    ) {
+      return;
+    }
+    await publishAttemptControlAcknowledgement(acknowledgementPath, {
+      ...request,
+      supervisorPid: supervisorIdentity.pid,
+      supervisorStartEvidence: supervisorIdentity.startEvidence,
+      heartbeatSequence,
+    });
+    await unlink(controlPath).catch(() => undefined);
+  };
+  const controlTimer = setInterval(() => {
+    if (controlWork !== undefined) return;
+    controlWork = processControlRequest()
+      .catch(() => undefined)
+      .finally(() => (controlWork = undefined));
+  }, 50);
+  controlTimer.unref();
+
+  try {
+    const execution = await execute(launch);
+    const publication = await validateResultPublication(launch.result);
+    if (publication.valid && publication.result === null) {
+      await removeAbsentResultPublication(launch.result).catch(() => undefined);
+    }
+    const oversizedResult =
+      publication.valid &&
+      publication.result !== null &&
+      publication.result.totalBytes > launch.resultArtifactByteLimit;
+    const retainedResult =
+      publication.valid && !oversizedResult ? publication.result : null;
+
+    let outcome: CommandExit;
+    if (execution.outputLimitExceeded) {
+      outcome = {
+        ...execution.commandExit,
+        outcomeCode: "OUTPUT_LIMIT_EXCEEDED",
+        diagnostic: `Combined stdout and stderr exceeded the ${launch.attemptOutputByteLimit}-byte Output limit.`,
+      };
+    } else if (!publication.valid) {
+      outcome = {
+        ...execution.commandExit,
+        outcomeCode: "RESULT_PUBLICATION_INVALID",
+        diagnostic: publication.diagnostic,
+      };
+    } else if (oversizedResult) {
+      outcome = {
+        ...execution.commandExit,
+        outcomeCode: "RESULT_LIMIT_EXCEEDED",
+        diagnostic: `Result artifact exceeds the ${launch.resultArtifactByteLimit}-byte Result limit.`,
+      };
+    } else {
+      outcome = execution.commandExit;
+    }
+
+    const packet: TerminalAttemptPacket = {
+      formatVersion: 1,
+      attemptId: launch.attemptId,
+      jobId: launch.jobId,
+      ownershipFence: launch.ownershipFence,
+      finishedAt: new Date().toISOString(),
+      ...outcome,
+      output: {
+        stdout: {
+          artifactId: launch.output.stdout.artifactId,
+          totalBytes: await outputFileByteLength(launch.output.stdout.path),
+        },
+        stderr: {
+          artifactId: launch.output.stderr.artifactId,
+          totalBytes: await outputFileByteLength(launch.output.stderr.path),
+        },
+      },
+      result: retainedResult,
+    };
+    clearInterval(controlTimer);
+    clearInterval(heartbeatTimer);
+    await Promise.all([heartbeatWork, controlWork]);
+    await publishTerminalAttemptPacket(launch.terminalPacketPath, packet);
+    await Promise.all([
+      unlink(supervisorPath).catch(() => undefined),
+      unlink(controlPath).catch(() => undefined),
+      unlink(acknowledgementPath).catch(() => undefined),
+    ]);
+  } finally {
+    clearInterval(controlTimer);
+    clearInterval(heartbeatTimer);
+  }
 }
 
 void main().catch(() => {
