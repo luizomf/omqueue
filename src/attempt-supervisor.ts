@@ -6,6 +6,10 @@ import {
   type AttemptOutcomeCode,
   type TerminalAttemptPacket,
 } from "./attempt-protocol.js";
+import {
+  captureExclusiveProcessGroup,
+  waitForExclusiveProcessGroupCompletion,
+} from "./process-identity.js";
 
 interface CommandExit {
   readonly outcomeCode: AttemptOutcomeCode;
@@ -98,7 +102,9 @@ async function main(): Promise<void> {
     return;
   }
   await unlink(launchPath).catch(() => undefined);
+  const processGroup = await captureExclusiveProcessGroup();
   const result = await execute(launch);
+  await waitForExclusiveProcessGroupCompletion(processGroup);
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,
     attemptId: launch.attemptId,

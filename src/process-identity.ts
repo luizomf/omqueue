@@ -1,0 +1,286 @@
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+
+const PROCESS_GROUP_POLL_INTERVAL_MS = 50;
+
+export interface ProcessIdentity {
+  readonly pid: number;
+  readonly startEvidence: string;
+}
+
+export interface ProcessSnapshot extends ProcessIdentity {
+  readonly processGroupId: number;
+  readonly state: string;
+}
+
+export type ProcessIdentityInspection =
+  | { readonly state: "alive"; readonly snapshot: ProcessSnapshot }
+  | { readonly state: "dead" }
+  | { readonly state: "reused"; readonly snapshot: ProcessSnapshot }
+  | { readonly state: "unverified" };
+
+export interface ExclusiveProcessGroup {
+  readonly processGroupId: number;
+  readonly supervisorIdentity: ProcessIdentity;
+}
+
+function isNodeError(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function positiveInteger(value: string, description: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${description}`);
+  }
+  return parsed;
+}
+
+function linuxStatFields(stat: string): readonly string[] {
+  const commandEnd = stat.lastIndexOf(")");
+  if (commandEnd < 0) throw new Error("Linux process stat is malformed");
+  return stat
+    .slice(commandEnd + 2)
+    .trim()
+    .split(/\s+/u);
+}
+
+let linuxBootId: Promise<string> | undefined;
+
+async function readLinuxBootId(): Promise<string> {
+  linuxBootId ??= readFile("/proc/sys/kernel/random/boot_id", "utf8").then(
+    (value) => value.trim(),
+  );
+  return linuxBootId;
+}
+
+async function readLinuxProcessSnapshot(pid: number): Promise<ProcessSnapshot> {
+  const [stat, bootId] = await Promise.all([
+    readFile(`/proc/${pid}/stat`, "utf8"),
+    readLinuxBootId(),
+  ]);
+  const fields = linuxStatFields(stat);
+  const state = fields[0];
+  const processGroup = fields[2];
+  const startTicks = fields[19];
+  if (
+    state === undefined ||
+    state.length === 0 ||
+    processGroup === undefined ||
+    startTicks === undefined
+  ) {
+    throw new Error("Linux process identity is unavailable");
+  }
+  return {
+    pid,
+    processGroupId: positiveInteger(processGroup, "Linux process group"),
+    state,
+    startEvidence: `linux:${bootId}:${startTicks}`,
+  };
+}
+
+async function runPs(arguments_: readonly string[]): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn("/bin/ps", arguments_, {
+      detached: true,
+      env: { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => (stdout += chunk));
+    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) {
+        resolve(stdout);
+      } else {
+        reject(
+          new Error(
+            `ps could not inspect process state (${code ?? "signal"}): ${stderr.trim()}`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+async function readDarwinProcessSnapshot(
+  pid: number,
+): Promise<ProcessSnapshot> {
+  const output = (
+    await runPs(["-o", "pid=,pgid=,state=,lstart=", "-p", String(pid)])
+  ).trim();
+  const fields = output.split(/\s+/u);
+  const observedPid = fields[0];
+  const processGroup = fields[1];
+  const state = fields[2];
+  const start = fields.slice(3).join(" ");
+  if (
+    fields.length !== 8 ||
+    observedPid === undefined ||
+    processGroup === undefined ||
+    state === undefined ||
+    state.length === 0 ||
+    start.length === 0
+  ) {
+    throw new Error("macOS process identity is unavailable");
+  }
+  const parsedPid = positiveInteger(observedPid, "macOS process PID");
+  if (parsedPid !== pid) throw new Error("macOS process PID changed");
+  return {
+    pid,
+    processGroupId: positiveInteger(processGroup, "macOS process group"),
+    state,
+    startEvidence: `darwin:${start}`,
+  };
+}
+
+async function readProcessSnapshot(pid: number): Promise<ProcessSnapshot> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new Error("Process PID must be a positive safe integer");
+  }
+  if (process.platform === "linux") return readLinuxProcessSnapshot(pid);
+  if (process.platform === "darwin") return readDarwinProcessSnapshot(pid);
+  throw new Error(`unsupported platform ${process.platform}`);
+}
+
+export async function captureProcessIdentity(
+  pid: number,
+): Promise<ProcessIdentity> {
+  const snapshot = await readProcessSnapshot(pid);
+  return { pid: snapshot.pid, startEvidence: snapshot.startEvidence };
+}
+
+export async function inspectProcessIdentity(
+  identity: ProcessIdentity,
+): Promise<ProcessIdentityInspection> {
+  try {
+    const snapshot = await readProcessSnapshot(identity.pid);
+    return snapshot.startEvidence === identity.startEvidence
+      ? { state: "alive", snapshot }
+      : { state: "reused", snapshot };
+  } catch {
+    try {
+      process.kill(identity.pid, 0);
+      return { state: "unverified" };
+    } catch (error) {
+      return isNodeError(error) && error.code === "ESRCH"
+        ? { state: "dead" }
+        : { state: "unverified" };
+    }
+  }
+}
+
+async function listProcessGroupCandidates(
+  processGroupId: number,
+  supervisorPid: number,
+): Promise<readonly number[]> {
+  const output = await runPs(["-axo", "pid=,pgid=,state="]);
+  const candidates: number[] = [];
+  for (const line of output.split("\n")) {
+    const fields = line.trim().split(/\s+/u);
+    if (fields.length !== 3) continue;
+    const [pidText, groupText, state] = fields;
+    if (pidText === undefined || groupText === undefined || state === undefined)
+      continue;
+    const pid = Number(pidText);
+    const group = Number(groupText);
+    if (
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      group === processGroupId &&
+      pid !== supervisorPid &&
+      !state.startsWith("Z")
+    ) {
+      candidates.push(pid);
+    }
+  }
+  return candidates;
+}
+
+async function requireOwnedGroupSupervisor(
+  group: ExclusiveProcessGroup,
+): Promise<void> {
+  const inspection = await inspectProcessIdentity(group.supervisorIdentity);
+  if (
+    inspection.state !== "alive" ||
+    inspection.snapshot.processGroupId !== group.processGroupId
+  ) {
+    throw new Error("Attempt process-group ownership could not be verified");
+  }
+}
+
+async function hasVerifiedLiveGroupMember(
+  group: ExclusiveProcessGroup,
+): Promise<boolean> {
+  await requireOwnedGroupSupervisor(group);
+  const candidates = await listProcessGroupCandidates(
+    group.processGroupId,
+    group.supervisorIdentity.pid,
+  );
+  for (const pid of candidates) {
+    let identity: ProcessIdentity;
+    try {
+      identity = await captureProcessIdentity(pid);
+    } catch {
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if (isNodeError(error) && error.code === "ESRCH") continue;
+      }
+      throw new Error("Attempt process identity could not be verified");
+    }
+    const inspection = await inspectProcessIdentity(identity);
+    if (inspection.state === "dead" || inspection.state === "reused") continue;
+    if (inspection.state === "unverified") {
+      throw new Error("Attempt process identity could not be verified");
+    }
+    if (
+      inspection.snapshot.processGroupId === group.processGroupId &&
+      !inspection.snapshot.state.startsWith("Z")
+    ) {
+      return true;
+    }
+  }
+  await requireOwnedGroupSupervisor(group);
+  // A member observed in the group may have forked immediately before exiting.
+  // Require a later empty snapshot before declaring the Runner tree complete.
+  return candidates.length > 0;
+}
+
+export async function captureExclusiveProcessGroup(): Promise<ExclusiveProcessGroup> {
+  const supervisorIdentity = await captureProcessIdentity(process.pid);
+  const inspection = await inspectProcessIdentity(supervisorIdentity);
+  if (
+    inspection.state !== "alive" ||
+    inspection.snapshot.processGroupId !== process.pid
+  ) {
+    throw new Error(
+      "Attempt supervisor does not own an exclusive process group",
+    );
+  }
+  return {
+    processGroupId: inspection.snapshot.processGroupId,
+    supervisorIdentity,
+  };
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+export async function waitForExclusiveProcessGroupCompletion(
+  group: ExclusiveProcessGroup,
+): Promise<void> {
+  for (;;) {
+    if (await hasVerifiedLiveGroupMember(group)) {
+      await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
+      continue;
+    }
+    await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
+    if (!(await hasVerifiedLiveGroupMember(group))) return;
+  }
+}
