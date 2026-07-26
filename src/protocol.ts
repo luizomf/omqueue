@@ -19,12 +19,15 @@ import {
 import type {
   DefinitionApplyExport,
   DefinitionApplyResult,
+  DefinitionArchiveResult,
+  DefinitionDisableResult,
   DefinitionEnableResult,
   DefinitionInspectResult,
   DefinitionListPage,
   DefinitionRevisionListPage,
   DefinitionListCursor,
   DefinitionRevisionsCursor,
+  DefinitionRestoreResult,
   QueueState,
 } from "./definition-store.js";
 import {
@@ -122,6 +125,27 @@ interface ProtocolDefinitionEnableRequest {
   readonly definitionId: string;
 }
 
+interface ProtocolDefinitionDisableRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition disable";
+  readonly definitionId: string;
+}
+
+interface ProtocolDefinitionArchiveRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition archive";
+  readonly definitionId: string;
+}
+
+interface ProtocolDefinitionRestoreRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition restore";
+  readonly definitionId: string;
+}
+
 interface ProtocolTriggerRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -149,6 +173,9 @@ type ProtocolRequest =
   | ProtocolDefinitionRevisionsRequest
   | ProtocolDefinitionReadinessRequest
   | ProtocolDefinitionEnableRequest
+  | ProtocolDefinitionDisableRequest
+  | ProtocolDefinitionArchiveRequest
+  | ProtocolDefinitionRestoreRequest
   | ProtocolDefinitionExportRequest
   | ProtocolTriggerRequest;
 
@@ -171,6 +198,9 @@ type ProtocolSuccessResult =
   | QueueStatus
   | DefinitionApplyResult
   | DefinitionEnableResult
+  | DefinitionDisableResult
+  | DefinitionArchiveResult
+  | DefinitionRestoreResult
   | DefinitionInspectResult
   | DefinitionListResponse
   | DefinitionRevisionsResponse
@@ -1138,6 +1168,27 @@ function parseTriggerRequest(
   };
 }
 
+function parseLifecycleRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+  operation: "definition disable" | "definition archive" | "definition restore",
+):
+  | ProtocolDefinitionDisableRequest
+  | ProtocolDefinitionArchiveRequest
+  | ProtocolDefinitionRestoreRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "definitionId"],
+    requestId,
+  );
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation,
+    definitionId: parseDefinitionId(parsed.definitionId, "/definitionId"),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseEnableRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -1348,6 +1399,13 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "definition enable") {
     return parseEnableRequest(parsed, requestId);
   }
+  if (
+    parsed.operation === "definition disable" ||
+    parsed.operation === "definition archive" ||
+    parsed.operation === "definition restore"
+  ) {
+    return parseLifecycleRequest(parsed, requestId, parsed.operation);
+  }
   if (parsed.operation === "definition export") {
     return parseExportRequest(parsed, requestId);
   }
@@ -1362,9 +1420,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export | trigger",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export | trigger.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | trigger.",
     ),
     requestId,
   );
@@ -1545,6 +1603,12 @@ export function createQueueProtocolServer(
           result = definitionState.applyDefinition(request.definition);
         } else if (request.operation === "definition enable") {
           result = definitionState.enableDefinition(request.definitionId);
+        } else if (request.operation === "definition disable") {
+          result = definitionState.disableDefinition(request.definitionId);
+        } else if (request.operation === "definition archive") {
+          result = definitionState.archiveDefinition(request.definitionId);
+        } else if (request.operation === "definition restore") {
+          result = definitionState.restoreDefinition(request.definitionId);
         } else if (request.operation === "definition inspect") {
           result = definitionState.inspectDefinition(
             request.definitionId,
@@ -1841,8 +1905,10 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) > 0;
 }
 
-function isDefinitionStatus(value: unknown): value is "disabled" | "enabled" {
-  return value === "disabled" || value === "enabled";
+function isDefinitionStatus(
+  value: unknown,
+): value is "disabled" | "enabled" | "archived" {
+  return value === "disabled" || value === "enabled" || value === "archived";
 }
 
 function isDefinitionApplyResult(
@@ -1869,6 +1935,21 @@ function isDefinitionEnableResult(
     value.definitionId.length > 0 &&
     isPositiveSafeInteger(value.revision) &&
     value.status === "enabled" &&
+    typeof value.changed === "boolean"
+  );
+}
+
+function isDefinitionLifecycleResult(
+  value: unknown,
+  expectedStatuses: readonly ("disabled" | "archived")[],
+): value is
+  DefinitionDisableResult | DefinitionArchiveResult | DefinitionRestoreResult {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    expectedStatuses.some((status) => value.status === status) &&
     typeof value.changed === "boolean"
   );
 }
@@ -2303,6 +2384,54 @@ export async function requestQueueDefinitionEnable(
       definitionId,
     },
     isDefinitionEnableResult,
+  );
+}
+
+export async function requestQueueDefinitionDisable(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+): Promise<DefinitionDisableResult> {
+  return requestWithShape<DefinitionDisableResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition disable",
+      definitionId,
+    },
+    (value): value is DefinitionDisableResult =>
+      isDefinitionLifecycleResult(value, ["disabled", "archived"]),
+  );
+}
+
+export async function requestQueueDefinitionArchive(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+): Promise<DefinitionArchiveResult> {
+  return requestWithShape<DefinitionArchiveResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition archive",
+      definitionId,
+    },
+    (value): value is DefinitionArchiveResult =>
+      isDefinitionLifecycleResult(value, ["archived"]),
+  );
+}
+
+export async function requestQueueDefinitionRestore(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+): Promise<DefinitionRestoreResult> {
+  return requestWithShape<DefinitionRestoreResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition restore",
+      definitionId,
+    },
+    (value): value is DefinitionRestoreResult =>
+      isDefinitionLifecycleResult(value, ["disabled"]),
   );
 }
 

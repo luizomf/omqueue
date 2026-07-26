@@ -73,6 +73,27 @@ export interface DefinitionEnableResult {
   readonly changed: boolean;
 }
 
+export interface DefinitionDisableResult {
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly status: "disabled" | "archived";
+  readonly changed: boolean;
+}
+
+export interface DefinitionArchiveResult {
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly status: "archived";
+  readonly changed: boolean;
+}
+
+export interface DefinitionRestoreResult {
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly status: "disabled";
+  readonly changed: boolean;
+}
+
 export interface DefinitionListPage {
   readonly definitions: readonly DefinitionSummary[];
   readonly hasMore: boolean;
@@ -104,6 +125,7 @@ interface DefinitionSummaryRow {
   readonly definition_id: string;
   readonly current_revision: number;
   readonly status: string;
+  readonly archived_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -133,6 +155,7 @@ interface DefinitionRevisionRow {
   readonly revision: number;
   readonly current_revision: number;
   readonly status: string;
+  readonly archived_at: string | null;
   readonly created_at: string;
   readonly command_executable: string;
   readonly command_arguments_json: string;
@@ -162,6 +185,9 @@ export type TriggerAdmissionResult =
 export interface QueueState {
   applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult;
   enableDefinition(definitionId: string): DefinitionEnableResult;
+  disableDefinition(definitionId: string): DefinitionDisableResult;
+  archiveDefinition(definitionId: string): DefinitionArchiveResult;
+  restoreDefinition(definitionId: string): DefinitionRestoreResult;
   inspectDefinition(
     definitionId: string,
     revision?: number,
@@ -275,7 +301,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseDefinitionStatus(value: unknown, path: string): DefinitionStatus {
+function parseDefinitionStatus(
+  value: unknown,
+  archivedAt: unknown,
+  path: string,
+): DefinitionStatus {
+  if (archivedAt !== null) {
+    if (value !== "disabled" || typeof archivedAt !== "string") {
+      throw malformedDefinitionState(
+        path,
+        "archived Definition must retain disabled admission status and an archive instant",
+      );
+    }
+    parseExactUtcInstant(archivedAt, "archivedAt");
+    return "archived";
+  }
   if (value === "disabled" || value === "enabled") return value;
   throw malformedDefinitionState(path, "expected 'disabled' or 'enabled'");
 }
@@ -322,7 +362,7 @@ function inspectRevisionRow(
       row.current_revision,
       "currentRevision",
     ),
-    status: parseDefinitionStatus(row.status, "status"),
+    status: parseDefinitionStatus(row.status, row.archived_at, "status"),
     createdAt: row.created_at,
     command: {
       executable: row.command_executable,
@@ -500,6 +540,33 @@ function definitionDisabledForTrigger(
   });
 }
 
+function definitionArchived(
+  definitionId: string,
+  revision: number,
+  operation: "definition enable" | "trigger",
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "DEFINITION_ARCHIVED",
+    message: "Archived Definition cannot accept this operation.",
+    evidence: { definitionId, revision, status: "archived", operation },
+    nextAction:
+      "Restore the Definition, make it ready, and explicitly enable it before retrying.",
+  });
+}
+
+function definitionNotArchived(
+  definitionId: string,
+  revision: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "DEFINITION_NOT_ARCHIVED",
+    message: "Enabled Definition cannot be restored.",
+    evidence: { definitionId, revision, status: "enabled" },
+    nextAction:
+      "Archive the Definition before restoring it, or leave the enabled Definition unchanged.",
+  });
+}
+
 function triggerInputTooLarge(
   definitionId: string,
   revision: number,
@@ -631,9 +698,10 @@ function insertEventStatement(database: DatabaseSync) {
 
 function listDefinitionsStatement(database: DatabaseSync) {
   return database.prepare(`
-    SELECT definition_id, current_revision, status, created_at, updated_at
+    SELECT definition_id, current_revision, status, archived_at, created_at, updated_at
       FROM definitions
-     WHERE (? IS NULL OR definition_id > ?)
+     WHERE archived_at IS NULL
+       AND (? IS NULL OR definition_id > ?)
      ORDER BY definition_id ASC
      LIMIT ?
   `);
@@ -656,6 +724,7 @@ function inspectLatestStatement(database: DatabaseSync) {
       d.definition_id,
       d.current_revision,
       d.status,
+      d.archived_at,
       r.revision,
       r.created_at,
       r.command_executable,
@@ -682,6 +751,7 @@ function inspectRevisionStatement(database: DatabaseSync) {
     SELECT
       d.current_revision,
       d.status,
+      d.archived_at,
       r.definition_id,
       r.revision,
       r.created_at,
@@ -705,7 +775,7 @@ function inspectRevisionStatement(database: DatabaseSync) {
 
 function definitionSummaryStatement(database: DatabaseSync) {
   return database.prepare(`
-    SELECT definition_id, current_revision, status, created_at, updated_at
+    SELECT definition_id, current_revision, status, archived_at, created_at, updated_at
       FROM definitions
      WHERE definition_id = ?
   `);
@@ -728,7 +798,7 @@ function definitionRow(
   const row = definitionSummaryStatement(database).get(definitionId) as
     DefinitionSummaryRow | undefined;
   if (row === undefined) throw missingDefinition(definitionId);
-  parseDefinitionStatus(row.status, "status");
+  parseDefinitionStatus(row.status, row.archived_at, "status");
   return row;
 }
 
@@ -778,7 +848,7 @@ function toSummary(row: DefinitionSummaryRow): DefinitionSummary {
   return {
     definitionId: row.definition_id,
     currentRevision: row.current_revision,
-    status: parseDefinitionStatus(row.status, "status"),
+    status: parseDefinitionStatus(row.status, row.archived_at, "status"),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -825,6 +895,22 @@ export function openQueueState(
   const updateDefinitionStatusSql = database.prepare(`
     UPDATE definitions
        SET status = :status,
+           updated_at = :updatedAt
+     WHERE definition_id = :definitionId
+  `);
+
+  const archiveDefinitionSql = database.prepare(`
+    UPDATE definitions
+       SET status = 'disabled',
+           archived_at = :archivedAt,
+           updated_at = :updatedAt
+     WHERE definition_id = :definitionId
+  `);
+
+  const restoreDefinitionSql = database.prepare(`
+    UPDATE definitions
+       SET status = 'disabled',
+           archived_at = NULL,
            updated_at = :updatedAt
      WHERE definition_id = :definitionId
   `);
@@ -989,7 +1075,11 @@ export function openQueueState(
         database.exec("BEGIN IMMEDIATE");
         const definition = definitionRow(database, definitionId);
         const currentRevision = definition.current_revision;
-        const status = parseDefinitionStatus(definition.status, "status");
+        const status = parseDefinitionStatus(
+          definition.status,
+          definition.archived_at,
+          "status",
+        );
         const currentRow = revisionRow(database, definitionId, currentRevision);
 
         if (currentRow.definition_snapshot_hash === snapshotHash) {
@@ -1025,7 +1115,7 @@ export function openQueueState(
         );
         if (
           !readiness.ready &&
-          (status === "enabled" || hasDefinitionHostCeilingFinding(readiness))
+          (status !== "disabled" || hasDefinitionHostCeilingFinding(readiness))
         ) {
           throw readinessError(readiness, "definition apply");
         }
@@ -1084,7 +1174,11 @@ export function openQueueState(
         database.exec("BEGIN IMMEDIATE");
         const definition = definitionRow(database, definitionId);
         const currentRevision = definition.current_revision;
-        const status = parseDefinitionStatus(definition.status, "status");
+        const status = parseDefinitionStatus(
+          definition.status,
+          definition.archived_at,
+          "status",
+        );
 
         if (status === "enabled") {
           database.exec("COMMIT");
@@ -1094,6 +1188,13 @@ export function openQueueState(
             status: "enabled",
             changed: false,
           };
+        }
+        if (status === "archived") {
+          throw definitionArchived(
+            definitionId,
+            currentRevision,
+            "definition enable",
+          );
         }
 
         const currentDefinition = inspectRevisionRow(
@@ -1140,6 +1241,173 @@ export function openQueueState(
         throw definitionMutationFailure(
           "DEFINITION_STATE_MUTATION_FAILED",
           "Could not enable Definition.",
+          { definitionId },
+          error,
+        );
+      }
+    },
+    disableDefinition(definitionId) {
+      const now = nowIsoString();
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const definition = definitionRow(database, definitionId);
+        const currentRevision = definition.current_revision;
+        const status = parseDefinitionStatus(
+          definition.status,
+          definition.archived_at,
+          "status",
+        );
+
+        if (status === "disabled" || status === "archived") {
+          database.exec("COMMIT");
+          return {
+            definitionId,
+            revision: currentRevision,
+            status,
+            changed: false,
+          };
+        }
+
+        updateDefinitionStatusSql.run({
+          definitionId,
+          status: "disabled",
+          updatedAt: now,
+        });
+        insertEvent.run({
+          createdAt: now,
+          eventCode: "DEFINITION_DISABLED",
+          definitionId,
+          definitionRevision: currentRevision,
+          detailsJson: JSON.stringify({
+            definitionId,
+            revision: currentRevision,
+            status: "disabled",
+          }),
+        });
+        database.exec("COMMIT");
+        return {
+          definitionId,
+          revision: currentRevision,
+          status: "disabled",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "DEFINITION_STATE_MUTATION_FAILED",
+          "Could not disable Definition.",
+          { definitionId },
+          error,
+        );
+      }
+    },
+    archiveDefinition(definitionId) {
+      const now = nowIsoString();
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const definition = definitionRow(database, definitionId);
+        const currentRevision = definition.current_revision;
+        const status = parseDefinitionStatus(
+          definition.status,
+          definition.archived_at,
+          "status",
+        );
+
+        if (status === "archived") {
+          database.exec("COMMIT");
+          return {
+            definitionId,
+            revision: currentRevision,
+            status: "archived",
+            changed: false,
+          };
+        }
+
+        archiveDefinitionSql.run({
+          definitionId,
+          archivedAt: now,
+          updatedAt: now,
+        });
+        insertEvent.run({
+          createdAt: now,
+          eventCode: "DEFINITION_ARCHIVED",
+          definitionId,
+          definitionRevision: currentRevision,
+          detailsJson: JSON.stringify({
+            definitionId,
+            revision: currentRevision,
+            status: "archived",
+          }),
+        });
+        database.exec("COMMIT");
+        return {
+          definitionId,
+          revision: currentRevision,
+          status: "archived",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "DEFINITION_STATE_MUTATION_FAILED",
+          "Could not archive Definition.",
+          { definitionId },
+          error,
+        );
+      }
+    },
+    restoreDefinition(definitionId) {
+      const now = nowIsoString();
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const definition = definitionRow(database, definitionId);
+        const currentRevision = definition.current_revision;
+        const status = parseDefinitionStatus(
+          definition.status,
+          definition.archived_at,
+          "status",
+        );
+
+        if (status === "disabled") {
+          database.exec("COMMIT");
+          return {
+            definitionId,
+            revision: currentRevision,
+            status: "disabled",
+            changed: false,
+          };
+        }
+        if (status === "enabled") {
+          throw definitionNotArchived(definitionId, currentRevision);
+        }
+
+        restoreDefinitionSql.run({ definitionId, updatedAt: now });
+        insertEvent.run({
+          createdAt: now,
+          eventCode: "DEFINITION_RESTORED",
+          definitionId,
+          definitionRevision: currentRevision,
+          detailsJson: JSON.stringify({
+            definitionId,
+            revision: currentRevision,
+            status: "disabled",
+          }),
+        });
+        database.exec("COMMIT");
+        return {
+          definitionId,
+          revision: currentRevision,
+          status: "disabled",
+          changed: true,
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "DEFINITION_STATE_MUTATION_FAILED",
+          "Could not restore Definition.",
           { definitionId },
           error,
         );
@@ -1285,7 +1553,11 @@ export function openQueueState(
 
         const definition = definitionRow(database, definitionId);
         const currentRevision = definition.current_revision;
-        const status = parseDefinitionStatus(definition.status, "status");
+        const status = parseDefinitionStatus(
+          definition.status,
+          definition.archived_at,
+          "status",
+        );
         if (
           cursorExpectation !== undefined &&
           cursorExpectation.definitionRevision !== currentRevision
@@ -1295,6 +1567,9 @@ export function openQueueState(
         if (status !== "enabled") {
           if (cursorExpectation !== undefined) {
             throw staleTriggerValidationCursor(definitionId);
+          }
+          if (status === "archived") {
+            throw definitionArchived(definitionId, currentRevision, "trigger");
           }
           throw definitionDisabledForTrigger(definitionId, currentRevision);
         }

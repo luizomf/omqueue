@@ -21,6 +21,9 @@ node dist/src/bin.js status
 node dist/src/bin.js status --json
 node dist/src/bin.js definition apply definition.json --json
 node dist/src/bin.js definition enable <definition-id> --json
+node dist/src/bin.js definition disable <definition-id> --json
+node dist/src/bin.js definition archive <definition-id> --json
+node dist/src/bin.js definition restore <definition-id> --json
 node dist/src/bin.js definition inspect <definition-id> --json
 node dist/src/bin.js definition list --limit 25 --json
 node dist/src/bin.js definition revisions <definition-id> --json

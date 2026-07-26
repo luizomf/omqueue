@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 5;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 6;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -184,6 +184,24 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           WHERE job_id IS NOT NULL;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (5, 4);
+      `);
+    },
+  },
+  {
+    fromVersion: 5,
+    toVersion: 6,
+    purpose:
+      "add durable archived Definition lifecycle while preserving prior status",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE definitions
+          ADD COLUMN archived_at TEXT
+            CHECK (archived_at IS NULL OR status = 'disabled');
+        CREATE INDEX definitions_normal_discovery
+          ON definitions (definition_id)
+          WHERE archived_at IS NULL;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (6, 5);
       `);
     },
   },

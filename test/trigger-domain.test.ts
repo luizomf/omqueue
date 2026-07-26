@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -27,14 +27,16 @@ function definitionDocument(
     readonly baseRevision?: number;
     readonly triggerInputSchema?: unknown;
     readonly triggerInputBytes?: number;
+    readonly executable?: string;
+    readonly workingDirectory?: string;
     readonly arguments?: readonly string[];
   } = {},
 ) {
   return parseDefinitionApplyPayload({
     command: {
-      executable: process.execPath,
+      executable: overrides.executable ?? process.execPath,
       arguments: overrides.arguments ?? ["fixture"],
-      workingDirectory: tmpdir(),
+      workingDirectory: overrides.workingDirectory ?? tmpdir(),
     },
     triggerInputSchema:
       overrides.triggerInputSchema ??
@@ -332,6 +334,237 @@ test("SQLite Trigger admission binds one immutable Job and replays it across Def
     );
   } finally {
     mutationProbe.close();
+  }
+});
+
+test("disabling a Definition preserves accepted Jobs and appends one convergent lifecycle event", async (t) => {
+  const domain = await createDomain();
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const created = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(created.definitionId);
+  const queued = domain.state.triggerJob(
+    created.definitionId,
+    "queued-before-disable",
+    { count: 1, nested: { a: 1, b: 1 } },
+  );
+  const running = domain.state.triggerJob(
+    created.definitionId,
+    "running-before-disable",
+    { count: 2, nested: { a: 2, b: 2 } },
+  );
+  const retryWait = domain.state.triggerJob(
+    created.definitionId,
+    "retry-before-disable",
+    { count: 3, nested: { a: 3, b: 3 } },
+  );
+  assert.equal(queued.kind, "accepted");
+  assert.equal(running.kind, "accepted");
+  assert.equal(retryWait.kind, "accepted");
+  if (
+    queued.kind !== "accepted" ||
+    running.kind !== "accepted" ||
+    retryWait.kind !== "accepted"
+  ) {
+    assert.fail("expected accepted Jobs");
+  }
+
+  const fixture = new DatabaseSync(domain.databasePath);
+  try {
+    fixture
+      .prepare("UPDATE jobs SET state = 'running' WHERE job_id = ?")
+      .run(running.job.jobId);
+    fixture
+      .prepare("UPDATE jobs SET state = 'retry_wait' WHERE job_id = ?")
+      .run(retryWait.job.jobId);
+  } finally {
+    fixture.close();
+  }
+
+  const disabled = domain.state.disableDefinition(created.definitionId);
+  assert.deepEqual(disabled, {
+    definitionId: created.definitionId,
+    revision: 1,
+    status: "disabled",
+    changed: true,
+  });
+  assert.deepEqual(domain.state.disableDefinition(created.definitionId), {
+    ...disabled,
+    changed: false,
+  });
+  assert.throws(
+    () =>
+      domain.state.triggerJob(created.definitionId, "after-disable", {
+        count: 4,
+        nested: { a: 4, b: 4 },
+      }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_DISABLED",
+  );
+
+  const database = new DatabaseSync(domain.databasePath, { readOnly: true });
+  try {
+    const states = database
+      .prepare("SELECT state FROM jobs ORDER BY created_at, job_id")
+      .all() as unknown as ReadonlyArray<{ readonly state: string }>;
+    assert.deepEqual(states.map((row) => row.state).sort(), [
+      "queued",
+      "retry_wait",
+      "running",
+    ]);
+    const events = database
+      .prepare(
+        "SELECT event_code FROM queue_events WHERE definition_id = ? ORDER BY event_id",
+      )
+      .all(created.definitionId) as unknown as ReadonlyArray<{
+      readonly event_code: string;
+    }>;
+    assert.deepEqual(
+      events.map((row) => row.event_code),
+      [
+        "DEFINITION_APPLIED",
+        "DEFINITION_ENABLED",
+        "JOB_QUEUED",
+        "JOB_QUEUED",
+        "JOB_QUEUED",
+        "DEFINITION_DISABLED",
+      ],
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("archive removes normal discovery and restore requires a separate ready enable", async (t) => {
+  const domain = await createDomain();
+  const executable = join(domain.root, "fixture-tool");
+  await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await chmod(executable, 0o755);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const created = domain.state.applyDefinition(
+    definitionDocument({ executable, workingDirectory: domain.root }),
+  );
+  domain.state.enableDefinition(created.definitionId);
+  const accepted = domain.state.triggerJob(
+    created.definitionId,
+    "accepted-before-archive",
+    { count: 1, nested: { a: 1, b: 1 } },
+  );
+  assert.equal(accepted.kind, "accepted");
+
+  const archived = domain.state.archiveDefinition(created.definitionId);
+  assert.deepEqual(archived, {
+    definitionId: created.definitionId,
+    revision: 1,
+    status: "archived",
+    changed: true,
+  });
+  assert.deepEqual(domain.state.archiveDefinition(created.definitionId), {
+    ...archived,
+    changed: false,
+  });
+  assert.deepEqual(domain.state.listDefinitions(50).definitions, []);
+  assert.equal(
+    domain.state.inspectDefinition(created.definitionId).status,
+    "archived",
+  );
+  assert.deepEqual(
+    domain.state
+      .listDefinitionRevisions(created.definitionId, 50)
+      .revisions.map((revision) => revision.revision),
+    [1],
+  );
+  assert.deepEqual(
+    domain.state.triggerJob(created.definitionId, "accepted-before-archive", {
+      nested: { b: 1, a: 1 },
+      count: 1,
+    }),
+    accepted,
+  );
+  assert.throws(
+    () => domain.state.enableDefinition(created.definitionId),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_ARCHIVED",
+  );
+  assert.throws(
+    () =>
+      domain.state.triggerJob(created.definitionId, "while-archived", {
+        count: 2,
+        nested: { a: 2, b: 2 },
+      }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_ARCHIVED",
+  );
+
+  await rm(executable);
+  const restored = domain.state.restoreDefinition(created.definitionId);
+  assert.deepEqual(restored, {
+    definitionId: created.definitionId,
+    revision: 1,
+    status: "disabled",
+    changed: true,
+  });
+  assert.deepEqual(domain.state.restoreDefinition(created.definitionId), {
+    ...restored,
+    changed: false,
+  });
+  assert.equal(
+    domain.state.listDefinitions(50).definitions[0]?.status,
+    "disabled",
+  );
+  assert.throws(
+    () => domain.state.enableDefinition(created.definitionId),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_NOT_READY",
+  );
+
+  await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await chmod(executable, 0o755);
+  assert.equal(
+    domain.state.enableDefinition(created.definitionId).status,
+    "enabled",
+  );
+  const future = domain.state.triggerJob(
+    created.definitionId,
+    "after-explicit-enable",
+    { count: 3, nested: { a: 3, b: 3 } },
+  );
+  assert.equal(future.kind, "accepted");
+
+  const database = new DatabaseSync(domain.databasePath, { readOnly: true });
+  try {
+    const events = database
+      .prepare(
+        "SELECT event_code FROM queue_events WHERE definition_id = ? ORDER BY event_id",
+      )
+      .all(created.definitionId) as unknown as ReadonlyArray<{
+      readonly event_code: string;
+    }>;
+    assert.deepEqual(
+      events.map((row) => row.event_code),
+      [
+        "DEFINITION_APPLIED",
+        "DEFINITION_ENABLED",
+        "JOB_QUEUED",
+        "DEFINITION_ARCHIVED",
+        "DEFINITION_RESTORED",
+        "DEFINITION_ENABLED",
+        "JOB_QUEUED",
+      ],
+    );
+  } finally {
+    database.close();
   }
 });
 

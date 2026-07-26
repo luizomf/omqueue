@@ -15,11 +15,14 @@ import {
 import { parseDefinitionApplyDocument } from "./definition.js";
 import {
   requestQueueDefinitionApply,
+  requestQueueDefinitionArchive,
+  requestQueueDefinitionDisable,
   requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
+  requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
   requestQueueStatus,
   requestQueueTrigger,
@@ -64,7 +67,7 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|disable|archive|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
       "Run 'omqueue daemon run', 'omqueue status', 'omqueue trigger', or use 'omqueue definition' / 'omqueue config' commands.",
@@ -264,6 +267,40 @@ async function runDefinitionEnable(
     result.changed
       ? `Definition ${result.definitionId} enabled at revision ${result.revision}.\n`
       : `Definition ${result.definitionId} is already enabled at revision ${result.revision}.\n`,
+  );
+  return 0;
+}
+
+async function runDefinitionLifecycle(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+  operation: "disable" | "archive" | "restore",
+): Promise<number> {
+  const definitionId = positional[2];
+  if (definitionId === undefined || positional.length !== 3) {
+    throw usageDiagnostic();
+  }
+  const request =
+    operation === "disable"
+      ? requestQueueDefinitionDisable
+      : operation === "archive"
+        ? requestQueueDefinitionArchive
+        : requestQueueDefinitionRestore;
+  const result = await request(context.env, definitionId);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: `definition ${operation}`,
+      result,
+    });
+    return 0;
+  }
+  const action = result.changed
+    ? `${operation === "archive" ? "archived" : operation === "restore" ? "restored as disabled" : "disabled"} at`
+    : `is already ${result.status} at`;
+  context.io.stdout.write(
+    `Definition ${result.definitionId} ${action} revision ${result.revision}.\n`,
   );
   return 0;
 }
@@ -714,6 +751,18 @@ export async function runCli(
       }
       if (positional[1] === "enable") {
         return await runDefinitionEnable(positional, context, json);
+      }
+      if (
+        positional[1] === "disable" ||
+        positional[1] === "archive" ||
+        positional[1] === "restore"
+      ) {
+        return await runDefinitionLifecycle(
+          positional,
+          context,
+          json,
+          positional[1],
+        );
       }
       if (positional[1] === "inspect") {
         return await runDefinitionInspect(positional, context, json);

@@ -419,6 +419,103 @@ async function createVersion4Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion5Database(path: string): Promise<void> {
+  await createVersion4Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE TABLE jobs (
+        job_id TEXT PRIMARY KEY,
+        definition_id TEXT NOT NULL,
+        definition_revision INTEGER NOT NULL CHECK (definition_revision > 0),
+        state TEXT NOT NULL CHECK (state IN (
+          'queued', 'running', 'retry_wait', 'succeeded', 'failed',
+          'cancel_requested', 'cancelled', 'unknown'
+        )),
+        created_at TEXT NOT NULL,
+        queued_at TEXT NOT NULL,
+        trigger_input_json TEXT NOT NULL,
+        definition_snapshot_json TEXT NOT NULL,
+        UNIQUE (job_id, definition_id),
+        FOREIGN KEY (definition_id, definition_revision)
+          REFERENCES definition_revisions(definition_id, revision)
+          ON DELETE RESTRICT
+          ON UPDATE CASCADE
+      ) STRICT;
+      CREATE INDEX jobs_fifo_queued
+        ON jobs (state, queued_at, job_id);
+      CREATE INDEX jobs_by_definition_revision
+        ON jobs (definition_id, definition_revision, job_id);
+      CREATE TABLE trigger_idempotency_bindings (
+        idempotency_key TEXT PRIMARY KEY
+          CHECK (length(CAST(idempotency_key AS BLOB)) > 0),
+        definition_id TEXT NOT NULL,
+        job_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (job_id, definition_id)
+          REFERENCES jobs(job_id, definition_id)
+          ON DELETE RESTRICT
+          ON UPDATE RESTRICT
+      ) STRICT;
+      CREATE TRIGGER jobs_snapshot_immutable
+        BEFORE UPDATE OF
+          job_id,
+          definition_id,
+          definition_revision,
+          created_at,
+          queued_at,
+          trigger_input_json,
+          definition_snapshot_json
+        ON jobs
+        BEGIN
+          SELECT RAISE(ABORT, 'Job snapshot is immutable');
+        END;
+      CREATE TRIGGER trigger_idempotency_binding_immutable
+        BEFORE UPDATE ON trigger_idempotency_bindings
+        BEGIN
+          SELECT RAISE(ABORT, 'Trigger Idempotency binding is immutable');
+        END;
+      ALTER TABLE queue_events
+        ADD COLUMN job_id TEXT REFERENCES jobs(job_id)
+          ON DELETE RESTRICT
+          ON UPDATE CASCADE;
+      CREATE INDEX queue_events_by_job
+        ON queue_events (job_id, event_id)
+        WHERE job_id IS NOT NULL;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (5, 4);
+      UPDATE definitions SET status = 'enabled'
+        WHERE definition_id = 'version-3-definition';
+      INSERT INTO jobs (
+        job_id, definition_id, definition_revision, state, created_at,
+        queued_at, trigger_input_json, definition_snapshot_json
+      ) VALUES (
+        'version-5-job', 'version-3-definition', 1, 'retry_wait',
+        '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:02.000Z',
+        '{"fixture":true}',
+        '{"command":{"arguments":[],"executable":"/bin/sh","workingDirectory":"/tmp"},"resourceLimits":{"attemptOutputBytes":2048,"resultArtifactBytes":4096,"triggerInputBytes":1024},"retryPolicy":{"maxAttempts":1},"triggerInputSchema":true}'
+      );
+      INSERT INTO trigger_idempotency_bindings (
+        idempotency_key, definition_id, job_id, created_at
+      ) VALUES (
+        'version-5-trigger', 'version-3-definition', 'version-5-job',
+        '2026-01-01T00:00:02.000Z'
+      );
+      INSERT INTO queue_events (
+        created_at, event_code, definition_id, definition_revision,
+        details_json, job_id
+      ) VALUES (
+        '2026-01-01T00:00:02.000Z', 'JOB_QUEUED',
+        'version-3-definition', 1, '{"fixture":true}', 'version-5-job'
+      );
+      PRAGMA user_version = 5;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -547,6 +644,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 4,
+        toVersion: 5,
+      },
+      {
+        fromVersion: 5,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -680,7 +781,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5],
+    migrationVersions: [1, 2, 3, 4, 5, 6],
   });
 });
 
@@ -705,7 +806,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5],
+    migrationVersions: [1, 2, 3, 4, 5, 6],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -763,6 +864,150 @@ test("populated schema version 4 upgrades to Trigger state without rewriting dur
     definitions: 1,
     definitionEvents: 1,
   });
+});
+
+test("populated schema version 5 gains archived lifecycle without changing Definitions, Jobs, or events", async (t) => {
+  const installation = await createInstallation();
+  await createVersion5Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  await stopDaemon(daemon);
+
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const columns = (
+      migrated
+        .prepare("PRAGMA table_info(definitions)")
+        .all() as unknown as ReadonlyArray<{ readonly name: string }>
+    ).map((column) => column.name);
+    assert.equal(columns.includes("archived_at"), true);
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            "SELECT current_revision, status, archived_at FROM definitions WHERE definition_id = ?",
+          )
+          .get("version-3-definition") as Record<string, unknown>),
+      },
+      { current_revision: 1, status: "enabled", archived_at: null },
+    );
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            "SELECT job_id, state, trigger_input_json FROM jobs WHERE job_id = ?",
+          )
+          .get("version-5-job") as Record<string, unknown>),
+      },
+      {
+        job_id: "version-5-job",
+        state: "retry_wait",
+        trigger_input_json: '{"fixture":true}',
+      },
+    );
+    assert.equal(
+      (
+        migrated
+          .prepare("SELECT count(*) AS count FROM queue_events")
+          .get() as { readonly count: number }
+      ).count,
+      2,
+    );
+    assert.deepEqual(
+      (
+        migrated
+          .prepare(
+            "SELECT version FROM omqueue_schema_migrations ORDER BY version",
+          )
+          .all() as unknown as ReadonlyArray<{ readonly version: number }>
+      ).map((row) => row.version),
+      [1, 2, 3, 4, 5, 6],
+    );
+  } finally {
+    migrated.close();
+  }
+
+  assert.equal(inspectDatabase(installation.backupPath).version, 5);
+  const backup = new DatabaseSync(installation.backupPath, { readOnly: true });
+  try {
+    const columns = (
+      backup
+        .prepare("PRAGMA table_info(definitions)")
+        .all() as unknown as ReadonlyArray<{ readonly name: string }>
+    ).map((column) => column.name);
+    assert.equal(columns.includes("archived_at"), false);
+    assert.equal(
+      (
+        backup.prepare("SELECT count(*) AS count FROM jobs").get() as {
+          readonly count: number;
+        }
+      ).count,
+      1,
+    );
+  } finally {
+    backup.close();
+  }
+});
+
+test("a failed schema version 5 lifecycle migration rolls back without changing durable history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion5Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 6) {
+          throw new Error(
+            "deterministic Definition lifecycle migration failure",
+          );
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+
+  assert.equal(inspectDatabase(installation.databasePath).version, 5);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const columns = (
+      rolledBack
+        .prepare("PRAGMA table_info(definitions)")
+        .all() as unknown as ReadonlyArray<{ readonly name: string }>
+    ).map((column) => column.name);
+    assert.equal(columns.includes("archived_at"), false);
+    assert.equal(
+      (
+        rolledBack.prepare("SELECT count(*) AS count FROM jobs").get() as {
+          readonly count: number;
+        }
+      ).count,
+      1,
+    );
+    assert.equal(
+      (
+        rolledBack
+          .prepare("SELECT count(*) AS count FROM queue_events")
+          .get() as { readonly count: number }
+      ).count,
+      2,
+    );
+  } finally {
+    rolledBack.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 5);
 });
 
 test("a failed schema version 4 Trigger migration rolls back tables and history", async (t) => {

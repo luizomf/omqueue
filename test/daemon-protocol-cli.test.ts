@@ -23,11 +23,14 @@ import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
   PROTOCOL_FRAME_BYTES,
   requestQueueDefinitionApply,
+  requestQueueDefinitionArchive,
+  requestQueueDefinitionDisable,
   requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
+  requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
   requestQueueTrigger,
 } from "../src/protocol.js";
@@ -449,6 +452,14 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       requestId: "operation",
     },
     {
+      name: "Definition deletion is not a protocol operation",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "no-definition-delete", operation: "definition delete", definitionId: "definition" })}\n`,
+      ),
+      code: "PROTOCOL_OPERATION_UNSUPPORTED",
+      requestId: "no-definition-delete",
+    },
+    {
       name: "invalid Definition revision preserves request identity",
       input: Buffer.from(
         `${JSON.stringify({ protocolVersion: 1, requestId: "definition-revision", operation: "definition inspect", definitionId: "missing", revision: 0 })}\n`,
@@ -789,6 +800,189 @@ test("definition protocol supports immutable revisions, pagination, and export",
         return true;
       }
       return false;
+    },
+  );
+});
+
+test("Definition lifecycle converges through protocol and both CLI surfaces without changing accepted Jobs", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+  const accepted = await requestQueueTrigger(
+    installation.env,
+    created.definitionId,
+    "accepted-before-lifecycle",
+    { message: "preserved" },
+  );
+
+  const disabled = await requestQueueDefinitionDisable(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(disabled.changed, true);
+  assert.equal(disabled.status, "disabled");
+  const repeatedDisable = await runCommand(
+    ["definition", "disable", created.definitionId, "--json"],
+    installation.env,
+  );
+  assert.equal(repeatedDisable.code, 0, repeatedDisable.stderr);
+  assert.deepEqual(JSON.parse(repeatedDisable.stdout), {
+    ok: true,
+    operation: "definition disable",
+    result: { ...disabled, changed: false },
+  });
+  assert.deepEqual(
+    await requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "accepted-before-lifecycle",
+      { message: "preserved" },
+    ),
+    accepted,
+  );
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "rejected-while-disabled",
+      { message: "future" },
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_DISABLED",
+  );
+
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+  const archivedCli = await runCommand(
+    ["definition", "archive", created.definitionId],
+    installation.env,
+  );
+  assert.equal(archivedCli.code, 0, archivedCli.stderr);
+  assert.equal(
+    archivedCli.stdout,
+    `Definition ${created.definitionId} archived at revision 1.\n`,
+  );
+  const inspectedArchived = await requestQueueDefinitionInspect(
+    installation.env,
+    created.definitionId,
+  );
+  assert.equal(inspectedArchived.status, "archived");
+  assert.deepEqual(
+    (await requestQueueDefinitionList(installation.env)).definitions,
+    [],
+  );
+  assert.equal(
+    (
+      await requestQueueDefinitionArchive(
+        installation.env,
+        created.definitionId,
+      )
+    ).changed,
+    false,
+  );
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "rejected-while-archived",
+      { message: "future" },
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_ARCHIVED",
+  );
+
+  const restoredCli = await runCommand(
+    ["definition", "restore", created.definitionId, "--json"],
+    installation.env,
+  );
+  assert.equal(restoredCli.code, 0, restoredCli.stderr);
+  const restoredBody = JSON.parse(restoredCli.stdout) as {
+    readonly operation: string;
+    readonly result: {
+      readonly status: string;
+      readonly changed: boolean;
+    };
+  };
+  assert.equal(restoredBody.operation, "definition restore");
+  assert.deepEqual(restoredBody.result, {
+    definitionId: created.definitionId,
+    revision: 1,
+    status: "disabled",
+    changed: true,
+  });
+  assert.equal(
+    (
+      await requestQueueDefinitionRestore(
+        installation.env,
+        created.definitionId,
+      )
+    ).changed,
+    false,
+  );
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "rejected-before-enable",
+      { message: "future" },
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "DEFINITION_DISABLED",
+  );
+
+  const enabledCli = await runCommand(
+    ["definition", "enable", created.definitionId],
+    installation.env,
+  );
+  assert.equal(enabledCli.code, 0, enabledCli.stderr);
+  assert.equal(
+    enabledCli.stdout,
+    `Definition ${created.definitionId} enabled at revision 1.\n`,
+  );
+  const future = await requestQueueTrigger(
+    installation.env,
+    created.definitionId,
+    "accepted-after-enable",
+    { message: "future" },
+  );
+  assert.equal(future.state, "queued");
+
+  assert.deepEqual(
+    inspectDefinitionPersistence(
+      installation.databasePath,
+      created.definitionId,
+    ),
+    {
+      definitions: 1,
+      revisions: 1,
+      events: 9,
+      currentRevision: 1,
+      status: "enabled",
+      definitionEventRevisions: [1, 1, 1, 1, 1, 1, 1, 1, 1],
+      definitionEventCodes: [
+        "DEFINITION_APPLIED",
+        "DEFINITION_ENABLED",
+        "JOB_QUEUED",
+        "DEFINITION_DISABLED",
+        "DEFINITION_ENABLED",
+        "DEFINITION_ARCHIVED",
+        "DEFINITION_RESTORED",
+        "DEFINITION_ENABLED",
+        "JOB_QUEUED",
+      ],
+      jobs: 2,
     },
   );
 });

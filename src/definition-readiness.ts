@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { DefinitionApplyPayload } from "./definition.js";
 import type { HostConfiguration } from "./host-config.js";
 
-export type DefinitionStatus = "disabled" | "enabled";
+export type DefinitionStatus = "disabled" | "enabled" | "archived";
 export type DiagnosticSeverity = "error";
 
 export interface DiagnosticFinding {

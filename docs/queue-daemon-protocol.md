@@ -26,16 +26,19 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 5 and the oldest supported existing baseline is
+The current schema version is 6 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, 2-to-3, 3-to-4, and 4-to-5 steps. Existing supported
-databases are upgraded to version 5 in one transaction and gain immutable
-Definition revisions, durable `disabled`/`enabled` status, queued Job snapshots,
-and installation-wide Trigger Idempotency bindings. Existing version 3
-Definitions become `disabled` without rewriting their revisions or appending
-lifecycle events. The 4-to-5 step preserves populated Definition and Queue-event
-history while adding empty Job and Idempotency state. A database already at
-version 5 is opened idempotently without another migration or backup.
+version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, and 5-to-6 steps. Existing
+supported databases are upgraded to version 6 in one transaction and gain
+immutable Definition revisions, durable `disabled`/`enabled`/`archived`
+lifecycle, queued Job snapshots, and installation-wide Trigger Idempotency
+bindings. Existing version 3 Definitions become `disabled` without rewriting
+their revisions or appending lifecycle events. The 4-to-5 step preserves
+populated Definition and Queue-event history while adding empty Job and
+Idempotency state. The 5-to-6 step preserves all Definitions, revisions, Jobs,
+Idempotency bindings, and events while making every existing Definition
+unarchived with its prior `disabled` or `enabled` status. A database already at
+version 6 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -47,7 +50,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 5 fails before backup rotation, writable database
+A schema newer than version 6 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -101,8 +104,9 @@ dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 supports `status`,
 manual `trigger`, and the Definition operations `definition apply`, `definition
-enable`, `definition inspect`, `definition list`, `definition revisions`,
-`definition readiness`, and `definition export`.
+enable`, `definition disable`, `definition archive`, `definition restore`,
+`definition inspect`, `definition list`, `definition revisions`, `definition
+readiness`, and `definition export`.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -201,8 +205,11 @@ revision plus a portable `definition` document without installation-local
 identity fields; its human CLI form can be passed to `definition apply` in
 another Queue installation.
 
-`definition list` lists stable identities in ascending identity order together
-with each current revision and status. `definition revisions` also requires
+`definition list` lists non-archived stable identities in ascending identity
+order together with each current revision and status. Archiving therefore
+removes a Definition from normal discovery; direct inspect, revision, readiness,
+and export operations remain available by stable identity. `definition
+revisions` also requires
 `definitionId` and lists revision numbers in ascending order. Both accept an
 optional `limit` and opaque `cursor`. The limit defaults to 50 and is capped at 200. A cursor is bound to its operation and the complete query, including the
 Definition identity and effective limit; continue with the exact limit returned
@@ -233,11 +240,27 @@ Queue event. Repeating enable on an already enabled Definition returns
 `changed: false`. Later host drift is reported through readiness and never
 silently rewrites or disables the durable Definition state.
 
+`definition disable` changes an enabled Definition to `disabled`, preventing all
+future Triggers without cancelling or mutating accepted Jobs in any state.
+`definition archive` changes either a disabled or enabled Definition to
+`archived`, removes it from `definition list`, and preserves its stable identity,
+immutable revisions, direct references, Jobs, and Queue history. `definition
+restore` changes an archived Definition to `disabled`; it never enables the
+Definition or performs readiness as a side effect. A later separate `definition
+enable` performs the required fresh readiness check before future Triggers can
+succeed. Repeating a completed lifecycle request returns `changed: false` and
+appends no duplicate transition event. Each actual disable, archive, or restore
+transition updates lifecycle state and appends exactly one Queue event in the
+same SQLite transaction. There is no Definition or revision deletion operation.
+
 The CLI exposes the same operations without a pager or TTY-dependent output:
 
 ```sh
 omqueue definition apply definition.json [--json]
 omqueue definition enable <definition-id> [--json]
+omqueue definition disable <definition-id> [--json]
+omqueue definition archive <definition-id> [--json]
+omqueue definition restore <definition-id> [--json]
 omqueue definition inspect <definition-id> [revision] [--json]
 omqueue definition list [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition revisions <definition-id> [--limit 50] [--cursor <cursor>] [--json]
