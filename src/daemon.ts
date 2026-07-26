@@ -30,10 +30,7 @@ import {
   runQueueMigrationGate,
   type QueueMigrationGateResult,
 } from "./sqlite-state.js";
-import {
-  openDefinitionState,
-  type DefinitionState,
-} from "./definition-store.js";
+import { openQueueState, type QueueState } from "./definition-store.js";
 
 const DAEMON_VERSION = "0.0.0";
 const OWNERSHIP_DIRECTORY_NAME = "daemon.lock";
@@ -584,7 +581,7 @@ async function closePrivateSocketListener(
 async function listenOnPrivateSocket(
   socketPath: string,
   status: QueueStatus,
-  definitionState: DefinitionState,
+  definitionState: QueueState,
 ): Promise<PrivateSocketListener> {
   const server = createQueueProtocolServer(status, definitionState);
   const connections = new Set<Socket>();
@@ -704,7 +701,7 @@ export async function runForegroundDaemon(
   const ownership = await acquireOwnership(ownershipRoot, identity);
   const socketPath = join(roots.runtimeRoot, QUEUE_SOCKET_NAME);
   let listener: Awaited<ReturnType<typeof listenOnPrivateSocket>> | undefined;
-  let definitionState: ReturnType<typeof openDefinitionState> | undefined;
+  let definitionState: ReturnType<typeof openQueueState> | undefined;
 
   try {
     const loaded = await loadHostConfigurationFromRoots(roots);
@@ -724,7 +721,7 @@ export async function runForegroundDaemon(
           "Relaunch with the standard migration gate and verify the daemon integration.",
       });
     }
-    definitionState = openDefinitionState(migration.databasePath, {
+    definitionState = openQueueState(migration.databasePath, {
       hostConfiguration: loaded.configuration,
       hostConfigurationFile: loaded.roots.configFile,
     });

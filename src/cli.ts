@@ -22,8 +22,13 @@ import {
   requestQueueDefinitionReadiness,
   requestQueueDefinitionRevisions,
   requestQueueStatus,
+  requestQueueTrigger,
   type QueueStatus,
 } from "./protocol.js";
+import {
+  parseTriggerInputDocument,
+  type TriggerValidationPage,
+} from "./trigger.js";
 
 interface CliIo {
   readonly stdout: { write(chunk: string): unknown };
@@ -59,10 +64,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|inspect|list|revisions|readiness|export> ... [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition <apply|enable|inspect|list|revisions|readiness|export> ... [--json] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run 'omqueue daemon run', 'omqueue status', or use 'omqueue definition' / 'omqueue config' commands.",
+      "Run 'omqueue daemon run', 'omqueue status', 'omqueue trigger', or use 'omqueue definition' / 'omqueue config' commands.",
   });
 }
 
@@ -103,6 +108,34 @@ function renderReadinessPage(
   stream.write(`Next action: ${readiness.nextAction}\n`);
 }
 
+function renderTriggerValidationPage(
+  io: CliIo,
+  validation: TriggerValidationPage,
+  error = false,
+): void {
+  const stream = error ? io.stderr : io.stdout;
+  stream.write(
+    `Trigger validation: definition=${validation.definitionId} revision=${validation.definitionRevision} inputBytes=${validation.inputBytes} effectiveLimit=${validation.effectiveInputByteLimit} checkedAt=${validation.checkedAt}\n`,
+  );
+  if (validation.summary.length > 0) {
+    stream.write(
+      `Summary: ${validation.summary
+        .map((entry) => `${entry.code}:${entry.severity}=${entry.count}`)
+        .join(", ")}\n`,
+    );
+  }
+  for (const finding of validation.findings) {
+    stream.write(
+      `${finding.code} [${finding.severity}]: ${finding.message} Evidence=${JSON.stringify(finding.evidence)} Next=${finding.nextAction}\n`,
+    );
+  }
+  stream.write(`Has more: ${validation.hasMore}\n`);
+  if (validation.hasMore && validation.nextCursor !== undefined) {
+    stream.write(`Next cursor: ${validation.nextCursor}\n`);
+  }
+  stream.write(`Next action: ${validation.nextAction}\n`);
+}
+
 function renderDiagnostic(
   io: CliIo,
   diagnostic: QueueDiagnostic,
@@ -118,6 +151,9 @@ function renderDiagnostic(
   }
   if (diagnostic.readiness !== undefined) {
     renderReadinessPage(io, diagnostic.readiness, true);
+  }
+  if (diagnostic.validation !== undefined) {
+    renderTriggerValidationPage(io, diagnostic.validation, true);
   }
   io.stderr.write(`Next action: ${diagnostic.nextAction}\n`);
 }
@@ -490,6 +526,78 @@ async function runDefinitionExport(
   return 0;
 }
 
+async function runTrigger(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const definitionId = positional[1];
+  const inputPath = positional[2];
+  if (definitionId === undefined || inputPath === undefined) {
+    throw usageDiagnostic();
+  }
+
+  let idempotencyKey: string | undefined;
+  let limit = 50;
+  let cursor: string | undefined;
+  for (let index = 3; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (value === undefined) throw usageDiagnostic();
+    if (argument === "--idempotency-key") {
+      if (idempotencyKey !== undefined || value.length === 0) {
+        throw usageDiagnostic();
+      }
+      idempotencyKey = value;
+      index += 1;
+      continue;
+    }
+    if (argument === "--limit") {
+      limit = parseIntArg(value, "/limit");
+      index += 1;
+      continue;
+    }
+    if (argument === "--cursor") {
+      if (cursor !== undefined || value.length === 0) throw usageDiagnostic();
+      cursor = value;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+  if (idempotencyKey === undefined) throw usageDiagnostic();
+
+  const document = await readInput(
+    inputPath,
+    context,
+    "TRIGGER_INPUT_READ_FAILED",
+    `Make ${JSON.stringify(inputPath)} readable for omqueue trigger.`,
+  );
+  const input = parseTriggerInputDocument(document);
+  const job = await requestQueueTrigger(
+    context.env,
+    definitionId,
+    idempotencyKey,
+    input,
+    limit,
+    cursor,
+  );
+  if (json) {
+    renderJson(context.io, { ok: true, operation: "trigger", job });
+    return 0;
+  }
+  context.io.stdout.write(
+    `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
+  );
+  context.io.stdout.write(
+    `Trigger input: bytes=${job.triggerInputBytes} sha256=${job.triggerInputSha256}\n`,
+  );
+  context.io.stdout.write(
+    `Definition snapshot: sha256=${job.definitionSnapshotSha256}\n`,
+  );
+  return 0;
+}
+
 export async function runCli(
   argv: readonly string[],
   context: CliContext = defaultContext,
@@ -594,6 +702,10 @@ export async function runCli(
         );
       }
       return 0;
+    }
+
+    if (positional.length >= 1 && positional[0] === "trigger") {
+      return await runTrigger(positional, context, json);
     }
 
     if (positional.length >= 2 && positional[0] === "definition") {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { Ajv2020, type AnySchema } from "ajv/dist/2020.js";
+import { canonicalJson } from "./canonical-json.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -251,6 +252,13 @@ function validateSelfContainedJsonSchema(value: unknown, path: string): void {
   const inspectSchema = (schema: unknown, schemaPath: string): void => {
     if (schema === true || schema === false || !isRecord(schema)) return;
 
+    if (schema.$async === true) {
+      throw invalid(
+        `${schemaPath}/$async`,
+        "asynchronous JSON Schema validation is not supported",
+        `Remove the nonstandard '$async' keyword from '${schemaPath}', then apply the document again.`,
+      );
+    }
     if (
       Object.hasOwn(schema, "$schema") &&
       schema.$schema !== JSON_SCHEMA_DRAFT_2020_12
@@ -494,24 +502,10 @@ export function parseDefinitionApplyPayload(
   return sanitized;
 }
 
-function stableSortValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => stableSortValue(entry));
-  }
-  if (!isRecord(value)) return value;
-
-  const keys = Object.keys(value).sort();
-  const sorted = Object.create(null) as Record<string, unknown>;
-  for (const key of keys) {
-    sorted[key] = stableSortValue(value[key]);
-  }
-  return sorted;
-}
-
 export function canonicalDefinitionApplyPayload(
   payload: DefinitionApplyPayload,
 ): string {
-  return `${JSON.stringify(stableSortValue(payload))}`;
+  return canonicalJson(payload);
 }
 
 export function hashDefinitionApplyPayload(

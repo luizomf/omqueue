@@ -26,14 +26,16 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 4 and the oldest supported existing baseline is
+The current schema version is 5 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
-version 0-to-1, 1-to-2, 2-to-3, and 3-to-4 steps. Existing version 1, version 2,
-and version 3 databases are upgraded to version 4 in one transaction and gain
-immutable Definition revisions plus durable `disabled`/`enabled` status.
-Existing version 3 Definitions become `disabled` without rewriting their
-revisions or appending lifecycle events. A database already at version 4 is
-opened idempotently without another migration or backup.
+version 0-to-1, 1-to-2, 2-to-3, 3-to-4, and 4-to-5 steps. Existing supported
+databases are upgraded to version 5 in one transaction and gain immutable
+Definition revisions, durable `disabled`/`enabled` status, queued Job snapshots,
+and installation-wide Trigger Idempotency bindings. Existing version 3
+Definitions become `disabled` without rewriting their revisions or appending
+lifecycle events. The 4-to-5 step preserves populated Definition and Queue-event
+history while adding empty Job and Idempotency state. A database already at
+version 5 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -45,7 +47,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 4 fails before backup rotation, writable database
+A schema newer than version 5 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -97,9 +99,9 @@ server bounds memory while reading and rejects a larger frame as
 newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
-Every request has an integer `protocolVersion`. Version 1 supports `status` and
-the Definition operations `definition apply`, `definition enable`,
-`definition inspect`, `definition list`, `definition revisions`,
+Every request has an integer `protocolVersion`. Version 1 supports `status`,
+manual `trigger`, and the Definition operations `definition apply`, `definition
+enable`, `definition inspect`, `definition list`, `definition revisions`,
 `definition readiness`, and `definition export`.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
@@ -166,10 +168,10 @@ symlink destinations are therefore allowed and are never treated as containment
 violations.
 
 An object Trigger schema must declare Draft 2020-12, be valid against that
-dialect, and use only internal `$ref` and `$dynamicRef` targets. Boolean Draft
-2020-12 schemas are also valid. Every shown command, schema, resource-limit,
-and Retry field is required; timeout and one literal Concurrency key are
-optional.
+dialect, use only internal `$ref` and `$dynamicRef` targets, and omit Ajv's
+nonstandard asynchronous `$async` extension. Boolean Draft 2020-12 schemas are
+also valid. Every shown command, schema, resource-limit, and Retry field is
+required; timeout and one literal Concurrency key are optional.
 
 Creation returns a generated stable `definitionId` at revision 1 with durable
 status `disabled`. An update sends that identity and `baseRevision` inside
@@ -242,6 +244,96 @@ omqueue definition revisions <definition-id> [--limit 50] [--cursor <cursor>] [-
 omqueue definition readiness <definition-id> [revision] [--limit 50] [--cursor <cursor>] [--json]
 omqueue definition export <definition-id> [revision] [--json]
 ```
+
+## Manual Trigger and canonical input
+
+`trigger` accepts one manual Trigger for the current revision of an enabled Job
+Definition. Acceptance creates one durable Job in public state `queued`, appends
+one `JOB_QUEUED` Queue event, and returns immediately without Dispatch or command
+execution:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "trigger-1",
+  "operation": "trigger",
+  "definitionId": "7bc075d8-f958-42b0-b879-8f852ef86f67",
+  "idempotencyKey": "caller-operation-2026-08-01",
+  "input": {
+    "subject": "example"
+  },
+  "limit": 50
+}
+```
+
+`definitionId`, `idempotencyKey`, and `input` are required. `input` may be any
+JSON value, including explicit `null` and values nested more deeply than the
+JavaScript call stack. The Idempotency key is a non-empty, well-formed Unicode
+caller string without unpaired surrogate code units and uses one
+installation-wide manual-Trigger namespace. Its first successful use atomically
+binds the stable Definition identity, canonical Trigger input, and new Job. Concurrent or later reuse with the same identity and canonical input
+returns that Job, even after later Definition revisions. Reuse for another
+Definition or canonical input fails with `IDEMPOTENCY_CONFLICT` and identifies
+the original Job without creating a Job, binding, or Queue event. A rejected
+Trigger does not consume its key.
+
+OMQueue canonical JSON has these deterministic rules:
+
+- encode exactly one JSON value as UTF-8 with no insignificant whitespace;
+- order canonical array-index object names numerically first, then sort every
+  other object member name by JavaScript UTF-16 code-unit order;
+- preserve array order and JSON string values;
+- serialize finite numbers using ECMAScript `JSON.stringify` representation,
+  including normalizing negative zero to `0`; and
+- reject values that are not representable as JSON.
+
+Those exact UTF-8 bytes are used for the effective Trigger-input byte limit,
+Idempotency equality, immutable Job snapshot storage, its SHA-256 reference, and
+the future Command Runner standard input. Object member order and insignificant
+source whitespace therefore do not make different Trigger requests.
+
+Before mutation, OMQueue computes the smaller of the loaded Host configuration
+`resources.triggerInputBytes` ceiling and the selected Definition revision's
+`resourceLimits.triggerInputBytes`. `TRIGGER_INPUT_TOO_LARGE` reports canonical
+input bytes and both ceilings. Existing same-request Idempotency replay still
+returns its already accepted Job after later Host or Definition changes.
+
+Input is compiled and validated against the selected immutable revision's
+already accepted self-contained JSON Schema Draft 2020-12 document. Validation
+uses all errors and never coerces types, inserts defaults, removes fields, or
+loads a filesystem or network reference. `TRIGGER_INPUT_INVALID` contains a
+Diagnostic page with complete counts and bounded findings. Findings identify
+input path, schema path, keyword, and a correction action without copying input
+values. Pages default to 50 findings, cap requested counts at 200, and remain
+within 64 KiB. Continue by repeating the exact rejected Trigger with unchanged
+Definition, Idempotency key, input, and effective `limit`, adding the returned
+`cursor`. A changed request fails with `PROTOCOL_CURSOR_MISMATCH`; a changed
+selected Definition revision or validation source fails with
+`PROTOCOL_CURSOR_STALE` rather than mixing evaluations. Exceptionally long paths
+that cannot fit exactly carry the byte length and SHA-256 locator of the path
+string's canonical UTF-8 JSON representation in one bounded finding, preserving
+a unique locator even for escaped surrogate code units.
+
+The durable Job stores the complete canonical Trigger input and complete
+canonical selected Definition configuration independently of later Definition
+edits. The compact Trigger response contains `jobId`, `definitionId`,
+`definitionRevision`, state, exact creation and queue timestamps, canonical
+input byte count, Trigger-input SHA-256, and Definition-snapshot SHA-256. It does
+not expose SQLite as a client API and remains bounded even when the stored schema
+and input are large.
+
+The CLI reads one strict UTF-8 JSON input document and exposes the same request:
+
+```sh
+omqueue trigger <definition-id> <input.json> \
+  --idempotency-key <key> [--limit 50] [--cursor <cursor>] [--json]
+```
+
+Duplicate object fields in the input document fail as
+`TRIGGER_INPUT_MALFORMED`. Human and JSON output contain the same Job identity,
+revision, state, and timestamp evidence; validation errors expose the same page
+and continuation cursor. The command never opens a pager and does not wait for
+execution.
 
 ## Minimal status
 

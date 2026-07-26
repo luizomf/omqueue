@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import type {
   DefinitionApplyDocument,
   DefinitionApplyPayload,
@@ -8,8 +9,10 @@ import type {
   DefinitionRetryPolicy,
 } from "./definition.js";
 import {
+  canonicalDefinitionApplyPayload,
   extractDefinitionPayload,
   hashDefinitionApplyPayload,
+  parseDefinitionApplyPayload,
 } from "./definition.js";
 import {
   buildDefinitionReadinessPage,
@@ -20,6 +23,13 @@ import {
   type DefinitionStatus,
 } from "./definition-readiness.js";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import {
+  evaluateTriggerInput,
+  isWellFormedUnicode,
+  type DurableJob,
+  type JobState,
+  type TriggerValidationEvaluation,
+} from "./trigger.js";
 
 export interface DefinitionSummary {
   readonly definitionId: string;
@@ -103,6 +113,21 @@ interface DefinitionRevisionSummaryRow {
   readonly created_at: string;
 }
 
+interface JobRow {
+  readonly job_id: string;
+  readonly definition_id: string;
+  readonly definition_revision: number;
+  readonly state: string;
+  readonly created_at: string;
+  readonly queued_at: string;
+  readonly trigger_input_json: string;
+  readonly definition_snapshot_json: string;
+}
+
+interface TriggerIdempotencyRow extends JobRow {
+  readonly canonical_trigger_input_json: string;
+}
+
 interface DefinitionRevisionRow {
   readonly definition_id: string;
   readonly revision: number;
@@ -122,7 +147,19 @@ interface DefinitionRevisionRow {
   readonly definition_snapshot_hash: string;
 }
 
-export interface DefinitionState {
+export interface TriggerValidationCursorExpectation {
+  readonly definitionRevision: number;
+  readonly fingerprint: string;
+}
+
+export type TriggerAdmissionResult =
+  | { readonly kind: "accepted"; readonly job: DurableJob }
+  | {
+      readonly kind: "invalid";
+      readonly evaluation: TriggerValidationEvaluation;
+    };
+
+export interface QueueState {
   applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult;
   enableDefinition(definitionId: string): DefinitionEnableResult;
   inspectDefinition(
@@ -146,6 +183,12 @@ export interface DefinitionState {
     definitionId: string,
     revision?: number,
   ): DefinitionReadinessEvaluation;
+  triggerJob(
+    definitionId: string,
+    idempotencyKey: string,
+    input: unknown,
+    cursorExpectation?: TriggerValidationCursorExpectation,
+  ): TriggerAdmissionResult;
   close(): void;
 }
 
@@ -311,6 +354,196 @@ function definitionPayload(
       ? {}
       : { concurrencyKey: definition.concurrencyKey }),
   };
+}
+
+function parseJobState(value: unknown): JobState {
+  if (
+    value === "queued" ||
+    value === "running" ||
+    value === "retry_wait" ||
+    value === "succeeded" ||
+    value === "failed" ||
+    value === "cancel_requested" ||
+    value === "cancelled" ||
+    value === "unknown"
+  ) {
+    return value;
+  }
+  throw malformedDefinitionState("job/state", "unknown public Job state");
+}
+
+function parseExactUtcInstant(value: string, path: string): string {
+  if (
+    Number.isNaN(Date.parse(value)) ||
+    new Date(value).toISOString() !== value
+  ) {
+    throw malformedDefinitionState(path, "expected exact UTC instant");
+  }
+  return value;
+}
+
+function durableJob(row: JobRow): DurableJob {
+  const triggerInput = parseJsonText(
+    row.trigger_input_json,
+    "job/triggerInput",
+  );
+  if (canonicalJson(triggerInput) !== row.trigger_input_json) {
+    throw malformedDefinitionState(
+      "job/triggerInput",
+      "expected canonical OMQueue JSON",
+    );
+  }
+
+  let snapshot: DefinitionApplyDocument;
+  try {
+    snapshot = parseDefinitionApplyPayload(
+      parseJsonText(row.definition_snapshot_json, "job/definitionSnapshot"),
+    );
+  } catch {
+    throw malformedDefinitionState(
+      "job/definitionSnapshot",
+      "invalid Definition snapshot",
+    );
+  }
+  if (
+    snapshot.definitionId !== undefined ||
+    snapshot.baseRevision !== undefined
+  ) {
+    throw malformedDefinitionState(
+      "job/definitionSnapshot",
+      "snapshot contains apply identity fields",
+    );
+  }
+  const payload = extractDefinitionPayload(snapshot);
+  if (
+    canonicalDefinitionApplyPayload(payload) !== row.definition_snapshot_json
+  ) {
+    throw malformedDefinitionState(
+      "job/definitionSnapshot",
+      "expected canonical OMQueue JSON",
+    );
+  }
+
+  return {
+    jobId: row.job_id,
+    definitionId: row.definition_id,
+    definitionRevision: parsePositiveSafeInteger(
+      row.definition_revision,
+      "job/definitionRevision",
+    ),
+    state: parseJobState(row.state),
+    createdAt: parseExactUtcInstant(row.created_at, "job/createdAt"),
+    queuedAt: parseExactUtcInstant(row.queued_at, "job/queuedAt"),
+    triggerInputBytes: Buffer.byteLength(row.trigger_input_json, "utf8"),
+    triggerInputSha256: hashUtf8(row.trigger_input_json),
+    definitionSnapshotSha256: hashUtf8(row.definition_snapshot_json),
+  };
+}
+
+function staleTriggerValidationCursor(
+  definitionId: string,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "PROTOCOL_CURSOR_STALE",
+    message: "Queue cursor refers to a stale Trigger validation evaluation.",
+    evidence: { path: "/cursor", definitionId },
+    nextAction:
+      "Restart the Trigger request without the stale cursor to validate against the current Definition state.",
+  });
+}
+
+function boundedRequestedDefinitionIdentity(
+  definitionId: string,
+): Readonly<Record<string, string | number>> {
+  const canonicalIdentity = canonicalJson(definitionId);
+  const canonicalBytes = Buffer.byteLength(canonicalIdentity, "utf8");
+  if (canonicalBytes <= 4 * 1024)
+    return { requestedDefinitionId: definitionId };
+  return {
+    requestedDefinitionId:
+      "(exact requested Definition identity exceeds Diagnostic evidence limit)",
+    requestedDefinitionIdCanonicalJsonBytes: canonicalBytes,
+    requestedDefinitionIdCanonicalJsonSha256: hashUtf8(canonicalIdentity),
+  };
+}
+
+function triggerIdempotencyConflict(
+  requestedDefinitionId: string,
+  requestedCanonicalInput: string,
+  binding: TriggerIdempotencyRow,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "IDEMPOTENCY_CONFLICT",
+    message: "Trigger Idempotency key is already bound to a different request.",
+    evidence: {
+      ...boundedRequestedDefinitionIdentity(requestedDefinitionId),
+      originalDefinitionId: binding.definition_id,
+      requestedInputSha256: hashUtf8(requestedCanonicalInput),
+      originalInputSha256: hashUtf8(binding.canonical_trigger_input_json),
+      originalJobId: binding.job_id,
+    },
+    nextAction:
+      "Retry the original Definition and Trigger input to retrieve the original Job, or use a new Idempotency key for an intentional new execution.",
+  });
+}
+
+function definitionDisabledForTrigger(
+  definitionId: string,
+  revision: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "DEFINITION_DISABLED",
+    message: "Manual Trigger requires an enabled Definition.",
+    evidence: { definitionId, revision, status: "disabled" },
+    nextAction:
+      "Make the Definition ready and enable it, then retry this Trigger with the same Idempotency key.",
+  });
+}
+
+function triggerInputTooLarge(
+  definitionId: string,
+  revision: number,
+  inputBytes: number,
+  definitionLimitBytes: number,
+  hostLimitBytes: number,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "TRIGGER_INPUT_TOO_LARGE",
+    message:
+      "Canonical Trigger input exceeds the effective loaded byte ceiling.",
+    evidence: {
+      definitionId,
+      revision,
+      inputBytes,
+      definitionLimitBytes,
+      hostLimitBytes,
+      effectiveLimitBytes: Math.min(definitionLimitBytes, hostLimitBytes),
+    },
+    nextAction:
+      "Reduce the canonical JSON Trigger input below the effective limit, then retry with the same Idempotency key.",
+  });
+}
+
+function invalidTriggerIdempotencyKey(reason: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "TRIGGER_IDEMPOTENCY_KEY_INVALID",
+    message: "Manual Trigger requires one caller-supplied Idempotency key.",
+    evidence: { path: "/idempotencyKey", reason },
+    nextAction:
+      "Set '/idempotencyKey' to a non-empty well-formed Unicode caller key for this Trigger invocation, then retry.",
+  });
+}
+
+function invalidCanonicalTriggerInput(cause: unknown): QueueDiagnosticError {
+  return new QueueDiagnosticError(
+    {
+      code: "TRIGGER_INPUT_MALFORMED",
+      message: "Trigger input is not representable as canonical JSON.",
+      evidence: { path: "/input", reason: "expected one JSON value" },
+      nextAction: "Set '/input' to one valid JSON value, then retry.",
+    },
+    { cause },
+  );
 }
 
 function nowIsoString(): string {
@@ -556,22 +789,23 @@ function definitionMutationFailure(
   message: string,
   evidence: Readonly<Record<string, string | number | boolean>>,
   cause: unknown,
+  nextAction = "Retry the Definition request after correcting the payload.",
 ): QueueDiagnosticError {
   return new QueueDiagnosticError(
     {
       code,
       message,
       evidence,
-      nextAction: "Retry the Definition request after correcting the payload.",
+      nextAction,
     },
     { cause },
   );
 }
 
-export function openDefinitionState(
+export function openQueueState(
   databasePath: string,
   readinessContext: DefinitionReadinessContext,
-): DefinitionState {
+): QueueState {
   const database = new DatabaseSync(databasePath, { timeout: 5_000 });
   database.exec("PRAGMA foreign_keys = ON");
 
@@ -611,7 +845,77 @@ export function openDefinitionState(
     )
   `);
 
-  const state: DefinitionState = {
+  const findTriggerBindingSql = database.prepare(`
+    SELECT
+      j.trigger_input_json AS canonical_trigger_input_json,
+      j.job_id,
+      j.definition_id,
+      j.definition_revision,
+      j.state,
+      j.created_at,
+      j.queued_at,
+      j.trigger_input_json,
+      j.definition_snapshot_json
+    FROM trigger_idempotency_bindings AS b
+    JOIN jobs AS j ON j.job_id = b.job_id
+    WHERE b.idempotency_key = ?
+  `);
+
+  const insertJobSql = database.prepare(`
+    INSERT INTO jobs (
+      job_id,
+      definition_id,
+      definition_revision,
+      state,
+      created_at,
+      queued_at,
+      trigger_input_json,
+      definition_snapshot_json
+    ) VALUES (
+      :jobId,
+      :definitionId,
+      :definitionRevision,
+      'queued',
+      :createdAt,
+      :queuedAt,
+      :triggerInputJson,
+      :definitionSnapshotJson
+    )
+  `);
+
+  const insertTriggerBindingSql = database.prepare(`
+    INSERT INTO trigger_idempotency_bindings (
+      idempotency_key,
+      definition_id,
+      job_id,
+      created_at
+    ) VALUES (
+      :idempotencyKey,
+      :definitionId,
+      :jobId,
+      :createdAt
+    )
+  `);
+
+  const insertJobEventSql = database.prepare(`
+    INSERT INTO queue_events (
+      created_at,
+      event_code,
+      definition_id,
+      definition_revision,
+      details_json,
+      job_id
+    ) VALUES (
+      :createdAt,
+      'JOB_QUEUED',
+      :definitionId,
+      :definitionRevision,
+      :detailsJson,
+      :jobId
+    )
+  `);
+
+  const state: QueueState = {
     applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult {
       const payload = extractDefinitionPayload(document);
       const snapshotHash = hashDefinitionApplyPayload(payload);
@@ -938,6 +1242,166 @@ export function openDefinitionState(
         definitionPayload(definition),
         readinessContext,
       );
+    },
+    triggerJob(definitionId, idempotencyKey, input, cursorExpectation) {
+      if (idempotencyKey.length === 0) {
+        throw invalidTriggerIdempotencyKey("expected non-empty string");
+      }
+      if (!isWellFormedUnicode(idempotencyKey)) {
+        throw invalidTriggerIdempotencyKey(
+          "expected well-formed Unicode without unpaired surrogate code units",
+        );
+      }
+      let canonicalInput: string;
+      try {
+        canonicalInput = canonicalJson(input);
+      } catch (error) {
+        throw invalidCanonicalTriggerInput(error);
+      }
+      const inputBytes = Buffer.byteLength(canonicalInput, "utf8");
+
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const binding = findTriggerBindingSql.get(idempotencyKey) as
+          TriggerIdempotencyRow | undefined;
+        if (binding !== undefined) {
+          if (cursorExpectation !== undefined) {
+            throw staleTriggerValidationCursor(definitionId);
+          }
+          if (
+            binding.definition_id !== definitionId ||
+            binding.canonical_trigger_input_json !== canonicalInput
+          ) {
+            throw triggerIdempotencyConflict(
+              definitionId,
+              canonicalInput,
+              binding,
+            );
+          }
+          const job = durableJob(binding);
+          database.exec("COMMIT");
+          return { kind: "accepted", job };
+        }
+
+        const definition = definitionRow(database, definitionId);
+        const currentRevision = definition.current_revision;
+        const status = parseDefinitionStatus(definition.status, "status");
+        if (
+          cursorExpectation !== undefined &&
+          cursorExpectation.definitionRevision !== currentRevision
+        ) {
+          throw staleTriggerValidationCursor(definitionId);
+        }
+        if (status !== "enabled") {
+          if (cursorExpectation !== undefined) {
+            throw staleTriggerValidationCursor(definitionId);
+          }
+          throw definitionDisabledForTrigger(definitionId, currentRevision);
+        }
+
+        const selectedDefinition = inspectRevisionRow(
+          revisionRow(database, definitionId, currentRevision),
+        );
+        const payload = definitionPayload(selectedDefinition);
+        const definitionLimitBytes = payload.resourceLimits.triggerInputBytes;
+        const hostLimitBytes =
+          readinessContext.hostConfiguration.resources.triggerInputBytes;
+        const effectiveInputByteLimit = Math.min(
+          definitionLimitBytes,
+          hostLimitBytes,
+        );
+        if (inputBytes > effectiveInputByteLimit) {
+          if (cursorExpectation !== undefined) {
+            throw staleTriggerValidationCursor(definitionId);
+          }
+          throw triggerInputTooLarge(
+            definitionId,
+            currentRevision,
+            inputBytes,
+            definitionLimitBytes,
+            hostLimitBytes,
+          );
+        }
+
+        const evaluation = evaluateTriggerInput(
+          definitionId,
+          currentRevision,
+          payload.triggerInputSchema,
+          input,
+          canonicalInput,
+          effectiveInputByteLimit,
+        );
+        if (evaluation.findings.length > 0) {
+          if (
+            cursorExpectation !== undefined &&
+            cursorExpectation.fingerprint !== evaluation.fingerprint
+          ) {
+            throw staleTriggerValidationCursor(definitionId);
+          }
+          database.exec("ROLLBACK");
+          return { kind: "invalid", evaluation };
+        }
+        if (cursorExpectation !== undefined) {
+          throw staleTriggerValidationCursor(definitionId);
+        }
+
+        const now = nowIsoString();
+        const jobId = randomUUID();
+        const definitionSnapshotJson = canonicalDefinitionApplyPayload(payload);
+        insertJobSql.run({
+          jobId,
+          definitionId,
+          definitionRevision: currentRevision,
+          createdAt: now,
+          queuedAt: now,
+          triggerInputJson: canonicalInput,
+          definitionSnapshotJson,
+        });
+        insertTriggerBindingSql.run({
+          idempotencyKey,
+          definitionId,
+          jobId,
+          createdAt: now,
+        });
+        insertJobEventSql.run({
+          createdAt: now,
+          definitionId,
+          definitionRevision: currentRevision,
+          jobId,
+          detailsJson: canonicalJson({
+            definitionId,
+            definitionRevision: currentRevision,
+            jobId,
+            state: "queued",
+            trigger: "manual",
+          }),
+        });
+        const job = durableJob({
+          job_id: jobId,
+          definition_id: definitionId,
+          definition_revision: currentRevision,
+          state: "queued",
+          created_at: now,
+          queued_at: now,
+          trigger_input_json: canonicalInput,
+          definition_snapshot_json: definitionSnapshotJson,
+        });
+        database.exec("COMMIT");
+        return { kind: "accepted", job };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "TRIGGER_STATE_MUTATION_FAILED",
+          "Could not create the durable queued Job.",
+          {
+            definitionId,
+            idempotencyKeySha256: hashUtf8(idempotencyKey),
+          },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry the same Trigger with the same Idempotency key.",
+        );
+      }
     },
     close() {
       database.close();

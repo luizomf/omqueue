@@ -1,4 +1,5 @@
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
+import type { TriggerValidationPage } from "./trigger.js";
 
 export interface QueueDiagnostic {
   readonly code: string;
@@ -6,6 +7,7 @@ export interface QueueDiagnostic {
   readonly evidence: Readonly<Record<string, string | number | boolean>>;
   readonly nextAction: string;
   readonly readiness?: DefinitionReadinessPage;
+  readonly validation?: TriggerValidationPage;
 }
 
 export class QueueDiagnosticError extends Error {

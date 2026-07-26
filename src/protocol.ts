@@ -1,5 +1,6 @@
 import { connect, createServer, type Server } from "node:net";
 import { TextDecoder } from "node:util";
+import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import {
   isQueueDiagnosticError,
   QueueDiagnosticError,
@@ -24,8 +25,15 @@ import type {
   DefinitionRevisionListPage,
   DefinitionListCursor,
   DefinitionRevisionsCursor,
-  DefinitionState,
+  QueueState,
 } from "./definition-store.js";
+import {
+  buildTriggerValidationPage,
+  isWellFormedUnicode,
+  pageTriggerDiagnosticFindingLimit,
+  type DurableJob,
+  type TriggerValidationPage,
+} from "./trigger.js";
 
 export const PROTOCOL_MAJOR = 1 as const;
 export const PROTOCOL_FRAME_BYTES = 2 * 1024 * 1024;
@@ -114,6 +122,17 @@ interface ProtocolDefinitionEnableRequest {
   readonly definitionId: string;
 }
 
+interface ProtocolTriggerRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "trigger";
+  readonly definitionId: string;
+  readonly idempotencyKey: string;
+  readonly input: unknown;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
 interface ProtocolDefinitionExportRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -130,7 +149,8 @@ type ProtocolRequest =
   | ProtocolDefinitionRevisionsRequest
   | ProtocolDefinitionReadinessRequest
   | ProtocolDefinitionEnableRequest
-  | ProtocolDefinitionExportRequest;
+  | ProtocolDefinitionExportRequest
+  | ProtocolTriggerRequest;
 
 interface DefinitionListResponse {
   readonly definitions: DefinitionListPage["definitions"];
@@ -155,7 +175,8 @@ type ProtocolSuccessResult =
   | DefinitionListResponse
   | DefinitionRevisionsResponse
   | DefinitionReadinessPage
-  | DefinitionApplyExport;
+  | DefinitionApplyExport
+  | DurableJob;
 
 interface QueueProtocolResponse<
   T extends ProtocolSuccessResult = ProtocolSuccessResult,
@@ -189,6 +210,18 @@ interface DefinitionRevisionsCursorPayload {
   readonly definitionId: string;
   readonly limit: number;
   readonly afterRevision: number;
+}
+
+interface TriggerValidationCursorPayload {
+  readonly schema: 1;
+  readonly operation: "trigger validation";
+  readonly definitionId: string;
+  readonly idempotencyKeyHash: string;
+  readonly inputHash: string;
+  readonly definitionRevision: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly fingerprint: string;
 }
 
 interface DefinitionReadinessCursorPayload {
@@ -540,6 +573,12 @@ function encodeDefinitionRevisionsCursor(
 
 function encodeDefinitionReadinessCursor(
   payload: DefinitionReadinessCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeTriggerValidationCursor(
+  payload: TriggerValidationCursorPayload,
 ): string {
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
@@ -933,6 +972,172 @@ function parseReadinessRequest(
   };
 }
 
+function assertTriggerValidationCursor(
+  cursorText: string,
+  definitionId: string,
+  idempotencyKeyHash: string,
+  inputHash: string,
+  limit: number,
+): TriggerValidationCursorPayload {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "trigger validation"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "trigger validation" },
+        "Use a cursor returned by the same Trigger validation request.",
+      ),
+      undefined,
+    );
+  }
+
+  if (
+    cursor.definitionId !== definitionId ||
+    cursor.idempotencyKeyHash !== idempotencyKeyHash ||
+    cursor.inputHash !== inputHash ||
+    cursor.limit !== limit
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current Trigger validation query.",
+        { path: "/cursor" },
+        "Repeat the exact Definition, Idempotency key, Trigger input, and limit that produced this cursor.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    !Number.isSafeInteger(cursor.definitionRevision) ||
+    (cursor.definitionRevision as number) <= 0 ||
+    !Number.isSafeInteger(cursor.offset) ||
+    (cursor.offset as number) < 0 ||
+    typeof cursor.fingerprint !== "string" ||
+    cursor.fingerprint.length === 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a Trigger validation source anchor.",
+        { path: "/cursor" },
+        "Restart the Trigger request without this cursor.",
+      ),
+      undefined,
+    );
+  }
+
+  return {
+    schema: 1,
+    operation: "trigger validation",
+    definitionId,
+    idempotencyKeyHash,
+    inputHash,
+    definitionRevision: cursor.definitionRevision as number,
+    limit,
+    offset: cursor.offset as number,
+    fingerprint: cursor.fingerprint,
+  };
+}
+
+function parseTriggerRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolTriggerRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "definitionId",
+      "idempotencyKey",
+      "input",
+      "limit",
+      "cursor",
+    ],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  if (
+    typeof parsed.idempotencyKey !== "string" ||
+    parsed.idempotencyKey.length === 0 ||
+    !isWellFormedUnicode(parsed.idempotencyKey)
+  ) {
+    throw requestError(
+      protocolError(
+        "TRIGGER_IDEMPOTENCY_KEY_INVALID",
+        "Manual Trigger requires one caller-supplied Idempotency key.",
+        {
+          path: "/idempotencyKey",
+          reason:
+            typeof parsed.idempotencyKey === "string" &&
+            parsed.idempotencyKey.length > 0
+              ? "expected well-formed Unicode without unpaired surrogate code units"
+              : "expected non-empty string",
+        },
+        "Set '/idempotencyKey' to a non-empty well-formed Unicode stable caller key for this Trigger invocation, then retry.",
+      ),
+      requestId,
+    );
+  }
+  if (!Object.hasOwn(parsed, "input")) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Manual Trigger request is missing Trigger input.",
+        { path: "/input", reason: "missing required field" },
+        "Set '/input' to one JSON value, including null when null is intended.",
+      ),
+      requestId,
+    );
+  }
+
+  const limit = pageTriggerDiagnosticFindingLimit(
+    parseLimit(parsed.limit, "/limit"),
+  );
+  const idempotencyKeyHash = hashUtf8(parsed.idempotencyKey);
+  const inputHash = hashUtf8(canonicalJson(parsed.input));
+  const canonicalCursor = (() => {
+    if (!Object.hasOwn(parsed, "cursor")) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Trigger validation cursor is invalid.",
+          { path: "/cursor", reason: "must be base64 token" },
+          "Provide a non-empty cursor returned by the same Trigger validation request.",
+        ),
+        requestId,
+      );
+    }
+    return encodeTriggerValidationCursor(
+      assertTriggerValidationCursor(
+        parsed.cursor,
+        definitionId,
+        idempotencyKeyHash,
+        inputHash,
+        limit,
+      ),
+    );
+  })();
+
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "trigger",
+    definitionId,
+    idempotencyKey: parsed.idempotencyKey,
+    input: parsed.input,
+    limit,
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseEnableRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -1146,6 +1351,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "definition export") {
     return parseExportRequest(parsed, requestId);
   }
+  if (parsed.operation === "trigger") {
+    return parseTriggerRequest(parsed, requestId);
+  }
 
   throw requestError(
     protocolError(
@@ -1154,9 +1362,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export | trigger",
       },
-      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export.",
+      "Set 'operation' to one of: status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition export | trigger.",
     ),
     requestId,
   );
@@ -1185,6 +1393,16 @@ function listContinuationAction(
   return `Send ${JSON.stringify(nextRequest)} on a new connection to fetch the next page.`;
 }
 
+function triggerValidationContinuationAction(
+  limit: number,
+  nextCursor: string | undefined,
+): string {
+  if (nextCursor === undefined) {
+    return "No further Trigger validation page is available; this result is complete.";
+  }
+  return `Repeat the same Trigger request with unchanged definitionId, idempotencyKey, and input, setting limit=${limit} and cursor=${JSON.stringify(nextCursor)} to fetch the next validation page.`;
+}
+
 function readinessContinuationAction(
   definitionId: string,
   revision: number,
@@ -1206,7 +1424,7 @@ function readinessContinuationAction(
 
 export function createQueueProtocolServer(
   status: QueueStatus,
-  definitionState: DefinitionState,
+  definitionState: QueueState,
 ): Server {
   return createServer({ allowHalfOpen: true }, (socket) => {
     const chunks: Buffer[] = [];
@@ -1465,11 +1683,76 @@ export function createQueueProtocolServer(
               nextCursor,
             ),
           );
-        } else {
+        } else if (request.operation === "definition export") {
           result = definitionState.exportDefinition(
             request.definitionId,
             request.revision,
           );
+        } else {
+          const cursorPayload =
+            request.cursor === undefined
+              ? undefined
+              : (decodeCursor(
+                  request.cursor,
+                ) as TriggerValidationCursorPayload);
+          const admission = definitionState.triggerJob(
+            request.definitionId,
+            request.idempotencyKey,
+            request.input,
+            cursorPayload === undefined
+              ? undefined
+              : {
+                  definitionRevision: cursorPayload.definitionRevision,
+                  fingerprint: cursorPayload.fingerprint,
+                },
+          );
+          if (admission.kind === "accepted") {
+            result = admission.job;
+          } else {
+            const limit = pageTriggerDiagnosticFindingLimit(request.limit);
+            const offset = cursorPayload?.offset ?? 0;
+            const preliminaryPage = buildTriggerValidationPage(
+              admission.evaluation,
+              limit,
+              offset,
+            );
+            const nextOffset = offset + preliminaryPage.findings.length;
+            const nextCursor = preliminaryPage.hasMore
+              ? encodeTriggerValidationCursor({
+                  schema: 1,
+                  operation: "trigger validation",
+                  definitionId: request.definitionId,
+                  idempotencyKeyHash: hashUtf8(request.idempotencyKey),
+                  inputHash: hashUtf8(canonicalJson(request.input)),
+                  definitionRevision: admission.evaluation.definitionRevision,
+                  limit,
+                  offset: nextOffset,
+                  fingerprint: admission.evaluation.fingerprint,
+                })
+              : undefined;
+            const validation = buildTriggerValidationPage(
+              admission.evaluation,
+              limit,
+              offset,
+              nextCursor,
+              triggerValidationContinuationAction(limit, nextCursor),
+            );
+            throw new QueueDiagnosticError({
+              code: "TRIGGER_INPUT_INVALID",
+              message:
+                "Trigger input does not satisfy the selected immutable Definition revision.",
+              evidence: {
+                definitionId: request.definitionId,
+                definitionRevision: admission.evaluation.definitionRevision,
+                findingCount: admission.evaluation.findings.length,
+                inputBytes: admission.evaluation.inputBytes,
+              },
+              nextAction: validation.hasMore
+                ? validation.nextAction
+                : "Correct every reported Trigger input path, then retry with the same Idempotency key.",
+              validation,
+            });
+          }
         }
 
         if (result === undefined) {
@@ -1742,6 +2025,62 @@ function isDiagnosticSummaryEntry(value: unknown): boolean {
   );
 }
 
+function isJobState(value: unknown): boolean {
+  return (
+    value === "queued" ||
+    value === "running" ||
+    value === "retry_wait" ||
+    value === "succeeded" ||
+    value === "failed" ||
+    value === "cancel_requested" ||
+    value === "cancelled" ||
+    value === "unknown"
+  );
+}
+
+function isDurableJob(value: unknown): value is DurableJob {
+  if (
+    !isRecord(value) ||
+    typeof value.jobId !== "string" ||
+    value.jobId.length === 0 ||
+    typeof value.definitionId !== "string" ||
+    value.definitionId.length === 0 ||
+    !isPositiveSafeInteger(value.definitionRevision) ||
+    !isJobState(value.state) ||
+    !isExactUtcInstant(value.createdAt) ||
+    !isExactUtcInstant(value.queuedAt) ||
+    !Number.isSafeInteger(value.triggerInputBytes) ||
+    (value.triggerInputBytes as number) < 0 ||
+    typeof value.triggerInputSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(value.triggerInputSha256) ||
+    typeof value.definitionSnapshotSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(value.definitionSnapshotSha256)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isTriggerValidationPage(
+  value: unknown,
+): value is TriggerValidationPage {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.definitionRevision) &&
+    isExactUtcInstant(value.checkedAt) &&
+    Number.isSafeInteger(value.inputBytes) &&
+    (value.inputBytes as number) >= 0 &&
+    isPositiveSafeInteger(value.effectiveInputByteLimit) &&
+    Array.isArray(value.summary) &&
+    value.summary.every((entry) => isDiagnosticSummaryEntry(entry)) &&
+    Array.isArray(value.findings) &&
+    value.findings.every((entry) => isDiagnosticFinding(entry)) &&
+    hasValidContinuation(value)
+  );
+}
+
 function isDefinitionReadinessPage(
   value: unknown,
 ): value is DefinitionReadinessPage {
@@ -1778,7 +2117,9 @@ function isQueueDiagnostic(value: unknown): value is QueueDiagnostic {
     typeof value.nextAction === "string" &&
     value.nextAction.length > 0 &&
     (value.readiness === undefined ||
-      isDefinitionReadinessPage(value.readiness))
+      isDefinitionReadinessPage(value.readiness)) &&
+    (value.validation === undefined ||
+      isTriggerValidationPage(value.validation))
   );
 }
 
@@ -2036,6 +2377,29 @@ export async function requestQueueDefinitionReadiness(
       ...(cursor === undefined ? {} : { cursor }),
     },
     isDefinitionReadinessPage,
+  );
+}
+
+export async function requestQueueTrigger(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  idempotencyKey: string,
+  input: unknown,
+  limit?: number,
+  cursor?: string,
+): Promise<DurableJob> {
+  return requestWithShape<DurableJob>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "trigger",
+      definitionId,
+      idempotencyKey,
+      input,
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isDurableJob,
   );
 }
 

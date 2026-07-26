@@ -57,6 +57,11 @@ The `supervision` values configure supervisor heartbeat, stale detection,
 reconciliation, and Cancellation grace periods. `resources` contains host-wide
 ceilings that later Job Definition behavior may only lower. `retention`
 contains the artifact lifetime and both Queue-event retention bounds.
+`resources.triggerInputBytes` is measured from OMQueue's canonical UTF-8 JSON
+serialization, not from source-file whitespace or object member order. A
+Definition may lower this ceiling; manual Trigger admission enforces the smaller
+of the loaded Host and selected Definition revision values before creating a Job
+or Idempotency binding.
 
 `pathRoots` maps non-empty names to non-empty declared path strings. Values are
 stored exactly as declared: OMQueue performs no shell-variable or tilde

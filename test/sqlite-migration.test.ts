@@ -395,6 +395,30 @@ async function createVersion3Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion4Database(path: string): Promise<void> {
+  await createVersion3Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      ALTER TABLE definitions
+        ADD COLUMN status TEXT NOT NULL DEFAULT 'disabled'
+          CHECK (status IN ('disabled', 'enabled'));
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (4, 3);
+      INSERT INTO queue_events (
+        created_at, event_code, definition_id, definition_revision, details_json
+      ) VALUES (
+        '2026-01-01T00:00:01.000Z', 'DEFINITION_APPLIED',
+        'version-3-definition', 1, '{"fixture":true}'
+      );
+      PRAGMA user_version = 4;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -429,6 +453,38 @@ function inspectDefinitionTables(path: string): {
       queueEvents: tableExists(database, "queue_events"),
       definitionStatusColumn: definitionColumns.includes("status"),
       migrationVersions: migrationRows.map((row) => row.version),
+    };
+  } finally {
+    database.close();
+  }
+}
+
+function inspectTriggerSchema(path: string): {
+  readonly jobs: boolean;
+  readonly bindings: boolean;
+  readonly queueEventJobColumn: boolean;
+  readonly definitions: number;
+  readonly definitionEvents: number;
+} {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    const queueEventColumns = (
+      database
+        .prepare("PRAGMA table_info(queue_events)")
+        .all() as unknown as ReadonlyArray<{ readonly name: string }>
+    ).map((column) => column.name);
+    const count = (table: string): number =>
+      (
+        database.prepare(`SELECT count(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+    return {
+      jobs: tableExists(database, "jobs"),
+      bindings: tableExists(database, "trigger_idempotency_bindings"),
+      queueEventJobColumn: queueEventColumns.includes("job_id"),
+      definitions: count("definitions"),
+      definitionEvents: count("queue_events"),
     };
   } finally {
     database.close();
@@ -487,6 +543,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 3,
+        toVersion: 4,
+      },
+      {
+        fromVersion: 4,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -506,6 +566,13 @@ test("fresh initialization and repeated attached startup are idempotent", async 
     version: CURRENT_QUEUE_SCHEMA_VERSION,
     integrity: "ok",
     fixtureRows: [],
+  });
+  assert.deepEqual(inspectTriggerSchema(installation.databasePath), {
+    jobs: true,
+    bindings: true,
+    queueEventJobColumn: true,
+    definitions: 0,
+    definitionEvents: 0,
   });
   await assert.rejects(lstat(installation.backupPath), { code: "ENOENT" });
 
@@ -592,7 +659,7 @@ test("the supported older schema upgrades with one newest private consistent bac
   assert.equal(backupStatAfterRepeat.mtimeMs, backupStatBeforeRepeat.mtimeMs);
 });
 
-test("schema version 2 databases upgrade to immutable Definition state schema", async (t) => {
+test("schema version 2 databases upgrade to immutable Definition and Job state schema", async (t) => {
   const installation = await createInstallation();
   await createVersion2Database(installation.databasePath);
   t.after(async () => {
@@ -613,7 +680,7 @@ test("schema version 2 databases upgrade to immutable Definition state schema", 
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4],
+    migrationVersions: [1, 2, 3, 4, 5],
   });
 });
 
@@ -638,7 +705,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4],
+    migrationVersions: [1, 2, 3, 4, 5],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -659,6 +726,82 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
   } finally {
     migrated.close();
   }
+});
+
+test("populated schema version 4 upgrades to Trigger state without rewriting durable Definition history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion4Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const daemon = startDaemon(installation);
+  await waitForSocket(installation, daemon);
+  await stopDaemon(daemon);
+
+  assert.deepEqual(inspectDatabase(installation.databasePath), {
+    version: CURRENT_QUEUE_SCHEMA_VERSION,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectTriggerSchema(installation.databasePath), {
+    jobs: true,
+    bindings: true,
+    queueEventJobColumn: true,
+    definitions: 1,
+    definitionEvents: 1,
+  });
+  assert.deepEqual(inspectDatabase(installation.backupPath), {
+    version: 4,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectTriggerSchema(installation.backupPath), {
+    jobs: false,
+    bindings: false,
+    queueEventJobColumn: false,
+    definitions: 1,
+    definitionEvents: 1,
+  });
+});
+
+test("a failed schema version 4 Trigger migration rolls back tables and history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion4Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 5) {
+          throw new Error("deterministic Trigger migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+
+  assert.deepEqual(inspectDatabase(installation.databasePath), {
+    version: 4,
+    integrity: "ok",
+    fixtureRows: [],
+  });
+  assert.deepEqual(inspectTriggerSchema(installation.databasePath), {
+    jobs: false,
+    bindings: false,
+    queueEventJobColumn: false,
+    definitions: 1,
+    definitionEvents: 1,
+  });
+  assert.deepEqual(inspectDatabase(installation.backupPath), {
+    version: 4,
+    integrity: "ok",
+    fixtureRows: [],
+  });
 });
 
 test("a failed version 2 Definition migration rolls back its schema and history row", async (t) => {

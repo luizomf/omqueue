@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 4;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 5;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -114,6 +114,76 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
             CHECK (status IN ('disabled', 'enabled'));
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (4, 3);
+      `);
+    },
+  },
+  {
+    fromVersion: 4,
+    toVersion: 5,
+    purpose:
+      "add immutable queued Job snapshots and installation-wide Trigger idempotency",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE jobs (
+          job_id TEXT PRIMARY KEY,
+          definition_id TEXT NOT NULL,
+          definition_revision INTEGER NOT NULL CHECK (definition_revision > 0),
+          state TEXT NOT NULL CHECK (state IN (
+            'queued', 'running', 'retry_wait', 'succeeded', 'failed',
+            'cancel_requested', 'cancelled', 'unknown'
+          )),
+          created_at TEXT NOT NULL,
+          queued_at TEXT NOT NULL,
+          trigger_input_json TEXT NOT NULL,
+          definition_snapshot_json TEXT NOT NULL,
+          UNIQUE (job_id, definition_id),
+          FOREIGN KEY (definition_id, definition_revision)
+            REFERENCES definition_revisions(definition_id, revision)
+            ON DELETE RESTRICT
+            ON UPDATE CASCADE
+        ) STRICT;
+        CREATE INDEX jobs_fifo_queued
+          ON jobs (state, queued_at, job_id);
+        CREATE INDEX jobs_by_definition_revision
+          ON jobs (definition_id, definition_revision, job_id);
+        CREATE TABLE trigger_idempotency_bindings (
+          idempotency_key TEXT PRIMARY KEY
+            CHECK (length(CAST(idempotency_key AS BLOB)) > 0),
+          definition_id TEXT NOT NULL,
+          job_id TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (job_id, definition_id)
+            REFERENCES jobs(job_id, definition_id)
+            ON DELETE RESTRICT
+            ON UPDATE RESTRICT
+        ) STRICT;
+        CREATE TRIGGER jobs_snapshot_immutable
+          BEFORE UPDATE OF
+            job_id,
+            definition_id,
+            definition_revision,
+            created_at,
+            queued_at,
+            trigger_input_json,
+            definition_snapshot_json
+          ON jobs
+          BEGIN
+            SELECT RAISE(ABORT, 'Job snapshot is immutable');
+          END;
+        CREATE TRIGGER trigger_idempotency_binding_immutable
+          BEFORE UPDATE ON trigger_idempotency_bindings
+          BEGIN
+            SELECT RAISE(ABORT, 'Trigger Idempotency binding is immutable');
+          END;
+        ALTER TABLE queue_events
+          ADD COLUMN job_id TEXT REFERENCES jobs(job_id)
+            ON DELETE RESTRICT
+            ON UPDATE CASCADE;
+        CREATE INDEX queue_events_by_job
+          ON queue_events (job_id, event_id)
+          WHERE job_id IS NOT NULL;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (5, 4);
       `);
     },
   },

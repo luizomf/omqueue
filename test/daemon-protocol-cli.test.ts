@@ -21,6 +21,7 @@ import {
 } from "../src/host-config.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
+  PROTOCOL_FRAME_BYTES,
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
@@ -28,6 +29,7 @@ import {
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
   requestQueueDefinitionRevisions,
+  requestQueueTrigger,
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 
@@ -238,7 +240,7 @@ function inspectDefinitionPersistence(
   readonly status: string;
   readonly definitionEventRevisions: readonly number[];
   readonly definitionEventCodes: readonly string[];
-  readonly jobsTableExists: boolean;
+  readonly jobs: number;
 } {
   const database = new DatabaseSync(databasePath, { readOnly: true });
   try {
@@ -279,7 +281,7 @@ function inspectDefinitionPersistence(
       status: current.status,
       definitionEventRevisions: eventRows.map((row) => row.definition_revision),
       definitionEventCodes: eventRows.map((row) => row.event_code),
-      jobsTableExists: jobsTable.count > 0,
+      jobs: jobsTable.count === 0 ? 0 : count("jobs"),
     };
   } finally {
     database.close();
@@ -479,6 +481,30 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       requestId: "definition-external-ref",
     },
     {
+      name: "asynchronous JSON Schema validation is rejected",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "definition-async-schema", operation: "definition apply", definition: { ...definitionDocument(), triggerInputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", $async: true, type: "string" } } })}\n`,
+      ),
+      code: "DEFINITION_APPLY_INVALID",
+      requestId: "definition-async-schema",
+    },
+    {
+      name: "manual Trigger requires an Idempotency key",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "trigger-key", operation: "trigger", definitionId: "missing", input: null })}\n`,
+      ),
+      code: "TRIGGER_IDEMPOTENCY_KEY_INVALID",
+      requestId: "trigger-key",
+    },
+    {
+      name: "manual Trigger requires explicit input including null",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "trigger-input", operation: "trigger", definitionId: "missing", idempotencyKey: "key" })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: "trigger-input",
+    },
+    {
       name: "missing newline",
       input: Buffer.from(
         JSON.stringify({
@@ -675,7 +701,7 @@ test("definition protocol supports immutable revisions, pagination, and export",
         "DEFINITION_APPLIED",
         "DEFINITION_APPLIED",
       ],
-      jobsTableExists: false,
+      jobs: 0,
     },
   );
 
@@ -749,7 +775,7 @@ test("definition protocol supports immutable revisions, pagination, and export",
         "DEFINITION_APPLIED",
         "DEFINITION_APPLIED",
       ],
-      jobsTableExists: false,
+      jobs: 0,
     },
   );
 
@@ -1179,7 +1205,7 @@ test("Definition applies never raise loaded Host configuration ceilings", async 
       status: "disabled",
       definitionEventRevisions: [1],
       definitionEventCodes: ["DEFINITION_APPLIED"],
-      jobsTableExists: false,
+      jobs: 0,
     },
   );
 });
@@ -1320,7 +1346,7 @@ test("definition enable requires readiness and preserves disabled durable state"
       status: "disabled",
       definitionEventRevisions: [1],
       definitionEventCodes: ["DEFINITION_APPLIED"],
-      jobsTableExists: false,
+      jobs: 0,
     },
   );
 });
@@ -1381,7 +1407,7 @@ test("enabled Definition updates roll back atomically when the candidate revisio
       status: "enabled",
       definitionEventRevisions: [1, 1],
       definitionEventCodes: ["DEFINITION_APPLIED", "DEFINITION_ENABLED"],
-      jobsTableExists: false,
+      jobs: 0,
     },
   );
 
@@ -1426,7 +1452,7 @@ test("enabled Definition updates roll back atomically when the candidate revisio
       status: "enabled",
       definitionEventRevisions: [1, 1],
       definitionEventCodes: ["DEFINITION_APPLIED", "DEFINITION_ENABLED"],
-      jobsTableExists: false,
+      jobs: 0,
     },
   );
   const latest = await requestQueueDefinitionExport(
@@ -1514,6 +1540,453 @@ test("path-root parent components and symlink targets remain valid, and later dr
   );
   assert.equal(inspected.status, "enabled");
   assert.equal(inspected.currentRevision, 1);
+});
+
+test("manual Trigger is concurrent-idempotent and snapshots input plus Definition revision through protocol and CLI", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          task: { type: "string" },
+          options: {
+            type: "object",
+            properties: {
+              first: { type: "integer" },
+              second: { type: "integer" },
+            },
+            required: ["first", "second"],
+            additionalProperties: false,
+          },
+        },
+        required: ["task", "options"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+
+  const concurrent = await Promise.all(
+    Array.from({ length: 24 }, (_, index) =>
+      requestQueueTrigger(
+        installation.env,
+        created.definitionId,
+        "concurrent-manual-trigger",
+        index % 2 === 0
+          ? { options: { second: 2, first: 1 }, task: "build" }
+          : { task: "build", options: { first: 1, second: 2 } },
+      ),
+    ),
+  );
+  assert.equal(new Set(concurrent.map((job) => job.jobId)).size, 1);
+  const original = concurrent[0];
+  assert.ok(original !== undefined);
+  assert.equal(original.state, "queued");
+  assert.equal(original.definitionRevision, 1);
+  assert.equal(
+    original.triggerInputBytes,
+    Buffer.byteLength(
+      '{"options":{"first":1,"second":2},"task":"build"}',
+      "utf8",
+    ),
+  );
+  assert.match(original.triggerInputSha256, /^[0-9a-f]{64}$/u);
+  assert.match(original.definitionSnapshotSha256, /^[0-9a-f]{64}$/u);
+
+  const updated = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      definitionId: created.definitionId,
+      baseRevision: 1,
+      command: {
+        executable: "echo",
+        arguments: ["revision-2"],
+        workingDirectory: "/tmp",
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+      },
+    }),
+  );
+  assert.equal(updated.revision, 2);
+  const replay = await requestQueueTrigger(
+    installation.env,
+    created.definitionId,
+    "concurrent-manual-trigger",
+    { task: "build", options: { second: 2, first: 1 } },
+  );
+  assert.deepEqual(replay, original);
+
+  for (const malformedKey of ["\ud800", "\ud801"]) {
+    await assert.rejects(
+      requestQueueTrigger(
+        installation.env,
+        created.definitionId,
+        malformedKey,
+        { task: "build", options: { first: 1, second: 2 } },
+      ),
+      (error: unknown) =>
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "TRIGGER_IDEMPOTENCY_KEY_INVALID",
+    );
+  }
+
+  const conflictRequest = {
+    protocolVersion: 1,
+    operation: "trigger",
+    definitionId: "",
+    idempotencyKey: "concurrent-manual-trigger",
+    input: { task: "build", options: { first: 1, second: 2 } },
+  };
+  const conflictOverhead = Buffer.byteLength(
+    JSON.stringify(conflictRequest),
+    "utf8",
+  );
+  const largeConflictingDefinitionId = "x".repeat(
+    PROTOCOL_FRAME_BYTES - conflictOverhead,
+  );
+  const conflictFrame = Buffer.from(
+    `${JSON.stringify({
+      ...conflictRequest,
+      definitionId: largeConflictingDefinitionId,
+    })}\n`,
+  );
+  assert.equal(conflictFrame.length, PROTOCOL_FRAME_BYTES + 1);
+  const conflictResponse = await exchangeProtocolFrame(
+    installation.socketPath,
+    conflictFrame,
+  );
+  assert.ok(conflictResponse.length <= PROTOCOL_FRAME_BYTES + 1);
+  assert.equal(
+    (
+      JSON.parse(conflictResponse.toString("utf8")) as {
+        readonly error: { readonly code: string };
+      }
+    ).error.code,
+    "IDEMPOTENCY_CONFLICT",
+  );
+
+  const current = await requestQueueTrigger(
+    installation.env,
+    created.definitionId,
+    "new-manual-trigger",
+    { current: true },
+  );
+  assert.equal(current.definitionRevision, 2);
+  assert.notEqual(
+    current.definitionSnapshotSha256,
+    original.definitionSnapshotSha256,
+  );
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "concurrent-manual-trigger",
+      { task: "different", options: { first: 1, second: 2 } },
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "IDEMPOTENCY_CONFLICT" &&
+      error.diagnostic.evidence.originalJobId === original.jobId,
+  );
+
+  const inputPath = join(installation.root, "trigger-input.json");
+  await writeFile(inputPath, '{"cli":true,"ordered":{"z":2,"a":1}}', "utf8");
+  const cliJson = await runCommand(
+    [
+      "trigger",
+      created.definitionId,
+      inputPath,
+      "--idempotency-key",
+      "cli-manual-trigger",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(cliJson.code, 0, cliJson.stderr);
+  const cliBody = JSON.parse(cliJson.stdout) as {
+    readonly ok: boolean;
+    readonly operation: string;
+    readonly job: { readonly jobId: string; readonly state: string };
+  };
+  assert.equal(cliBody.ok, true);
+  assert.equal(cliBody.operation, "trigger");
+  assert.equal(cliBody.job.state, "queued");
+  const cliHuman = await runCommand(
+    [
+      "trigger",
+      created.definitionId,
+      inputPath,
+      "--idempotency-key",
+      "cli-manual-trigger",
+    ],
+    installation.env,
+  );
+  assert.equal(cliHuman.code, 0, cliHuman.stderr);
+  assert.match(cliHuman.stdout, new RegExp(cliBody.job.jobId, "u"));
+  assert.match(cliHuman.stdout, / queued /u);
+
+  const duplicateInputPath = join(installation.root, "duplicate-trigger.json");
+  await writeFile(duplicateInputPath, '{"value":1,"value":2}', "utf8");
+  const duplicateInput = await runCommand(
+    [
+      "trigger",
+      created.definitionId,
+      duplicateInputPath,
+      "--idempotency-key",
+      "duplicate-input-trigger",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(duplicateInput.code, 2);
+  assert.equal(
+    (
+      JSON.parse(duplicateInput.stderr) as {
+        readonly error: { readonly code: string };
+      }
+    ).error.code,
+    "TRIGGER_INPUT_MALFORMED",
+  );
+
+  const largeDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "string",
+        description: "s".repeat(900_000),
+      },
+      resourceLimits: {
+        triggerInputBytes: 1_000_000,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    largeDefinition.definitionId,
+  );
+  const largeJob = await requestQueueTrigger(
+    installation.env,
+    largeDefinition.definitionId,
+    "large-compact-response",
+    "i".repeat(900_000),
+  );
+  assert.equal(largeJob.triggerInputBytes, 900_002);
+  assert.ok(Buffer.byteLength(JSON.stringify(largeJob), "utf8") < 2048);
+
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const count = (table: string): number =>
+      (
+        database.prepare(`SELECT count(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+    assert.equal(count("jobs"), 4);
+    assert.equal(count("trigger_idempotency_bindings"), 4);
+    assert.equal(
+      (
+        database
+          .prepare(
+            "SELECT count(*) AS count FROM queue_events WHERE event_code = 'JOB_QUEUED'",
+          )
+          .get() as { readonly count: number }
+      ).count,
+      4,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("Trigger schema failures paginate every path and reject stale or mismatched cursors without effects", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const required = Array.from({ length: 225 }, (_, index) => `field-${index}`);
+  const properties = Object.fromEntries(
+    required.map((field) => [field, { type: "string" }]),
+  );
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+
+  const readValidationError = async (input: unknown, cursor?: string) => {
+    try {
+      await requestQueueTrigger(
+        installation.env,
+        created.definitionId,
+        "invalid-paginated-trigger",
+        input,
+        7,
+        cursor,
+      );
+      assert.fail("invalid Trigger unexpectedly created a Job");
+    } catch (error) {
+      assert.ok(isQueueDiagnosticError(error));
+      return error.diagnostic;
+    }
+  };
+
+  const capped = await (async () => {
+    try {
+      await requestQueueTrigger(
+        installation.env,
+        created.definitionId,
+        "invalid-capped-trigger",
+        {},
+        999,
+      );
+      assert.fail("invalid Trigger unexpectedly created a Job");
+    } catch (error) {
+      assert.ok(isQueueDiagnosticError(error));
+      return error.diagnostic;
+    }
+  })();
+  assert.equal(capped.code, "TRIGGER_INPUT_INVALID");
+  assert.ok((capped.validation?.findings.length ?? 0) <= 200);
+  assert.ok((capped.validation?.findings.length ?? 0) > 7);
+  assert.equal(capped.validation?.hasMore, true);
+  assert.match(capped.validation?.nextAction ?? "", /limit=200/u);
+
+  const first = await readValidationError({});
+  assert.equal(first.code, "TRIGGER_INPUT_INVALID");
+  assert.ok(first.validation !== undefined);
+  assert.equal(first.validation.findings.length, 7);
+  assert.equal(first.validation.hasMore, true);
+  assert.ok(first.validation.nextCursor !== undefined);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(first.validation), "utf8") <= 64 * 1024,
+  );
+  const firstCursor = first.validation.nextCursor;
+
+  const cliInputPath = join(installation.root, "invalid-trigger.json");
+  await writeFile(cliInputPath, "{}", "utf8");
+  const cliError = await runCommand(
+    [
+      "trigger",
+      created.definitionId,
+      cliInputPath,
+      "--idempotency-key",
+      "invalid-paginated-trigger",
+      "--limit",
+      "7",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(cliError.code, 2);
+  const cliErrorBody = JSON.parse(cliError.stderr) as {
+    readonly error: {
+      readonly code: string;
+      readonly validation: { readonly findings: readonly unknown[] };
+    };
+  };
+  assert.equal(cliErrorBody.error.code, "TRIGGER_INPUT_INVALID");
+  assert.equal(cliErrorBody.error.validation.findings.length, 7);
+  const cliContinuation = await runCommand(
+    [
+      "trigger",
+      created.definitionId,
+      cliInputPath,
+      "--idempotency-key",
+      "invalid-paginated-trigger",
+      "--limit",
+      "7",
+      "--cursor",
+      firstCursor,
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(cliContinuation.code, 2);
+  const cliContinuationBody = JSON.parse(cliContinuation.stderr) as {
+    readonly error: {
+      readonly code: string;
+      readonly validation: { readonly findings: readonly unknown[] };
+    };
+  };
+  assert.equal(cliContinuationBody.error.code, "TRIGGER_INPUT_INVALID");
+  assert.equal(cliContinuationBody.error.validation.findings.length, 7);
+
+  const observedPaths: string[] = [];
+  let diagnostic = first;
+  for (;;) {
+    const validation = diagnostic.validation;
+    assert.ok(validation !== undefined);
+    observedPaths.push(
+      ...validation.findings.map((finding) => String(finding.evidence.path)),
+    );
+    if (!validation.hasMore || validation.nextCursor === undefined) break;
+    diagnostic = await readValidationError({}, validation.nextCursor);
+    assert.equal(diagnostic.code, "TRIGGER_INPUT_INVALID");
+  }
+  assert.deepEqual(
+    [...observedPaths].sort(),
+    required.map((field) => `/${field}`).sort(),
+  );
+
+  const mismatch = await readValidationError({ changed: true }, firstCursor);
+  assert.equal(mismatch.code, "PROTOCOL_CURSOR_MISMATCH");
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      definitionId: created.definitionId,
+      baseRevision: 1,
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+      },
+    }),
+  );
+  const stale = await readValidationError({}, firstCursor);
+  assert.equal(stale.code, "PROTOCOL_CURSOR_STALE");
+
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    for (const table of ["jobs", "trigger_idempotency_bindings"] as const) {
+      const row = database
+        .prepare(`SELECT count(*) AS count FROM ${table}`)
+        .get() as { readonly count: number };
+      assert.equal(row.count, 0);
+    }
+  } finally {
+    database.close();
+  }
 });
 
 test("ordinary protocol dispatch waits for the client write-side EOF", async (t) => {
