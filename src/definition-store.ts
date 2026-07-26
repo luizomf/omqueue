@@ -3309,8 +3309,53 @@ export function openQueueState(
       j.trigger_input_json,
       j.definition_snapshot_json
       FROM jobs AS j
+      JOIN definition_revisions AS candidate_revision
+        ON candidate_revision.definition_id = j.definition_id
+       AND candidate_revision.revision = j.definition_revision
       LEFT JOIN schedule_occurrences AS o ON o.occurrence_id = j.occurrence_id
      WHERE j.state = 'queued'
+       AND (
+         (SELECT count(*)
+            FROM attempts AS active_attempt
+           WHERE active_attempt.state = 'running'
+             AND NOT EXISTS (
+               SELECT 1
+                 FROM attempt_unknown_outcomes AS unknown_outcome
+                WHERE unknown_outcome.attempt_id = active_attempt.attempt_id
+             )) +
+         (SELECT count(*)
+            FROM execution_holds AS active_hold
+           WHERE active_hold.released_at IS NULL)
+       ) < :capacity
+       AND (
+         candidate_revision.concurrency_key IS NULL OR
+         (
+           NOT EXISTS (
+             SELECT 1
+               FROM attempts AS active_attempt
+               JOIN jobs AS active_job
+                 ON active_job.job_id = active_attempt.job_id
+               JOIN definition_revisions AS active_revision
+                 ON active_revision.definition_id = active_job.definition_id
+                AND active_revision.revision = active_job.definition_revision
+              WHERE active_attempt.state = 'running'
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM attempt_unknown_outcomes AS unknown_outcome
+                   WHERE unknown_outcome.attempt_id = active_attempt.attempt_id
+                )
+                AND active_revision.concurrency_key =
+                    candidate_revision.concurrency_key
+           )
+           AND NOT EXISTS (
+             SELECT 1
+               FROM execution_holds AS active_hold
+              WHERE active_hold.released_at IS NULL
+                AND active_hold.concurrency_key =
+                    candidate_revision.concurrency_key
+           )
+         )
+       )
      ORDER BY j.queued_at ASC, j.job_id ASC
      LIMIT 1
   `);
@@ -5801,13 +5846,19 @@ export function openQueueState(
       );
     },
     claimNextQueuedJob() {
-      if ((nextQueuedJobSql.get() as JobRow | undefined) === undefined) {
+      const claimParameters = {
+        capacity: readinessContext.hostConfiguration.dispatcher.capacity,
+      };
+      if (
+        (nextQueuedJobSql.get(claimParameters) as JobRow | undefined) ===
+        undefined
+      ) {
         return undefined;
       }
       const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
-        const job = nextQueuedJobSql.get() as JobRow | undefined;
+        const job = nextQueuedJobSql.get(claimParameters) as JobRow | undefined;
         if (job === undefined) {
           database.exec("COMMIT");
           return undefined;
