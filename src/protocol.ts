@@ -9,6 +9,11 @@ import {
 } from "./diagnostic.js";
 import { locateXdgRoots } from "./host-config.js";
 import {
+  buildDefinitionProtectionPage,
+  pageDefinitionProtectionFindingLimit,
+  type DefinitionProtectionPage,
+} from "./definition-protection.js";
+import {
   buildDefinitionReadinessPage,
   pageDiagnosticFindingLimit,
   type DefinitionReadinessPage,
@@ -23,6 +28,7 @@ import {
   parseScheduleApplyPayload,
   type ScheduleApplyDocument,
 } from "./schedule.js";
+import { DefinitionProtectionError } from "./definition-store.js";
 import type {
   DefinitionApplyExport,
   DefinitionApplyResult,
@@ -113,6 +119,8 @@ interface ProtocolDefinitionApplyRequest {
   readonly requestId?: string;
   readonly operation: "definition apply";
   readonly definition: DefinitionApplyDocument;
+  readonly limit?: number;
+  readonly cursor?: string;
 }
 
 interface ProtocolDefinitionInspectRequest {
@@ -169,6 +177,8 @@ interface ProtocolDefinitionArchiveRequest {
   readonly requestId?: string;
   readonly operation: "definition archive";
   readonly definitionId: string;
+  readonly limit?: number;
+  readonly cursor?: string;
 }
 
 interface ProtocolDefinitionRestoreRequest {
@@ -375,6 +385,7 @@ type ProtocolSuccessResult =
   | DefinitionListResponse
   | DefinitionRevisionsResponse
   | DefinitionReadinessPage
+  | DefinitionProtectionPage
   | DefinitionApplyExport
   | ScheduleApplyResult
   | ScheduleEnableResult
@@ -438,6 +449,20 @@ interface ScheduleRevisionsCursorPayload {
   readonly scheduleId: string;
   readonly limit: number;
   readonly afterRevision: number;
+}
+
+interface DefinitionProtectionCursorPayload {
+  readonly schema: 1;
+  readonly operation: "definition protection";
+  readonly requestOperation: "definition apply" | "definition archive";
+  readonly definitionId: string;
+  readonly requestHash: string;
+  readonly definitionStatus: "disabled" | "enabled" | "archived";
+  readonly currentRevision: number;
+  readonly candidateRevision: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly fingerprint: string;
 }
 
 interface TriggerValidationCursorPayload {
@@ -1048,6 +1073,12 @@ function encodeScheduleRevisionsCursor(
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
+function encodeDefinitionProtectionCursor(
+  payload: DefinitionProtectionCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
 function encodeDefinitionReadinessCursor(
   payload: DefinitionReadinessCursorPayload,
 ): string {
@@ -1091,13 +1122,96 @@ function parseLimit(value: unknown, path: string): number {
   return requested;
 }
 
+function assertDefinitionProtectionCursor(
+  cursorText: string,
+  requestOperation: "definition apply" | "definition archive",
+  definitionId: string,
+  requestHash: string,
+  limit: number,
+  requestId: string | undefined,
+): DefinitionProtectionCursorPayload {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "definition protection" ||
+    cursor.requestOperation !== requestOperation
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { path: "/cursor", operation: requestOperation },
+        `Use a cursor returned by the same rejected '${requestOperation}' request.`,
+      ),
+      requestId,
+    );
+  }
+  if (
+    cursor.definitionId !== definitionId ||
+    cursor.requestHash !== requestHash ||
+    cursor.limit !== limit
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the rejected Definition request.",
+        { path: "/cursor", operation: requestOperation },
+        "Repeat the otherwise identical Definition request with the same effective limit that produced this cursor.",
+      ),
+      requestId,
+    );
+  }
+  if (
+    (cursor.definitionStatus !== "disabled" &&
+      cursor.definitionStatus !== "enabled" &&
+      cursor.definitionStatus !== "archived") ||
+    !isPositiveSafeInteger(cursor.currentRevision) ||
+    !isPositiveSafeInteger(cursor.candidateRevision) ||
+    !Number.isSafeInteger(cursor.offset) ||
+    (cursor.offset as number) < 0 ||
+    typeof cursor.fingerprint !== "string" ||
+    cursor.fingerprint.length === 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a Definition protection source anchor.",
+        { path: "/cursor", operation: requestOperation },
+        `Retry '${requestOperation}' without this cursor.`,
+      ),
+      requestId,
+    );
+  }
+  return {
+    schema: 1,
+    operation: "definition protection",
+    requestOperation,
+    definitionId,
+    requestHash,
+    definitionStatus: cursor.definitionStatus,
+    currentRevision: cursor.currentRevision as number,
+    candidateRevision: cursor.candidateRevision as number,
+    limit,
+    offset: cursor.offset as number,
+    fingerprint: cursor.fingerprint,
+  };
+}
+
 function parseApplyRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
 ): ProtocolDefinitionApplyRequest {
   strictUnknownRootFields(
     parsed,
-    ["protocolVersion", "requestId", "operation", "definition"],
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "definition",
+      "limit",
+      "cursor",
+    ],
     requestId,
   );
   if (!Object.hasOwn(parsed, "definition")) {
@@ -1113,10 +1227,51 @@ function parseApplyRequest(
   }
 
   const definition = parseDefinitionApplyPayload(parsed.definition);
+  const limit = pageDefinitionProtectionFindingLimit(
+    parseLimit(parsed.limit, "/limit"),
+  );
+  const requestHash = hashUtf8(canonicalJson(definition));
+  let cursor: string | undefined;
+  if (Object.hasOwn(parsed, "cursor")) {
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Definition protection cursor is invalid.",
+          { path: "/cursor", reason: "must be a non-empty token" },
+          "Use the cursor returned by the same rejected Definition apply request.",
+        ),
+        requestId,
+      );
+    }
+    if (definition.definitionId === undefined) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_CURSOR_MISMATCH",
+          "Definition creation cannot continue a protection evaluation.",
+          { path: "/cursor", operation: "definition apply" },
+          "Remove the cursor when creating a Definition.",
+        ),
+        requestId,
+      );
+    }
+    cursor = encodeDefinitionProtectionCursor(
+      assertDefinitionProtectionCursor(
+        parsed.cursor,
+        "definition apply",
+        definition.definitionId,
+        requestHash,
+        limit,
+        requestId,
+      ),
+    );
+  }
   return {
     protocolVersion: PROTOCOL_MAJOR,
     operation: "definition apply",
     definition,
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
     ...(requestId === undefined ? {} : { requestId }),
   };
 }
@@ -2008,14 +2163,66 @@ function parseTriggerRequest(
   };
 }
 
+function parseDefinitionArchiveRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionArchiveRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "definitionId",
+      "limit",
+      "cursor",
+    ],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  const limit = pageDefinitionProtectionFindingLimit(
+    parseLimit(parsed.limit, "/limit"),
+  );
+  const requestHash = hashUtf8(canonicalJson({ definitionId }));
+  let cursor: string | undefined;
+  if (Object.hasOwn(parsed, "cursor")) {
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Definition protection cursor is invalid.",
+          { path: "/cursor", reason: "must be a non-empty token" },
+          "Use the cursor returned by the same rejected Definition archive request.",
+        ),
+        requestId,
+      );
+    }
+    cursor = encodeDefinitionProtectionCursor(
+      assertDefinitionProtectionCursor(
+        parsed.cursor,
+        "definition archive",
+        definitionId,
+        requestHash,
+        limit,
+        requestId,
+      ),
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition archive",
+    definitionId,
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseLifecycleRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
-  operation: "definition disable" | "definition archive" | "definition restore",
-):
-  | ProtocolDefinitionDisableRequest
-  | ProtocolDefinitionArchiveRequest
-  | ProtocolDefinitionRestoreRequest {
+  operation: "definition disable" | "definition restore",
+): ProtocolDefinitionDisableRequest | ProtocolDefinitionRestoreRequest {
   strictUnknownRootFields(
     parsed,
     ["protocolVersion", "requestId", "operation", "definitionId"],
@@ -2239,9 +2446,11 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "definition enable") {
     return parseEnableRequest(parsed, requestId);
   }
+  if (parsed.operation === "definition archive") {
+    return parseDefinitionArchiveRequest(parsed, requestId);
+  }
   if (
     parsed.operation === "definition disable" ||
-    parsed.operation === "definition archive" ||
     parsed.operation === "definition restore"
   ) {
     return parseLifecycleRequest(parsed, requestId, parsed.operation);
@@ -2355,6 +2564,27 @@ function triggerValidationContinuationAction(
     return "No further Trigger validation page is available; this result is complete.";
   }
   return `Repeat the same Trigger request with unchanged definitionId, idempotencyKey, and input, setting limit=${limit} and cursor=${JSON.stringify(nextCursor)} to fetch the next validation page.`;
+}
+
+function definitionProtectionContinuationAction(
+  operation: "definition apply" | "definition archive",
+  definitionId: string,
+  limit: number,
+  nextCursor: string | undefined,
+): string {
+  if (nextCursor === undefined) {
+    return "No further Definition protection page is available; this evaluation is complete.";
+  }
+  if (operation === "definition archive") {
+    return `Send ${JSON.stringify({
+      protocolVersion: PROTOCOL_MAJOR,
+      operation,
+      definitionId,
+      limit,
+      cursor: nextCursor,
+    })} on a new connection to fetch the next blocker page without mutating state.`;
+  }
+  return `Repeat the same 'definition apply' request with unchanged definition content, setting limit=${limit} and cursor=${JSON.stringify(nextCursor)} to fetch the next incompatibility page without mutating state.`;
 }
 
 function eventCatchUpContinuationAction(
@@ -2561,6 +2791,63 @@ function ordinaryUnexpectedError(): QueueDiagnostic {
   };
 }
 
+function throwDefinitionProtectionPage(
+  error: DefinitionProtectionError,
+  request: ProtocolDefinitionApplyRequest | ProtocolDefinitionArchiveRequest,
+): never {
+  const limit = pageDefinitionProtectionFindingLimit(request.limit);
+  const cursorPayload =
+    request.cursor === undefined
+      ? undefined
+      : (decodeCursor(request.cursor) as DefinitionProtectionCursorPayload);
+  const offset = cursorPayload?.offset ?? 0;
+  const preliminary = buildDefinitionProtectionPage(
+    error.evaluation,
+    limit,
+    offset,
+  );
+  const nextOffset = offset + preliminary.findings.length;
+  const definitionId = error.evaluation.definitionId;
+  const requestHash =
+    request.operation === "definition apply"
+      ? hashUtf8(canonicalJson(request.definition))
+      : hashUtf8(canonicalJson({ definitionId }));
+  const nextCursor = preliminary.hasMore
+    ? encodeDefinitionProtectionCursor({
+        schema: 1,
+        operation: "definition protection",
+        requestOperation: request.operation,
+        definitionId,
+        requestHash,
+        definitionStatus: error.evaluation.definitionStatus,
+        currentRevision: error.evaluation.currentRevision,
+        candidateRevision: error.evaluation.candidateRevision,
+        limit,
+        offset: nextOffset,
+        fingerprint: error.evaluation.fingerprint,
+      })
+    : undefined;
+  const protection = buildDefinitionProtectionPage(
+    error.evaluation,
+    limit,
+    offset,
+    nextCursor,
+    definitionProtectionContinuationAction(
+      request.operation,
+      definitionId,
+      limit,
+      nextCursor,
+    ),
+  );
+  throw new QueueDiagnosticError({
+    ...error.diagnostic,
+    nextAction: protection.hasMore
+      ? protection.nextAction
+      : error.diagnostic.nextAction,
+    protection,
+  });
+}
+
 function dispatchOrdinaryRequest(
   status: QueueStatus,
   definitionState: QueueState,
@@ -2595,13 +2882,59 @@ function dispatchOrdinaryRequest(
   if (request.operation === "status") {
     result = status;
   } else if (request.operation === "definition apply") {
-    result = definitionState.applyDefinition(request.definition);
+    const cursor =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as DefinitionProtectionCursorPayload);
+    try {
+      result = definitionState.applyDefinition(
+        request.definition,
+        cursor === undefined
+          ? undefined
+          : {
+              cursorExpectation: {
+                definitionStatus: cursor.definitionStatus,
+                currentRevision: cursor.currentRevision,
+                candidateRevision: cursor.candidateRevision,
+                fingerprint: cursor.fingerprint,
+              },
+            },
+      );
+    } catch (error) {
+      if (error instanceof DefinitionProtectionError) {
+        throwDefinitionProtectionPage(error, request);
+      }
+      throw error;
+    }
   } else if (request.operation === "definition enable") {
     result = definitionState.enableDefinition(request.definitionId);
   } else if (request.operation === "definition disable") {
     result = definitionState.disableDefinition(request.definitionId);
   } else if (request.operation === "definition archive") {
-    result = definitionState.archiveDefinition(request.definitionId);
+    const cursor =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as DefinitionProtectionCursorPayload);
+    try {
+      result = definitionState.archiveDefinition(
+        request.definitionId,
+        cursor === undefined
+          ? undefined
+          : {
+              cursorExpectation: {
+                definitionStatus: cursor.definitionStatus,
+                currentRevision: cursor.currentRevision,
+                candidateRevision: cursor.candidateRevision,
+                fingerprint: cursor.fingerprint,
+              },
+            },
+      );
+    } catch (error) {
+      if (error instanceof DefinitionProtectionError) {
+        throwDefinitionProtectionPage(error, request);
+      }
+      throw error;
+    }
   } else if (request.operation === "definition restore") {
     result = definitionState.restoreDefinition(request.definitionId);
   } else if (request.operation === "definition inspect") {
@@ -4142,6 +4475,27 @@ function isTriggerValidationPage(
   );
 }
 
+function isDefinitionProtectionPage(
+  value: unknown,
+): value is DefinitionProtectionPage {
+  return (
+    isRecord(value) &&
+    (value.operation === "definition apply" ||
+      value.operation === "definition archive") &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isDefinitionStatus(value.definitionStatus) &&
+    isPositiveSafeInteger(value.currentRevision) &&
+    isPositiveSafeInteger(value.candidateRevision) &&
+    isExactUtcInstant(value.checkedAt) &&
+    Array.isArray(value.summary) &&
+    value.summary.every((entry) => isDiagnosticSummaryEntry(entry)) &&
+    Array.isArray(value.findings) &&
+    value.findings.every((entry) => isDiagnosticFinding(entry)) &&
+    hasValidContinuation(value)
+  );
+}
+
 function isDefinitionReadinessPage(
   value: unknown,
 ): value is DefinitionReadinessPage {
@@ -4180,7 +4534,9 @@ function isQueueDiagnostic(value: unknown): value is QueueDiagnostic {
     (value.readiness === undefined ||
       isDefinitionReadinessPage(value.readiness)) &&
     (value.validation === undefined ||
-      isTriggerValidationPage(value.validation))
+      isTriggerValidationPage(value.validation)) &&
+    (value.protection === undefined ||
+      isDefinitionProtectionPage(value.protection))
   );
 }
 
@@ -4424,6 +4780,8 @@ export async function requestQueueStatus(
 export async function requestQueueDefinitionApply(
   env: NodeJS.ProcessEnv,
   definition: DefinitionApplyDocument,
+  limit?: number,
+  cursor?: string,
 ): Promise<DefinitionApplyResult> {
   return requestWithShape<DefinitionApplyResult>(
     env,
@@ -4431,6 +4789,8 @@ export async function requestQueueDefinitionApply(
       protocolVersion: PROTOCOL_MAJOR,
       operation: "definition apply",
       definition,
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
     },
     isDefinitionApplyResult,
   );
@@ -4470,6 +4830,8 @@ export async function requestQueueDefinitionDisable(
 export async function requestQueueDefinitionArchive(
   env: NodeJS.ProcessEnv,
   definitionId: string,
+  limit?: number,
+  cursor?: string,
 ): Promise<DefinitionArchiveResult> {
   return requestWithShape<DefinitionArchiveResult>(
     env,
@@ -4477,6 +4839,8 @@ export async function requestQueueDefinitionArchive(
       protocolVersion: PROTOCOL_MAJOR,
       operation: "definition archive",
       definitionId,
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
     },
     (value): value is DefinitionArchiveResult =>
       isDefinitionLifecycleResult(value, ["archived"]),

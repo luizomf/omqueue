@@ -23,7 +23,15 @@ import {
   type DefinitionReadinessContext,
   type DefinitionReadinessEvaluation,
   type DefinitionStatus,
+  type DiagnosticFinding,
 } from "./definition-readiness.js";
+import {
+  fingerprintDefinitionProtection,
+  summarizeDefinitionProtectionFindings,
+  type DefinitionProtectionCursorExpectation,
+  type DefinitionProtectionEvaluation,
+  type DefinitionProtectionOperation,
+} from "./definition-protection.js";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 import {
   readOutputChunk,
@@ -474,11 +482,51 @@ export type TriggerAdmissionResult =
       readonly evaluation: TriggerValidationEvaluation;
     };
 
+export interface DefinitionProtectionRequest {
+  readonly cursorExpectation?: DefinitionProtectionCursorExpectation;
+}
+
+export class DefinitionProtectionError extends QueueDiagnosticError {
+  readonly evaluation: DefinitionProtectionEvaluation;
+
+  constructor(
+    code: "DEFINITION_IN_USE" | "SCHEDULE_INPUT_INCOMPATIBLE",
+    evaluation: DefinitionProtectionEvaluation,
+  ) {
+    super({
+      code,
+      message:
+        code === "DEFINITION_IN_USE"
+          ? "Definition is referenced by enabled Schedules."
+          : "Candidate Definition revision is incompatible with enabled Schedules.",
+      evidence: {
+        operation: evaluation.operation,
+        definitionId: evaluation.definitionId,
+        currentRevision: evaluation.currentRevision,
+        candidateRevision: evaluation.candidateRevision,
+        findingCount: evaluation.findings.length,
+      },
+      nextAction:
+        code === "DEFINITION_IN_USE"
+          ? "Disable, archive, or retarget every reported Schedule, then retry archiving the Definition."
+          : "Repair every reported Schedule input or change the candidate Definition revision, then retry the apply.",
+    });
+    this.name = "DefinitionProtectionError";
+    this.evaluation = evaluation;
+  }
+}
+
 export interface QueueState {
-  applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult;
+  applyDefinition(
+    document: DefinitionApplyDocument,
+    protection?: DefinitionProtectionRequest,
+  ): DefinitionApplyResult;
   enableDefinition(definitionId: string): DefinitionEnableResult;
   disableDefinition(definitionId: string): DefinitionDisableResult;
-  archiveDefinition(definitionId: string): DefinitionArchiveResult;
+  archiveDefinition(
+    definitionId: string,
+    protection?: DefinitionProtectionRequest,
+  ): DefinitionArchiveResult;
   restoreDefinition(definitionId: string): DefinitionRestoreResult;
   applySchedule(document: ScheduleApplyDocument): ScheduleApplyResult;
   enableSchedule(scheduleId: string): ScheduleEnableResult;
@@ -2110,6 +2158,19 @@ function rollback(database: DatabaseSync): void {
   }
 }
 
+function staleDefinitionProtectionCursor(
+  operation: DefinitionProtectionOperation,
+  definitionId: string,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "PROTOCOL_CURSOR_STALE",
+    message: "Queue cursor refers to a stale Definition protection evaluation.",
+    evidence: { path: "/cursor", operation, definitionId },
+    nextAction:
+      "Repeat the Definition operation without the stale cursor to evaluate the current Definition and enabled Schedule references.",
+  });
+}
+
 function readinessError(
   evaluation: DefinitionReadinessEvaluation,
   operation: "definition apply" | "definition enable",
@@ -2215,6 +2276,21 @@ export function openQueueState(
   const listScheduleRevisionsSql = listScheduleRevisionsStatement(database);
   const inspectLatestSql = inspectLatestStatement(database);
   const inspectLatestScheduleSql = inspectLatestScheduleStatement(database);
+  const enabledScheduleReferencesSql = database.prepare(`
+    SELECT
+      s.schedule_id, s.current_revision, s.status, s.archived_at,
+      r.revision, r.created_at, r.definition_id, r.trigger_input_json,
+      r.time_zone, r.schedule_kind, r.at_utc, r.cron, r.late_policy,
+      r.schedule_snapshot_hash
+    FROM schedules AS s
+    JOIN schedule_revisions AS r
+      ON r.schedule_id = s.schedule_id
+     AND r.revision = s.current_revision
+    WHERE s.status = 'enabled'
+      AND s.archived_at IS NULL
+      AND r.definition_id = ?
+    ORDER BY s.schedule_id ASC
+  `);
 
   const updateDefinitionRevisionSql = database.prepare(`
     UPDATE definitions
@@ -2718,6 +2794,167 @@ export function openQueueState(
     pruneQueueEvents(event.createdAt);
   };
 
+  const enabledScheduleReferences = (
+    definitionId: string,
+  ): readonly (ScheduleInspectResult & { readonly snapshotHash: string })[] =>
+    (
+      enabledScheduleReferencesSql.all(
+        definitionId,
+      ) as unknown as readonly ScheduleRevisionRow[]
+    ).map((row) => ({
+      ...inspectScheduleRevisionRow(row),
+      snapshotHash: row.schedule_snapshot_hash,
+    }));
+
+  const buildProtectionEvaluation = (
+    operation: DefinitionProtectionOperation,
+    definitionId: string,
+    definitionStatus: DefinitionStatus,
+    currentRevision: number,
+    candidateRevision: number,
+    candidateSnapshotHash: string,
+    candidatePayload?: DefinitionApplyPayload,
+  ): DefinitionProtectionEvaluation => {
+    const schedules = enabledScheduleReferences(definitionId);
+    const findings: DiagnosticFinding[] = [];
+
+    for (const schedule of schedules) {
+      if (operation === "definition archive") {
+        findings.push({
+          code: "DEFINITION_ENABLED_SCHEDULE_REFERENCE",
+          severity: "error",
+          message: "Enabled Schedule references the Definition being archived.",
+          evidence: {
+            path: "/definitionId",
+            scheduleId: schedule.scheduleId,
+            scheduleRevision: schedule.revision,
+            definitionId,
+            candidateRevision,
+          },
+          nextAction: `Disable, archive, or retarget Schedule ${JSON.stringify(schedule.scheduleId)} at revision ${schedule.revision}, then retry archiving Definition ${JSON.stringify(definitionId)}.`,
+        });
+        continue;
+      }
+
+      if (candidatePayload === undefined) {
+        throw malformedDefinitionState(
+          "definition/protection",
+          "candidate Definition payload is missing",
+        );
+      }
+      const canonicalInput = canonicalJson(schedule.triggerInput);
+      const inputBytes = Buffer.byteLength(canonicalInput, "utf8");
+      const definitionLimit = candidatePayload.resourceLimits.triggerInputBytes;
+      const hostLimit =
+        readinessContext.hostConfiguration.resources.triggerInputBytes;
+      const effectiveLimit = Math.min(definitionLimit, hostLimit);
+      if (inputBytes > effectiveLimit) {
+        findings.push({
+          code: "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
+          severity: "error",
+          message:
+            "Enabled Schedule Trigger input exceeds the candidate Definition byte ceiling.",
+          evidence: {
+            path: "/triggerInput",
+            scheduleId: schedule.scheduleId,
+            scheduleRevision: schedule.revision,
+            definitionId,
+            candidateRevision,
+            inputBytes,
+            definitionLimitBytes: definitionLimit,
+            hostLimitBytes: hostLimit,
+            effectiveLimitBytes: effectiveLimit,
+          },
+          nextAction: `Reduce the Trigger input in Schedule ${JSON.stringify(schedule.scheduleId)}, disable or archive that Schedule, or raise the candidate Definition limit without exceeding the loaded Host ceiling, then retry the Definition apply.`,
+        });
+      }
+
+      const validation = evaluateTriggerInput(
+        definitionId,
+        candidateRevision,
+        candidatePayload.triggerInputSchema,
+        schedule.triggerInput,
+        canonicalInput,
+        effectiveLimit,
+      );
+      for (const finding of validation.findings) {
+        findings.push({
+          code: "SCHEDULE_TRIGGER_INPUT_SCHEMA_VIOLATION",
+          severity: "error",
+          message:
+            "Enabled Schedule Trigger input violates the candidate Definition schema.",
+          evidence: {
+            ...finding.evidence,
+            scheduleId: schedule.scheduleId,
+            scheduleRevision: schedule.revision,
+            definitionId,
+            candidateRevision,
+          },
+          nextAction: `Correct the reported Trigger input path in Schedule ${JSON.stringify(schedule.scheduleId)}, disable or archive that Schedule, or change the candidate Definition schema, then retry the Definition apply.`,
+        });
+      }
+    }
+
+    findings.sort((left, right) => {
+      for (const field of [
+        "scheduleId",
+        "path",
+        "schemaPath",
+        "code",
+      ] as const) {
+        const leftValue =
+          field === "code" ? left.code : String(left.evidence[field] ?? "");
+        const rightValue =
+          field === "code" ? right.code : String(right.evidence[field] ?? "");
+        const compared =
+          leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0;
+        if (compared !== 0) return compared;
+      }
+      return 0;
+    });
+    const summary = summarizeDefinitionProtectionFindings(findings);
+    const base = {
+      operation,
+      definitionId,
+      definitionStatus,
+      currentRevision,
+      candidateRevision,
+      summary,
+      findings,
+    } as const;
+    const sources = {
+      candidateSnapshotHash,
+      schedules: schedules.map((schedule) => ({
+        scheduleId: schedule.scheduleId,
+        revision: schedule.revision,
+        snapshotHash: schedule.snapshotHash,
+      })),
+    };
+    return {
+      ...base,
+      checkedAt: nowIsoString(clock),
+      fingerprint: fingerprintDefinitionProtection(base, sources),
+    };
+  };
+
+  const assertProtectionCursorCurrent = (
+    evaluation: DefinitionProtectionEvaluation,
+    expectation: DefinitionProtectionCursorExpectation | undefined,
+  ): void => {
+    if (expectation === undefined) return;
+    if (
+      expectation.definitionStatus !== evaluation.definitionStatus ||
+      expectation.currentRevision !== evaluation.currentRevision ||
+      expectation.candidateRevision !== evaluation.candidateRevision ||
+      expectation.fingerprint !== evaluation.fingerprint
+    ) {
+      throw staleDefinitionProtectionCursor(
+        evaluation.operation,
+        evaluation.definitionId,
+      );
+    }
+  };
+
   const validateScheduleReference = (
     payload: ScheduleApplyPayload,
     requireEnabled: boolean,
@@ -2806,7 +3043,10 @@ export function openQueueState(
   };
 
   const state: QueueState = {
-    applyDefinition(document: DefinitionApplyDocument): DefinitionApplyResult {
+    applyDefinition(
+      document: DefinitionApplyDocument,
+      protection,
+    ): DefinitionApplyResult {
       const payload = extractDefinitionPayload(document);
       const snapshotHash = hashDefinitionApplyPayload(payload);
       const now = nowIsoString(clock);
@@ -2885,6 +3125,20 @@ export function openQueueState(
           "status",
         );
         const currentRow = revisionRow(database, definitionId, currentRevision);
+        const candidateRevision = currentRevision + 1;
+        const cursorExpectation = protection?.cursorExpectation;
+        if (
+          cursorExpectation !== undefined &&
+          (status !== "enabled" ||
+            cursorExpectation.definitionStatus !== status ||
+            cursorExpectation.currentRevision !== currentRevision ||
+            cursorExpectation.candidateRevision !== candidateRevision)
+        ) {
+          throw staleDefinitionProtectionCursor(
+            "definition apply",
+            definitionId,
+          );
+        }
 
         if (currentRow.definition_snapshot_hash === snapshotHash) {
           database.exec("COMMIT");
@@ -2908,7 +3162,7 @@ export function openQueueState(
           );
         }
 
-        const nextRevision = currentRevision + 1;
+        const nextRevision = candidateRevision;
         const readiness = evaluateDefinitionReadiness(
           definitionId,
           status,
@@ -2922,6 +3176,25 @@ export function openQueueState(
           (status !== "disabled" || hasDefinitionHostCeilingFinding(readiness))
         ) {
           throw readinessError(readiness, "definition apply");
+        }
+
+        if (status === "enabled") {
+          const evaluation = buildProtectionEvaluation(
+            "definition apply",
+            definitionId,
+            status,
+            currentRevision,
+            nextRevision,
+            snapshotHash,
+            payload,
+          );
+          assertProtectionCursorCurrent(evaluation, cursorExpectation);
+          if (evaluation.findings.length > 0) {
+            throw new DefinitionProtectionError(
+              "SCHEDULE_INPUT_INCOMPATIBLE",
+              evaluation,
+            );
+          }
         }
 
         insertRevision.run(
@@ -3106,7 +3379,7 @@ export function openQueueState(
         );
       }
     },
-    archiveDefinition(definitionId) {
+    archiveDefinition(definitionId, protection) {
       const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
@@ -3118,6 +3391,20 @@ export function openQueueState(
           "status",
         );
 
+        const cursorExpectation = protection?.cursorExpectation;
+        if (
+          cursorExpectation !== undefined &&
+          (status === "archived" ||
+            cursorExpectation.definitionStatus !== status ||
+            cursorExpectation.currentRevision !== currentRevision ||
+            cursorExpectation.candidateRevision !== currentRevision)
+        ) {
+          throw staleDefinitionProtectionCursor(
+            "definition archive",
+            definitionId,
+          );
+        }
+
         if (status === "archived") {
           database.exec("COMMIT");
           return {
@@ -3126,6 +3413,20 @@ export function openQueueState(
             status: "archived",
             changed: false,
           };
+        }
+
+        const currentRow = revisionRow(database, definitionId, currentRevision);
+        const evaluation = buildProtectionEvaluation(
+          "definition archive",
+          definitionId,
+          status,
+          currentRevision,
+          currentRevision,
+          currentRow.definition_snapshot_hash,
+        );
+        assertProtectionCursorCurrent(evaluation, cursorExpectation);
+        if (evaluation.findings.length > 0) {
+          throw new DefinitionProtectionError("DEFINITION_IN_USE", evaluation);
         }
 
         archiveDefinitionSql.run({

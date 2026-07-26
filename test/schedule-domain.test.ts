@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
-import { openQueueState } from "../src/definition-store.js";
+import {
+  DefinitionProtectionError,
+  openQueueState,
+} from "../src/definition-store.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 import {
@@ -350,4 +353,181 @@ test("Schedule enable rejects Trigger input above the effective byte ceiling wit
     jobs: 0,
     attempts: 0,
   });
+});
+
+test("Definition edits protect every enabled Schedule reference atomically and preserve precedence", async (t) => {
+  const domain = await createDomain();
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const created = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(created.definitionId);
+  const first = domain.state.applySchedule(
+    scheduleDocument(created.definitionId, {
+      triggerInput: { count: 1 },
+      cron: "0 * * * *",
+    }),
+  );
+  const second = domain.state.applySchedule(
+    scheduleDocument(created.definitionId, {
+      triggerInput: { count: 2 },
+      cron: "15 * * * *",
+    }),
+  );
+  const disabled = domain.state.applySchedule(
+    scheduleDocument(created.definitionId, {
+      triggerInput: { count: "staged" },
+      cron: "30 * * * *",
+    }),
+  );
+  const archived = domain.state.applySchedule(
+    scheduleDocument(created.definitionId, {
+      triggerInput: { count: "history" },
+      cron: "45 * * * *",
+    }),
+  );
+  domain.state.enableSchedule(first.scheduleId);
+  domain.state.enableSchedule(second.scheduleId);
+  domain.state.archiveSchedule(archived.scheduleId);
+
+  const before = counts(domain.databasePath);
+  let archiveError: unknown;
+  try {
+    domain.state.archiveDefinition(created.definitionId);
+    assert.fail("archive unexpectedly succeeded");
+  } catch (error) {
+    archiveError = error;
+  }
+  assert.ok(
+    archiveError instanceof DefinitionProtectionError &&
+      archiveError.diagnostic.code === "DEFINITION_IN_USE",
+  );
+  assert.equal(archiveError.evaluation.findings.length, 2);
+  assert.deepEqual(counts(domain.databasePath), before);
+  assert.equal(
+    domain.state.inspectDefinition(created.definitionId).status,
+    "enabled",
+  );
+
+  const incompatible = parseDefinitionApplyPayload({
+    ...definitionDocument(),
+    definitionId: created.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        requiredText: { type: "string" },
+      },
+      required: ["requiredText"],
+      additionalProperties: false,
+    },
+    resourceLimits: {
+      ...definitionDocument().resourceLimits,
+      triggerInputBytes: 8,
+    },
+  });
+  let applyError: unknown;
+  try {
+    domain.state.applyDefinition(incompatible);
+    assert.fail("incompatible Definition apply unexpectedly succeeded");
+  } catch (error) {
+    applyError = error;
+  }
+  assert.ok(
+    applyError instanceof DefinitionProtectionError &&
+      applyError.diagnostic.code === "SCHEDULE_INPUT_INCOMPATIBLE",
+  );
+  const findings = applyError.evaluation.findings;
+  assert.deepEqual(
+    new Set(findings.map(({ evidence }) => evidence.scheduleId)),
+    new Set([first.scheduleId, second.scheduleId]),
+  );
+  assert.ok(
+    findings.some(({ code }) => code === "SCHEDULE_TRIGGER_INPUT_TOO_LARGE"),
+  );
+  assert.ok(
+    findings.filter(
+      ({ code }) => code === "SCHEDULE_TRIGGER_INPUT_SCHEMA_VIOLATION",
+    ).length >= 4,
+  );
+  assert.deepEqual(counts(domain.databasePath), before);
+  assert.equal(
+    domain.state.inspectDefinition(created.definitionId).currentRevision,
+    1,
+  );
+
+  assert.throws(
+    () =>
+      domain.state.applyDefinition(
+        parseDefinitionApplyPayload({
+          ...incompatible,
+          command: {
+            ...incompatible.command,
+            executable: join(domain.root, "missing-executable"),
+          },
+        }),
+      ),
+    assertCode("DEFINITION_NOT_READY"),
+  );
+  assert.equal(
+    domain.state.applyDefinition({
+      ...definitionDocument(),
+      definitionId: created.definitionId,
+      baseRevision: 0,
+    }).changed,
+    false,
+  );
+  assert.throws(
+    () =>
+      domain.state.applyDefinition({
+        ...definitionDocument(),
+        definitionId: created.definitionId,
+        baseRevision: 0,
+        concurrencyKey: "different",
+      }),
+    assertCode("DEFINITION_UPDATE_REJECTED"),
+  );
+
+  const acceptedJob = domain.state.triggerJob(
+    created.definitionId,
+    "definition-disable-does-not-cascade",
+    { count: 1 },
+  );
+  assert.equal(acceptedJob.kind, "accepted");
+  assert.equal(
+    domain.state.disableDefinition(created.definitionId).changed,
+    true,
+  );
+  assert.equal(
+    domain.state.inspectSchedule(first.scheduleId).status,
+    "enabled",
+  );
+  assert.equal(
+    domain.state.inspectSchedule(second.scheduleId).status,
+    "enabled",
+  );
+  if (acceptedJob.kind === "accepted") {
+    assert.equal(
+      domain.state.inspectJob(acceptedJob.job.jobId).job.state,
+      "queued",
+    );
+  }
+
+  assert.throws(
+    () => domain.state.archiveDefinition(created.definitionId),
+    assertCode("DEFINITION_IN_USE"),
+  );
+  domain.state.disableSchedule(first.scheduleId);
+  domain.state.archiveSchedule(second.scheduleId);
+  assert.equal(
+    domain.state.inspectSchedule(disabled.scheduleId).status,
+    "disabled",
+  );
+  assert.equal(
+    domain.state.archiveDefinition(created.definitionId).changed,
+    true,
+  );
 });

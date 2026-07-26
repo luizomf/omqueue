@@ -1,3 +1,4 @@
+import type { DefinitionProtectionPage } from "./definition-protection.js";
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
 import type { TriggerValidationPage } from "./trigger.js";
 
@@ -8,6 +9,7 @@ export interface QueueDiagnostic {
   readonly nextAction: string;
   readonly readiness?: DefinitionReadinessPage;
   readonly validation?: TriggerValidationPage;
+  readonly protection?: DefinitionProtectionPage;
 }
 
 export class QueueDiagnosticError extends Error {
