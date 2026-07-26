@@ -571,8 +571,9 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   const stateRoot = join(root, "state");
   await mkdir(stateRoot, { mode: 0o700 });
   const migration = await runQueueMigrationGate(stateRoot);
+  const hostConfiguration = cloneConfiguration();
   const state = openQueueState(migration.databasePath, {
-    hostConfiguration: cloneConfiguration(),
+    hostConfiguration,
     hostConfigurationFile: join(root, "host.json"),
   });
   t.after(async () => {
@@ -605,6 +606,9 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   assert.ok(admission.kind === "accepted");
   const claimed = state.claimNextQueuedJob();
   assert.ok(claimed !== undefined);
+  assert.equal(claimed.attemptOutputByteLimit, 1024);
+  assert.equal(claimed.resultArtifactByteLimit, 1024);
+  assert.equal(claimed.cancellationGraceMs, 10_000);
   await ensureOutputArtifactDirectory(stateRoot);
   await Promise.all([
     writeFile(
@@ -653,6 +657,31 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     },
     result: publishedResult.result,
   };
+  const forgedOutputLimitPacket = {
+    ...packet,
+    outcomeCode: "OUTPUT_LIMIT_EXCEEDED" as const,
+    diagnostic: "Combined Output exceeded its effective byte limit.",
+  };
+  assert.ok(parseTerminalAttemptPacket(forgedOutputLimitPacket) !== undefined);
+  assert.equal(state.finalizeAttempt(forgedOutputLimitPacket), "ignored");
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  assert.equal(
+    parseTerminalAttemptPacket({
+      ...packet,
+      outcomeCode: "RESULT_LIMIT_EXCEEDED",
+      diagnostic: "Result exceeded its effective byte limit.",
+      result: publishedResult.result,
+    }),
+    undefined,
+  );
+  assert.ok(
+    parseTerminalAttemptPacket({
+      ...packet,
+      outcomeCode: "RESULT_LIMIT_EXCEEDED",
+      diagnostic: "Result exceeded its effective byte limit.",
+      result: null,
+    }) !== undefined,
+  );
 
   assert.equal(
     state.finalizeAttempt({ ...packet, ownershipFence: randomUUID() }),
@@ -687,6 +716,16 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     "ignored",
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+
+  // Finalization is fenced by the effective limits captured at claim time;
+  // later Host drift must not invalidate a matching supervisor packet.
+  Object.assign(
+    hostConfiguration.resources as {
+      attemptOutputBytes: number;
+      resultArtifactBytes: number;
+    },
+    { attemptOutputBytes: 1, resultArtifactBytes: 1 },
+  );
   const invalidPublicationWithResult = {
     ...packet,
     outcomeCode: "RESULT_PUBLICATION_INVALID" as const,

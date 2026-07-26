@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { readFile, unlink } from "node:fs/promises";
 import { finished } from "node:stream/promises";
+import { Transform } from "node:stream";
 import {
   parseAttemptLaunch,
   publishTerminalAttemptPacket,
@@ -9,6 +10,7 @@ import {
 } from "./attempt-protocol.js";
 import {
   captureExclusiveProcessGroup,
+  terminateExclusiveProcessGroup,
   waitForExclusiveProcessGroupCompletion,
 } from "./process-identity.js";
 import { createPrivateOutputCapture, outputFileByteLength } from "./output.js";
@@ -22,6 +24,16 @@ interface CommandExit {
   readonly exitCode: number | null;
   readonly exitSignal: string | null;
   readonly diagnostic: string;
+}
+
+interface ExecutionResult {
+  readonly commandExit: CommandExit;
+  readonly outputLimitExceeded: boolean;
+}
+
+interface CombinedOutputLimit {
+  remainingBytes: number;
+  exceeded: boolean;
 }
 
 function commandExit(
@@ -52,10 +64,29 @@ function commandExit(
   };
 }
 
+function limitedOutputStream(
+  limit: CombinedOutputLimit,
+  onExceeded: () => void,
+): Transform {
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback): void {
+      const retainedBytes = Math.min(chunk.length, limit.remainingBytes);
+      limit.remainingBytes -= retainedBytes;
+      if (retainedBytes < chunk.length && !limit.exceeded) {
+        limit.exceeded = true;
+        onExceeded();
+      }
+      callback(
+        null,
+        retainedBytes === 0 ? undefined : chunk.subarray(0, retainedBytes),
+      );
+    },
+  });
+}
+
 async function execute(
   launch: NonNullable<ReturnType<typeof parseAttemptLaunch>>,
-  processGroup: Awaited<ReturnType<typeof captureExclusiveProcessGroup>>,
-): Promise<CommandExit> {
+): Promise<ExecutionResult> {
   const stdoutCapture = await createPrivateOutputCapture(
     launch.output.stdout.path,
   );
@@ -71,21 +102,31 @@ async function execute(
     stderrCapture.end();
     await Promise.all([finished(stdoutCapture), finished(stderrCapture)]);
     return {
-      outcomeCode: "COMMAND_START_FAILED",
-      exitCode: null,
-      exitSignal: null,
-      diagnostic:
-        launch.startFailureDiagnostic ?? "Command paths could not be resolved.",
+      commandExit: {
+        outcomeCode: "COMMAND_START_FAILED",
+        exitCode: null,
+        exitSignal: null,
+        diagnostic:
+          launch.startFailureDiagnostic ??
+          "Command paths could not be resolved.",
+      },
+      outputLimitExceeded: false,
     };
   }
+
   const command = launch.command;
   const child = spawn(command.executable, command.arguments, {
     cwd: command.workingDirectory,
     env: launch.environment,
-    detached: false,
+    // Keep the supervisor outside the Runner-only process group so one
+    // group-scoped signal can terminate every non-escaped command member.
+    detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  let stoppingOutput = false;
+  const processGroup =
+    child.pid === undefined
+      ? undefined
+      : captureExclusiveProcessGroup(child.pid);
   let outputError: unknown;
   let rejectOutput: (error: unknown) => void = () => undefined;
   const outputFailure = new Promise<never>((_resolve, reject) => {
@@ -98,14 +139,35 @@ async function execute(
     });
   const stdoutCompletion = captureCompletion(stdoutCapture);
   const stderrCompletion = captureCompletion(stderrCapture);
-  child.stdout.once("error", (error) => {
-    if (!stoppingOutput) rejectOutput(error);
-  });
-  child.stderr.once("error", (error) => {
-    if (!stoppingOutput) rejectOutput(error);
-  });
-  child.stdout.pipe(stdoutCapture);
-  child.stderr.pipe(stderrCapture);
+  child.stdout.once("error", rejectOutput);
+  child.stderr.once("error", rejectOutput);
+
+  const outputLimit: CombinedOutputLimit = {
+    remainingBytes: launch.attemptOutputByteLimit,
+    exceeded: false,
+  };
+  let termination: Promise<void> | undefined;
+  const onOutputLimitExceeded = (): void => {
+    if (processGroup === undefined) {
+      rejectOutput(new Error("Attempt process group is unavailable"));
+      return;
+    }
+    termination = terminateExclusiveProcessGroup(
+      processGroup,
+      launch.cancellationGraceMs,
+    );
+    void termination.catch(rejectOutput);
+  };
+  const stdoutLimitStream = limitedOutputStream(
+    outputLimit,
+    onOutputLimitExceeded,
+  );
+  const stderrLimitStream = limitedOutputStream(
+    outputLimit,
+    onOutputLimitExceeded,
+  );
+  child.stdout.pipe(stdoutLimitStream).pipe(stdoutCapture);
+  child.stderr.pipe(stderrLimitStream).pipe(stderrCapture);
 
   const completion = new Promise<CommandExit>((resolve) => {
     let settled = false;
@@ -130,21 +192,50 @@ async function execute(
   child.stdin.end(launch.canonicalTriggerInput, "utf8");
 
   const result = await Promise.race([completion, outputFailure]);
-  await Promise.race([
-    waitForExclusiveProcessGroupCompletion(processGroup),
-    outputFailure,
-  ]);
+  if (processGroup !== undefined) {
+    await Promise.race([
+      waitForExclusiveProcessGroupCompletion(processGroup),
+      outputFailure,
+    ]);
+  }
+  if (termination !== undefined) await termination;
 
-  stoppingOutput = true;
-  child.stdout.unpipe(stdoutCapture);
-  child.stderr.unpipe(stderrCapture);
-  stdoutCapture.end();
-  stderrCapture.end();
-  await Promise.all([stdoutCompletion, stderrCompletion]);
-  child.stdout.destroy();
-  child.stderr.destroy();
+  // Process-table completion can precede delivery of bytes already buffered in
+  // the pipes. Keep normal pipelines attached through EOF and durable flush. If
+  // an escaped process deliberately retains an inherited pipe, close only after
+  // every readable, Transform, and file-write buffer is empty on two later event
+  // loop turns; escaped processes are outside the Attempt completion boundary.
+  const outputCompletion = Promise.all([stdoutCompletion, stderrCompletion]);
+  const buffersAreEmpty = (): boolean =>
+    child.stdout.readableLength === 0 &&
+    child.stderr.readableLength === 0 &&
+    stdoutLimitStream.writableLength === 0 &&
+    stderrLimitStream.writableLength === 0 &&
+    stdoutLimitStream.readableLength === 0 &&
+    stderrLimitStream.readableLength === 0 &&
+    stdoutCapture.writableLength === 0 &&
+    stderrCapture.writableLength === 0 &&
+    !stdoutCapture.writableNeedDrain &&
+    !stderrCapture.writableNeedDrain;
+  const closeAfterBufferedOutput = async (): Promise<void> => {
+    for (;;) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (!buffersAreEmpty()) continue;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (buffersAreEmpty()) break;
+    }
+    if (child.stdout.readableEnded && child.stderr.readableEnded) return;
+    child.stdout.unpipe(stdoutLimitStream);
+    child.stderr.unpipe(stderrLimitStream);
+    child.stdout.destroy();
+    child.stderr.destroy();
+    if (!stdoutLimitStream.writableEnded) stdoutLimitStream.end();
+    if (!stderrLimitStream.writableEnded) stderrLimitStream.end();
+  };
+  await Promise.race([outputCompletion, closeAfterBufferedOutput()]);
+  await Promise.race([outputCompletion, outputFailure]);
   if (outputError !== undefined) throw outputError;
-  return result;
+  return { commandExit: result, outputLimitExceeded: outputLimit.exceeded };
 }
 
 async function main(): Promise<void> {
@@ -161,26 +252,48 @@ async function main(): Promise<void> {
     return;
   }
   await unlink(launchPath).catch(() => undefined);
-  const processGroup = await captureExclusiveProcessGroup();
-  const commandResult = await execute(launch, processGroup);
+  const execution = await execute(launch);
   const publication = await validateResultPublication(launch.result);
   if (publication.valid && publication.result === null) {
     await removeAbsentResultPublication(launch.result).catch(() => undefined);
   }
-  const result = publication.valid
-    ? commandResult
-    : {
-        ...commandResult,
-        outcomeCode: "RESULT_PUBLICATION_INVALID" as const,
-        diagnostic: publication.diagnostic,
-      };
+  const oversizedResult =
+    publication.valid &&
+    publication.result !== null &&
+    publication.result.totalBytes > launch.resultArtifactByteLimit;
+  const retainedResult =
+    publication.valid && !oversizedResult ? publication.result : null;
+
+  let outcome: CommandExit;
+  if (execution.outputLimitExceeded) {
+    outcome = {
+      ...execution.commandExit,
+      outcomeCode: "OUTPUT_LIMIT_EXCEEDED",
+      diagnostic: `Combined stdout and stderr exceeded the ${launch.attemptOutputByteLimit}-byte Output limit.`,
+    };
+  } else if (!publication.valid) {
+    outcome = {
+      ...execution.commandExit,
+      outcomeCode: "RESULT_PUBLICATION_INVALID",
+      diagnostic: publication.diagnostic,
+    };
+  } else if (oversizedResult) {
+    outcome = {
+      ...execution.commandExit,
+      outcomeCode: "RESULT_LIMIT_EXCEEDED",
+      diagnostic: `Result artifact exceeds the ${launch.resultArtifactByteLimit}-byte Result limit.`,
+    };
+  } else {
+    outcome = execution.commandExit;
+  }
+
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,
     attemptId: launch.attemptId,
     jobId: launch.jobId,
     ownershipFence: launch.ownershipFence,
     finishedAt: new Date().toISOString(),
-    ...result,
+    ...outcome,
     output: {
       stdout: {
         artifactId: launch.output.stdout.artifactId,
@@ -191,7 +304,7 @@ async function main(): Promise<void> {
         totalBytes: await outputFileByteLength(launch.output.stderr.path),
       },
     },
-    result: publication.valid ? publication.result : null,
+    result: retainedResult,
   };
   await publishTerminalAttemptPacket(launch.terminalPacketPath, packet);
 }

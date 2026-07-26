@@ -60,6 +60,8 @@ export type AttemptOutcomeCode =
   | "COMMAND_EXITED_NONZERO"
   | "COMMAND_TERMINATED_BY_SIGNAL"
   | "COMMAND_START_FAILED"
+  | "OUTPUT_LIMIT_EXCEEDED"
+  | "RESULT_LIMIT_EXCEEDED"
   | "RESULT_PUBLICATION_INVALID";
 
 export interface DurableAttempt {

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { performance } from "node:perf_hooks";
 
 const PROCESS_GROUP_POLL_INTERVAL_MS = 50;
 
@@ -21,7 +22,6 @@ export type ProcessIdentityInspection =
 
 export interface ExclusiveProcessGroup {
   readonly processGroupId: number;
-  readonly supervisorIdentity: ProcessIdentity;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -176,7 +176,6 @@ export async function inspectProcessIdentity(
 
 async function listProcessGroupCandidates(
   processGroupId: number,
-  supervisorPid: number,
 ): Promise<readonly number[]> {
   const output = await runPs(["-axo", "pid=,pgid=,state="]);
   const candidates: number[] = [];
@@ -192,7 +191,6 @@ async function listProcessGroupCandidates(
       Number.isSafeInteger(pid) &&
       pid > 0 &&
       group === processGroupId &&
-      pid !== supervisorPid &&
       !state.startsWith("Z")
     ) {
       candidates.push(pid);
@@ -201,26 +199,10 @@ async function listProcessGroupCandidates(
   return candidates;
 }
 
-async function requireOwnedGroupSupervisor(
-  group: ExclusiveProcessGroup,
-): Promise<void> {
-  const inspection = await inspectProcessIdentity(group.supervisorIdentity);
-  if (
-    inspection.state !== "alive" ||
-    inspection.snapshot.processGroupId !== group.processGroupId
-  ) {
-    throw new Error("Attempt process-group ownership could not be verified");
-  }
-}
-
 async function hasVerifiedLiveGroupMember(
   group: ExclusiveProcessGroup,
 ): Promise<boolean> {
-  await requireOwnedGroupSupervisor(group);
-  const candidates = await listProcessGroupCandidates(
-    group.processGroupId,
-    group.supervisorIdentity.pid,
-  );
+  const candidates = await listProcessGroupCandidates(group.processGroupId);
   for (const pid of candidates) {
     let identity: ProcessIdentity;
     try {
@@ -245,31 +227,58 @@ async function hasVerifiedLiveGroupMember(
       return true;
     }
   }
-  await requireOwnedGroupSupervisor(group);
   // A member observed in the group may have forked immediately before exiting.
   // Require a later empty snapshot before declaring the Runner tree complete.
   return candidates.length > 0;
 }
 
-export async function captureExclusiveProcessGroup(): Promise<ExclusiveProcessGroup> {
-  const supervisorIdentity = await captureProcessIdentity(process.pid);
-  const inspection = await inspectProcessIdentity(supervisorIdentity);
-  if (
-    inspection.state !== "alive" ||
-    inspection.snapshot.processGroupId !== process.pid
-  ) {
-    throw new Error(
-      "Attempt supervisor does not own an exclusive process group",
-    );
+export function captureExclusiveProcessGroup(
+  processGroupId: number,
+): ExclusiveProcessGroup {
+  if (!Number.isSafeInteger(processGroupId) || processGroupId <= 0) {
+    throw new Error("Attempt process group must be a positive integer");
   }
-  return {
-    processGroupId: inspection.snapshot.processGroupId,
-    supervisorIdentity,
-  };
+  return { processGroupId };
 }
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function signalVerifiedProcessGroup(
+  group: ExclusiveProcessGroup,
+  signal: "SIGTERM" | "SIGKILL",
+): Promise<void> {
+  if (!(await hasVerifiedLiveGroupMember(group))) return;
+  try {
+    // The command is the leader of a detached Runner-only process group, so
+    // one group-scoped signal reaches every current non-escaped member without
+    // a verify-then-signal operation on individually reusable PIDs.
+    process.kill(-group.processGroupId, signal);
+  } catch (error) {
+    if (!isNodeError(error) || error.code !== "ESRCH") throw error;
+  }
+}
+
+export async function terminateExclusiveProcessGroup(
+  group: ExclusiveProcessGroup,
+  graceMilliseconds: number,
+): Promise<void> {
+  if (!Number.isSafeInteger(graceMilliseconds) || graceMilliseconds <= 0) {
+    throw new Error("Attempt termination grace must be a positive integer");
+  }
+  await signalVerifiedProcessGroup(group, "SIGTERM");
+  const forceAt = performance.now() + graceMilliseconds;
+  for (;;) {
+    if (!(await hasVerifiedLiveGroupMember(group))) return;
+    const remaining = forceAt - performance.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(PROCESS_GROUP_POLL_INTERVAL_MS, remaining));
+  }
+  while (await hasVerifiedLiveGroupMember(group)) {
+    await signalVerifiedProcessGroup(group, "SIGKILL");
+    await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
+  }
 }
 
 export async function waitForExclusiveProcessGroupCompletion(

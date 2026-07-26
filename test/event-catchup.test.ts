@@ -17,6 +17,7 @@ import {
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
   requestQueueEventCatchUp,
+  requestQueueJobInspect,
   requestQueueTrigger,
 } from "../src/protocol.js";
 
@@ -297,7 +298,28 @@ test("event count retention expires old cursors without pruning structured Job h
   const installation = await createInstallation(30 * 24 * 60 * 60 * 1_000, 2);
   const clock = new ControlledClock("2026-02-01T00:00:00.000Z");
   const stop = await startControlledDaemon(installation, clock);
+  let triggeredJobId: string | undefined;
   t.after(async () => {
+    if (triggeredJobId !== undefined) {
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const inspection = await requestQueueJobInspect(
+          installation.env,
+          triggeredJobId,
+        );
+        if (
+          inspection.job.state === "succeeded" ||
+          inspection.job.state === "failed"
+        ) {
+          break;
+        }
+        assert.ok(
+          Date.now() < deadline,
+          "triggered Job did not become terminal",
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
     await stop();
     await rm(installation.root, { recursive: true, force: true });
   });
@@ -315,12 +337,14 @@ test("event count retention expires old cursors without pruning structured Job h
     definitionDocument("one"),
   );
   await requestQueueDefinitionEnable(installation.env, created.definitionId);
-  await requestQueueTrigger(
-    installation.env,
-    created.definitionId,
-    "retained-structured-job",
-    null,
-  );
+  triggeredJobId = (
+    await requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "retained-structured-job",
+      null,
+    )
+  ).jobId;
   await requestQueueDefinitionApply(
     installation.env,
     definitionDocument("two"),

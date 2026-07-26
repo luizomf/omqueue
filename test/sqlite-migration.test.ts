@@ -750,6 +750,154 @@ async function createVersion9Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion10Database(path: string): Promise<void> {
+  await createVersion9Database(path);
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`
+      CREATE TABLE attempts_with_result (
+        attempt_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+        ownership_fence TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed')),
+        claimed_at TEXT NOT NULL,
+        finished_at TEXT,
+        outcome_code TEXT CHECK (outcome_code IN (
+          'COMMAND_SUCCEEDED', 'COMMAND_EXITED_NONZERO',
+          'COMMAND_TERMINATED_BY_SIGNAL', 'COMMAND_START_FAILED',
+          'RESULT_PUBLICATION_INVALID'
+        )),
+        exit_code INTEGER CHECK (exit_code IS NULL OR exit_code >= 0),
+        exit_signal TEXT CHECK (exit_signal IS NULL OR length(exit_signal) > 0),
+        diagnostic TEXT,
+        output_capture INTEGER NOT NULL CHECK (output_capture IN (0, 1)),
+        stdout_artifact_id TEXT NOT NULL CHECK (length(stdout_artifact_id) > 0),
+        stderr_artifact_id TEXT NOT NULL CHECK (length(stderr_artifact_id) > 0),
+        stdout_bytes INTEGER CHECK (stdout_bytes IS NULL OR stdout_bytes >= 0),
+        stderr_bytes INTEGER CHECK (stderr_bytes IS NULL OR stderr_bytes >= 0),
+        result_capture INTEGER NOT NULL CHECK (result_capture IN (0, 1)),
+        result_artifact_id TEXT CHECK (
+          result_artifact_id IS NULL OR length(result_artifact_id) > 0
+        ),
+        result_present INTEGER CHECK (result_present IN (0, 1)),
+        result_bytes INTEGER CHECK (result_bytes IS NULL OR result_bytes >= 0),
+        result_sha256 TEXT CHECK (
+          result_sha256 IS NULL OR
+          (length(result_sha256) = 64 AND result_sha256 NOT GLOB '*[^0-9a-f]*')
+        ),
+        UNIQUE (job_id, attempt_number),
+        UNIQUE (stdout_artifact_id),
+        UNIQUE (stderr_artifact_id),
+        UNIQUE (result_artifact_id),
+        FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+          ON DELETE RESTRICT ON UPDATE CASCADE,
+        CHECK (stdout_artifact_id != stderr_artifact_id),
+        CHECK (
+          (result_capture = 0 AND result_artifact_id IS NULL) OR
+          (result_capture = 1 AND result_artifact_id IS NOT NULL AND
+            result_artifact_id != stdout_artifact_id AND
+            result_artifact_id != stderr_artifact_id)
+        ),
+        CHECK (
+          (state = 'running' AND finished_at IS NULL AND outcome_code IS NULL AND
+            exit_code IS NULL AND exit_signal IS NULL AND diagnostic IS NULL AND
+            stdout_bytes IS NULL AND stderr_bytes IS NULL AND
+            result_present IS NULL AND result_bytes IS NULL AND result_sha256 IS NULL) OR
+          (state IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND
+            outcome_code IS NOT NULL AND diagnostic IS NOT NULL AND
+            stdout_bytes IS NOT NULL AND stderr_bytes IS NOT NULL AND
+            result_present IS NOT NULL)
+        ),
+        CHECK (
+          result_present IS NULL OR
+          (result_present = 0 AND result_bytes IS NULL AND result_sha256 IS NULL) OR
+          (result_present = 1 AND result_capture = 1 AND
+            result_bytes IS NOT NULL AND result_sha256 IS NOT NULL)
+        ),
+        CHECK (
+          outcome_code IS NULL OR outcome_code != 'RESULT_PUBLICATION_INVALID' OR
+          result_present = 0
+        ),
+        CHECK (
+          state = 'running' OR
+          (state = 'succeeded' AND outcome_code = 'COMMAND_SUCCEEDED') OR
+          (state = 'failed' AND outcome_code != 'COMMAND_SUCCEEDED')
+        ),
+        CHECK (
+          outcome_code IS NULL OR
+          (outcome_code = 'COMMAND_SUCCEEDED' AND exit_code = 0 AND exit_signal IS NULL) OR
+          (outcome_code = 'COMMAND_EXITED_NONZERO' AND exit_code > 0 AND exit_signal IS NULL) OR
+          (outcome_code = 'COMMAND_TERMINATED_BY_SIGNAL' AND exit_code IS NULL AND exit_signal IS NOT NULL) OR
+          (outcome_code = 'COMMAND_START_FAILED' AND exit_code IS NULL AND exit_signal IS NULL) OR
+          (outcome_code = 'RESULT_PUBLICATION_INVALID' AND
+            (exit_code IS NULL OR exit_signal IS NULL))
+        )
+      ) STRICT;
+      INSERT INTO attempts_with_result (
+        attempt_id, job_id, attempt_number, ownership_fence, state,
+        claimed_at, finished_at, outcome_code, exit_code, exit_signal,
+        diagnostic, output_capture, stdout_artifact_id, stderr_artifact_id,
+        stdout_bytes, stderr_bytes, result_capture, result_artifact_id,
+        result_present, result_bytes, result_sha256
+      )
+      SELECT
+        attempt_id, job_id, attempt_number, ownership_fence, state,
+        claimed_at, finished_at, outcome_code, exit_code, exit_signal,
+        diagnostic, output_capture, stdout_artifact_id, stderr_artifact_id,
+        stdout_bytes, stderr_bytes, 0, NULL,
+        CASE WHEN state = 'running' THEN NULL ELSE 0 END, NULL, NULL
+      FROM attempts;
+      DROP TABLE attempts;
+      ALTER TABLE attempts_with_result RENAME TO attempts;
+      CREATE INDEX attempts_by_job_attempt_number ON attempts (job_id, attempt_number);
+      CREATE INDEX attempts_by_stdout_artifact ON attempts (stdout_artifact_id);
+      CREATE INDEX attempts_by_stderr_artifact ON attempts (stderr_artifact_id);
+      CREATE INDEX attempts_by_result_artifact ON attempts (result_artifact_id)
+        WHERE result_artifact_id IS NOT NULL;
+      CREATE TRIGGER attempts_artifacts_unique
+        BEFORE INSERT ON attempts
+        WHEN EXISTS (
+          SELECT 1 FROM attempts
+           WHERE stdout_artifact_id IN (
+                   NEW.stdout_artifact_id, NEW.stderr_artifact_id, NEW.result_artifact_id
+                 )
+              OR stderr_artifact_id IN (
+                   NEW.stdout_artifact_id, NEW.stderr_artifact_id, NEW.result_artifact_id
+                 )
+              OR result_artifact_id IN (
+                   NEW.stdout_artifact_id, NEW.stderr_artifact_id, NEW.result_artifact_id
+                 )
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'Artifact identity is already associated');
+        END;
+      CREATE TRIGGER attempts_identity_immutable
+        BEFORE UPDATE OF attempt_id, job_id, attempt_number, ownership_fence,
+          claimed_at, output_capture, stdout_artifact_id, stderr_artifact_id,
+          result_capture, result_artifact_id
+        ON attempts
+        BEGIN
+          SELECT RAISE(ABORT, 'Attempt identity is immutable');
+        END;
+      CREATE TRIGGER attempts_terminal_outcome_immutable
+        BEFORE UPDATE OF state, finished_at, outcome_code, exit_code,
+          exit_signal, diagnostic, stdout_bytes, stderr_bytes,
+          result_present, result_bytes, result_sha256
+        ON attempts WHEN OLD.state != 'running'
+        BEGIN
+          SELECT RAISE(ABORT, 'Attempt outcome is immutable');
+        END;
+      INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+        VALUES (10, 9);
+      PRAGMA user_version = 10;
+    `);
+    await chmod(path, 0o600);
+  } finally {
+    database.close();
+  }
+}
+
 function tableExists(database: DatabaseSync, tableName: string): boolean {
   const row = database
     .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -1021,6 +1169,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 9,
+        toVersion: 10,
+      },
+      {
+        fromVersion: 10,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1175,7 +1327,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   });
 });
 
@@ -1200,7 +1352,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -1321,7 +1473,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
     );
   } finally {
     migrated.close();
@@ -1550,6 +1702,142 @@ test("populated schema version 9 gains optional Result metadata without rewritin
     resultIndex: false,
     associationUnique: false,
   });
+});
+
+test("populated schema version 10 gains immutable resource-limit outcomes without rewriting Attempt history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion10Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 10);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 10);
+
+  const migrated = new DatabaseSync(installation.databasePath);
+  try {
+    const original = migrated
+      .prepare(
+        "SELECT attempt_id, state, outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+      )
+      .get() as Record<string, unknown>;
+    assert.deepEqual(
+      { ...original },
+      {
+        attempt_id: "version-8-attempt",
+        state: "succeeded",
+        outcome_code: "COMMAND_SUCCEEDED",
+      },
+    );
+    const schema = migrated
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'attempts'",
+      )
+      .get() as { readonly sql: string };
+    assert.match(schema.sql, /OUTPUT_LIMIT_EXCEEDED/u);
+    assert.match(schema.sql, /RESULT_LIMIT_EXCEEDED/u);
+
+    assert.throws(
+      () =>
+        migrated
+          .prepare(
+            `INSERT INTO attempts (
+               attempt_id, job_id, attempt_number, ownership_fence, state,
+               claimed_at, finished_at, outcome_code, exit_code, exit_signal,
+               diagnostic, output_capture, stdout_artifact_id, stderr_artifact_id,
+               stdout_bytes, stderr_bytes, result_capture, result_artifact_id,
+               result_present, result_bytes, result_sha256,
+               attempt_output_byte_limit, result_artifact_byte_limit
+             ) VALUES (
+               'invalid-result-limit', 'version-5-job', 2, 'resource-fence', 'failed',
+               '2026-01-01T00:00:05.000Z', '2026-01-01T00:00:06.000Z',
+               'RESULT_LIMIT_EXCEEDED', 0, NULL, 'Result limit exceeded.',
+               1, 'resource-stdout', 'resource-stderr', 0, 0,
+               1, 'resource-result', 1, 1, lower(hex(zeroblob(32))), 8, 8
+             )`,
+          )
+          .run(),
+      /CHECK constraint failed/u,
+    );
+    migrated
+      .prepare(
+        `INSERT INTO attempts (
+           attempt_id, job_id, attempt_number, ownership_fence, state,
+           claimed_at, finished_at, outcome_code, exit_code, exit_signal,
+           diagnostic, output_capture, stdout_artifact_id, stderr_artifact_id,
+           stdout_bytes, stderr_bytes, result_capture, result_artifact_id,
+           result_present, result_bytes, result_sha256,
+           attempt_output_byte_limit, result_artifact_byte_limit
+         ) VALUES (
+           'output-limit-attempt', 'version-5-job', 2, 'resource-fence', 'failed',
+           '2026-01-01T00:00:05.000Z', '2026-01-01T00:00:06.000Z',
+           'OUTPUT_LIMIT_EXCEEDED', NULL, 'SIGKILL', 'Output limit exceeded.',
+           1, 'resource-stdout', 'resource-stderr', 8, 0,
+           0, NULL, 0, NULL, NULL, 8, 8
+         )`,
+      )
+      .run();
+    assert.equal(
+      (
+        migrated
+          .prepare(
+            "SELECT outcome_code FROM attempts WHERE attempt_id = 'output-limit-attempt'",
+          )
+          .get() as { readonly outcome_code: string }
+      ).outcome_code,
+      "OUTPUT_LIMIT_EXCEEDED",
+    );
+  } finally {
+    migrated.close();
+  }
+});
+
+test("a failed schema version 10 resource-outcome migration rolls back the complete Attempt replacement", async (t) => {
+  const installation = await createInstallation();
+  await createVersion10Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 11) {
+          throw new Error("deterministic resource outcome migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 10);
+  assert.equal(inspectDatabase(installation.backupPath).version, 10);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const schema = rolledBack
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'attempts'",
+      )
+      .get() as { readonly sql: string };
+    assert.doesNotMatch(schema.sql, /OUTPUT_LIMIT_EXCEEDED/u);
+    assert.equal(
+      (
+        rolledBack
+          .prepare(
+            "SELECT outcome_code FROM attempts WHERE attempt_id = 'version-8-attempt'",
+          )
+          .get() as { readonly outcome_code: string }
+      ).outcome_code,
+      "COMMAND_SUCCEEDED",
+    );
+  } finally {
+    rolledBack.close();
+  }
 });
 
 test("a failed schema version 9 Result migration rolls back the complete Attempt table replacement", async (t) => {

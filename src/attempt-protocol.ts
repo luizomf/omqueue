@@ -26,6 +26,8 @@ export type AttemptOutcomeCode =
   | "COMMAND_EXITED_NONZERO"
   | "COMMAND_TERMINATED_BY_SIGNAL"
   | "COMMAND_START_FAILED"
+  | "OUTPUT_LIMIT_EXCEEDED"
+  | "RESULT_LIMIT_EXCEEDED"
   | "RESULT_PUBLICATION_INVALID";
 
 export interface AttemptCommandIdentity {
@@ -45,6 +47,9 @@ export interface AttemptLaunch {
   readonly startFailureDiagnostic: string | null;
   readonly canonicalTriggerInput: string;
   readonly environment: Readonly<Record<string, string>>;
+  readonly attemptOutputByteLimit: number;
+  readonly resultArtifactByteLimit: number;
+  readonly cancellationGraceMs: number;
   readonly output: AttemptOutputArtifactPaths;
   readonly result: AttemptResultArtifactPath;
   readonly terminalPacketPath: string;
@@ -75,6 +80,9 @@ export interface ClaimedAttemptLaunchInput {
   readonly command: DefinitionCommand | null;
   readonly startFailureDiagnostic: string | null;
   readonly canonicalTriggerInput: string;
+  readonly attemptOutputByteLimit: number;
+  readonly resultArtifactByteLimit: number;
+  readonly cancellationGraceMs: number;
   readonly outputArtifacts: AttemptOutputArtifactIds;
   readonly resultArtifact: string;
 }
@@ -277,6 +285,8 @@ function terminalOutcomeCode(value: unknown): value is AttemptOutcomeCode {
     value === "COMMAND_EXITED_NONZERO" ||
     value === "COMMAND_TERMINATED_BY_SIGNAL" ||
     value === "COMMAND_START_FAILED" ||
+    value === "OUTPUT_LIMIT_EXCEEDED" ||
+    value === "RESULT_LIMIT_EXCEEDED" ||
     value === "RESULT_PUBLICATION_INVALID"
   );
 }
@@ -381,6 +391,9 @@ export async function writeAttemptLaunch(
       temporaryDirectory,
       result.path,
     ),
+    attemptOutputByteLimit: attempt.attemptOutputByteLimit,
+    resultArtifactByteLimit: attempt.resultArtifactByteLimit,
+    cancellationGraceMs: attempt.cancellationGraceMs,
     output,
     result,
     terminalPacketPath: terminalPath,
@@ -406,6 +419,9 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     "startFailureDiagnostic",
     "canonicalTriggerInput",
     "environment",
+    "attemptOutputByteLimit",
+    "resultArtifactByteLimit",
+    "cancellationGraceMs",
     "output",
     "result",
     "terminalPacketPath",
@@ -434,6 +450,12 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
       definitionId: value.definitionId,
       definitionRevision: value.definitionRevision as number,
     }) ||
+    !Number.isSafeInteger(value.attemptOutputByteLimit) ||
+    (value.attemptOutputByteLimit as number) <= 0 ||
+    !Number.isSafeInteger(value.resultArtifactByteLimit) ||
+    (value.resultArtifactByteLimit as number) <= 0 ||
+    !Number.isSafeInteger(value.cancellationGraceMs) ||
+    (value.cancellationGraceMs as number) <= 0 ||
     !isOutputArtifactPaths(value.output) ||
     !isResultArtifactPath(value.result) ||
     value.environment.OMQUEUE_RESULT_PATH !== value.result.path ||
@@ -453,6 +475,9 @@ export function parseAttemptLaunch(value: unknown): AttemptLaunch | undefined {
     startFailureDiagnostic: value.startFailureDiagnostic as string | null,
     canonicalTriggerInput: value.canonicalTriggerInput,
     environment: value.environment,
+    attemptOutputByteLimit: value.attemptOutputByteLimit as number,
+    resultArtifactByteLimit: value.resultArtifactByteLimit as number,
+    cancellationGraceMs: value.cancellationGraceMs as number,
     output: value.output,
     result: value.result,
     terminalPacketPath: value.terminalPacketPath,
@@ -504,8 +529,10 @@ export function parseTerminalAttemptPacket(
     (hasResult &&
       value.result !== null &&
       !isResultArtifactReference(value.result)) ||
-    (value.outcomeCode === "RESULT_PUBLICATION_INVALID" &&
-      (!hasResult || value.result !== null))
+    ((value.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
+      value.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
+      (!hasResult || value.result !== null)) ||
+    (value.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" && !hasOutput)
   ) {
     return undefined;
   }
@@ -520,12 +547,11 @@ export function parseTerminalAttemptPacket(
       (value.exitCode !== null || value.exitSignal === null)) ||
     (value.outcomeCode === "COMMAND_START_FAILED" &&
       (value.exitCode !== null || value.exitSignal !== null)) ||
-    (value.outcomeCode === "RESULT_PUBLICATION_INVALID" &&
-      !(
-        (value.exitCode === null && value.exitSignal === null) ||
-        (value.exitCode !== null && value.exitSignal === null) ||
-        (value.exitCode === null && value.exitSignal !== null)
-      ))
+    ((value.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+      value.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+      value.outcomeCode === "RESULT_PUBLICATION_INVALID") &&
+      value.exitCode !== null &&
+      value.exitSignal !== null)
   ) {
     return undefined;
   }

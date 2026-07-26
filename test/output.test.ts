@@ -202,6 +202,7 @@ async function createEnabledDefinition(
   installation: Installation,
   fixturePath: string,
   arguments_: readonly string[],
+  attemptOutputBytes = 1024,
 ): Promise<string> {
   const definition = await requestQueueDefinitionApply(
     installation.env,
@@ -214,7 +215,7 @@ async function createEnabledDefinition(
       triggerInputSchema: true,
       resourceLimits: {
         triggerInputBytes: 1024,
-        attemptOutputBytes: 1024,
+        attemptOutputBytes,
         resultArtifactBytes: 1024,
       },
       retryPolicy: { maxAttempts: 1 },
@@ -314,6 +315,7 @@ test("Output preserves separate arbitrary bytes through summaries, protocol curs
     installation,
     fixturePath,
     [],
+    256 * 1024,
   );
   const submitted = await requestQueueTrigger(
     installation.env,
@@ -738,7 +740,7 @@ test("production supervisor streams a large fixture with bounded resident-memory
   const fixturePath = join(installation.root, "bounded-memory.mjs");
   const recordPath = join(installation.root, "bounded-memory.json");
   const releasePath = join(installation.root, "bounded-memory-release");
-  const totalBytes = 128 * 1024 * 1024;
+  const totalBytes = 64 * 1024 * 1024;
   t.after(async () => {
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
@@ -750,6 +752,7 @@ test("production supervisor streams a large fixture with bounded resident-memory
     installation,
     fixturePath,
     [recordPath, releasePath, String(totalBytes)],
+    totalBytes,
   );
   const submitted = await requestQueueTrigger(
     installation.env,
@@ -802,7 +805,7 @@ test("production supervisor streams a large fixture with bounded resident-memory
   assert.equal(terminal.attempts[0]?.output.stdout.totalBytes, totalBytes);
   assert.equal(terminal.attempts[0]?.output.stderr.totalBytes, 0);
   assert.ok(
-    maximumKilobytes - baselineKilobytes < 64 * 1024,
+    maximumKilobytes - baselineKilobytes < 32 * 1024,
     `supervisor RSS grew by ${maximumKilobytes - baselineKilobytes} KiB while streaming ${totalBytes} bytes`,
   );
 });
