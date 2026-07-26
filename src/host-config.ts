@@ -79,6 +79,12 @@ export interface ApplyResult {
   readonly roots: XdgRoots;
 }
 
+export interface LoadedHostConfiguration {
+  readonly configuration: HostConfiguration;
+  readonly roots: XdgRoots;
+  readonly loadedAt: string;
+}
+
 export interface HostConfigFileOperations {
   readonly rename: (oldPath: string, newPath: string) => Promise<void>;
 }
@@ -604,8 +610,9 @@ function rootsNotDistinct(
   });
 }
 
-export async function prepareXdgRoots(
+async function resolveXdgRoots(
   env: NodeJS.ProcessEnv,
+  prepareOwnedRoots: boolean,
 ): Promise<XdgRoots> {
   const home = env.HOME;
   if (!home || !isAbsolute(home)) {
@@ -633,13 +640,16 @@ export async function prepareXdgRoots(
     throw rootsNotDistinct(configRoot, stateRoot);
   }
 
-  await ensureOwnedDirectory(configRoot);
-  await ensureOwnedDirectory(stateRoot);
-
-  const realConfigRoot = await realpath(configRoot);
-  const realStateRoot = await realpath(stateRoot);
-  if (pathsOverlap(realConfigRoot, realStateRoot)) {
-    throw rootsNotDistinct(realConfigRoot, realStateRoot);
+  let checkedConfigRoot = configRoot;
+  let checkedStateRoot = stateRoot;
+  if (prepareOwnedRoots) {
+    await ensureOwnedDirectory(configRoot);
+    await ensureOwnedDirectory(stateRoot);
+    checkedConfigRoot = await realpath(configRoot);
+    checkedStateRoot = await realpath(stateRoot);
+    if (pathsOverlap(checkedConfigRoot, checkedStateRoot)) {
+      throw rootsNotDistinct(checkedConfigRoot, checkedStateRoot);
+    }
   }
 
   let runtimeRoot = join(stateRoot, "run");
@@ -652,8 +662,8 @@ export async function prepareXdgRoots(
       const realRuntimeHome = await realpath(runtimeHome);
       const realCandidate = join(realRuntimeHome, "omqueue");
       if (
-        !pathsOverlap(realCandidate, realConfigRoot) &&
-        !pathsOverlap(realCandidate, realStateRoot)
+        !pathsOverlap(realCandidate, checkedConfigRoot) &&
+        !pathsOverlap(realCandidate, checkedStateRoot)
       ) {
         runtimeRoot = candidate;
         runtimeSource = "xdg";
@@ -661,7 +671,11 @@ export async function prepareXdgRoots(
     }
   }
 
-  await ensureOwnedDirectory(runtimeRoot);
+  if (prepareOwnedRoots) {
+    await ensureOwnedDirectory(runtimeRoot);
+  } else {
+    await inspectExistingOwnedDirectory(runtimeRoot);
+  }
 
   return {
     configRoot,
@@ -670,6 +684,26 @@ export async function prepareXdgRoots(
     runtimeRoot,
     runtimeSource,
   };
+}
+
+export async function locateXdgRoots(
+  env: NodeJS.ProcessEnv,
+): Promise<XdgRoots> {
+  return resolveXdgRoots(env, false);
+}
+
+export async function prepareXdgRoots(
+  env: NodeJS.ProcessEnv,
+): Promise<XdgRoots> {
+  return resolveXdgRoots(env, true);
+}
+
+export async function prepareInstallationOwnershipRoot(
+  roots: XdgRoots,
+): Promise<string> {
+  const ownershipRoot = join(roots.stateRoot, "run");
+  await ensureOwnedDirectory(ownershipRoot);
+  return ownershipRoot;
 }
 
 async function readExistingConfig(path: string): Promise<Buffer | undefined> {
@@ -713,6 +747,31 @@ async function replaceConfigurationFile(
       { cause: error },
     );
   }
+}
+
+export async function loadHostConfigurationFromRoots(
+  roots: XdgRoots,
+): Promise<LoadedHostConfiguration> {
+  const input = await readExistingConfig(roots.configFile);
+  if (input === undefined) {
+    throw new QueueDiagnosticError({
+      code: "HOST_CONFIG_READ_FAILED",
+      message: "Host configuration could not be loaded at daemon startup.",
+      evidence: { path: roots.configFile, reason: "file does not exist" },
+      nextAction: `Run 'omqueue config apply <document.json>' to create ${JSON.stringify(roots.configFile)}, then rerun 'omqueue daemon run'.`,
+    });
+  }
+  return {
+    configuration: parseHostConfiguration(input),
+    roots,
+    loadedAt: new Date().toISOString(),
+  };
+}
+
+export async function loadHostConfiguration(
+  env: NodeJS.ProcessEnv,
+): Promise<LoadedHostConfiguration> {
+  return loadHostConfigurationFromRoots(await prepareXdgRoots(env));
 }
 
 export async function applyHostConfiguration(

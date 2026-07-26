@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { runForegroundDaemon } from "./daemon.js";
 import {
   applyHostConfiguration,
   parseHostConfiguration,
@@ -10,6 +11,7 @@ import {
   QueueDiagnosticError,
   type QueueDiagnostic,
 } from "./diagnostic.js";
+import { requestQueueStatus, type QueueStatus } from "./protocol.js";
 
 interface CliIo {
   readonly stdout: { write(chunk: string): unknown };
@@ -25,6 +27,8 @@ export interface CliContext {
     input: Uint8Array,
     env: NodeJS.ProcessEnv,
   ) => Promise<ApplyResult>;
+  readonly status?: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>;
+  readonly runDaemon?: typeof runForegroundDaemon;
 }
 
 const defaultContext: CliContext = {
@@ -33,6 +37,8 @@ const defaultContext: CliContext = {
   readDocument: readFile,
   validate: parseHostConfiguration,
   apply: applyHostConfiguration,
+  status: requestQueueStatus,
+  runDaemon: runForegroundDaemon,
 };
 
 function usageDiagnostic(): QueueDiagnosticError {
@@ -40,10 +46,11 @@ function usageDiagnostic(): QueueDiagnosticError {
     code: "CLI_USAGE_INVALID",
     message: "Invalid OMQueue command.",
     evidence: {
-      usage: "omqueue config <validate|apply> <document.json> [--json]",
+      usage:
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue config <validate|apply> <document.json> [--json]",
     },
     nextAction:
-      "Run 'omqueue config validate <document.json>' or 'omqueue config apply <document.json>'.",
+      "Run 'omqueue daemon run', 'omqueue status', or 'omqueue config <validate|apply> <document.json>'.",
   });
 }
 
@@ -70,6 +77,20 @@ function renderDiagnostic(
     io.stderr.write(`Evidence: ${JSON.stringify(diagnostic.evidence)}\n`);
   }
   io.stderr.write(`Next action: ${diagnostic.nextAction}\n`);
+}
+
+function renderStatus(io: CliIo, status: QueueStatus): void {
+  io.stdout.write(`Queue state: ${status.queue.state}\n`);
+  io.stdout.write(`Protocol major: ${status.protocol.major}\n`);
+  io.stdout.write(
+    `Daemon: version=${status.daemon.version} ownerId=${status.daemon.ownerId} pid=${status.daemon.pid} startedAt=${status.daemon.startedAt} processStartEvidence=${JSON.stringify(status.daemon.processStartEvidence)}\n`,
+  );
+  io.stdout.write(
+    `Host configuration: version=${status.hostConfiguration.version} loadedAt=${status.hostConfiguration.loadedAt} file=${JSON.stringify(status.hostConfiguration.file)}\n`,
+  );
+  io.stdout.write(
+    `Socket: path=${JSON.stringify(status.socket.path)} mode=${status.socket.mode}\n`,
+  );
 }
 
 async function readInput(
@@ -99,6 +120,39 @@ export async function runCli(
   const positional = argv.filter((argument) => argument !== "--json");
 
   try {
+    if (positional.length === 1 && positional[0] === "status") {
+      const status = await (context.status ?? requestQueueStatus)(context.env);
+      if (json) {
+        renderJson(context.io, { ok: true, operation: "status", status });
+      } else {
+        renderStatus(context.io, status);
+      }
+      return 0;
+    }
+
+    if (
+      positional.length === 2 &&
+      positional[0] === "daemon" &&
+      positional[1] === "run"
+    ) {
+      await (context.runDaemon ?? runForegroundDaemon)({
+        env: context.env,
+        onReady: ({ status }) => {
+          if (json) {
+            renderJson(context.io, {
+              ok: true,
+              operation: "daemon run",
+              status,
+            });
+          } else {
+            context.io.stdout.write("Queue daemon ready:\n");
+            renderStatus(context.io, status);
+          }
+        },
+      });
+      return 0;
+    }
+
     if (
       positional.length !== 3 ||
       positional[0] !== "config" ||

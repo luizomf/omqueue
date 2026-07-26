@@ -4,14 +4,24 @@ OMQueue is a durable, per-user, per-host local Job queue and Scheduler for macOS
 
 The project is under initial implementation and has no runtime release yet.
 
-Host configuration is available through the TypeScript CLI:
+Build the TypeScript CLI, apply Host configuration, and run one attached Queue:
 
 ```sh
 npm install
 npm run build
 node dist/src/bin.js config validate ./host.json
 node dist/src/bin.js config apply ./host.json
+node dist/src/bin.js daemon run
+```
+
+In another process, query the production owner-private protocol through the CLI:
+
+```sh
+node dist/src/bin.js status
+node dist/src/bin.js status --json
 ```
 
 See [Host configuration](docs/host-configuration.md) for the strict versioned
-shape, defaults, XDG roots, and private-permission rules.
+shape, defaults, XDG roots, and private-permission rules. See
+[Foreground Queue daemon and protocol](docs/queue-daemon-protocol.md) for
+ownership, socket privacy, framing, and current status evidence.

@@ -14,7 +14,8 @@ whole input before writing a temporary private file and atomically replacing
 `config.json`. Reapplying byte-identical canonical content does not replace the
 existing file. A successful apply only changes disk configuration; it does not
 start, stop, signal, restart, or live-reload a daemon. A running daemon must be
-restarted explicitly when daemon capabilities are available.
+restarted explicitly. For an attached Queue, stop and rerun
+`omqueue daemon run`.
 
 ## Version 1 shape
 
