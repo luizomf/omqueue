@@ -789,7 +789,7 @@ async function runScheduleInspect(
     if (schedule.completion !== null) {
       const occurrence = schedule.completion.occurrence;
       context.io.stdout.write(
-        `Completed: ${schedule.completion.completedAt} Occurrence: ${occurrence.occurrenceId} ${occurrence.status} scheduledAt=${occurrence.scheduledAt} latenessMs=${occurrence.latenessMs}${occurrence.missReason === null ? "" : ` reason=${occurrence.missReason}`}${occurrence.jobId === null ? "" : ` job=${occurrence.jobId}`}\n`,
+        `Completed: ${schedule.completion.completedAt} Occurrence: ${occurrence.occurrenceId} ${occurrence.status} localMinute=${occurrence.localMinute} timeZone=${occurrence.timeZone} scheduledAt=${occurrence.scheduledAt} latenessMs=${occurrence.latenessMs}${occurrence.missReason === null ? "" : ` reason=${occurrence.missReason}`}${occurrence.jobId === null ? "" : ` job=${occurrence.jobId}`}\n`,
       );
     }
     context.io.stdout.write(
@@ -940,7 +940,7 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   io.stdout.write(
     job.origin.kind === "manual"
       ? "Origin: manual.\n"
-      : `Origin: Schedule ${job.origin.scheduleId} revision ${job.origin.scheduleRevision} Occurrence ${job.origin.occurrenceId} scheduledAt=${job.origin.scheduledAt} latenessMs=${job.origin.latenessMs}.\n`,
+      : `Origin: Schedule ${job.origin.scheduleId} revision ${job.origin.scheduleRevision} Occurrence ${job.origin.occurrenceId} localMinute=${job.origin.localMinute} timeZone=${job.origin.timeZone} scheduledAt=${job.origin.scheduledAt} latenessMs=${job.origin.latenessMs}.\n`,
   );
   if (inspection.executionHold !== null) {
     const hold = inspection.executionHold;

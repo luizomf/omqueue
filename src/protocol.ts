@@ -4023,6 +4023,8 @@ function isScheduleOccurrence(value: unknown): boolean {
     value.scheduleId.length > 0 &&
     isPositiveSafeInteger(value.scheduleRevision) &&
     isExactUtcInstant(value.scheduledAt) &&
+    typeof value.localMinute === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(value.localMinute) &&
     isExactUtcInstant(value.accountedAt) &&
     typeof value.timeZone === "string" &&
     value.timeZone.length > 0 &&
@@ -4279,6 +4281,10 @@ function isDurableJob(value: unknown): value is DurableJob {
     typeof value.origin.occurrenceId === "string" &&
     value.origin.occurrenceId.length > 0 &&
     isExactUtcInstant(value.origin.scheduledAt) &&
+    typeof value.origin.localMinute === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(value.origin.localMinute) &&
+    typeof value.origin.timeZone === "string" &&
+    value.origin.timeZone.length > 0 &&
     Number.isSafeInteger(value.origin.latenessMs) &&
     (value.origin.latenessMs as number) >= 0
   );
