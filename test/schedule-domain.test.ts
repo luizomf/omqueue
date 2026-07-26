@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
   DefinitionProtectionError,
@@ -53,19 +54,146 @@ function scheduleDocument(
   });
 }
 
-async function createDomain() {
+class ControlledClock {
+  constructor(private instant: Date) {}
+
+  now(): Date {
+    return new Date(this.instant);
+  }
+
+  set(instant: string): void {
+    this.instant = new Date(instant);
+  }
+}
+
+async function createDomain(clock?: ControlledClock) {
   const root = await mkdtemp(join(tmpdir(), "omqueue-schedule-domain-"));
   const stateRoot = join(root, "state");
   await mkdir(stateRoot, { mode: 0o700 });
   await chmod(stateRoot, 0o700);
   const migration = await runQueueMigrationGate(stateRoot);
-  const state = openQueueState(migration.databasePath, {
-    hostConfiguration: JSON.parse(
-      JSON.stringify(DEFAULT_HOST_CONFIGURATION),
-    ) as typeof DEFAULT_HOST_CONFIGURATION,
-    hostConfigurationFile: join(root, "config.json"),
-  });
+  const state = openQueueState(
+    migration.databasePath,
+    {
+      hostConfiguration: JSON.parse(
+        JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+      ) as typeof DEFAULT_HOST_CONFIGURATION,
+      hostConfigurationFile: join(root, "config.json"),
+    },
+    clock === undefined ? {} : { clock },
+  );
   return { root, databasePath: migration.databasePath, state };
+}
+
+async function accountWithConcurrentWorkers(
+  databasePath: string,
+  hostConfigurationFile: string,
+  instant: string,
+): Promise<readonly number[]> {
+  const control = new Int32Array(new SharedArrayBuffer(4));
+  const moduleUrl = new URL("../src/definition-store.js", import.meta.url).href;
+  const source = String.raw`
+    const { parentPort, workerData } = require("node:worker_threads");
+    void (async () => {
+      const { openQueueState } = await import(workerData.moduleUrl);
+      const state = openQueueState(
+        workerData.databasePath,
+        {
+          hostConfiguration: workerData.hostConfiguration,
+          hostConfigurationFile: workerData.hostConfigurationFile,
+        },
+        { clock: { now: () => new Date(workerData.instant) } },
+      );
+      const control = new Int32Array(workerData.control);
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
+      parentPort.postMessage({ type: "ready" });
+      Atomics.wait(control, 0, 0);
+      try {
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          try {
+            const accounted = state.accountDueOneTimeSchedules();
+            parentPort.postMessage({ type: "result", count: accounted.length });
+            return;
+          } catch (error) {
+            if (error?.diagnostic?.code !== "SCHEDULE_ACCOUNTING_FAILED") {
+              throw error;
+            }
+            Atomics.wait(sleeper, 0, 0, 5);
+          }
+        }
+        throw new Error("concurrent Schedule accounting did not settle");
+      } finally {
+        state.close();
+      }
+    })().catch((error) => {
+      parentPort.postMessage({
+        type: "failure",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
+  `;
+  const workers = Array.from(
+    { length: 2 },
+    () =>
+      new Worker(source, {
+        eval: true,
+        workerData: {
+          control: control.buffer,
+          databasePath,
+          hostConfiguration: JSON.parse(
+            JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+          ),
+          hostConfigurationFile,
+          instant,
+          moduleUrl,
+        },
+      }),
+  );
+  const observations = workers.map((worker) => {
+    let ready!: () => void;
+    let resolveResult!: (count: number) => void;
+    let rejectResult!: (error: Error) => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const resultPromise = new Promise<number>((resolve, reject) => {
+      resolveResult = resolve;
+      rejectResult = reject;
+    });
+    worker.on("message", (message: unknown) => {
+      if (
+        typeof message !== "object" ||
+        message === null ||
+        !("type" in message)
+      ) {
+        return;
+      }
+      const record = message as Record<string, unknown>;
+      if (record.type === "ready") ready();
+      if (record.type === "result" && typeof record.count === "number") {
+        resolveResult(record.count);
+      }
+      if (record.type === "failure" && typeof record.message === "string") {
+        rejectResult(new Error(record.message));
+      }
+    });
+    worker.once("error", rejectResult);
+    worker.once("exit", (code) => {
+      if (code !== 0) rejectResult(new Error(`Schedule worker exited ${code}`));
+    });
+    return { readyPromise, resultPromise };
+  });
+
+  try {
+    await Promise.all(observations.map(({ readyPromise }) => readyPromise));
+    Atomics.store(control, 0, 1);
+    Atomics.notify(control, 0, workers.length);
+    return await Promise.all(
+      observations.map(({ resultPromise }) => resultPromise),
+    );
+  } finally {
+    await Promise.all(workers.map(async (worker) => worker.terminate()));
+  }
 }
 
 function counts(databasePath: string) {
@@ -79,6 +207,7 @@ function counts(databasePath: string) {
       scheduleEvents: count(
         "SELECT count(*) AS count FROM queue_events WHERE schedule_id IS NOT NULL",
       ),
+      occurrences: count("SELECT count(*) AS count FROM schedule_occurrences"),
       jobs: count("SELECT count(*) AS count FROM jobs"),
       attempts: count("SELECT count(*) AS count FROM attempts"),
     };
@@ -184,6 +313,7 @@ test("Schedule revisions converge, validate enabled candidates, remain inert, an
     schedules: 1,
     revisions: 1,
     scheduleEvents: 1,
+    occurrences: 0,
     jobs: 0,
     attempts: 0,
   });
@@ -211,6 +341,7 @@ test("Schedule revisions converge, validate enabled candidates, remain inert, an
     schedules: 1,
     revisions: 1,
     scheduleEvents: 1,
+    occurrences: 0,
     jobs: 0,
     attempts: 0,
   });
@@ -303,6 +434,7 @@ test("Schedule revisions converge, validate enabled candidates, remain inert, an
     schedules: 1,
     revisions: 4,
     scheduleEvents: 8,
+    occurrences: 0,
     jobs: 0,
     attempts: 0,
   });
@@ -350,6 +482,7 @@ test("Schedule enable rejects Trigger input above the effective byte ceiling wit
     schedules: 1,
     revisions: 1,
     scheduleEvents: 1,
+    occurrences: 0,
     jobs: 0,
     attempts: 0,
   });
@@ -530,4 +663,271 @@ test("Definition edits protect every enabled Schedule reference atomically and p
     domain.state.archiveDefinition(created.definitionId).changed,
     true,
   );
+});
+
+test("one-time Scheduler fires once in the due minute, snapshots the current Definition revision, and survives restart", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:59.999Z"));
+  const domain = await createDomain(clock);
+  let state = domain.state;
+  t.after(async () => {
+    state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = state.applyDefinition(definitionDocument());
+  state.enableDefinition(definition.definitionId);
+  const schedule = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "America/Sao_Paulo",
+    at: "2026-08-01T12:30:00.000Z",
+    latePolicy: "skip",
+  });
+  state.enableSchedule(schedule.scheduleId);
+  assert.deepEqual(state.accountDueOneTimeSchedules(), []);
+
+  const revised = state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: definition.definitionId,
+    baseRevision: 1,
+    command: {
+      ...definitionDocument().command,
+      arguments: ["--help"],
+    },
+  });
+  assert.equal(revised.revision, 2);
+
+  clock.set("2026-08-01T12:30:59.999Z");
+  state.close();
+  const competingCounts = await accountWithConcurrentWorkers(
+    domain.databasePath,
+    join(domain.root, "config.json"),
+    "2026-08-01T12:30:59.999Z",
+  );
+  assert.equal(
+    competingCounts.reduce((total, count) => total + count, 0),
+    1,
+  );
+  state = openQueueState(
+    domain.databasePath,
+    {
+      hostConfiguration: JSON.parse(
+        JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+      ) as typeof DEFAULT_HOST_CONFIGURATION,
+      hostConfigurationFile: join(domain.root, "config.json"),
+    },
+    { clock },
+  );
+  const completed = state.inspectSchedule(schedule.scheduleId);
+  const occurrence = completed.completion?.occurrence;
+  assert.ok(occurrence !== undefined);
+  const jobId = occurrence.jobId;
+  assert.ok(jobId !== null);
+  const accounted = {
+    occurrence,
+    job: state.inspectJob(jobId).job,
+  };
+  assert.ok(accounted.job !== undefined);
+  assert.equal(accounted.occurrence.status, "fired");
+  assert.equal(accounted.occurrence.scheduledAt, "2026-08-01T12:30:00.000Z");
+  assert.equal(accounted.occurrence.latenessMs, 0);
+  assert.equal(accounted.job.definitionRevision, 2);
+  assert.deepEqual(accounted.job.origin, {
+    kind: "schedule",
+    scheduleId: schedule.scheduleId,
+    scheduleRevision: 1,
+    occurrenceId: accounted.occurrence.occurrenceId,
+    scheduledAt: "2026-08-01T12:30:00.000Z",
+    latenessMs: 0,
+  });
+  assert.equal(completed.status, "completed");
+  assert.equal(
+    completed.completion?.occurrence.occurrenceId,
+    accounted.occurrence.occurrenceId,
+  );
+  assert.equal(completed.completion?.occurrence.jobId, accounted.job.jobId);
+  assert.deepEqual(state.accountDueOneTimeSchedules(), []);
+  assert.throws(
+    () => state.archiveSchedule(schedule.scheduleId),
+    assertCode("SCHEDULE_COMPLETED"),
+  );
+  assert.equal(state.inspectSchedule(schedule.scheduleId).status, "completed");
+
+  const beforeRestart = counts(domain.databasePath);
+  assert.deepEqual(beforeRestart, {
+    schedules: 1,
+    revisions: 1,
+    scheduleEvents: 4,
+    occurrences: 1,
+    jobs: 1,
+    attempts: 0,
+  });
+  state.close();
+  state = openQueueState(
+    domain.databasePath,
+    {
+      hostConfiguration: JSON.parse(
+        JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+      ) as typeof DEFAULT_HOST_CONFIGURATION,
+      hostConfigurationFile: join(domain.root, "config.json"),
+    },
+    { clock },
+  );
+  assert.deepEqual(state.accountDueOneTimeSchedules(), []);
+  assert.deepEqual(counts(domain.databasePath), beforeRestart);
+
+  const mutationProbe = new DatabaseSync(domain.databasePath);
+  try {
+    assert.throws(
+      () =>
+        mutationProbe
+          .prepare(
+            "UPDATE schedule_occurrences SET accounted_at = accounted_at WHERE occurrence_id = ?",
+          )
+          .run(accounted.occurrence.occurrenceId),
+      /Schedule Occurrence is immutable/u,
+    );
+  } finally {
+    mutationProbe.close();
+  }
+});
+
+test("one-time Scheduler applies disabled precedence and the exact next-minute Late boundary", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:30:59.999Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const createEnabledDefinition = (): string => {
+    const definition = domain.state.applyDefinition(definitionDocument());
+    domain.state.enableDefinition(definition.definitionId);
+    return definition.definitionId;
+  };
+  const skippedDefinitionId = createEnabledDefinition();
+  const firedDefinitionId = createEnabledDefinition();
+  const disabledDefinitionId = createEnabledDefinition();
+  const create = (definitionId: string, latePolicy: "skip" | "fire_once") => {
+    const schedule = domain.state.applySchedule({
+      definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      at: "2026-08-01T12:30:00.000Z",
+      latePolicy,
+    });
+    domain.state.enableSchedule(schedule.scheduleId);
+    return schedule;
+  };
+  const skipped = create(skippedDefinitionId, "skip");
+  const fired = create(firedDefinitionId, "fire_once");
+  const disabled = create(disabledDefinitionId, "skip");
+  domain.state.disableDefinition(disabledDefinitionId);
+  domain.state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: disabledDefinitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: ["name"],
+      properties: { name: { type: "string" } },
+      additionalProperties: false,
+    },
+    resourceLimits: {
+      ...definitionDocument().resourceLimits,
+      triggerInputBytes: 8,
+    },
+  });
+
+  clock.set("2026-08-01T12:31:00.000Z");
+  const decisions = domain.state.accountDueOneTimeSchedules();
+  const bySchedule = new Map(
+    decisions.map((decision) => [decision.occurrence.scheduleId, decision]),
+  );
+  assert.equal(
+    bySchedule.get(skipped.scheduleId)?.occurrence.missReason,
+    "late_policy_skip",
+  );
+  assert.equal(bySchedule.get(skipped.scheduleId)?.job, undefined);
+  assert.equal(bySchedule.get(fired.scheduleId)?.occurrence.status, "fired");
+  assert.equal(bySchedule.get(fired.scheduleId)?.occurrence.latenessMs, 60_000);
+  assert.equal(bySchedule.get(fired.scheduleId)?.job?.origin.kind, "schedule");
+  assert.equal(
+    bySchedule.get(disabled.scheduleId)?.occurrence.missReason,
+    "definition_disabled",
+  );
+  assert.equal(bySchedule.get(disabled.scheduleId)?.job, undefined);
+  assert.ok(
+    decisions.every(
+      ({ occurrence }) =>
+        domain.state.inspectSchedule(occurrence.scheduleId).status ===
+        "completed",
+    ),
+  );
+});
+
+test("one-time Scheduler durably misses schema-invalid and oversized stored input revalidation", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const prepare = () => {
+    const definition = domain.state.applyDefinition(definitionDocument());
+    domain.state.enableDefinition(definition.definitionId);
+    const schedule = domain.state.applySchedule({
+      definitionId: definition.definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      at: "2026-08-01T12:30:00.000Z",
+    });
+    domain.state.enableSchedule(schedule.scheduleId);
+    domain.state.disableDefinition(definition.definitionId);
+    return { definition, schedule };
+  };
+  const invalid = prepare();
+  const oversized = prepare();
+
+  domain.state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: invalid.definition.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: ["name"],
+      properties: { name: { type: "string" } },
+      additionalProperties: false,
+    },
+  });
+  domain.state.enableDefinition(invalid.definition.definitionId);
+  domain.state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: oversized.definition.definitionId,
+    baseRevision: 1,
+    resourceLimits: {
+      ...definitionDocument().resourceLimits,
+      triggerInputBytes: 8,
+    },
+  });
+  domain.state.enableDefinition(oversized.definition.definitionId);
+
+  clock.set("2026-08-01T12:30:00.000Z");
+  const decisions = domain.state.accountDueOneTimeSchedules();
+  const bySchedule = new Map(
+    decisions.map(({ occurrence }) => [occurrence.scheduleId, occurrence]),
+  );
+  assert.equal(
+    bySchedule.get(invalid.schedule.scheduleId)?.missReason,
+    "trigger_input_invalid",
+  );
+  assert.equal(
+    bySchedule.get(oversized.schedule.scheduleId)?.missReason,
+    "trigger_input_too_large",
+  );
+  assert.equal(counts(domain.databasePath).jobs, 0);
+  assert.equal(counts(domain.databasePath).occurrences, 2);
 });

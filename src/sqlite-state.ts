@@ -7,7 +7,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 14;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 15;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -959,6 +959,131 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (14, 13);
+      `);
+    },
+  },
+  {
+    fromVersion: 14,
+    toVersion: 15,
+    purpose:
+      "account for one-time Schedule Occurrences and Schedule-originated Jobs",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE schedules ADD COLUMN completed_at TEXT;
+        ALTER TABLE schedules ADD COLUMN completion_occurrence_id TEXT;
+
+        CREATE TABLE schedule_occurrences (
+          occurrence_id TEXT PRIMARY KEY,
+          schedule_id TEXT NOT NULL,
+          schedule_revision INTEGER NOT NULL CHECK (schedule_revision > 0),
+          scheduled_at TEXT NOT NULL,
+          accounted_at TEXT NOT NULL,
+          time_zone TEXT NOT NULL CHECK (length(time_zone) > 0),
+          status TEXT NOT NULL CHECK (status IN ('fired', 'missed')),
+          miss_reason TEXT CHECK (
+            miss_reason IS NULL OR miss_reason IN (
+              'definition_disabled',
+              'late_policy_skip',
+              'trigger_input_invalid',
+              'trigger_input_too_large'
+            )
+          ),
+          lateness_ms INTEGER NOT NULL CHECK (lateness_ms >= 0),
+          job_id TEXT UNIQUE,
+          UNIQUE (schedule_id, scheduled_at),
+          FOREIGN KEY (schedule_id, schedule_revision)
+            REFERENCES schedule_revisions(schedule_id, revision)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+            DEFERRABLE INITIALLY DEFERRED,
+          CHECK (
+            (status = 'fired' AND miss_reason IS NULL AND job_id IS NOT NULL) OR
+            (status = 'missed' AND miss_reason IS NOT NULL AND job_id IS NULL)
+          )
+        ) STRICT;
+        CREATE INDEX schedule_occurrences_by_schedule
+          ON schedule_occurrences (schedule_id, scheduled_at, occurrence_id);
+        CREATE TRIGGER schedule_occurrences_immutable
+          BEFORE UPDATE ON schedule_occurrences
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence is immutable');
+          END;
+
+        ALTER TABLE jobs ADD COLUMN schedule_id TEXT;
+        ALTER TABLE jobs ADD COLUMN schedule_revision INTEGER;
+        ALTER TABLE jobs ADD COLUMN occurrence_id TEXT
+          REFERENCES schedule_occurrences(occurrence_id)
+          ON DELETE RESTRICT ON UPDATE CASCADE;
+        DROP TRIGGER jobs_snapshot_immutable;
+        CREATE TRIGGER jobs_snapshot_immutable
+          BEFORE UPDATE OF
+            job_id, definition_id, definition_revision, schedule_id,
+            schedule_revision, occurrence_id, created_at, queued_at,
+            trigger_input_json, definition_snapshot_json
+          ON jobs
+          BEGIN
+            SELECT RAISE(ABORT, 'Job snapshot is immutable');
+          END;
+        CREATE UNIQUE INDEX jobs_by_occurrence
+          ON jobs (occurrence_id)
+          WHERE occurrence_id IS NOT NULL;
+        CREATE TRIGGER jobs_schedule_origin_valid
+          BEFORE INSERT ON jobs
+          WHEN
+            (NEW.schedule_id IS NULL) != (NEW.schedule_revision IS NULL) OR
+            (NEW.schedule_id IS NULL) != (NEW.occurrence_id IS NULL) OR
+            (NEW.schedule_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM schedule_occurrences AS o
+               WHERE o.occurrence_id = NEW.occurrence_id
+                 AND o.schedule_id = NEW.schedule_id
+                 AND o.schedule_revision = NEW.schedule_revision
+                 AND o.job_id = NEW.job_id
+                 AND o.status = 'fired'
+            ))
+          BEGIN
+            SELECT RAISE(ABORT, 'Job Schedule origin is invalid');
+          END;
+
+        ALTER TABLE queue_events ADD COLUMN occurrence_id TEXT;
+        CREATE INDEX queue_events_by_occurrence
+          ON queue_events (occurrence_id, event_id)
+          WHERE occurrence_id IS NOT NULL;
+        CREATE TRIGGER queue_events_occurrence_reference_valid
+          BEFORE INSERT ON queue_events
+          WHEN NEW.occurrence_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM schedule_occurrences AS o
+             WHERE o.occurrence_id = NEW.occurrence_id
+               AND o.schedule_id = NEW.schedule_id
+               AND o.schedule_revision = NEW.schedule_revision
+               AND (NEW.job_id IS NULL OR o.job_id = NEW.job_id)
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Queue event Occurrence reference is invalid');
+          END;
+        CREATE TRIGGER schedules_completion_immutable
+          BEFORE UPDATE OF completed_at, completion_occurrence_id
+          ON schedules
+          WHEN OLD.completed_at IS NOT NULL
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule completion is immutable');
+          END;
+        CREATE TRIGGER schedules_completion_valid
+          BEFORE UPDATE OF status, completed_at, completion_occurrence_id
+          ON schedules
+          WHEN
+            (NEW.completed_at IS NULL) != (NEW.completion_occurrence_id IS NULL) OR
+            (NEW.completed_at IS NOT NULL AND NEW.status != 'disabled') OR
+            (NEW.completion_occurrence_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM schedule_occurrences AS o
+               WHERE o.occurrence_id = NEW.completion_occurrence_id
+                 AND o.schedule_id = NEW.schedule_id
+            ))
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule completion reference is invalid');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (15, 14);
       `);
     },
   },

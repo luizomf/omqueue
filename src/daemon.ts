@@ -67,7 +67,9 @@ export interface ForegroundDaemonOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly onReady?: (ready: ForegroundDaemonReady) => void;
   readonly migrationGate?: (stateRoot: string) => Promise<unknown>;
+  readonly recoverAttempts?: typeof recoverAttemptSupervisors;
   readonly clock?: QueueClock;
+  readonly stopSignal?: AbortSignal;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -537,6 +539,25 @@ interface PrivateSocketListener {
   readonly connections: ReadonlySet<Socket>;
 }
 
+interface SchedulerRunner {
+  stop(): void;
+}
+
+function startScheduler(
+  state: QueueState,
+  onError: (error: Error) => void,
+): SchedulerRunner {
+  state.accountDueOneTimeSchedules();
+  const timer = setInterval(() => {
+    try {
+      state.accountDueOneTimeSchedules();
+    } catch (error) {
+      onError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }, 1_000);
+  return { stop: () => clearInterval(timer) };
+}
+
 async function closePrivateSocketListener(
   listener: PrivateSocketListener,
 ): Promise<void> {
@@ -653,11 +674,15 @@ function makeStatus(
   };
 }
 
-async function waitForTermination(server: Server): Promise<void> {
+async function waitForTermination(
+  server: Server,
+  stopSignal?: AbortSignal,
+): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const cleanUp = (): void => {
       process.off("SIGINT", stop);
       process.off("SIGTERM", stop);
+      stopSignal?.removeEventListener("abort", stop);
       server.off("error", fail);
     };
     const stop = (): void => {
@@ -670,7 +695,9 @@ async function waitForTermination(server: Server): Promise<void> {
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
+    stopSignal?.addEventListener("abort", stop, { once: true });
     server.once("error", fail);
+    if (stopSignal?.aborted) stop();
   });
 }
 
@@ -684,6 +711,7 @@ export async function runForegroundDaemon(
   const socketPath = join(roots.runtimeRoot, QUEUE_SOCKET_NAME);
   let listener: Awaited<ReturnType<typeof listenOnPrivateSocket>> | undefined;
   let definitionState: ReturnType<typeof openQueueState> | undefined;
+  let scheduler: SchedulerRunner | undefined;
   let attemptRunner: AttemptRunner | undefined;
 
   try {
@@ -730,7 +758,7 @@ export async function runForegroundDaemon(
     const recoveryMonotonicNow = options.clock?.monotonicNow?.bind(
       options.clock,
     );
-    await recoverAttemptSupervisors(
+    await (options.recoverAttempts ?? recoverAttemptSupervisors)(
       definitionState,
       roots.stateRoot,
       loaded.configuration.supervision,
@@ -743,6 +771,9 @@ export async function runForegroundDaemon(
         },
       },
     );
+    scheduler = startScheduler(definitionState, (error) => {
+      listener?.server.emit("error", error);
+    });
     recoveryQueue.state = "ready";
     delete recoveryQueue.retryAfterMs;
     attemptRunner = startAttemptRunner(
@@ -753,9 +784,10 @@ export async function runForegroundDaemon(
       options.clock,
     );
     options.onReady?.({ status });
-    await waitForTermination(listener.server);
+    await waitForTermination(listener.server, options.stopSignal);
   } finally {
     attemptRunner?.stop();
+    scheduler?.stop();
     if (listener !== undefined) {
       await closePrivateSocketListener(listener);
       await unlink(socketPath).catch(() => undefined);

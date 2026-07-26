@@ -905,7 +905,39 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion15OccurrenceSchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER schedules_completion_valid;
+    DROP TRIGGER schedules_completion_immutable;
+    DROP TRIGGER queue_events_occurrence_reference_valid;
+    DROP INDEX queue_events_by_occurrence;
+    ALTER TABLE queue_events DROP COLUMN occurrence_id;
+    DROP TRIGGER jobs_schedule_origin_valid;
+    DROP TRIGGER jobs_snapshot_immutable;
+    DROP INDEX jobs_by_occurrence;
+    ALTER TABLE jobs DROP COLUMN occurrence_id;
+    ALTER TABLE jobs DROP COLUMN schedule_revision;
+    ALTER TABLE jobs DROP COLUMN schedule_id;
+    CREATE TRIGGER jobs_snapshot_immutable
+      BEFORE UPDATE OF
+        job_id, definition_id, definition_revision, created_at, queued_at,
+        trigger_input_json, definition_snapshot_json
+      ON jobs
+      BEGIN
+        SELECT RAISE(ABORT, 'Job snapshot is immutable');
+      END;
+    DROP TRIGGER schedule_occurrences_immutable;
+    DROP INDEX schedule_occurrences_by_schedule;
+    DROP TABLE schedule_occurrences;
+    ALTER TABLE schedules DROP COLUMN completion_occurrence_id;
+    ALTER TABLE schedules DROP COLUMN completed_at;
+    DELETE FROM omqueue_schema_migrations WHERE version = 15;
+    PRAGMA user_version = 14;
+  `);
+}
+
 function removeVersion14ScheduleSchema(database: DatabaseSync): void {
+  removeVersion15OccurrenceSchema(database);
   database.exec(`
     DROP TRIGGER queue_events_schedule_reference_valid;
     DROP INDEX queue_events_by_schedule;
@@ -971,6 +1003,17 @@ async function createVersion13Database(path: string): Promise<void> {
   try {
     removeVersion14ScheduleSchema(database);
     database.exec("PRAGMA user_version = 13");
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion14Database(path: string): Promise<void> {
+  await createVersion13Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion15OccurrenceSchema(database);
   } finally {
     database.close();
   }
@@ -1256,6 +1299,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 13,
+        toVersion: 14,
+      },
+      {
+        fromVersion: 14,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1410,7 +1457,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   });
 });
 
@@ -1435,7 +1482,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionRevisions: true,
     queueEvents: true,
     definitionStatusColumn: true,
-    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+    migrationVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
     readOnly: true,
@@ -1556,7 +1603,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     );
   } finally {
     migrated.close();
@@ -1981,6 +2028,144 @@ test("populated schema version 12 gains immutable unknown outcomes and Execution
     assert.equal(tableExists(migrated, "attempt_late_terminal_evidence"), true);
   } finally {
     migrated.close();
+  }
+});
+
+test("schema version 14 gains immutable Occurrences, completed Schedules, and origin references", async (t) => {
+  const installation = await createInstallation();
+  await createVersion14Database(installation.databasePath);
+  const version14 = new DatabaseSync(installation.databasePath);
+  try {
+    version14.exec(`
+      INSERT INTO schedules (
+        schedule_id, current_revision, status, created_at, updated_at, archived_at
+      ) VALUES (
+        'preserved-schedule', 1, 'disabled',
+        '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z', NULL
+      );
+      INSERT INTO schedule_revisions (
+        schedule_id, revision, created_at, definition_id, trigger_input_json,
+        time_zone, schedule_kind, at_utc, cron, late_policy,
+        schedule_snapshot_hash
+      ) VALUES (
+        'preserved-schedule', 1, '2026-08-01T00:00:00.000Z',
+        'version-3-definition', 'null', 'UTC', 'at',
+        '2026-08-02T00:00:00.000Z', NULL, 'skip',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      );
+    `);
+  } finally {
+    version14.close();
+  }
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 14);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 14);
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(migrated, "schedule_occurrences"), true);
+    assert.deepEqual(
+      migrated
+        .prepare(
+          "SELECT schedule_id, current_revision, status FROM schedules ORDER BY schedule_id",
+        )
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        {
+          schedule_id: "preserved-schedule",
+          current_revision: 1,
+          status: "disabled",
+        },
+      ],
+    );
+    assert.equal(
+      (
+        migrated
+          .prepare(
+            "SELECT count(*) AS count FROM schedule_revisions WHERE schedule_id = 'preserved-schedule'",
+          )
+          .get() as { readonly count: number }
+      ).count,
+      1,
+    );
+    const scheduleColumns = (
+      migrated.prepare("PRAGMA table_info(schedules)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(scheduleColumns.includes("completed_at"), true);
+    assert.equal(scheduleColumns.includes("completion_occurrence_id"), true);
+    const jobColumns = (
+      migrated.prepare("PRAGMA table_info(jobs)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(jobColumns.includes("occurrence_id"), true);
+    const eventColumns = (
+      migrated.prepare("PRAGMA table_info(queue_events)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(eventColumns.includes("occurrence_id"), true);
+    assert.ok(
+      migrated
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'schedule_occurrences_immutable'",
+        )
+        .get() !== undefined,
+    );
+  } finally {
+    migrated.close();
+  }
+});
+
+test("a failed schema version 14 Occurrence migration rolls back every added reference", async (t) => {
+  const installation = await createInstallation();
+  await createVersion14Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 15) {
+          throw new Error("deterministic Occurrence migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 14);
+  assert.equal(inspectDatabase(installation.backupPath).version, 14);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(rolledBack, "schedule_occurrences"), false);
+    const scheduleColumns = (
+      rolledBack.prepare("PRAGMA table_info(schedules)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(scheduleColumns.includes("completed_at"), false);
+    const jobColumns = (
+      rolledBack.prepare("PRAGMA table_info(jobs)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(jobColumns.includes("occurrence_id"), false);
+  } finally {
+    rolledBack.close();
   }
 });
 

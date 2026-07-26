@@ -19,6 +19,7 @@ import {
   DEFAULT_HOST_CONFIGURATION,
   type HostConfiguration,
 } from "../src/host-config.js";
+import { runForegroundDaemon } from "../src/daemon.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
   PROTOCOL_FRAME_BYTES,
@@ -51,6 +52,18 @@ const cliPath = join(
   "src",
   "bin.js",
 );
+
+class ControlledClock {
+  constructor(private instant: Date) {}
+
+  now(): Date {
+    return new Date(this.instant);
+  }
+
+  set(instant: string): void {
+    this.instant = new Date(instant);
+  }
+}
 
 interface CommandResult {
   readonly code: number | null;
@@ -340,6 +353,19 @@ async function waitForSocket(
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error(`daemon did not open ${path}: ${daemon.output.stderr}`);
+}
+
+async function waitForInProcessSocket(path: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await lstat(path)).isSocket()) return;
+    } catch {
+      // The daemon may still be starting.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`daemon did not open ${path}`);
 }
 
 async function createUnrecordedSocket(
@@ -3026,6 +3052,344 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
       ).count;
     assert.equal(count("jobs"), 0);
     assert.equal(count("attempts"), 0);
+  } finally {
+    database.close();
+  }
+});
+
+test("controlled daemon Scheduler completion is observable through protocol, CLI, events, and restart", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  let controller = new AbortController();
+  let releaseRecovery: (() => void) | undefined;
+  let daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  t.after(async () => {
+    releaseRecovery?.();
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForInProcessSocket(installation.socketPath);
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["--version"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { count: 7 },
+    timeZone: "UTC",
+    at: "2026-08-01T12:30:00.000Z",
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+
+  const missedDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["--version"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    missedDefinition.definitionId,
+  );
+  const missedSchedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: missedDefinition.definitionId,
+    triggerInput: { count: 8 },
+    timeZone: "UTC",
+    at: "2026-08-01T12:30:00.000Z",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleEnable(installation.env, missedSchedule.scheduleId);
+  await requestQueueDefinitionDisable(
+    installation.env,
+    missedDefinition.definitionId,
+  );
+
+  clock.set("2026-08-01T12:30:45.000Z");
+  let completed = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  for (
+    let attempt = 0;
+    completed.status !== "completed" && attempt < 30;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    completed = await requestQueueScheduleInspect(
+      installation.env,
+      schedule.scheduleId,
+    );
+  }
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.completion?.occurrence.status, "fired");
+  assert.equal(completed.completion?.occurrence.latenessMs, 0);
+  const jobId = completed.completion?.occurrence.jobId;
+  assert.ok(jobId !== null && jobId !== undefined);
+
+  const missed = await requestQueueScheduleInspect(
+    installation.env,
+    missedSchedule.scheduleId,
+  );
+  assert.equal(missed.status, "completed");
+  assert.equal(missed.completion?.occurrence.status, "missed");
+  assert.equal(missed.completion?.occurrence.missReason, "definition_disabled");
+  assert.equal(missed.completion?.occurrence.jobId, null);
+  assert.equal(missed.completion?.occurrence.latenessMs, 0);
+
+  const inspection = await requestQueueJobInspect(installation.env, jobId);
+  assert.deepEqual(inspection.job.origin, {
+    kind: "schedule",
+    scheduleId: schedule.scheduleId,
+    scheduleRevision: 1,
+    occurrenceId: completed.completion?.occurrence.occurrenceId,
+    scheduledAt: "2026-08-01T12:30:00.000Z",
+    latenessMs: 0,
+  });
+  const inspectJson = await runCommand(
+    ["schedule", "inspect", schedule.scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(inspectJson.code, 0, inspectJson.stderr);
+  assert.deepEqual(
+    (JSON.parse(inspectJson.stdout) as { readonly schedule: unknown }).schedule,
+    completed,
+  );
+  const inspectHuman = await runCommand(
+    ["schedule", "inspect", schedule.scheduleId],
+    installation.env,
+  );
+  assert.equal(inspectHuman.code, 0, inspectHuman.stderr);
+  assert.match(inspectHuman.stdout, /status=completed/u);
+  assert.match(
+    inspectHuman.stdout,
+    new RegExp(`Occurrence: ${completed.completion?.occurrence.occurrenceId}`),
+  );
+  assert.match(inspectHuman.stdout, new RegExp(`job=${jobId}`));
+  const missedInspectJson = await runCommand(
+    ["schedule", "inspect", missedSchedule.scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(missedInspectJson.code, 0, missedInspectJson.stderr);
+  assert.deepEqual(
+    (JSON.parse(missedInspectJson.stdout) as { readonly schedule: unknown })
+      .schedule,
+    missed,
+  );
+  const missedInspectHuman = await runCommand(
+    ["schedule", "inspect", missedSchedule.scheduleId],
+    installation.env,
+  );
+  assert.equal(missedInspectHuman.code, 0, missedInspectHuman.stderr);
+  assert.match(missedInspectHuman.stdout, /status=completed/u);
+  assert.match(missedInspectHuman.stdout, /missed/u);
+  assert.match(missedInspectHuman.stdout, /reason=definition_disabled/u);
+  assert.doesNotMatch(missedInspectHuman.stdout, / job=/u);
+
+  const listed = await requestQueueScheduleList(installation.env, 50);
+  assert.deepEqual(
+    listed.schedules.find(
+      ({ scheduleId }) => scheduleId === schedule.scheduleId,
+    )?.completion,
+    completed.completion,
+  );
+  const listJson = await runCommand(
+    ["schedule", "list", "--json"],
+    installation.env,
+  );
+  assert.equal(listJson.code, 0, listJson.stderr);
+  assert.deepEqual(
+    (
+      JSON.parse(listJson.stdout) as {
+        readonly schedules: readonly {
+          readonly scheduleId: string;
+          readonly completion: unknown;
+        }[];
+      }
+    ).schedules.find(({ scheduleId }) => scheduleId === schedule.scheduleId)
+      ?.completion,
+    completed.completion,
+  );
+  const listHuman = await runCommand(["schedule", "list"], installation.env);
+  assert.equal(listHuman.code, 0, listHuman.stderr);
+  assert.match(
+    listHuman.stdout,
+    new RegExp(
+      `status=completed occurrence=${completed.completion?.occurrence.occurrenceId} job=${jobId}`,
+    ),
+  );
+  const jobHuman = await runCommand(
+    ["job", "inspect", jobId],
+    installation.env,
+  );
+  assert.equal(jobHuman.code, 0, jobHuman.stderr);
+  assert.match(
+    jobHuman.stdout,
+    new RegExp(`Origin: Schedule ${schedule.scheduleId} revision 1 Occurrence`),
+  );
+
+  const events = await requestQueueEventCatchUp(installation.env, 50);
+  const occurrenceEvents = events.events.filter(
+    (event) =>
+      event.occurrenceId === completed.completion?.occurrence.occurrenceId,
+  );
+  assert.deepEqual(
+    occurrenceEvents.map(({ eventCode }) => eventCode),
+    ["SCHEDULE_OCCURRENCE_FIRED", "JOB_QUEUED"],
+  );
+  assert.ok(
+    occurrenceEvents.every(
+      (event) =>
+        event.scheduleId === schedule.scheduleId &&
+        event.scheduleRevision === 1 &&
+        event.jobId === jobId,
+    ),
+  );
+  const missedOccurrenceEvents = events.events.filter(
+    (event) =>
+      event.occurrenceId === missed.completion?.occurrence.occurrenceId,
+  );
+  assert.deepEqual(
+    missedOccurrenceEvents.map(({ eventCode }) => eventCode),
+    ["SCHEDULE_OCCURRENCE_MISSED"],
+  );
+  assert.equal(
+    missedOccurrenceEvents[0]?.scheduleId,
+    missedSchedule.scheduleId,
+  );
+  assert.equal(missedOccurrenceEvents[0]?.jobId, undefined);
+  assert.equal(
+    missedOccurrenceEvents[0]?.details.missReason,
+    "definition_disabled",
+  );
+
+  const recoveryBarrierSchedule = await requestQueueScheduleApply(
+    installation.env,
+    {
+      definitionId: definition.definitionId,
+      triggerInput: { count: 9 },
+      timeZone: "UTC",
+      at: "2026-08-01T12:32:00.000Z",
+      latePolicy: "fire_once",
+    },
+  );
+  await requestQueueScheduleEnable(
+    installation.env,
+    recoveryBarrierSchedule.scheduleId,
+  );
+
+  controller.abort();
+  await daemon;
+  controller = new AbortController();
+  clock.set("2026-08-01T12:32:30.000Z");
+  let markRecoveryEntered!: () => void;
+  const recoveryEntered = new Promise<void>((resolve) => {
+    markRecoveryEntered = resolve;
+  });
+  const recoveryBlocked = new Promise<void>((resolve) => {
+    releaseRecovery = resolve;
+  });
+  daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    recoverAttempts: async () => {
+      markRecoveryEntered();
+      await recoveryBlocked;
+    },
+    stopSignal: controller.signal,
+  });
+  await waitForInProcessSocket(installation.socketPath);
+  await recoveryEntered;
+  const whileRecovering = await requestQueueScheduleInspect(
+    installation.env,
+    recoveryBarrierSchedule.scheduleId,
+  );
+  assert.equal(whileRecovering.status, "enabled");
+  assert.equal(whileRecovering.completion, null);
+  releaseRecovery?.();
+  releaseRecovery = undefined;
+  let afterRecovery = await requestQueueScheduleInspect(
+    installation.env,
+    recoveryBarrierSchedule.scheduleId,
+  );
+  for (
+    let attempt = 0;
+    afterRecovery.status !== "completed" && attempt < 30;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    afterRecovery = await requestQueueScheduleInspect(
+      installation.env,
+      recoveryBarrierSchedule.scheduleId,
+    );
+  }
+  assert.equal(afterRecovery.status, "completed");
+  assert.equal(afterRecovery.completion?.occurrence.status, "fired");
+  assert.equal(afterRecovery.completion?.occurrence.latenessMs, 0);
+
+  const afterRestart = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  assert.equal(
+    afterRestart.completion?.occurrence.occurrenceId,
+    completed.completion?.occurrence.occurrenceId,
+  );
+  const missedAfterRestart = await requestQueueScheduleInspect(
+    installation.env,
+    missedSchedule.scheduleId,
+  );
+  assert.equal(
+    missedAfterRestart.completion?.occurrence.occurrenceId,
+    missed.completion?.occurrence.occurrenceId,
+  );
+  assert.equal(
+    missedAfterRestart.completion?.occurrence.missReason,
+    "definition_disabled",
+  );
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const count = (table: string): number =>
+      (
+        database.prepare(`SELECT count(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+    assert.equal(count("schedule_occurrences"), 3);
+    assert.equal(count("jobs"), 2);
   } finally {
     database.close();
   }
