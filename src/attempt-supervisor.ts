@@ -4,20 +4,28 @@ import { dirname } from "node:path";
 import { finished } from "node:stream/promises";
 import { Transform } from "node:stream";
 import {
+  attemptCancellationAcknowledgementPath,
+  attemptCancellationRequestPath,
   attemptControlAcknowledgementPath,
   attemptControlRequestPath,
   attemptSupervisorPath,
   parseAttemptLaunch,
+  publishAttemptCancellationControlAcknowledgement,
   publishAttemptControlAcknowledgement,
   publishAttemptSupervisorRecord,
   publishTerminalAttemptPacket,
+  readAttemptCancellationControlRequest,
   readAttemptControlRequest,
+  type AttemptCancellationControlRequest,
   type AttemptOutcomeCode,
+  type TerminalAttemptCancellation,
   type TerminalAttemptPacket,
 } from "./attempt-protocol.js";
 import {
+  cancelExclusiveProcessGroup,
   captureExclusiveProcessGroup,
   captureProcessIdentity,
+  ProcessGroupTerminationUnconfirmedError,
   terminateExclusiveProcessGroup,
   waitForExclusiveProcessGroupCompletion,
 } from "./process-identity.js";
@@ -37,6 +45,34 @@ interface CommandExit {
 interface ExecutionResult {
   readonly commandExit: CommandExit;
   readonly outputLimitExceeded: boolean;
+  readonly cancellationUnconfirmed: boolean;
+}
+
+type CancellationResolution =
+  | {
+      readonly request: AttemptCancellationControlRequest;
+      readonly status: "late";
+      readonly signalDeliveredAt: null;
+    }
+  | {
+      readonly request: AttemptCancellationControlRequest;
+      readonly status: "cancelled";
+      readonly signalDeliveredAt: string;
+    }
+  | {
+      readonly request: AttemptCancellationControlRequest;
+      readonly status: "unknown";
+      readonly signalDeliveredAt: string | null;
+    };
+
+interface ExecutionCancellationBoundary {
+  readonly unconfirmed: Promise<void>;
+  isUnconfirmed(): boolean;
+  register(
+    handler: (
+      request: AttemptCancellationControlRequest,
+    ) => Promise<CancellationResolution>,
+  ): void;
 }
 
 interface CombinedOutputLimit {
@@ -94,6 +130,7 @@ function limitedOutputStream(
 
 async function execute(
   launch: NonNullable<ReturnType<typeof parseAttemptLaunch>>,
+  cancellation: ExecutionCancellationBoundary,
 ): Promise<ExecutionResult> {
   const stdoutCapture = await createPrivateOutputCapture(
     launch.output.stdout.path,
@@ -119,6 +156,7 @@ async function execute(
           "Command paths could not be resolved.",
       },
       outputLimitExceeded: false,
+      cancellationUnconfirmed: false,
     };
   }
 
@@ -135,6 +173,44 @@ async function execute(
     child.pid === undefined
       ? undefined
       : captureExclusiveProcessGroup(child.pid);
+  cancellation.register(async (request) => {
+    if (processGroup === undefined) {
+      return {
+        request,
+        status: "unknown",
+        signalDeliveredAt: null,
+      };
+    }
+    let signalDeliveredAt: string | null = null;
+    try {
+      const result = await cancelExclusiveProcessGroup(
+        processGroup,
+        launch.cancellationGraceMs,
+        () => (signalDeliveredAt = new Date().toISOString()),
+      );
+      if (result.status === "late") {
+        return { request, status: "late", signalDeliveredAt: null };
+      }
+      if (signalDeliveredAt === null) {
+        return { request, status: "unknown", signalDeliveredAt: null };
+      }
+      return {
+        request,
+        status: "cancelled",
+        signalDeliveredAt,
+      };
+    } catch (error) {
+      return {
+        request,
+        status: "unknown",
+        signalDeliveredAt:
+          error instanceof ProcessGroupTerminationUnconfirmedError &&
+          error.signalDelivered
+            ? signalDeliveredAt
+            : null,
+      };
+    }
+  });
   let outputError: unknown;
   let rejectOutput: (error: unknown) => void = () => undefined;
   const outputFailure = new Promise<never>((_resolve, reject) => {
@@ -199,14 +275,19 @@ async function execute(
   child.stdin.once("error", () => undefined);
   child.stdin.end(launch.canonicalTriggerInput, "utf8");
 
-  const result = await Promise.race([completion, outputFailure]);
-  if (processGroup !== undefined) {
+  const result = await Promise.race([
+    completion,
+    outputFailure,
+    cancellation.unconfirmed.then(() => undefined),
+  ]);
+  if (result !== undefined && processGroup !== undefined) {
     await Promise.race([
       waitForExclusiveProcessGroupCompletion(processGroup),
       outputFailure,
+      cancellation.unconfirmed,
     ]);
   }
-  if (termination !== undefined) await termination;
+  if (result !== undefined && termination !== undefined) await termination;
 
   // Process-table completion can precede delivery of bytes already buffered in
   // the pipes. Keep normal pipelines attached through EOF and durable flush. If
@@ -240,10 +321,33 @@ async function execute(
     if (!stdoutLimitStream.writableEnded) stdoutLimitStream.end();
     if (!stderrLimitStream.writableEnded) stderrLimitStream.end();
   };
+  if (result === undefined || cancellation.isUnconfirmed()) {
+    child.stdout.unpipe(stdoutLimitStream);
+    child.stderr.unpipe(stderrLimitStream);
+    child.stdout.destroy();
+    child.stderr.destroy();
+    if (!stdoutLimitStream.writableEnded) stdoutLimitStream.end();
+    if (!stderrLimitStream.writableEnded) stderrLimitStream.end();
+    await Promise.allSettled([stdoutCompletion, stderrCompletion]);
+    return {
+      commandExit: {
+        outcomeCode: "COMMAND_START_FAILED",
+        exitCode: null,
+        exitSignal: null,
+        diagnostic: "Cancellation termination could not be confirmed.",
+      },
+      outputLimitExceeded: outputLimit.exceeded,
+      cancellationUnconfirmed: true,
+    };
+  }
   await Promise.race([outputCompletion, closeAfterBufferedOutput()]);
   await Promise.race([outputCompletion, outputFailure]);
   if (outputError !== undefined) throw outputError;
-  return { commandExit: result, outputLimitExceeded: outputLimit.exceeded };
+  return {
+    commandExit: result,
+    outputLimitExceeded: outputLimit.exceeded,
+    cancellationUnconfirmed: false,
+  };
 }
 
 async function main(): Promise<void> {
@@ -273,6 +377,12 @@ async function main(): Promise<void> {
     runtimeDirectory,
     launch.attemptId,
   );
+  const cancellationPath = attemptCancellationRequestPath(
+    runtimeDirectory,
+    launch.attemptId,
+  );
+  const cancellationAcknowledgementPath =
+    attemptCancellationAcknowledgementPath(runtimeDirectory, launch.attemptId);
   const supervisorIdentity = await captureProcessIdentity(process.pid);
   let heartbeatSequence = 0;
   let heartbeatWork: Promise<void> | undefined;
@@ -327,8 +437,84 @@ async function main(): Promise<void> {
   }, 50);
   controlTimer.unref();
 
+  let cancellationHandler:
+    | ((
+        request: AttemptCancellationControlRequest,
+      ) => Promise<CancellationResolution>)
+    | undefined;
+  let cancellationResolution: CancellationResolution | undefined;
+  let cancellationWork: Promise<CancellationResolution> | undefined;
+  let cancellationControlWork: Promise<void> | undefined;
+  let cancellationUnconfirmed = false;
+  let resolveCancellationUnconfirmed!: () => void;
+  const unconfirmed = new Promise<void>(
+    (resolve) => (resolveCancellationUnconfirmed = resolve),
+  );
+  const cancellationBoundary: ExecutionCancellationBoundary = {
+    unconfirmed,
+    isUnconfirmed: () => cancellationUnconfirmed,
+    register(handler): void {
+      cancellationHandler = handler;
+    },
+  };
+  const processCancellationRequest = async (): Promise<void> => {
+    const request =
+      await readAttemptCancellationControlRequest(cancellationPath);
+    if (
+      request === undefined ||
+      request.attemptId !== launch.attemptId ||
+      request.jobId !== launch.jobId ||
+      request.ownershipFence !== launch.ownershipFence ||
+      cancellationHandler === undefined
+    ) {
+      return;
+    }
+    if (
+      cancellationResolution?.request.requestId === request.requestId ||
+      cancellationWork !== undefined
+    ) {
+      return;
+    }
+    cancellationWork = cancellationHandler(request);
+    cancellationResolution = await cancellationWork;
+    if (cancellationResolution.status === "unknown") {
+      cancellationUnconfirmed = true;
+      resolveCancellationUnconfirmed();
+    }
+  };
+  const cancellationTimer = setInterval(() => {
+    if (cancellationControlWork !== undefined) return;
+    cancellationControlWork = processCancellationRequest()
+      .catch(() => undefined)
+      .finally(() => (cancellationControlWork = undefined));
+  }, 25);
+  cancellationTimer.unref();
+
   try {
-    const execution = await execute(launch);
+    const execution = await execute(launch, cancellationBoundary);
+    clearInterval(cancellationTimer);
+    await Promise.all([cancellationControlWork, cancellationWork]);
+    if (
+      execution.cancellationUnconfirmed &&
+      cancellationResolution?.status === "unknown"
+    ) {
+      await publishAttemptCancellationControlAcknowledgement(
+        cancellationAcknowledgementPath,
+        {
+          ...cancellationResolution.request,
+          outcome: "termination_unconfirmed",
+          signalDeliveredAt: cancellationResolution.signalDeliveredAt,
+          observedAt: new Date().toISOString(),
+        },
+      );
+      await Promise.all([
+        unlink(supervisorPath).catch(() => undefined),
+        unlink(controlPath).catch(() => undefined),
+        unlink(acknowledgementPath).catch(() => undefined),
+        unlink(cancellationPath).catch(() => undefined),
+      ]);
+      return;
+    }
     const publication = await validateResultPublication(launch.result);
     if (publication.valid && publication.result === null) {
       await removeAbsentResultPublication(launch.result).catch(() => undefined);
@@ -374,6 +560,22 @@ async function main(): Promise<void> {
       launch.output.stderr.artifactId,
       null,
     );
+    const resourceFailure =
+      execution.outputLimitExceeded ||
+      outcome.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+      outcome.outcomeCode === "RESULT_PUBLICATION_INVALID";
+    const packetCancellation: TerminalAttemptCancellation | undefined =
+      cancellationResolution === undefined ||
+      cancellationResolution.status === "unknown"
+        ? undefined
+        : {
+            requestId: cancellationResolution.request.requestId,
+            status:
+              resourceFailure && cancellationResolution.status === "cancelled"
+                ? "superseded"
+                : cancellationResolution.status,
+            signalDeliveredAt: cancellationResolution.signalDeliveredAt,
+          };
     const packet: TerminalAttemptPacket = {
       formatVersion: 1,
       attemptId: launch.attemptId,
@@ -392,6 +594,9 @@ async function main(): Promise<void> {
         },
       },
       result: retainedResult,
+      ...(packetCancellation === undefined
+        ? {}
+        : { cancellation: packetCancellation }),
     };
     clearInterval(controlTimer);
     clearInterval(heartbeatTimer);
@@ -401,8 +606,11 @@ async function main(): Promise<void> {
       unlink(supervisorPath).catch(() => undefined),
       unlink(controlPath).catch(() => undefined),
       unlink(acknowledgementPath).catch(() => undefined),
+      unlink(cancellationPath).catch(() => undefined),
+      unlink(cancellationAcknowledgementPath).catch(() => undefined),
     ]);
   } finally {
+    clearInterval(cancellationTimer);
     clearInterval(controlTimer);
     clearInterval(heartbeatTimer);
   }

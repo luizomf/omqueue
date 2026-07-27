@@ -817,6 +817,36 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   );
   assert.equal(state.finalizeAttempt(invalidPublicationWithResult), "ignored");
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+
+  const cancellation = state.requestActiveCancellation(claimed.jobId);
+  assert.equal(cancellation.changed, true);
+  const impossibleCancellationPacket = {
+    ...packet,
+    outcomeCode: "COMMAND_START_FAILED" as const,
+    exitCode: null,
+    diagnostic: "Command could not start.",
+    cancellation: {
+      requestId: cancellation.cancellation.requestId,
+      status: "cancelled" as const,
+      signalDeliveredAt: "2026-07-26T11:59:59.000Z",
+    },
+  };
+  assert.equal(
+    parseTerminalAttemptPacket(impossibleCancellationPacket),
+    undefined,
+  );
+  assert.equal(state.finalizeAttempt(impossibleCancellationPacket), "ignored");
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "cancel_requested");
+  assert.equal(
+    state
+      .catchUpEvents(200)
+      .events.some(
+        (event) =>
+          event.jobId === claimed.jobId && event.eventCode === "JOB_CANCELLED",
+      ),
+    false,
+  );
+
   assert.equal(state.finalizeAttempt(packet), "finalized");
   assert.equal(state.finalizeAttempt(packet), "already-finalized");
   assert.equal(

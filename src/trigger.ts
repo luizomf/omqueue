@@ -66,7 +66,8 @@ export interface DurableJob {
   readonly definitionSnapshotSha256: string;
 }
 
-export type AttemptState = "running" | "succeeded" | "failed" | "unknown";
+export type AttemptState =
+  "running" | "succeeded" | "failed" | "cancelled" | "unknown";
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -76,6 +77,7 @@ export type AttemptOutcomeCode =
   | "OUTPUT_LIMIT_EXCEEDED"
   | "RESULT_LIMIT_EXCEEDED"
   | "RESULT_PUBLICATION_INVALID"
+  | "CANCELLATION_CONFIRMED"
   | "EXECUTION_OUTCOME_UNKNOWN";
 
 export interface LateTerminalEvidence {
@@ -138,10 +140,28 @@ export interface ExecutionHoldReleaseResult {
   readonly executionHold: ExecutionHold;
 }
 
+export interface CancellationRequest {
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly requestedAt: string;
+  readonly status:
+    "requested" | "late" | "cancelled" | "superseded" | "unknown";
+  readonly signalDeliveredAt: string | null;
+  readonly resolvedAt: string | null;
+}
+
+export interface CancellationRequestResult {
+  readonly changed: boolean;
+  readonly job: DurableJob;
+  readonly cancellation: CancellationRequest;
+}
+
 export interface JobInspection {
   readonly job: DurableJob;
   readonly attempts: readonly DurableAttempt[];
   readonly executionHold: ExecutionHold | null;
+  readonly cancellation: CancellationRequest | null;
 }
 
 export interface TriggerValidationEvaluation {

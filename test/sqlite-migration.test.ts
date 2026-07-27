@@ -905,7 +905,20 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion18CancellationSchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER attempt_cancellations_outcome_immutable;
+    DROP TRIGGER attempt_cancellations_association_immutable;
+    DROP INDEX attempt_cancellations_pending;
+    DROP INDEX attempt_cancellations_by_job;
+    DROP TABLE attempt_cancellations;
+    DELETE FROM omqueue_schema_migrations WHERE version = 18;
+    PRAGMA user_version = 17;
+  `);
+}
+
 function removeVersion17ArtifactRetentionSchema(database: DatabaseSync): void {
+  removeVersion18CancellationSchema(database);
   database.exec(`
     DROP TRIGGER attempt_artifacts_expiration_immutable;
     DROP TRIGGER attempt_artifacts_metadata_immutable;
@@ -1068,6 +1081,17 @@ async function createVersion16Database(path: string): Promise<void> {
   const database = new DatabaseSync(path);
   try {
     removeVersion17ArtifactRetentionSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion17Database(path: string): Promise<void> {
+  await createVersion16Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion18CancellationSchema(database);
   } finally {
     database.close();
   }
@@ -1365,6 +1389,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 16,
+        toVersion: 17,
+      },
+      {
+        fromVersion: 17,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1520,7 +1548,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
     ],
   });
 });
@@ -1547,7 +1575,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1669,7 +1697,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
     );
   } finally {
     migrated.close();
@@ -2218,6 +2246,74 @@ test("schema version 16 gains durable artifact retention metadata without rewrit
     database.close();
   }
   assert.equal(inspectDatabase(installation.backupPath).version, 16);
+});
+
+test("schema version 17 gains durable active Cancellation requests without rewriting history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion17Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 17);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(database, "attempt_cancellations"), true);
+    assert.equal(
+      (
+        database
+          .prepare("SELECT count(*) AS count FROM trigger_idempotency_bindings")
+          .get() as { readonly count: number }
+      ).count,
+      1,
+    );
+    assert.ok(
+      database
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'attempt_cancellations_outcome_immutable'",
+        )
+        .get() !== undefined,
+    );
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 17);
+});
+
+test("a failed schema version 17 Cancellation migration rolls back its complete request schema", async (t) => {
+  const installation = await createInstallation();
+  await createVersion17Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep(step) {
+        if (step.toVersion === 18) {
+          throw new Error(
+            "deterministic active Cancellation migration failure",
+          );
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(database, "attempt_cancellations"), false);
+    assert.equal(inspectDatabase(installation.databasePath).version, 17);
+  } finally {
+    database.close();
+  }
 });
 
 test("a failed schema version 16 artifact-retention migration rolls back its complete metadata schema", async (t) => {

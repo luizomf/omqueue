@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 17;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 18;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1198,6 +1198,59 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (17, 16);
+      `);
+    },
+  },
+  {
+    fromVersion: 17,
+    toVersion: 18,
+    purpose:
+      "persist ownership-fenced active Cancellation requests and outcomes",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE attempt_cancellations (
+          request_id TEXT PRIMARY KEY CHECK (length(request_id) > 0),
+          attempt_id TEXT NOT NULL UNIQUE,
+          job_id TEXT NOT NULL,
+          ownership_fence TEXT NOT NULL CHECK (length(ownership_fence) > 0),
+          requested_at TEXT NOT NULL,
+          signal_delivered_at TEXT,
+          resolved_at TEXT,
+          disposition TEXT NOT NULL CHECK (
+            disposition IN ('requested', 'late', 'cancelled', 'superseded', 'unknown')
+          ),
+          FOREIGN KEY (attempt_id) REFERENCES attempts(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          CHECK (
+            (disposition = 'requested' AND signal_delivered_at IS NULL AND resolved_at IS NULL) OR
+            (disposition = 'late' AND signal_delivered_at IS NULL AND resolved_at IS NOT NULL) OR
+            (disposition IN ('cancelled', 'superseded') AND signal_delivered_at IS NOT NULL AND resolved_at IS NOT NULL) OR
+            (disposition = 'unknown' AND resolved_at IS NOT NULL)
+          )
+        ) STRICT;
+        CREATE INDEX attempt_cancellations_by_job
+          ON attempt_cancellations (job_id, requested_at, request_id);
+        CREATE INDEX attempt_cancellations_pending
+          ON attempt_cancellations (requested_at, request_id)
+          WHERE disposition = 'requested';
+        CREATE TRIGGER attempt_cancellations_association_immutable
+          BEFORE UPDATE OF
+            request_id, attempt_id, job_id, ownership_fence, requested_at
+          ON attempt_cancellations
+          BEGIN
+            SELECT RAISE(ABORT, 'Cancellation association is immutable');
+          END;
+        CREATE TRIGGER attempt_cancellations_outcome_immutable
+          BEFORE UPDATE OF signal_delivered_at, resolved_at, disposition
+          ON attempt_cancellations
+          WHEN OLD.disposition != 'requested'
+          BEGIN
+            SELECT RAISE(ABORT, 'Cancellation outcome is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (18, 17);
       `);
     },
   },

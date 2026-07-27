@@ -24,6 +24,8 @@ const TERMINAL_FILE_SUFFIX = ".terminal.json";
 const SUPERVISOR_FILE_SUFFIX = ".supervisor.json";
 const CONTROL_FILE_SUFFIX = ".control.json";
 const CONTROL_ACK_FILE_SUFFIX = ".control-ack.json";
+const CANCELLATION_FILE_SUFFIX = ".cancel.json";
+const CANCELLATION_ACK_FILE_SUFFIX = ".cancel-ack.json";
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -87,6 +89,28 @@ export interface AttemptControlAcknowledgement extends AttemptControlRequest {
   readonly heartbeatSequence: number;
 }
 
+export interface AttemptCancellationControlRequest {
+  readonly formatVersion: 1;
+  readonly operation: "cancel";
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+  readonly requestedAt: string;
+}
+
+export interface AttemptCancellationControlAcknowledgement extends AttemptCancellationControlRequest {
+  readonly outcome: "termination_unconfirmed";
+  readonly signalDeliveredAt: string | null;
+  readonly observedAt: string;
+}
+
+export interface TerminalAttemptCancellation {
+  readonly requestId: string;
+  readonly status: "late" | "cancelled" | "superseded";
+  readonly signalDeliveredAt: string | null;
+}
+
 export interface TerminalAttemptPacket {
   readonly formatVersion: 1;
   readonly attemptId: string;
@@ -101,6 +125,8 @@ export interface TerminalAttemptPacket {
   readonly output?: TerminalAttemptOutput;
   /** Absent only for a terminal packet published by a pre-Result supervisor. */
   readonly result?: ResultArtifactReference | null;
+  /** Present when this packet resolves a durable active Cancellation request. */
+  readonly cancellation?: TerminalAttemptCancellation;
 }
 
 export interface ClaimedAttemptLaunchInput {
@@ -358,6 +384,20 @@ export function attemptControlAcknowledgementPath(
   return join(runtimeDirectory, `${attemptId}${CONTROL_ACK_FILE_SUFFIX}`);
 }
 
+export function attemptCancellationRequestPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}${CANCELLATION_FILE_SUFFIX}`);
+}
+
+export function attemptCancellationAcknowledgementPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}${CANCELLATION_ACK_FILE_SUFFIX}`);
+}
+
 export function attemptRuntimeDirectory(stateRoot: string): string {
   return join(stateRoot, ATTEMPT_RUNTIME_DIRECTORY_NAME);
 }
@@ -585,13 +625,18 @@ export function parseTerminalAttemptPacket(
   ];
   const hasOutput = Object.hasOwn(value, "output");
   const hasResult = Object.hasOwn(value, "result");
+  const hasCancellation = Object.hasOwn(value, "cancellation");
   if (
     Object.keys(value).length !==
-      expectedFields.length + (hasOutput ? 1 : 0) + (hasResult ? 1 : 0) ||
+      expectedFields.length +
+        (hasOutput ? 1 : 0) +
+        (hasResult ? 1 : 0) +
+        (hasCancellation ? 1 : 0) ||
     Object.keys(value).some(
       (field) =>
         field !== "output" &&
         field !== "result" &&
+        field !== "cancellation" &&
         !expectedFields.includes(field),
     ) ||
     value.formatVersion !== 1 ||
@@ -613,6 +658,29 @@ export function parseTerminalAttemptPacket(
     (hasResult &&
       value.result !== null &&
       !isResultArtifactReference(value.result)) ||
+    (hasCancellation &&
+      (!isRecord(value.cancellation) ||
+        Object.keys(value.cancellation).length !== 3 ||
+        !isUuid(value.cancellation.requestId) ||
+        (value.cancellation.status !== "late" &&
+          value.cancellation.status !== "cancelled" &&
+          value.cancellation.status !== "superseded") ||
+        (value.cancellation.signalDeliveredAt !== null &&
+          !isExactUtcInstant(value.cancellation.signalDeliveredAt)) ||
+        (value.cancellation.status === "late" &&
+          value.cancellation.signalDeliveredAt !== null) ||
+        ((value.cancellation.status === "cancelled" ||
+          value.cancellation.status === "superseded") &&
+          (value.cancellation.signalDeliveredAt === null ||
+            value.outcomeCode === "COMMAND_START_FAILED")) ||
+        (value.cancellation.status === "cancelled" &&
+          (value.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+            value.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+            value.outcomeCode === "RESULT_PUBLICATION_INVALID")) ||
+        (value.cancellation.status === "superseded" &&
+          value.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+          value.outcomeCode !== "RESULT_LIMIT_EXCEEDED" &&
+          value.outcomeCode !== "RESULT_PUBLICATION_INVALID"))) ||
     ((value.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
       value.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
       (!hasResult || value.result !== null)) ||
@@ -652,6 +720,9 @@ export function parseTerminalAttemptPacket(
     ...(hasOutput ? { output: value.output as TerminalAttemptOutput } : {}),
     ...(hasResult
       ? { result: value.result as ResultArtifactReference | null }
+      : {}),
+    ...(hasCancellation
+      ? { cancellation: value.cancellation as TerminalAttemptCancellation }
       : {}),
   };
 }
@@ -781,6 +852,88 @@ export async function readAttemptControlAcknowledgement(
 ): Promise<AttemptControlAcknowledgement | undefined> {
   try {
     return parseAttemptControlAcknowledgement(
+      JSON.parse(await readFile(path, "utf8")),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+function parseAttemptCancellationControlRequest(
+  value: unknown,
+): AttemptCancellationControlRequest | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 7 ||
+    value.formatVersion !== 1 ||
+    value.operation !== "cancel" ||
+    !isUuid(value.requestId) ||
+    !isUuid(value.attemptId) ||
+    !isUuid(value.jobId) ||
+    !isUuid(value.ownershipFence) ||
+    !isExactUtcInstant(value.requestedAt)
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptCancellationControlRequest;
+}
+
+function parseAttemptCancellationControlAcknowledgement(
+  value: unknown,
+): AttemptCancellationControlAcknowledgement | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 10 ||
+    parseAttemptCancellationControlRequest({
+      formatVersion: value.formatVersion,
+      operation: value.operation,
+      requestId: value.requestId,
+      attemptId: value.attemptId,
+      jobId: value.jobId,
+      ownershipFence: value.ownershipFence,
+      requestedAt: value.requestedAt,
+    }) === undefined ||
+    value.outcome !== "termination_unconfirmed" ||
+    (value.signalDeliveredAt !== null &&
+      !isExactUtcInstant(value.signalDeliveredAt)) ||
+    !isExactUtcInstant(value.observedAt)
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptCancellationControlAcknowledgement;
+}
+
+export async function publishAttemptCancellationControlRequest(
+  path: string,
+  request: AttemptCancellationControlRequest,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(request));
+}
+
+export async function readAttemptCancellationControlRequest(
+  path: string,
+): Promise<AttemptCancellationControlRequest | undefined> {
+  try {
+    return parseAttemptCancellationControlRequest(
+      JSON.parse(await readFile(path, "utf8")),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export async function publishAttemptCancellationControlAcknowledgement(
+  path: string,
+  acknowledgement: AttemptCancellationControlAcknowledgement,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(acknowledgement));
+}
+
+export async function readAttemptCancellationControlAcknowledgement(
+  path: string,
+): Promise<AttemptCancellationControlAcknowledgement | undefined> {
+  try {
+    return parseAttemptCancellationControlAcknowledgement(
       JSON.parse(await readFile(path, "utf8")),
     );
   } catch {
