@@ -406,7 +406,7 @@ test("elapsed monotonic Execution timeouts confirm graceful, forced, descendant,
     const terminal = await waitForJobState(
       installation,
       fixture.job.jobId,
-      "failed",
+      mode === "cooperative" ? "retry_wait" : "failed",
     );
     assert.equal(terminal.attempts[0]?.state, "timed_out");
     assert.equal(terminal.attempts[0]?.outcome?.code, "EXECUTION_TIMED_OUT");
@@ -414,6 +414,14 @@ test("elapsed monotonic Execution timeouts confirm graceful, forced, descendant,
     assert.equal(
       terminal.executionTimeout?.automaticRetryEligible,
       mode === "cooperative",
+    );
+    assert.equal(
+      terminal.automaticRetries.length,
+      mode === "cooperative" ? 1 : 0,
+    );
+    assert.equal(
+      terminal.automaticRetries[0]?.delayMs,
+      mode === "cooperative" ? 5_000 : undefined,
     );
     assert.ok(terminal.executionTimeout?.signalDeliveredAt !== null);
     assert.equal(terminal.cancellation, null);
@@ -470,7 +478,7 @@ test("elapsed monotonic Execution timeouts confirm graceful, forced, descendant,
   const jsonInspection = JSON.parse(jsonCli.stdout) as {
     readonly job: JobInspection;
   };
-  assert.equal(jsonInspection.job.job.state, "failed");
+  assert.equal(jsonInspection.job.job.state, "retry_wait");
   assert.equal(
     jsonInspection.job.attempts[0]?.outcome?.code,
     "EXECUTION_TIMED_OUT",

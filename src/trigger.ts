@@ -178,9 +178,20 @@ export interface ExecutionTimeout {
   readonly automaticRetryEligible: boolean | null;
 }
 
+export interface AutomaticRetry {
+  readonly failedAttemptId: string;
+  readonly failedAttemptNumber: number;
+  readonly nextAttemptNumber: number;
+  readonly eligibleAt: string;
+  readonly delayMs: number;
+  readonly claimedAt: string | null;
+}
+
 export interface JobInspection {
   readonly job: DurableJob;
   readonly attempts: readonly DurableAttempt[];
+  readonly automaticRetries: readonly AutomaticRetry[];
+  readonly deadLetter: boolean;
   readonly executionHold: ExecutionHold | null;
   readonly cancellation: CancellationRequest | null;
   readonly executionTimeout: ExecutionTimeout | null;

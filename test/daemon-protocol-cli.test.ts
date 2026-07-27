@@ -3447,6 +3447,7 @@ test("recurring DST Occurrences remain observable, unique across restart, and on
         required: ["count"],
         additionalProperties: false,
       },
+      retryPolicy: { maxAttempts: 1 },
     }),
   );
   await requestQueueDefinitionEnable(installation.env, definition.definitionId);

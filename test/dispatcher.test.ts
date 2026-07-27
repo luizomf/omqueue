@@ -27,7 +27,9 @@ interface Installation {
   readonly root: string;
   readonly clock: {
     now(): Date;
+    monotonicNow(): number;
     set(instant: string): void;
+    advanceMonotonic(milliseconds: number): void;
   };
   readonly stateRoot: string;
   readonly env: NodeJS.ProcessEnv;
@@ -62,17 +64,28 @@ async function createInstallation(capacity: number): Promise<Installation> {
     mkdir(runtimeHome, { mode: 0o700 }),
     mkdir(join(fixtureRoot, "started"), { recursive: true, mode: 0o700 }),
     mkdir(join(fixtureRoot, "release"), { recursive: true, mode: 0o700 }),
+    mkdir(join(fixtureRoot, "attempt-count"), {
+      recursive: true,
+      mode: 0o700,
+    }),
   ]);
   await chmod(runtimeHome, 0o700);
   const fixturePath = join(root, "controlled-command.mjs");
   await writeFile(
     fixturePath,
-    `import { access, writeFile } from "node:fs/promises";
+    `import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 const root = process.argv[2];
+const mode = process.argv[3] ?? "wait";
 const jobId = process.env.OMQUEUE_JOB_ID;
 if (!root || !jobId) process.exit(2);
+const countPath = join(root, "attempt-count", jobId);
+let count = 0;
+try { count = Number(await readFile(countPath, "utf8")); } catch {}
+count += 1;
+await writeFile(countPath, String(count), { mode: 0o600 });
 await writeFile(join(root, "started", jobId), jobId, { mode: 0o600 });
+if (mode === "fail-once" && count === 1) process.exit(7);
 for (;;) {
   try {
     await access(join(root, "release", jobId));
@@ -94,11 +107,14 @@ for (;;) {
   const configuration = configurationWithCapacity(capacity);
   await applyHostConfiguration(JSON.stringify(configuration), env);
   let now = new Date("2030-01-01T00:00:00.000Z");
+  let monotonic = 0;
   return {
     root,
     clock: {
       now: () => now,
+      monotonicNow: () => monotonic,
       set: (instant) => (now = new Date(instant)),
+      advanceMonotonic: (milliseconds) => (monotonic += milliseconds),
     },
     stateRoot: join(stateHome, "omqueue"),
     env,
@@ -178,13 +194,18 @@ async function release(
 async function applyDefinition(
   installation: Installation,
   concurrencyKey?: string,
+  retry?: { readonly maxAttempts: number; readonly mode: "fail-once" },
 ): Promise<string> {
   const applied = await requestQueueDefinitionApply(
     installation.env,
     parseDefinitionApplyPayload({
       command: {
         executable: process.execPath,
-        arguments: [installation.fixturePath, installation.fixtureRoot],
+        arguments: [
+          installation.fixturePath,
+          installation.fixtureRoot,
+          retry?.mode ?? "wait",
+        ],
         workingDirectory: installation.root,
       },
       triggerInputSchema: true,
@@ -193,7 +214,7 @@ async function applyDefinition(
         attemptOutputBytes: 1024,
         resultArtifactBytes: 1024,
       },
-      retryPolicy: { maxAttempts: 1 },
+      retryPolicy: { maxAttempts: retry?.maxAttempts ?? 1 },
       ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
     }),
   );
@@ -610,4 +631,118 @@ test("an unresolved Execution hold consumes capacity and fences its captured Con
     (await inspect(installation, capacityBlocked.jobId)).job.state,
     "queued",
   );
+});
+
+test("Retry re-eligibility preserves FIFO while capacity and Concurrency keys skip blocked work", async (t) => {
+  const installation = await createInstallation(2);
+  installation.clock.set(new Date().toISOString());
+  const daemon = await startDaemon(installation);
+  const jobs: DurableJob[] = [];
+  t.after(async () => {
+    await cleanupJobs(installation, jobs).catch(() => undefined);
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const retryDefinition = await applyDefinition(
+    installation,
+    "retry-resource",
+    { maxAttempts: 2, mode: "fail-once" },
+  );
+  const blockerDefinition = await applyDefinition(
+    installation,
+    "retry-resource",
+  );
+  const unrelatedDefinition = await applyDefinition(installation);
+
+  const retryJob = await submit(
+    installation,
+    retryDefinition,
+    "retry-fifo-origin",
+  );
+  jobs.push(retryJob);
+  const waiting = await waitForState(
+    installation,
+    retryJob.jobId,
+    "retry_wait",
+  );
+  const retryEvidence = waiting.automaticRetries[0];
+  assert.ok(retryEvidence !== undefined);
+  assert.equal(retryEvidence.delayMs, 5_000);
+  installation.clock.set(
+    new Date(Date.parse(retryEvidence.eligibleAt) + 1_000).toISOString(),
+  );
+
+  const keyBlocker = await submit(
+    installation,
+    blockerDefinition,
+    "retry-key-blocker",
+  );
+  const capacityPeer = await submit(
+    installation,
+    unrelatedDefinition,
+    "retry-capacity-peer",
+  );
+  jobs.push(keyBlocker, capacityPeer);
+  await Promise.all([
+    waitForState(installation, keyBlocker.jobId, "running"),
+    waitForState(installation, capacityPeer.jobId, "running"),
+  ]);
+
+  installation.clock.advanceMonotonic(5_000);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(
+    (await inspect(installation, retryJob.jobId)).job.state,
+    "retry_wait",
+  );
+
+  const bypass = await submit(
+    installation,
+    unrelatedDefinition,
+    "retry-blocked-head-bypass",
+  );
+  jobs.push(bypass);
+  await release(installation, capacityPeer.jobId);
+  await waitForState(installation, capacityPeer.jobId, "succeeded");
+  await waitForState(installation, bypass.jobId, "running");
+  assert.equal(
+    (await inspect(installation, retryJob.jobId)).job.state,
+    "retry_wait",
+  );
+
+  const newer = await submit(
+    installation,
+    unrelatedDefinition,
+    "retry-newer-eligible-job",
+  );
+  jobs.push(newer);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await inspect(installation, newer.jobId)).job.state, "queued");
+
+  await release(installation, keyBlocker.jobId);
+  await waitForState(installation, keyBlocker.jobId, "succeeded");
+  const runningRetry = await waitForState(
+    installation,
+    retryJob.jobId,
+    "running",
+  );
+  assert.equal(runningRetry.attempts.length, 2);
+  assert.equal(
+    runningRetry.attempts[0]?.outcome?.code,
+    "COMMAND_EXITED_NONZERO",
+  );
+  assert.equal(runningRetry.attempts[1]?.state, "running");
+  assert.equal((await inspect(installation, newer.jobId)).job.state, "queued");
+
+  await release(installation, retryJob.jobId);
+  await waitForState(installation, retryJob.jobId, "succeeded");
+  await waitForState(installation, newer.jobId, "running");
+  await Promise.all([
+    release(installation, bypass.jobId),
+    release(installation, newer.jobId),
+  ]);
+  await Promise.all([
+    waitForState(installation, bypass.jobId, "succeeded"),
+    waitForState(installation, newer.jobId, "succeeded"),
+  ]);
 });

@@ -60,6 +60,7 @@ import {
   buildTriggerValidationPage,
   isWellFormedUnicode,
   pageTriggerDiagnosticFindingLimit,
+  type AutomaticRetry,
   type CancellationRequest,
   type CancellationRequestResult,
   type DurableAttempt,
@@ -4584,6 +4585,20 @@ function isLateTerminalEvidence(value: unknown): boolean {
   );
 }
 
+function isAutomaticRetry(value: unknown): value is AutomaticRetry {
+  return (
+    isRecord(value) &&
+    typeof value.failedAttemptId === "string" &&
+    value.failedAttemptId.length > 0 &&
+    isPositiveSafeInteger(value.failedAttemptNumber) &&
+    isPositiveSafeInteger(value.nextAttemptNumber) &&
+    value.nextAttemptNumber === (value.failedAttemptNumber as number) + 1 &&
+    isExactUtcInstant(value.eligibleAt) &&
+    isPositiveSafeInteger(value.delayMs) &&
+    (value.claimedAt === null || isExactUtcInstant(value.claimedAt))
+  );
+}
+
 function isCancellationRequest(value: unknown): value is CancellationRequest {
   return (
     isRecord(value) &&
@@ -4663,6 +4678,10 @@ function isJobInspection(value: unknown): value is JobInspection {
     isDurableJob(value.job) &&
     Array.isArray(value.attempts) &&
     value.attempts.every((attempt) => isDurableAttempt(attempt)) &&
+    Array.isArray(value.automaticRetries) &&
+    value.automaticRetries.every((retry) => isAutomaticRetry(retry)) &&
+    typeof value.deadLetter === "boolean" &&
+    value.deadLetter === ((value.job as DurableJob).state === "failed") &&
     (value.executionHold === null || isExecutionHold(value.executionHold)) &&
     (value.cancellation === null ||
       isCancellationRequest(value.cancellation)) &&

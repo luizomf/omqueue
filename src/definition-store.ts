@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import {
   parseTerminalAttemptPacket,
@@ -59,6 +60,7 @@ import {
   isWellFormedUnicode,
   type AttemptOutcomeCode,
   type AttemptState,
+  type AutomaticRetry,
   type CancellationRequest,
   type CancellationRequestResult,
   type DurableAttempt,
@@ -529,6 +531,16 @@ interface ExecutionTimeoutRow {
     | "superseded"
     | "unknown";
   readonly automatic_retry_eligible: number | null;
+}
+
+interface AutomaticRetryRow {
+  readonly job_id: string;
+  readonly failed_attempt_id: string;
+  readonly failed_attempt_number: number;
+  readonly next_attempt_number: number;
+  readonly eligible_at: string;
+  readonly delay_ms: number;
+  readonly claimed_at: string | null;
 }
 
 interface AttemptFinalizationRow extends AttemptRow {
@@ -1621,6 +1633,37 @@ function durableCancellation(row: CancellationRow): CancellationRequest {
   };
 }
 
+function durableAutomaticRetry(row: AutomaticRetryRow): AutomaticRetry {
+  const failedAttemptNumber = parsePositiveSafeInteger(
+    row.failed_attempt_number,
+    "automaticRetry/failedAttemptNumber",
+  );
+  const nextAttemptNumber = parsePositiveSafeInteger(
+    row.next_attempt_number,
+    "automaticRetry/nextAttemptNumber",
+  );
+  if (nextAttemptNumber !== failedAttemptNumber + 1) {
+    throw malformedDefinitionState(
+      "automaticRetry/nextAttemptNumber",
+      "expected the next immutable Attempt number",
+    );
+  }
+  return {
+    failedAttemptId: row.failed_attempt_id,
+    failedAttemptNumber,
+    nextAttemptNumber,
+    eligibleAt: parseExactUtcInstant(
+      row.eligible_at,
+      "automaticRetry/eligibleAt",
+    ),
+    delayMs: parsePositiveSafeInteger(row.delay_ms, "automaticRetry/delayMs"),
+    claimedAt:
+      row.claimed_at === null
+        ? null
+        : parseExactUtcInstant(row.claimed_at, "automaticRetry/claimedAt"),
+  };
+}
+
 function durableExecutionTimeout(row: ExecutionTimeoutRow): ExecutionTimeout {
   if (
     row.disposition !== "pending" &&
@@ -2058,21 +2101,10 @@ function packetResultMatches(
 function packetMatchesTerminalAttempt(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
-  cancellation?: CancellationRow,
   executionTimeout?: ExecutionTimeoutRow,
 ): boolean {
   const terminalState =
     packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
-  const terminalJobState =
-    cancellation?.disposition === "cancelled" &&
-    packet.cancellation?.requestId === cancellation.request_id &&
-    packet.cancellation.status === "cancelled"
-      ? "cancelled"
-      : executionTimeout?.disposition === "timed_out" &&
-          packet.executionTimeout?.requestId === executionTimeout.request_id &&
-          packet.executionTimeout.status === "timed_out"
-        ? "failed"
-        : terminalState;
   const outputMatches =
     attempt.output_capture === 0
       ? packet.output === undefined &&
@@ -2087,7 +2119,6 @@ function packetMatchesTerminalAttempt(
     attempt.job_id === packet.jobId &&
     attempt.ownership_fence === packet.ownershipFence &&
     attempt.state === terminalState &&
-    attempt.job_state === terminalJobState &&
     attempt.finished_at === packet.finishedAt &&
     attempt.outcome_code === packet.outcomeCode &&
     attempt.exit_code === packet.exitCode &&
@@ -2573,6 +2604,45 @@ function nowIsoString(clock: QueueClock): string {
 const SYSTEM_QUEUE_CLOCK: QueueClock = {
   now: () => new Date(),
 };
+
+const FIRST_RETRY_DELAY_MS = 5_000;
+const MAX_RETRY_DELAY_MS = 5 * 60 * 1_000;
+
+function automaticRetryDelayMs(failedAttemptNumber: number): number {
+  parsePositiveSafeInteger(
+    failedAttemptNumber,
+    "automaticRetry/failedAttemptNumber",
+  );
+  if (failedAttemptNumber >= 7) return MAX_RETRY_DELAY_MS;
+  return FIRST_RETRY_DELAY_MS * 2 ** (failedAttemptNumber - 1);
+}
+
+function automaticRetryEligibleAt(finishedAt: string, delayMs: number): string {
+  const finishedAtMs = Date.parse(
+    parseExactUtcInstant(finishedAt, "attempt/finishedAt"),
+  );
+  return new Date(
+    Math.min(finishedAtMs + delayMs, 8_640_000_000_000_000),
+  ).toISOString();
+}
+
+function retryMonotonicDeadline(
+  clock: QueueClock,
+  eligibleAt: string,
+  delayMs: number,
+): number {
+  const utcNow = Date.parse(nowIsoString(clock));
+  const monotonicNow = clock.monotonicNow?.() ?? performance.now();
+  const utcRemaining = Math.max(0, Date.parse(eligibleAt) - utcNow);
+  return monotonicNow + Math.min(delayMs, utcRemaining);
+}
+
+function isOrdinaryProcessFailure(outcomeCode: AttemptOutcomeCode): boolean {
+  return (
+    outcomeCode === "COMMAND_EXITED_NONZERO" ||
+    outcomeCode === "COMMAND_TERMINATED_BY_SIGNAL"
+  );
+}
 
 function artifactExpiry(anchor: string, artifactMs: number): string {
   const anchorMilliseconds = Date.parse(anchor);
@@ -3109,6 +3179,45 @@ export function openQueueState(
       }
     });
   database.exec("PRAGMA foreign_keys = ON");
+  database.exec(`
+    CREATE TEMP TABLE eligible_automatic_retries (
+      job_id TEXT PRIMARY KEY
+    ) STRICT;
+  `);
+  const automaticRetryDeadlines = new Map<string, number>();
+  const pendingAutomaticRetryRows = database
+    .prepare(
+      `
+      SELECT ar.job_id, ar.failed_attempt_id, ar.failed_attempt_number,
+             ar.next_attempt_number, ar.eligible_at, ar.delay_ms,
+             ar.claimed_at
+        FROM automatic_retries AS ar
+        JOIN jobs AS j ON j.job_id = ar.job_id
+       WHERE ar.claimed_at IS NULL
+         AND j.state = 'retry_wait'
+       ORDER BY ar.eligible_at ASC, ar.job_id ASC
+    `,
+    )
+    .all() as unknown as readonly AutomaticRetryRow[];
+  for (const retry of pendingAutomaticRetryRows) {
+    const parsed = durableAutomaticRetry(retry);
+    automaticRetryDeadlines.set(
+      retry.job_id,
+      retryMonotonicDeadline(clock, parsed.eligibleAt, parsed.delayMs),
+    );
+  }
+  const markAutomaticRetryEligibleSql = database.prepare(`
+    INSERT OR IGNORE INTO eligible_automatic_retries (job_id) VALUES (?)
+  `);
+  const clearAutomaticRetryEligibilitySql = database.prepare(`
+    DELETE FROM eligible_automatic_retries WHERE job_id = ?
+  `);
+  const refreshAutomaticRetryEligibility = (): void => {
+    const monotonicNow = clock.monotonicNow?.() ?? performance.now();
+    for (const [jobId, deadline] of automaticRetryDeadlines) {
+      if (monotonicNow >= deadline) markAutomaticRetryEligibleSql.run(jobId);
+    }
+  };
 
   const missingExpiryRows = database
     .prepare(
@@ -3472,6 +3581,14 @@ export function openQueueState(
      ORDER BY attempt_number ASC
   `);
 
+  const inspectAutomaticRetriesSql = database.prepare(`
+    SELECT job_id, failed_attempt_id, failed_attempt_number,
+           next_attempt_number, eligible_at, delay_ms, claimed_at
+      FROM automatic_retries
+     WHERE job_id = ?
+     ORDER BY next_attempt_number ASC
+  `);
+
   const inspectUnknownOutcomesSql = database.prepare(`
     SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic
       FROM attempt_unknown_outcomes
@@ -3556,13 +3673,25 @@ export function openQueueState(
   `);
 
   const inspectExecutionTimeoutSql = database.prepare(`
+    SELECT timeout.request_id, timeout.attempt_id, timeout.job_id,
+           timeout.ownership_fence, timeout.timeout_ms, timeout.started_at,
+           timeout.requested_at, timeout.signal_delivered_at,
+           timeout.resolved_at, timeout.disposition,
+           timeout.automatic_retry_eligible
+      FROM attempt_execution_timeouts AS timeout
+      JOIN attempts AS attempt ON attempt.attempt_id = timeout.attempt_id
+     WHERE timeout.job_id = ?
+     ORDER BY attempt.attempt_number DESC
+     LIMIT 1
+  `);
+
+  const inspectExecutionTimeoutsSql = database.prepare(`
     SELECT request_id, attempt_id, job_id, ownership_fence, timeout_ms,
            started_at, requested_at, signal_delivered_at, resolved_at,
            disposition, automatic_retry_eligible
       FROM attempt_execution_timeouts
      WHERE job_id = ?
-     ORDER BY started_at DESC, request_id DESC
-     LIMIT 1
+     ORDER BY started_at ASC, request_id ASC
   `);
 
   const findExecutionTimeoutByAttemptSql = database.prepare(`
@@ -3650,7 +3779,13 @@ export function openQueueState(
         ON candidate_revision.definition_id = j.definition_id
        AND candidate_revision.revision = j.definition_revision
       LEFT JOIN schedule_occurrences AS o ON o.occurrence_id = j.occurrence_id
-     WHERE j.state = 'queued'
+     WHERE (
+         j.state = 'queued' OR
+         (j.state = 'retry_wait' AND EXISTS (
+           SELECT 1 FROM eligible_automatic_retries AS eligible_retry
+            WHERE eligible_retry.job_id = j.job_id
+         ))
+       )
        AND (
          (SELECT count(*)
             FROM attempts AS active_attempt
@@ -3693,15 +3828,41 @@ export function openQueueState(
            )
          )
        )
-     ORDER BY j.queued_at ASC, j.job_id ASC
+     ORDER BY
+       CASE
+         WHEN j.state = 'queued' THEN j.queued_at
+         ELSE (
+           SELECT pending_retry.eligible_at
+             FROM automatic_retries AS pending_retry
+            WHERE pending_retry.job_id = j.job_id
+              AND pending_retry.claimed_at IS NULL
+         )
+       END ASC,
+       j.job_id ASC
      LIMIT 1
   `);
 
   const claimJobSql = database.prepare(`
     UPDATE jobs
        SET state = 'running'
+     WHERE job_id = :jobId
+       AND state = :expectedState
+  `);
+
+  const pendingAutomaticRetrySql = database.prepare(`
+    SELECT job_id, failed_attempt_id, failed_attempt_number,
+           next_attempt_number, eligible_at, delay_ms, claimed_at
+      FROM automatic_retries
      WHERE job_id = ?
-       AND state = 'queued'
+       AND claimed_at IS NULL
+  `);
+
+  const claimAutomaticRetrySql = database.prepare(`
+    UPDATE automatic_retries
+       SET claimed_at = :claimedAt
+     WHERE job_id = :jobId
+       AND next_attempt_number = :nextAttemptNumber
+       AND claimed_at IS NULL
   `);
 
   const insertAttemptSql = database.prepare(`
@@ -3822,6 +3983,16 @@ export function openQueueState(
      WHERE attempt_id = :attemptId
        AND ownership_fence = :ownershipFence
        AND state = 'running'
+  `);
+
+  const insertAutomaticRetrySql = database.prepare(`
+    INSERT INTO automatic_retries (
+      job_id, failed_attempt_id, failed_attempt_number,
+      next_attempt_number, eligible_at, delay_ms
+    ) VALUES (
+      :jobId, :failedAttemptId, :failedAttemptNumber,
+      :nextAttemptNumber, :eligibleAt, :delayMs
+    )
   `);
 
   const insertUnknownOutcomeSql = database.prepare(`
@@ -6007,12 +6178,22 @@ export function openQueueState(
           (row) => [row.artifact_id, parseArtifactRow(row)],
         ),
       );
+      const automaticRetries = (
+        inspectAutomaticRetriesSql.all(jobId) as unknown as AutomaticRetryRow[]
+      ).map(durableAutomaticRetry);
       const hold = inspectExecutionHoldSql.get(jobId) as
         ExecutionHoldRow | undefined;
       const cancellation = inspectCancellationSql.get(jobId) as
         CancellationRow | undefined;
       const executionTimeout = inspectExecutionTimeoutSql.get(jobId) as
         ExecutionTimeoutRow | undefined;
+      const executionTimeouts = new Map(
+        (
+          inspectExecutionTimeoutsSql.all(
+            jobId,
+          ) as unknown as ExecutionTimeoutRow[]
+        ).map((row) => [row.attempt_id, row]),
+      );
       return {
         job: durableJob(job),
         attempts: attempts.map((attempt) =>
@@ -6025,11 +6206,11 @@ export function openQueueState(
             cancellation?.attempt_id === attempt.attempt_id
               ? cancellation
               : undefined,
-            executionTimeout?.attempt_id === attempt.attempt_id
-              ? executionTimeout
-              : undefined,
+            executionTimeouts.get(attempt.attempt_id),
           ),
         ),
+        automaticRetries,
+        deadLetter: job.state === "failed",
         executionHold: hold === undefined ? null : durableExecutionHold(hold),
         cancellation:
           cancellation === undefined ? null : durableCancellation(cancellation),
@@ -6279,6 +6460,7 @@ export function openQueueState(
       );
     },
     claimNextQueuedJob() {
+      refreshAutomaticRetryEligibility();
       const claimParameters = {
         capacity: readinessContext.hostConfiguration.dispatcher.capacity,
       };
@@ -6296,12 +6478,32 @@ export function openQueueState(
           database.exec("COMMIT");
           return undefined;
         }
+        const retry =
+          job.state === "retry_wait"
+            ? (pendingAutomaticRetrySql.get(job.job_id) as
+                AutomaticRetryRow | undefined)
+            : undefined;
+        if (job.state === "retry_wait" && retry === undefined) {
+          throw malformedDefinitionState(
+            "automaticRetry",
+            "retry_wait Job is missing pending Retry evidence",
+          );
+        }
+        const parsedRetry =
+          retry === undefined ? undefined : durableAutomaticRetry(retry);
+        const attemptNumber = parsedRetry?.nextAttemptNumber ?? 1;
         const attemptId = randomUUID();
         const ownershipFence = randomUUID();
         const stdoutArtifactId = randomUUID();
         const stderrArtifactId = randomUUID();
         const resultArtifactId = randomUUID();
         const payload = jobPayload(job);
+        if (payload.retryPolicy.maxAttempts < attemptNumber) {
+          throw malformedDefinitionState(
+            "automaticRetry",
+            "pending Retry exceeds the immutable Job policy budget",
+          );
+        }
         const attemptOutputByteLimit = Math.min(
           payload.resourceLimits.attemptOutputBytes,
           readinessContext.hostConfiguration.resources.attemptOutputBytes,
@@ -6310,11 +6512,26 @@ export function openQueueState(
           payload.resourceLimits.resultArtifactBytes,
           readinessContext.hostConfiguration.resources.resultArtifactBytes,
         );
-        claimJobSql.run(job.job_id);
+        if (
+          claimJobSql.run({ jobId: job.job_id, expectedState: job.state })
+            .changes !== 1
+        ) {
+          throw new Error("eligible Job claim state changed");
+        }
+        if (
+          parsedRetry !== undefined &&
+          claimAutomaticRetrySql.run({
+            jobId: job.job_id,
+            nextAttemptNumber: attemptNumber,
+            claimedAt: now,
+          }).changes !== 1
+        ) {
+          throw new Error("pending automatic Retry claim state changed");
+        }
         insertAttemptSql.run({
           attemptId,
           jobId: job.job_id,
-          attemptNumber: 1,
+          attemptNumber,
           ownershipFence,
           claimedAt: now,
           stdoutArtifactId,
@@ -6334,7 +6551,13 @@ export function openQueueState(
             startedAt: now,
           });
         }
+        if (parsedRetry !== undefined) {
+          clearAutomaticRetryEligibilitySql.run(job.job_id);
+        }
         database.exec("COMMIT");
+        if (parsedRetry !== undefined) {
+          automaticRetryDeadlines.delete(job.job_id);
+        }
         return {
           attemptId,
           jobId: job.job_id,
@@ -6364,7 +6587,7 @@ export function openQueueState(
         if (isQueueDiagnosticError(error)) throw error;
         throw definitionMutationFailure(
           "DISPATCH_CLAIM_FAILED",
-          "Could not atomically claim the next queued Job.",
+          "Could not atomically claim the next eligible Job.",
           { databasePath },
           error,
           "Stop external SQLite writers, verify Queue storage health, then retry dispatch.",
@@ -6869,14 +7092,7 @@ export function openQueueState(
           database.exec("COMMIT");
           return "late-evidence";
         }
-        if (
-          packetMatchesTerminalAttempt(
-            attempt,
-            packet,
-            cancellation,
-            executionTimeout,
-          )
-        ) {
+        if (packetMatchesTerminalAttempt(attempt, packet, executionTimeout)) {
           database.exec("COMMIT");
           return "already-finalized";
         }
@@ -6956,11 +7172,40 @@ export function openQueueState(
             ? undefined
             : (packet.executionTimeout?.status ?? "late");
         const executionTimedOut = executionTimeoutDisposition === "timed_out";
+        const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+        const attemptNumber = parsePositiveSafeInteger(
+          attempt.attempt_number,
+          "attempt/attemptNumber",
+        );
+        const automaticRetryScheduled =
+          pendingCancellation === undefined &&
+          payload.retryPolicy.maxAttempts > attemptNumber &&
+          (executionTimedOut ||
+            (state === "failed" &&
+              isOrdinaryProcessFailure(packet.outcomeCode)));
+        const automaticRetry = (() => {
+          if (!automaticRetryScheduled) return undefined;
+          const delayMs = automaticRetryDelayMs(attemptNumber);
+          const eligibleAt = automaticRetryEligibleAt(
+            packet.finishedAt,
+            delayMs,
+          );
+          return {
+            failedAttemptId: packet.attemptId,
+            failedAttemptNumber: attemptNumber,
+            nextAttemptNumber: attemptNumber + 1,
+            delayMs,
+            eligibleAt,
+            deadline: retryMonotonicDeadline(clock, eligibleAt, delayMs),
+          };
+        })();
         const jobState = cancellationConfirmed
           ? "cancelled"
-          : executionTimedOut
-            ? "failed"
-            : state;
+          : automaticRetryScheduled
+            ? "retry_wait"
+            : executionTimedOut
+              ? "failed"
+              : state;
         const artifactsExpireAt = artifactExpiry(
           packet.finishedAt,
           readinessContext.hostConfiguration.retention.artifactMs,
@@ -7018,7 +7263,6 @@ export function openQueueState(
           });
         }
         if (pendingExecutionTimeout !== undefined) {
-          const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
           resolveExecutionTimeoutSql.run({
             requestId: pendingExecutionTimeout.request_id,
             attemptId: pendingExecutionTimeout.attempt_id,
@@ -7028,10 +7272,7 @@ export function openQueueState(
             resolvedAt: packet.finishedAt,
             disposition: packet.executionTimeout?.status ?? "late",
             automaticRetryEligible:
-              executionTimedOut &&
-              payload.retryPolicy.maxAttempts > attempt.attempt_number
-                ? 1
-                : 0,
+              executionTimedOut && automaticRetryScheduled ? 1 : 0,
           });
         } else if (executionTimeout?.disposition === "pending") {
           resolveUnelapsedExecutionTimeoutSql.run({
@@ -7040,14 +7281,20 @@ export function openQueueState(
             resolvedAt: packet.finishedAt,
           });
         }
+        if (automaticRetry !== undefined) {
+          insertAutomaticRetrySql.run({
+            jobId: packet.jobId,
+            failedAttemptId: automaticRetry.failedAttemptId,
+            failedAttemptNumber: automaticRetry.failedAttemptNumber,
+            nextAttemptNumber: automaticRetry.nextAttemptNumber,
+            eligibleAt: automaticRetry.eligibleAt,
+            delayMs: automaticRetry.delayMs,
+          });
+        }
         finalizeJobSql.run({ jobId: packet.jobId, state: jobState });
         const definitionRevision = parsePositiveSafeInteger(
           attempt.definition_revision,
           "job/definitionRevision",
-        );
-        const attemptNumber = parsePositiveSafeInteger(
-          attempt.attempt_number,
-          "attempt/attemptNumber",
         );
         if (cancellationConfirmed && pendingCancellation !== undefined) {
           if (pendingExecutionTimeout !== undefined) {
@@ -7107,10 +7354,15 @@ export function openQueueState(
               executionTimeoutRequestId: pendingExecutionTimeout.request_id,
               timeoutMs: pendingExecutionTimeout.timeout_ms,
               outcomeCode: "EXECUTION_TIMED_OUT",
-              automaticRetryEligible:
-                jobSnapshotPayload(attempt.definition_snapshot_json).retryPolicy
-                  .maxAttempts > attemptNumber,
-              state: "failed",
+              automaticRetryEligible: automaticRetryScheduled,
+              state: jobState,
+              ...(automaticRetry === undefined
+                ? {}
+                : {
+                    retryEligibleAt: automaticRetry.eligibleAt,
+                    retryDelayMs: automaticRetry.delayMs,
+                    nextAttemptNumber: automaticRetry.nextAttemptNumber,
+                  }),
             },
           });
         } else {
@@ -7159,13 +7411,18 @@ export function openQueueState(
                       outcomeCode: packet.outcomeCode,
                     }
                   : {}),
-                state,
+                state: jobState,
               },
             });
           }
           appendEvent({
             createdAt: packet.finishedAt,
-            eventCode: state === "succeeded" ? "JOB_SUCCEEDED" : "JOB_FAILED",
+            eventCode:
+              state === "succeeded"
+                ? "JOB_SUCCEEDED"
+                : automaticRetryScheduled
+                  ? "JOB_RETRY_SCHEDULED"
+                  : "JOB_FAILED",
             definitionId: attempt.definition_id,
             definitionRevision,
             jobId: packet.jobId,
@@ -7173,11 +7430,21 @@ export function openQueueState(
               attemptId: packet.attemptId,
               attemptNumber,
               outcomeCode: packet.outcomeCode,
-              state,
+              state: jobState,
+              ...(automaticRetry === undefined
+                ? {}
+                : {
+                    retryEligibleAt: automaticRetry.eligibleAt,
+                    retryDelayMs: automaticRetry.delayMs,
+                    nextAttemptNumber: automaticRetry.nextAttemptNumber,
+                  }),
             },
           });
         }
         database.exec("COMMIT");
+        if (automaticRetry !== undefined) {
+          automaticRetryDeadlines.set(packet.jobId, automaticRetry.deadline);
+        }
         return "finalized";
       } catch (error) {
         rollback(database);
