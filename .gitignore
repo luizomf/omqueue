@@ -20,3 +20,6 @@ coverage/
 *.tsbuildinfo
 .eslintcache
 .nyc_output/
+
+# Local exploration notes
+.scratch/
