@@ -445,8 +445,33 @@ function buildSummary(
     );
 }
 
+function readinessPathSource(path: ReferencedPath | undefined): unknown {
+  if (path === undefined) return null;
+  try {
+    const stat = statSync(path.resolvedPath);
+    return {
+      declaredPath: path.declaredPath,
+      declaredRootPath: path.declaredRootPath ?? null,
+      resolvedPath: path.resolvedPath,
+      device: stat.dev,
+      inode: stat.ino,
+      mode: stat.mode,
+      size: stat.size,
+      modifiedMs: stat.mtimeMs,
+    };
+  } catch (error) {
+    return {
+      declaredPath: path.declaredPath,
+      declaredRootPath: path.declaredRootPath ?? null,
+      resolvedPath: path.resolvedPath,
+      errorCode: isNodeError(error) ? (error.code ?? "UNKNOWN") : "UNKNOWN",
+    };
+  }
+}
+
 function readinessFingerprint(
   evaluation: Omit<DefinitionReadinessEvaluation, "fingerprint">,
+  sources: readonly unknown[],
 ): string {
   return createHash("sha256")
     .update(
@@ -458,6 +483,7 @@ function readinessFingerprint(
         ready: evaluation.ready,
         summary: evaluation.summary,
         findings: evaluation.findings,
+        sources,
       }),
     )
     .digest("hex");
@@ -582,7 +608,10 @@ export function evaluateDefinitionReadiness(
 
   return {
     ...baseEvaluation,
-    fingerprint: readinessFingerprint(baseEvaluation),
+    fingerprint: readinessFingerprint(baseEvaluation, [
+      readinessPathSource(workingDirectory),
+      readinessPathSource(executable),
+    ]),
   };
 }
 

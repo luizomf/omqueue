@@ -159,7 +159,8 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, the internal paginated `startup removal preflight` and
+support `status`, comprehensive read-only `check`, the internal paginated
+`startup removal preflight` and
 `startup removal cancel` used by `startup remove`, manual `trigger`, `job
 inspect`, `job cancel`, `job retry`,
 `job execution-hold release`,
@@ -1316,3 +1317,57 @@ platform manifests, inspect application-owned files, repair state, reload
 configuration, restart the daemon, or mutate Queue state. Those comprehensive
 host diagnostics belong to Queue `check`. Locating an unavailable daemon still
 does not create Queue roots.
+
+## Comprehensive read-only Queue check
+
+Use one production Queue-protocol operation to evaluate all configured host
+integration without repair:
+
+```sh
+omqueue check [--limit <count>] [--cursor <cursor>]
+omqueue check [--limit <count>] [--cursor <cursor>] --json
+```
+
+`check` remains available during Startup recovery. One complete evaluation
+observes, in deterministic code-unit order, loaded-versus-disk Host
+configuration and its private paths, the optional Startup adapter manifest and
+read-only user-service metadata, the owner-private `0700` Queue runtime root and
+`0600` socket, bounded Queue storage health and metadata, every configured
+Path-root target, and the current revision of every Job Definition, including
+archived Definitions. Startup adapter absence alone is healthy because
+installation is optional. An installed adapter preserves manifest findings when
+service inspection independently fails and reports manifest drift, unavailable
+or stopped service metadata, disabled or pending-reload systemd state, and
+adapter-owned daemon PID mismatch when applicable. Findings never copy raw
+launchctl or systemctl output. Regular tests provide controlled platform-service
+observations; this does not claim that every invocation exercised a live launchd
+or systemd manager.
+
+Path-root and Definition probes resolve only declared Queue path metadata and
+availability. They do not read application file contents, inspect command
+contents, apply containment rules, or inspect credentials, Result bytes, or
+Output bytes. Storage details stay behind the daemon's SQLite domain module.
+The operation never creates roots, rewrites configuration or manifests, changes
+permissions, controls or restarts a service, repairs storage, reloads the daemon,
+or mutates durable Queue state.
+
+A successful result is a Diagnostic page containing `healthy`, exact
+`checkedAt`, total `findingCount`, source health and checked/finding counts,
+summary counts by stable code and severity, self-contained `findings`, the
+effective `limit`, and continuation metadata. Each finding identifies its
+source, code, severity, concise message, bounded evidence, direct references,
+and exact `nextAction`. The default page stops at the first of 50 findings or 64
+KiB. An explicit count is capped at 200; no response exceeds the absolute 1 MiB
+check bound or the enclosing protocol-frame bound.
+
+A partial result has `hasMore: true`, opaque `nextCursor`, structured
+`nextRequest`, and a deterministic `nextAction` containing the exact equivalent
+CLI command and protocol request. A complete page has `hasMore: false`, omits
+the cursor and request, and says the evaluation is complete. Cursors bind the
+effective limit, byte policy, offset, and fingerprint of the complete
+multi-source evaluation. Changing the limit fails as
+`PROTOCOL_CURSOR_MISMATCH`; any source-state change fails as
+`PROTOCOL_CURSOR_STALE`. Restart without the cursor rather than combining pages
+from different evaluations. Human output uses fixed lines for the same source,
+summary, finding evidence, references, and actions carried by explicit JSON;
+neither mode selects presentation from TTY state or opens a pager.

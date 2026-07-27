@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import type { QueueCheckPage } from "./check.js";
 import type { DefinitionProtectionPage } from "./definition-protection.js";
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
 import { runForegroundDaemon } from "./daemon.js";
@@ -23,6 +24,7 @@ import {
   type StartupStartResult,
 } from "./startup.js";
 import {
+  requestQueueCheck,
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
   requestQueueDefinitionDisable,
@@ -84,6 +86,11 @@ export interface CliContext {
     env: NodeJS.ProcessEnv,
   ) => Promise<ApplyResult>;
   readonly status?: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>;
+  readonly check?: (
+    env: NodeJS.ProcessEnv,
+    limit?: number,
+    cursor?: string,
+  ) => Promise<QueueCheckPage>;
   readonly runDaemon?: typeof runForegroundDaemon;
   readonly startupStart?: (
     env: NodeJS.ProcessEnv,
@@ -105,6 +112,7 @@ const defaultContext: CliContext = {
   validate: parseHostConfiguration,
   apply: applyHostConfiguration,
   status: requestQueueStatus,
+  check: requestQueueCheck,
   runDaemon: runForegroundDaemon,
   startupStart: (env) => startInstalledQueue({ env }),
   startupRestart: (env) => restartInstalledQueue({ env }),
@@ -122,10 +130,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue startup <start|restart> [--json] | omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job retry <job-id> --recovery-key <key> [--acknowledge-duplicate-effects] [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue startup <start|restart> [--json] | omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json] | omqueue status [--json] | omqueue check [--limit <count>] [--cursor <cursor>] [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job retry <job-id> --recovery-key <key> [--acknowledge-duplicate-effects] [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run a supported daemon, startup, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
+      "Run a supported daemon, startup, status, check, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
   });
 }
 
@@ -251,6 +259,33 @@ function renderDiagnostic(
     renderDefinitionProtectionPage(io, diagnostic.protection);
   }
   io.stderr.write(`Next action: ${diagnostic.nextAction}\n`);
+}
+
+function renderCheck(io: CliIo, check: QueueCheckPage): void {
+  io.stdout.write(
+    `Check: ${check.healthy ? "healthy" : "unhealthy"} checkedAt=${check.checkedAt} findings=${check.findingCount} limit=${check.limit}\n`,
+  );
+  for (const source of check.sources) {
+    io.stdout.write(
+      `Source ${source.source}: health=${source.health} checked=${source.checkedCount} findings=${source.findingCount}\n`,
+    );
+  }
+  io.stdout.write(
+    `Summary: ${check.summary.length === 0 ? "none" : check.summary.map((entry) => `${entry.code}:${entry.severity}=${entry.count}`).join(", ")}\n`,
+  );
+  for (const finding of check.findings) {
+    io.stdout.write(
+      `${finding.code} [${finding.severity}] source=${finding.source}: ${finding.message} Evidence=${JSON.stringify(finding.evidence)} References=${JSON.stringify(finding.references)} Next=${finding.nextAction}\n`,
+    );
+  }
+  io.stdout.write(`Has more: ${check.hasMore}\n`);
+  if (check.nextCursor !== undefined) {
+    io.stdout.write(`Next cursor: ${check.nextCursor}\n`);
+  }
+  if (check.nextRequest !== undefined) {
+    io.stdout.write(`Next request: ${JSON.stringify(check.nextRequest)}\n`);
+  }
+  io.stdout.write(`Next action: ${check.nextAction}\n`);
 }
 
 function renderStatusDiagnostic(
@@ -1594,6 +1629,42 @@ export async function runCli(
         renderJson(context.io, { ok: true, operation: "status", status });
       } else {
         renderStatus(context.io, status);
+      }
+      return 0;
+    }
+
+    if (positional[0] === "check") {
+      let limit: number | undefined;
+      let cursor: string | undefined;
+      for (let index = 1; index < positional.length; index += 1) {
+        const argument = positional[index];
+        const value = positional[index + 1];
+        if (value === undefined) throw usageDiagnostic();
+        if (argument === "--limit" && limit === undefined) {
+          limit = parseIntArg(value, "/limit");
+          index += 1;
+          continue;
+        }
+        if (
+          argument === "--cursor" &&
+          cursor === undefined &&
+          value.length > 0
+        ) {
+          cursor = value;
+          index += 1;
+          continue;
+        }
+        throw usageDiagnostic();
+      }
+      const check = await (context.check ?? requestQueueCheck)(
+        context.env,
+        limit,
+        cursor,
+      );
+      if (json) {
+        renderJson(context.io, { ok: true, operation: "check", check });
+      } else {
+        renderCheck(context.io, check);
       }
       return 0;
     }

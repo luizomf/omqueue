@@ -155,5 +155,11 @@ test suite uses controlled platform-service boundaries and does not require a
 live launchd or systemd user manager.
 
 These commands do not automatically restart after Host configuration writes,
-watch configuration, repair drift without an explicit operator command, delete
-durable Queue state, or implement comprehensive Queue check.
+watch configuration, repair drift without an explicit operator command, or
+delete durable Queue state. `omqueue check` separately observes the optional
+owner-private manifest and bounded structured user-service metadata through the
+Queue protocol. Manifest drift remains visible if service inspection fails, and
+systemd disabled or pending-reload state is reported without copying raw manager
+output. It never invokes bootstrap, bootout, kickstart, daemon reload, enable,
+start, restart, stop, or manifest replacement; adapter absence alone is not a
+failure because installed Startup integration is optional.
