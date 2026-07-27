@@ -1232,9 +1232,9 @@ omqueue watch [--cursor <cursor>] [--json]
 
 The command never chooses its format from TTY state and never opens a pager.
 
-## Minimal status
+## Complete fast status
 
-Use the production CLI rather than reading runtime files:
+Use the production CLI rather than reading runtime files or SQLite:
 
 ```sh
 omqueue status
@@ -1243,16 +1243,51 @@ omqueue status --json
 
 Human output is the deterministic default. Stable structured output is emitted
 only for explicit `--json`; OMQueue does not inspect TTY state or invoke a pager.
-Both presentations contain the same current evidence:
+Both presentations carry the same evidence. Every observation has an exact UTC
+instant, and the top-level health is deterministically `healthy`, `recovering`,
+`degraded`, or `partial`. An unavailable dimension makes the summary `partial`;
+otherwise Startup recovery takes precedence over a degraded dimension.
 
-- Queue state (`recovering` or `ready`), current recovery retry milliseconds
-  while recovering, and protocol major;
-- daemon version, owner ID, PID, exact UTC start instant, and process-start
-  evidence;
-- loaded Host configuration version, exact load instant, and file path; and
-- protocol socket path and mode.
+Status preserves the original daemon identity, socket, loaded Host
+configuration, Queue recovery retry, protocol-major, and daemon-version evidence
+and additionally reports:
 
-This is the minimal read-only status tracer bullet. Locating an unavailable
-daemon does not create Queue roots. The startup migration and Attempt-recovery
-gates are active; Scheduler, storage, Queue-depth, Attempt-capacity, and other
-status dimensions remain deferred.
+- Startup recovery phase `reconciling_attempts` or `complete`;
+- the Scheduler's latest successful accounting heartbeat and one-second
+  interval;
+- database byte size and the completed migration gate's observed and supported
+  schema versions, migration source, and backup creation evidence;
+- disk-versus-loaded Host-configuration equality without live reload;
+- durable counts for Definitions and revisions, Schedules and Occurrences,
+  Jobs, Attempts, Retry and Idempotency bindings, Execution holds, outcome and
+  control evidence, artifact metadata, and Queue events;
+- Queue depth for all eight public Job states, including explicit zeroes;
+- Dead Letter count separately from Job state; and
+- loaded Dispatcher capacity, active Attempts, unresolved Execution holds,
+  total used capacity, and non-negative available capacity.
+
+Active Attempts plus unresolved Execution holds consume the one global loaded
+capacity. A full capacity with no other fault is ordinary healthy admission
+pressure. Unresolved Execution holds or use above a newly lowered loaded limit
+make the capacity dimension degraded and include bounded direct Job references
+and an exact operator action. A Dead Letter remains a failed Job and is never a
+ninth state.
+
+Each dimension remains present if its cheap observation fails. Degraded or
+unavailable dimensions include a stable Queue-owned code, concise bounded
+evidence, direct references where relevant, the exact observation instant, and
+a concrete next action. Examples include
+`SCHEDULER_HEARTBEAT_UNAVAILABLE`, `SCHEDULER_HEARTBEAT_STALE`,
+`QUEUE_STORAGE_STATUS_UNAVAILABLE`, `HOST_CONFIGURATION_DRIFT`, and
+`EXECUTION_HOLDS_UNRESOLVED`. Invalid or unreadable disk configuration does not
+replace the loaded configuration. For a foreground daemon, repair or intentional
+drift is applied only by stopping it and rerunning `omqueue daemon run`;
+Startup-adapter restart guidance is not part of this operation.
+
+Status performs only bounded filesystem metadata/configuration reads and
+read-only aggregate SQLite queries behind the Queue domain module. It does not
+probe Path-root targets, scan Definition readiness, inspect Startup adapters or
+platform manifests, inspect application-owned files, repair state, reload
+configuration, restart the daemon, or mutate Queue state. Those comprehensive
+host diagnostics belong to Queue `check`. Locating an unavailable daemon still
+does not create Queue roots.

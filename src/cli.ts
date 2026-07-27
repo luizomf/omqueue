@@ -227,21 +227,93 @@ function renderDiagnostic(
   io.stderr.write(`Next action: ${diagnostic.nextAction}\n`);
 }
 
+function renderStatusDiagnostic(
+  io: CliIo,
+  dimension: string,
+  diagnostic: NonNullable<QueueStatus["scheduler"]["diagnostic"]>,
+): void {
+  io.stdout.write(
+    `Status diagnostic ${dimension}: ${diagnostic.code}: ${diagnostic.message} Evidence=${JSON.stringify(diagnostic.evidence)} References=${JSON.stringify(diagnostic.references)} ObservedAt=${diagnostic.observedAt} Next=${diagnostic.nextAction}\n`,
+  );
+}
+
 function renderStatus(io: CliIo, status: QueueStatus): void {
+  io.stdout.write(
+    `Overall: ${status.overall.health} observedAt=${status.overall.observedAt}\n`,
+  );
   io.stdout.write(`Queue state: ${status.queue.state}\n`);
   if (status.queue.retryAfterMs !== undefined) {
     io.stdout.write(`Recovery retry after: ${status.queue.retryAfterMs} ms\n`);
+  }
+  io.stdout.write(
+    `Recovery: health=${status.recovery.health} phase=${status.recovery.phase} retryAfterMs=${status.recovery.retryAfterMs ?? "none"} observedAt=${status.recovery.observedAt}\n`,
+  );
+  if (status.recovery.diagnostic !== null) {
+    renderStatusDiagnostic(io, "recovery", status.recovery.diagnostic);
   }
   io.stdout.write(`Protocol major: ${status.protocol.major}\n`);
   io.stdout.write(
     `Daemon: version=${status.daemon.version} ownerId=${status.daemon.ownerId} pid=${status.daemon.pid} startedAt=${status.daemon.startedAt} processStartEvidence=${JSON.stringify(status.daemon.processStartEvidence)}\n`,
   );
   io.stdout.write(
-    `Host configuration: version=${status.hostConfiguration.version} loadedAt=${status.hostConfiguration.loadedAt} file=${JSON.stringify(status.hostConfiguration.file)}\n`,
+    `Scheduler: health=${status.scheduler.health} heartbeatAt=${status.scheduler.heartbeatAt ?? "unavailable"} intervalMs=${status.scheduler.intervalMs} observedAt=${status.scheduler.observedAt}\n`,
   );
+  if (status.scheduler.diagnostic !== null) {
+    renderStatusDiagnostic(io, "scheduler", status.scheduler.diagnostic);
+  }
+  io.stdout.write(
+    `Storage: health=${status.storage.health} databaseSizeBytes=${status.storage.databaseSizeBytes ?? "unavailable"} observedAt=${status.storage.observedAt}\n`,
+  );
+  if (status.storage.diagnostic !== null) {
+    renderStatusDiagnostic(io, "storage", status.storage.diagnostic);
+  }
+  io.stdout.write(
+    `Migration: health=${status.migration.health} schemaVersion=${status.migration.schemaVersion ?? "unavailable"} supportedSchemaVersion=${status.migration.supportedSchemaVersion} migratedFrom=${status.migration.migratedFrom ?? "none"} backupCreated=${status.migration.backupCreated} observedAt=${status.migration.observedAt}\n`,
+  );
+  if (status.migration.diagnostic !== null) {
+    renderStatusDiagnostic(io, "migration", status.migration.diagnostic);
+  }
+  io.stdout.write(
+    `Host configuration: version=${status.hostConfiguration.version} loadedAt=${status.hostConfiguration.loadedAt} file=${JSON.stringify(status.hostConfiguration.file)} diskHealth=${status.hostConfiguration.disk.health} diskMatchesLoaded=${status.hostConfiguration.disk.matchesLoaded ?? "unavailable"} diskVersion=${status.hostConfiguration.disk.version ?? "unavailable"} observedAt=${status.hostConfiguration.disk.observedAt}\n`,
+  );
+  if (status.hostConfiguration.disk.diagnostic !== null) {
+    renderStatusDiagnostic(
+      io,
+      "hostConfiguration.disk",
+      status.hostConfiguration.disk.diagnostic,
+    );
+  }
   io.stdout.write(
     `Socket: path=${JSON.stringify(status.socket.path)} mode=${status.socket.mode}\n`,
   );
+  io.stdout.write(
+    `Durable records: health=${status.durableRecords.health} counts=${JSON.stringify(status.durableRecords.counts)} observedAt=${status.durableRecords.observedAt}\n`,
+  );
+  if (status.durableRecords.diagnostic !== null) {
+    renderStatusDiagnostic(
+      io,
+      "durableRecords",
+      status.durableRecords.diagnostic,
+    );
+  }
+  io.stdout.write(
+    `Queue depth: health=${status.queueDepth.health} queued=${status.queueDepth.byState.queued ?? "unavailable"} running=${status.queueDepth.byState.running ?? "unavailable"} retry_wait=${status.queueDepth.byState.retry_wait ?? "unavailable"} succeeded=${status.queueDepth.byState.succeeded ?? "unavailable"} failed=${status.queueDepth.byState.failed ?? "unavailable"} cancel_requested=${status.queueDepth.byState.cancel_requested ?? "unavailable"} cancelled=${status.queueDepth.byState.cancelled ?? "unavailable"} unknown=${status.queueDepth.byState.unknown ?? "unavailable"} observedAt=${status.queueDepth.observedAt}\n`,
+  );
+  if (status.queueDepth.diagnostic !== null) {
+    renderStatusDiagnostic(io, "queueDepth", status.queueDepth.diagnostic);
+  }
+  io.stdout.write(
+    `Dead Letters: health=${status.deadLetters.health} count=${status.deadLetters.count ?? "unavailable"} observedAt=${status.deadLetters.observedAt}\n`,
+  );
+  if (status.deadLetters.diagnostic !== null) {
+    renderStatusDiagnostic(io, "deadLetters", status.deadLetters.diagnostic);
+  }
+  io.stdout.write(
+    `Capacity: health=${status.capacity.health} configured=${status.capacity.configured} activeAttempts=${status.capacity.activeAttempts ?? "unavailable"} executionHolds=${status.capacity.executionHolds ?? "unavailable"} used=${status.capacity.used ?? "unavailable"} available=${status.capacity.available ?? "unavailable"} referencesTruncated=${status.capacity.referencesTruncated} observedAt=${status.capacity.observedAt}\n`,
+  );
+  if (status.capacity.diagnostic !== null) {
+    renderStatusDiagnostic(io, "capacity", status.capacity.diagnostic);
+  }
 }
 
 async function readInput(

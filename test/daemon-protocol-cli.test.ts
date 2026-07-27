@@ -43,6 +43,7 @@ import {
   requestQueueScheduleList,
   requestQueueScheduleRevisions,
   requestQueueTrigger,
+  type QueueStatus,
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 
@@ -2697,23 +2698,7 @@ test("real CLI reports the foreground daemon status with private socket evidence
   const response = JSON.parse(result.stdout) as {
     ok: boolean;
     operation: string;
-    status: {
-      queue: { state: string };
-      protocol: { major: number };
-      daemon: {
-        version: string;
-        ownerId: string;
-        pid: number;
-        startedAt: string;
-        processStartEvidence: string;
-      };
-      hostConfiguration: {
-        version: number;
-        loadedAt: string;
-        file: string;
-      };
-      socket: { path: string; mode: string };
-    };
+    status: QueueStatus;
   };
   assert.equal(response.ok, true);
   assert.equal(response.operation, "status");
@@ -2743,11 +2728,21 @@ test("real CLI reports the foreground daemon status with private socket evidence
     PAGER: "omqueue-test-pager-must-not-run",
   });
   assert.equal(human.code, 0, human.stderr);
-  assert.equal(
+  assert.match(human.stdout, /^Overall: healthy observedAt=/u);
+  assert.match(human.stdout, /Queue state: ready/u);
+  assert.match(human.stdout, /Recovery: health=healthy phase=complete/u);
+  assert.match(human.stdout, /Protocol major: 1/u);
+  assert.match(human.stdout, /Scheduler: health=healthy heartbeatAt=/u);
+  assert.match(human.stdout, /Storage: health=healthy databaseSizeBytes=\d+/u);
+  assert.match(
     human.stdout,
-    `Queue state: ready\nProtocol major: 1\nDaemon: version=${response.status.daemon.version} ownerId=${response.status.daemon.ownerId} pid=${response.status.daemon.pid} startedAt=${response.status.daemon.startedAt} processStartEvidence=${JSON.stringify(response.status.daemon.processStartEvidence)}\nHost configuration: version=1 loadedAt=${response.status.hostConfiguration.loadedAt} file=${JSON.stringify(response.status.hostConfiguration.file)}\nSocket: path=${JSON.stringify(installation.socketPath)} mode=0600\n`,
+    /Queue depth: health=healthy queued=0 running=0 retry_wait=0 succeeded=0 failed=0 cancel_requested=0 cancelled=0 unknown=0/u,
   );
-  assert.equal(daemon.output.stdout, `Queue daemon ready:\n${human.stdout}`);
+  assert.match(
+    human.stdout,
+    /Capacity: health=healthy configured=2 activeAttempts=0 executionHolds=0 used=0 available=2/u,
+  );
+  assert.match(daemon.output.stdout, /^Queue daemon ready:\nOverall: healthy/u);
 
   const raw = await exchangeProtocolFrame(
     installation.socketPath,
@@ -2764,7 +2759,19 @@ test("real CLI reports the foreground daemon status with private socket evidence
   assert.equal(protocol.ok, true);
   assert.equal(protocol.protocolVersion, 1);
   assert.equal(protocol.requestId, "status-proof");
-  assert.deepEqual(protocol.result, response.status);
+  assert.equal(protocol.result.overall.health, response.status.overall.health);
+  assert.deepEqual(protocol.result.queue, response.status.queue);
+  assert.deepEqual(protocol.result.daemon, response.status.daemon);
+  assert.deepEqual(protocol.result.socket, response.status.socket);
+  assert.deepEqual(
+    protocol.result.queueDepth.byState,
+    response.status.queueDepth.byState,
+  );
+  assert.equal(protocol.result.capacity.used, response.status.capacity.used);
+  assert.ok(
+    Date.parse(protocol.result.overall.observedAt) >=
+      Date.parse(response.status.overall.observedAt),
+  );
 });
 
 test("Schedule protocol and CLI administer inert immutable revisions with human and JSON parity", async (t) => {

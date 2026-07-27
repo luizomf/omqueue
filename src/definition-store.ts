@@ -324,6 +324,62 @@ export interface QueueStateOptions {
   readonly removeArtifactBytes?: (artifact: ArtifactDeletion) => Promise<void>;
 }
 
+export type QueueStatusRead<T> =
+  | { readonly available: true; readonly value: T }
+  | { readonly available: false; readonly errorCode: string };
+
+export interface QueueDurableRecordCounts {
+  readonly definitions: number;
+  readonly definitionRevisions: number;
+  readonly schedules: number;
+  readonly scheduleRevisions: number;
+  readonly scheduleOccurrences: number;
+  readonly jobs: number;
+  readonly attempts: number;
+  readonly automaticRetries: number;
+  readonly manualRetries: number;
+  readonly executionHolds: number;
+  readonly unknownOutcomes: number;
+  readonly lateTerminalEvidence: number;
+  readonly triggerIdempotencyBindings: number;
+  readonly attemptCancellations: number;
+  readonly waitingCancellations: number;
+  readonly executionTimeouts: number;
+  readonly attemptArtifacts: number;
+  readonly queueEvents: number;
+}
+
+export interface QueueDepthByState {
+  readonly queued: number;
+  readonly running: number;
+  readonly retry_wait: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly cancel_requested: number;
+  readonly cancelled: number;
+  readonly unknown: number;
+}
+
+export interface QueueCapacityUsageReference {
+  readonly kind: "active_attempt" | "execution_hold";
+  readonly attemptId: string;
+  readonly jobId: string;
+}
+
+export interface QueueCapacityUsage {
+  readonly activeAttempts: number;
+  readonly executionHolds: number;
+  readonly references: readonly QueueCapacityUsageReference[];
+  readonly referencesTruncated: boolean;
+}
+
+export interface QueueStatusSummary {
+  readonly durableRecords: QueueStatusRead<QueueDurableRecordCounts>;
+  readonly queueDepth: QueueStatusRead<QueueDepthByState>;
+  readonly deadLetters: QueueStatusRead<number>;
+  readonly capacityUsage: QueueStatusRead<QueueCapacityUsage>;
+}
+
 export interface ArtifactCollectionResult {
   readonly eligible: number;
   readonly expired: number;
@@ -832,6 +888,7 @@ export interface QueueState {
   requestCancellation(jobId: string): CancellationRequestResult;
   releaseExecutionHold(jobId: string): ExecutionHoldReleaseResult;
   readOutput(artifactId: string, cursor: number): OutputReadResult;
+  readStatusSummary(): QueueStatusSummary;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
   listActiveAttemptLeases(): readonly ActiveAttemptLease[];
   listActiveCancellations(): readonly ActiveCancellation[];
@@ -4060,6 +4117,77 @@ export function openQueueState(
        AND disposition = 'requested'
   `);
 
+  const durableRecordCountsSql = database.prepare(`
+    SELECT
+      (SELECT count(*) FROM definitions) AS definitions,
+      (SELECT count(*) FROM definition_revisions) AS definitionRevisions,
+      (SELECT count(*) FROM schedules) AS schedules,
+      (SELECT count(*) FROM schedule_revisions) AS scheduleRevisions,
+      (SELECT count(*) FROM schedule_occurrences) AS scheduleOccurrences,
+      (SELECT count(*) FROM jobs) AS jobs,
+      (SELECT count(*) FROM attempts) AS attempts,
+      (SELECT count(*) FROM automatic_retries) AS automaticRetries,
+      (SELECT count(*) FROM manual_retries) AS manualRetries,
+      (SELECT count(*) FROM execution_holds) AS executionHolds,
+      (SELECT count(*) FROM attempt_unknown_outcomes) AS unknownOutcomes,
+      (SELECT count(*) FROM attempt_late_terminal_evidence)
+        AS lateTerminalEvidence,
+      (SELECT count(*) FROM trigger_idempotency_bindings)
+        AS triggerIdempotencyBindings,
+      (SELECT count(*) FROM attempt_cancellations) AS attemptCancellations,
+      (SELECT count(*) FROM waiting_job_cancellations)
+        AS waitingCancellations,
+      (SELECT count(*) FROM attempt_execution_timeouts) AS executionTimeouts,
+      (SELECT count(*) FROM attempt_artifacts) AS attemptArtifacts,
+      (SELECT count(*) FROM queue_events) AS queueEvents
+  `);
+
+  const queueDepthSql = database.prepare(`
+    SELECT state, count(*) AS count
+      FROM jobs
+     GROUP BY state
+  `);
+
+  const deadLetterCountSql = database.prepare(`
+    SELECT count(*) AS count FROM jobs WHERE state = 'failed'
+  `);
+
+  const capacityUsageSql = database.prepare(`
+    SELECT
+      (SELECT count(*)
+         FROM attempts AS a
+        WHERE a.state = 'running'
+          AND NOT EXISTS (
+            SELECT 1 FROM attempt_unknown_outcomes AS u
+             WHERE u.attempt_id = a.attempt_id
+          )) AS activeAttempts,
+      (SELECT count(*)
+         FROM execution_holds AS h
+        WHERE h.released_at IS NULL) AS executionHolds
+  `);
+
+  const capacityUsageReferencesSql = database.prepare(`
+    SELECT kind, attemptId, jobId
+      FROM (
+        SELECT 'active_attempt' AS kind, a.attempt_id AS attemptId,
+               a.job_id AS jobId, a.claimed_at AS orderedAt
+          FROM attempts AS a
+         WHERE a.state = 'running'
+           AND NOT EXISTS (
+             SELECT 1 FROM attempt_unknown_outcomes AS u
+              WHERE u.attempt_id = a.attempt_id
+           )
+        UNION ALL
+        SELECT 'execution_hold' AS kind, h.attempt_id AS attemptId,
+               h.job_id AS jobId, h.created_at AS orderedAt
+          FROM execution_holds AS h
+         WHERE h.released_at IS NULL
+      )
+     ORDER BY CASE kind WHEN 'execution_hold' THEN 0 ELSE 1 END,
+              orderedAt ASC, attemptId ASC
+     LIMIT 51
+  `);
+
   const nextQueuedJobSql = database.prepare(`
     SELECT
       j.job_id,
@@ -7166,6 +7294,73 @@ export function openQueueState(
         outputCapture === 0,
         retentionView(artifact, digest, row.artifacts_expire_at),
       );
+    },
+    readStatusSummary() {
+      const read = <T>(operation: () => T): QueueStatusRead<T> => {
+        try {
+          return { available: true, value: operation() };
+        } catch (error) {
+          return {
+            available: false,
+            errorCode:
+              error instanceof Error &&
+              "code" in error &&
+              typeof error.code === "string"
+                ? error.code
+                : "UNKNOWN",
+          };
+        }
+      };
+      const durableRecords = read(
+        () =>
+          durableRecordCountsSql.get() as unknown as QueueDurableRecordCounts,
+      );
+      const queueDepth = read(() => {
+        const depth: QueueDepthByState = {
+          queued: 0,
+          running: 0,
+          retry_wait: 0,
+          succeeded: 0,
+          failed: 0,
+          cancel_requested: 0,
+          cancelled: 0,
+          unknown: 0,
+        };
+        const rows = queueDepthSql.all() as unknown as readonly {
+          readonly state: string;
+          readonly count: number;
+        }[];
+        for (const row of rows) {
+          const state = parseJobState(row.state);
+          (depth as Record<JobState, number>)[state] = row.count;
+        }
+        return depth;
+      });
+      const deadLetters = read(
+        () =>
+          (
+            deadLetterCountSql.get() as unknown as {
+              readonly count: number;
+            }
+          ).count,
+      );
+      const capacityUsage = read(() => {
+        const counts = capacityUsageSql.get() as unknown as {
+          readonly activeAttempts: number;
+          readonly executionHolds: number;
+        };
+        const rows =
+          capacityUsageReferencesSql.all() as unknown as Array<QueueCapacityUsageReference>;
+        const referencesTruncated = rows.length > 50;
+        if (referencesTruncated) rows.pop();
+        return {
+          activeAttempts: counts.activeAttempts,
+          executionHolds: counts.executionHolds,
+          references: rows,
+          referencesTruncated,
+        };
+      });
+      return { durableRecords, queueDepth, deadLetters, capacityUsage };
     },
     claimNextQueuedJob() {
       refreshAutomaticRetryEligibility();
