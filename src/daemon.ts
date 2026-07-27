@@ -18,6 +18,7 @@ import {
   recoverAttemptSupervisors,
   startAttemptRunner,
   type AttemptRunner,
+  type AttemptRunnerOptions,
 } from "./attempt-runner.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
 import {
@@ -72,6 +73,8 @@ export interface ForegroundDaemonOptions {
   readonly clock?: QueueClock;
   /** Narrow deterministic seam; production collection remains hourly. */
   readonly artifactCollectionIntervalMs?: number;
+  /** Narrow deterministic seam for the Dispatcher claim boundary. */
+  readonly attemptRunnerOptions?: AttemptRunnerOptions;
   readonly stopSignal?: AbortSignal;
 }
 
@@ -809,6 +812,7 @@ export async function runForegroundDaemon(
       commandIdentity(options.env),
       readinessContext,
       options.clock,
+      options.attemptRunnerOptions,
     );
     options.onReady?.({ status });
     await waitForTermination(listener.server, options.stopSignal);

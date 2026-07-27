@@ -428,9 +428,7 @@ test("automatic Retry classification includes ordinary failures and confirmed ti
   const cancelledJob = submit(fixture, definitionId, "excluded-cancellation");
   const cancelledAttempt = fixture.state.claimNextQueuedJob();
   assert.ok(cancelledAttempt !== undefined);
-  const cancellation = fixture.state.requestActiveCancellation(
-    cancelledJob.jobId,
-  );
+  const cancellation = fixture.state.requestCancellation(cancelledJob.jobId);
   await finalize(fixture, cancelledAttempt, {
     outcomeCode: "COMMAND_TERMINATED_BY_SIGNAL",
     exitSignal: "SIGTERM",

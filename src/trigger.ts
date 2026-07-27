@@ -141,16 +141,26 @@ export interface ExecutionHoldReleaseResult {
   readonly executionHold: ExecutionHold;
 }
 
-export interface CancellationRequest {
-  readonly requestId: string;
-  readonly attemptId: string;
-  readonly jobId: string;
-  readonly requestedAt: string;
-  readonly status:
-    "requested" | "late" | "cancelled" | "superseded" | "unknown";
-  readonly signalDeliveredAt: string | null;
-  readonly resolvedAt: string | null;
-}
+export type CancellationRequest =
+  | {
+      readonly requestId: string;
+      readonly attemptId: null;
+      readonly jobId: string;
+      readonly requestedAt: string;
+      readonly status: "cancelled";
+      readonly signalDeliveredAt: null;
+      readonly resolvedAt: string;
+    }
+  | {
+      readonly requestId: string;
+      readonly attemptId: string;
+      readonly jobId: string;
+      readonly requestedAt: string;
+      readonly status:
+        "requested" | "late" | "cancelled" | "superseded" | "unknown";
+      readonly signalDeliveredAt: string | null;
+      readonly resolvedAt: string | null;
+    };
 
 export interface CancellationRequestResult {
   readonly changed: boolean;

@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 20 and the oldest supported existing baseline is
+The current schema version is 21 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, 17-to-18, 18-to-19, and 19-to-20 steps. Existing supported databases
-are upgraded to version 20 in one transaction and gain
+16-to-17, 17-to-18, 18-to-19, 19-to-20, and 20-to-21 steps. Existing supported
+databases are upgraded to version 21 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -74,9 +74,10 @@ durable optional Execution-timeout intent and immutable timeout resolution;
 active predecessor Attempts recover timeout timing from their immutable Job
 snapshots. The 19-to-20 step preserves populated version-19 Jobs, Attempts,
 Definitions, Schedules, Idempotency bindings, and Queue events while adding
-empty durable automatic-Retry eligibility and backoff history. A database
-already at version 20 is opened idempotently without another migration or
-backup.
+empty durable automatic-Retry eligibility and backoff history. The 20-to-21
+step preserves populated version-20 structured history while adding empty
+durable waiting-Job Cancellation evidence. A database already at version 21 is
+opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -88,7 +89,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 20 fails before backup rotation, writable database
+A schema newer than version 21 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -742,9 +743,9 @@ to reserve capacity, Concurrency key, Schedule overlap, and artifacts. Timing
 out does not imply rollback and is independent of Schedule lateness, leases,
 reconciliation windows, operator Cancellation, and Workflow meaning.
 
-## Active Cancellation
+## Cancellation
 
-Active work is cancelled through one durable Queue operation:
+Waiting and active work are cancelled through one durable Queue operation:
 
 ```json
 {
@@ -759,21 +760,33 @@ Active work is cancelled through one durable Queue operation:
 omqueue job cancel <job-id> [--json]
 ```
 
-The first accepted request atomically binds a generated Cancellation request to
-the currently claimed Attempt and ownership fence, changes the Job from
-`running` to `cancel_requested`, and appends one
+For a `queued` or `retry_wait` Job, the first accepted request atomically changes
+the Job directly to `cancelled`, records durable waiting Cancellation evidence,
+and appends one `JOB_CANCELLED` event. It does not create an Attempt or expose
+`cancel_requested`. The returned Cancellation has `attemptId: null`,
+`status: "cancelled"`, no signal-delivery instant, and equal request and
+resolution instants. Repeating or concurrently issuing the operation returns
+the same request with `changed: false` and appends no duplicate event.
+
+The waiting transition and Dispatcher claim are serialized by one SQLite-owned
+transaction. If Cancellation wins, the terminal Job cannot later be claimed or
+launched. If claim wins, the same operation observes the claimed Attempt and
+follows active Cancellation instead of rejecting or losing intent. Cancelling a
+`retry_wait` Job preserves its immutable failed Attempt and automatic-Retry
+history while preventing the pending Retry from being claimed.
+
+For active work, the first accepted request atomically binds a generated
+Cancellation request to the currently claimed Attempt and ownership fence,
+changes the Job from `running` to `cancel_requested`, and appends one
 `JOB_CANCELLATION_REQUESTED` event before the daemon writes supervisor control
 evidence. Repeating the operation returns the same request with `changed:
 false`; it neither sends another logical Cancellation nor appends another
-request event. `job inspect` exposes the request identity, Attempt identity,
-`requestedAt`, status, signal-delivery instant when one exists, and resolution
-instant. A Job cannot expose `cancel_requested` before an Attempt claim.
-
-This operation intentionally rejects `queued` and `retry_wait` Jobs with
-`JOB_CANCELLATION_NOT_ACTIVE`; atomic waiting-Job Cancellation and its claim race
-are a separate delivery. Terminal Jobs likewise keep their immutable outcome.
-The operation is effectful and returns `QUEUE_RECOVERING` during startup
-recovery.
+request event. `job inspect` exposes the request identity, nullable Attempt
+identity, `requestedAt`, status, signal-delivery instant when one exists, and
+resolution instant. A Job cannot expose `cancel_requested` before an Attempt
+claim. Other terminal Jobs keep their immutable outcome and reject another
+Cancellation transition. The operation is effectful and returns
+`QUEUE_RECOVERING` during startup recovery.
 
 The matching Attempt supervisor verifies the ownership-fenced process group,
 sends `SIGTERM`, waits the loaded `supervision.cancellationGraceMs` using
@@ -842,8 +855,8 @@ Attempt, failed and next Attempt numbers, exact `eligibleAt`, deterministic
 `delayMs`, and eventual `claimedAt`. It also returns Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
 outcome code, diagnostic, exit code, and signal when terminal. It also returns
-the current active Cancellation request and immutable late, cancelled,
-superseded, or unknown resolution when one exists. For an uncertain
+the current Cancellation request, including direct waiting Cancellation or an
+immutable active late, cancelled, superseded, or unknown resolution. For an uncertain
 Attempt it exposes `EXECUTION_OUTCOME_UNKNOWN`, the current Execution-hold
 status, creation and release timestamps, release reason, duplicate-effect
 acknowledgement, captured Concurrency key, and any attached late evidence. Every Attempt,

@@ -512,6 +512,12 @@ interface CancellationRow {
     "requested" | "late" | "cancelled" | "superseded" | "unknown";
 }
 
+interface WaitingCancellationRow {
+  readonly request_id: string;
+  readonly job_id: string;
+  readonly requested_at: string;
+}
+
 interface ExecutionTimeoutRow {
   readonly request_id: string;
   readonly attempt_id: string;
@@ -780,7 +786,7 @@ export interface QueueState {
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
   inspectJob(jobId: string): JobInspection;
-  requestActiveCancellation(jobId: string): CancellationRequestResult;
+  requestCancellation(jobId: string): CancellationRequestResult;
   releaseExecutionHold(jobId: string): ExecutionHoldReleaseResult;
   readOutput(artifactId: string, cursor: number): OutputReadResult;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
@@ -1594,6 +1600,24 @@ function durableResult(
     availability: retention.availability,
     expiresAt: retention.expiresAt as string,
     expiredAt: retention.expiredAt,
+  };
+}
+
+function durableWaitingCancellation(
+  row: WaitingCancellationRow,
+): CancellationRequest {
+  const requestedAt = parseExactUtcInstant(
+    row.requested_at,
+    "cancellation/requestedAt",
+  );
+  return {
+    requestId: row.request_id,
+    attemptId: null,
+    jobId: row.job_id,
+    requestedAt,
+    status: "cancelled",
+    signalDeliveredAt: null,
+    resolvedAt: requestedAt,
   };
 }
 
@@ -3626,6 +3650,24 @@ export function openQueueState(
      WHERE job_id = ?
      ORDER BY requested_at DESC, request_id DESC
      LIMIT 1
+  `);
+
+  const inspectWaitingCancellationSql = database.prepare(`
+    SELECT request_id, job_id, requested_at
+      FROM waiting_job_cancellations
+     WHERE job_id = ?
+  `);
+
+  const insertWaitingCancellationSql = database.prepare(`
+    INSERT INTO waiting_job_cancellations (request_id, job_id, requested_at)
+    VALUES (:requestId, :jobId, :requestedAt)
+  `);
+
+  const cancelWaitingJobSql = database.prepare(`
+    UPDATE jobs
+       SET state = 'cancelled'
+     WHERE job_id = :jobId
+       AND state = :expectedState
   `);
 
   const findCancellationByAttemptSql = database.prepare(`
@@ -6185,6 +6227,8 @@ export function openQueueState(
         ExecutionHoldRow | undefined;
       const cancellation = inspectCancellationSql.get(jobId) as
         CancellationRow | undefined;
+      const waitingCancellation = inspectWaitingCancellationSql.get(jobId) as
+        WaitingCancellationRow | undefined;
       const executionTimeout = inspectExecutionTimeoutSql.get(jobId) as
         ExecutionTimeoutRow | undefined;
       const executionTimeouts = new Map(
@@ -6213,29 +6257,85 @@ export function openQueueState(
         deadLetter: job.state === "failed",
         executionHold: hold === undefined ? null : durableExecutionHold(hold),
         cancellation:
-          cancellation === undefined ? null : durableCancellation(cancellation),
+          cancellation !== undefined
+            ? durableCancellation(cancellation)
+            : waitingCancellation === undefined
+              ? null
+              : durableWaitingCancellation(waitingCancellation),
         executionTimeout:
           executionTimeout === undefined
             ? null
             : durableExecutionTimeout(executionTimeout),
       };
     },
-    requestActiveCancellation(jobId) {
+    requestCancellation(jobId) {
       const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
         const job = inspectJobSql.get(jobId) as JobRow | undefined;
         if (job === undefined) throw missingJob(jobId);
-        const existing = inspectCancellationSql.get(jobId) as
-          CancellationRow | undefined;
-        if (existing !== undefined) {
+        const waitingCancellation = inspectWaitingCancellationSql.get(jobId) as
+          WaitingCancellationRow | undefined;
+        if (waitingCancellation !== undefined) {
           database.exec("COMMIT");
           return {
             changed: false,
             job: durableJob(job),
-            cancellation: durableCancellation(existing),
+            cancellation: durableWaitingCancellation(waitingCancellation),
           };
         }
+        const activeCancellation = inspectCancellationSql.get(jobId) as
+          CancellationRow | undefined;
+        if (activeCancellation !== undefined) {
+          database.exec("COMMIT");
+          return {
+            changed: false,
+            job: durableJob(job),
+            cancellation: durableCancellation(activeCancellation),
+          };
+        }
+
+        if (job.state === "queued" || job.state === "retry_wait") {
+          const requestId = randomUUID();
+          insertWaitingCancellationSql.run({
+            requestId,
+            jobId,
+            requestedAt: now,
+          });
+          if (
+            cancelWaitingJobSql.run({
+              jobId,
+              expectedState: job.state,
+            }).changes !== 1
+          ) {
+            throw new Error("waiting Job Cancellation state changed");
+          }
+          appendEvent({
+            createdAt: now,
+            eventCode: "JOB_CANCELLED",
+            definitionId: job.definition_id,
+            definitionRevision: job.definition_revision,
+            jobId,
+            details: {
+              cancellationRequestId: requestId,
+              jobId,
+              previousState: job.state,
+              state: "cancelled",
+            },
+          });
+          const resultingJob = inspectJobSql.get(jobId) as unknown as JobRow;
+          const cancellation = inspectWaitingCancellationSql.get(
+            jobId,
+          ) as unknown as WaitingCancellationRow;
+          database.exec("COMMIT");
+          automaticRetryDeadlines.delete(jobId);
+          return {
+            changed: true,
+            job: durableJob(resultingJob),
+            cancellation: durableWaitingCancellation(cancellation),
+          };
+        }
+
         const attempts = inspectJobAttemptsSql.all(
           jobId,
         ) as unknown as AttemptRow[];
@@ -6246,12 +6346,10 @@ export function openQueueState(
           throw new QueueDiagnosticError({
             code: "JOB_CANCELLATION_NOT_ACTIVE",
             message:
-              "Job does not have active work that this operation can cancel.",
+              "Job is terminal and cannot accept another Cancellation transition.",
             evidence: { jobId, state: job.state },
             nextAction:
-              job.state === "queued" || job.state === "retry_wait"
-                ? "Waiting-Job Cancellation is deferred to issue #23; inspect the Job and retry only after an Attempt claim if active-work Cancellation is still intended."
-                : "Inspect the immutable terminal Job outcome; use a new Trigger for another intended execution.",
+              "Inspect the immutable terminal Job outcome; use a new Trigger for another intended execution.",
           });
         }
         const requestId = randomUUID();
@@ -6293,7 +6391,7 @@ export function openQueueState(
         if (isQueueDiagnosticError(error)) throw error;
         throw definitionMutationFailure(
           "JOB_CANCELLATION_REQUEST_FAILED",
-          "Could not durably request active Cancellation.",
+          "Could not durably request Cancellation.",
           { jobId },
           error,
           "Stop external SQLite writers, verify Queue storage health, then retry the same Job Cancellation request.",
