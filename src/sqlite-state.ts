@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 19;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 20;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1364,6 +1364,77 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
       database.exec(`
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (19, 18);
+      `);
+    },
+  },
+  {
+    fromVersion: 19,
+    toVersion: 20,
+    purpose:
+      "persist automatic Retry eligibility and deterministic backoff evidence",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE automatic_retries (
+          job_id TEXT NOT NULL,
+          failed_attempt_id TEXT NOT NULL UNIQUE,
+          failed_attempt_number INTEGER NOT NULL CHECK (failed_attempt_number > 0),
+          next_attempt_number INTEGER NOT NULL CHECK (next_attempt_number > 1),
+          eligible_at TEXT NOT NULL,
+          delay_ms INTEGER NOT NULL CHECK (delay_ms > 0),
+          claimed_at TEXT,
+          PRIMARY KEY (job_id, next_attempt_number),
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (failed_attempt_id) REFERENCES attempts(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          CHECK (next_attempt_number = failed_attempt_number + 1)
+        ) STRICT;
+        CREATE UNIQUE INDEX automatic_retries_one_pending_per_job
+          ON automatic_retries (job_id)
+          WHERE claimed_at IS NULL;
+        CREATE INDEX automatic_retries_pending_eligibility
+          ON automatic_retries (eligible_at, job_id)
+          WHERE claimed_at IS NULL;
+        CREATE TRIGGER automatic_retries_attempt_valid
+          BEFORE INSERT ON automatic_retries
+          WHEN NOT EXISTS (
+            SELECT 1 FROM attempts AS a
+             WHERE a.attempt_id = NEW.failed_attempt_id
+               AND a.job_id = NEW.job_id
+               AND a.attempt_number = NEW.failed_attempt_number
+               AND (
+                 a.state = 'failed' OR
+                 EXISTS (
+                   SELECT 1 FROM attempt_execution_timeouts AS timeout
+                    WHERE timeout.attempt_id = a.attempt_id
+                      AND timeout.disposition = 'timed_out'
+                 )
+               )
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Automatic Retry failed Attempt is invalid');
+          END;
+        CREATE TRIGGER automatic_retries_evidence_immutable
+          BEFORE UPDATE OF
+            job_id, failed_attempt_id, failed_attempt_number,
+            next_attempt_number, eligible_at, delay_ms
+          ON automatic_retries
+          BEGIN
+            SELECT RAISE(ABORT, 'Automatic Retry evidence is immutable');
+          END;
+        CREATE TRIGGER automatic_retries_claim_immutable
+          BEFORE UPDATE OF claimed_at ON automatic_retries
+          WHEN OLD.claimed_at IS NOT NULL
+          BEGIN
+            SELECT RAISE(ABORT, 'Automatic Retry claim is immutable');
+          END;
+        CREATE TRIGGER automatic_retries_history_retained
+          BEFORE DELETE ON automatic_retries
+          BEGIN
+            SELECT RAISE(ABORT, 'Automatic Retry history is retained');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (20, 19);
       `);
     },
   },

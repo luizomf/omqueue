@@ -905,7 +905,22 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion20AutomaticRetrySchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER automatic_retries_history_retained;
+    DROP TRIGGER automatic_retries_claim_immutable;
+    DROP TRIGGER automatic_retries_evidence_immutable;
+    DROP TRIGGER automatic_retries_attempt_valid;
+    DROP INDEX automatic_retries_pending_eligibility;
+    DROP INDEX automatic_retries_one_pending_per_job;
+    DROP TABLE automatic_retries;
+    DELETE FROM omqueue_schema_migrations WHERE version = 20;
+    PRAGMA user_version = 19;
+  `);
+}
+
 function removeVersion19ExecutionTimeoutSchema(database: DatabaseSync): void {
+  removeVersion20AutomaticRetrySchema(database);
   database.exec(`
     DROP TRIGGER attempt_execution_timeouts_resolution_immutable;
     DROP TRIGGER attempt_execution_timeouts_association_immutable;
@@ -1141,6 +1156,17 @@ async function createVersion18Database(path: string): Promise<void> {
         'version-18-timeout-result', '2026-01-01T00:01:01.000Z', 2048, 4096
       );
     `);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion19Database(path: string): Promise<void> {
+  await createVersion18Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion20AutomaticRetrySchema(database);
   } finally {
     database.close();
   }
@@ -1446,6 +1472,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 18,
+        toVersion: 19,
+      },
+      {
+        fromVersion: 19,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1494,6 +1524,14 @@ test("fresh initialization and repeated attached startup are idempotent", async 
     resultIndex: true,
     associationUnique: true,
   });
+  const freshDatabase = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(freshDatabase, "automatic_retries"), true);
+  } finally {
+    freshDatabase.close();
+  }
   await assert.rejects(lstat(installation.backupPath), { code: "ENOENT" });
 
   const database = new DatabaseSync(installation.databasePath);
@@ -1601,7 +1639,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
     ],
   });
 });
@@ -1628,7 +1666,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1750,7 +1788,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
     );
   } finally {
     migrated.close();
@@ -2390,6 +2428,116 @@ test("populated schema version 18 gains durable Execution-timeout intent without
     database.close();
   }
   assert.equal(inspectDatabase(installation.backupPath).version, 18);
+});
+
+test("populated schema version 19 gains durable automatic Retry evidence without rewriting history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion19Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const before = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  let jobsBefore: readonly Record<string, unknown>[];
+  let attemptsBefore: readonly Record<string, unknown>[];
+  try {
+    jobsBefore = before
+      .prepare(
+        "SELECT job_id, state, definition_snapshot_json FROM jobs ORDER BY job_id",
+      )
+      .all() as unknown as readonly Record<string, unknown>[];
+    attemptsBefore = before
+      .prepare(
+        "SELECT attempt_id, job_id, attempt_number, state, outcome_code FROM attempts ORDER BY attempt_id",
+      )
+      .all() as unknown as readonly Record<string, unknown>[];
+  } finally {
+    before.close();
+  }
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 19);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      database
+        .prepare(
+          "SELECT job_id, state, definition_snapshot_json FROM jobs ORDER BY job_id",
+        )
+        .all(),
+      jobsBefore,
+    );
+    assert.deepEqual(
+      database
+        .prepare(
+          "SELECT attempt_id, job_id, attempt_number, state, outcome_code FROM attempts ORDER BY attempt_id",
+        )
+        .all(),
+      attemptsBefore,
+    );
+    assert.equal(tableExists(database, "automatic_retries"), true);
+    assert.equal(
+      (
+        database
+          .prepare("SELECT count(*) AS count FROM automatic_retries")
+          .get() as { readonly count: number }
+      ).count,
+      0,
+    );
+    for (const name of [
+      "automatic_retries_one_pending_per_job",
+      "automatic_retries_pending_eligibility",
+      "automatic_retries_attempt_valid",
+      "automatic_retries_evidence_immutable",
+      "automatic_retries_claim_immutable",
+      "automatic_retries_history_retained",
+    ]) {
+      assert.ok(
+        database
+          .prepare("SELECT 1 FROM sqlite_schema WHERE name = ?")
+          .get(name) !== undefined,
+      );
+    }
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 19);
+});
+
+test("a failed schema version 19 automatic Retry migration rolls back its complete evidence schema", async (t) => {
+  const installation = await createInstallation();
+  await createVersion19Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep(step) {
+        if (step.toVersion === 20) {
+          throw new Error("deterministic automatic Retry migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(database, "automatic_retries"), false);
+    assert.equal(inspectDatabase(installation.databasePath).version, 19);
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 19);
 });
 
 test("a failed schema version 18 Execution-timeout migration rolls back its complete intent schema", async (t) => {

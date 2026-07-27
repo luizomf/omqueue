@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 19 and the oldest supported existing baseline is
+The current schema version is 20 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, 17-to-18, and 18-to-19 steps. Existing supported databases are
-upgraded to version 19 in one transaction and gain
+16-to-17, 17-to-18, 18-to-19, and 19-to-20 steps. Existing supported databases
+are upgraded to version 20 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -72,8 +72,11 @@ active Cancellation requests and immutable Cancellation outcomes. The 18-to-19
 step preserves populated structured history while adding ownership-fenced,
 durable optional Execution-timeout intent and immutable timeout resolution;
 active predecessor Attempts recover timeout timing from their immutable Job
-snapshots. A database already at version 19 is opened idempotently without
-another migration or backup.
+snapshots. The 19-to-20 step preserves populated version-19 Jobs, Attempts,
+Definitions, Schedules, Idempotency bindings, and Queue events while adding
+empty durable automatic-Retry eligibility and backoff history. A database
+already at version 20 is opened idempotently without another migration or
+backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -85,7 +88,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 19 fails before backup rotation, writable database
+A schema newer than version 20 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -558,13 +561,46 @@ revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
 
+## Automatic Retry and Dead Letters
+
+The default immutable Retry policy is `maxAttempts: 1`, so an ordinary failed
+Attempt leaves its Job in `failed` with `deadLetter: true` and no automatic
+progress. A Dead Letter is not another Job state. A larger `maxAttempts` allows
+only ordinary `COMMAND_EXITED_NONZERO` and `COMMAND_TERMINATED_BY_SIGNAL`
+outcomes, plus confirmed `EXECUTION_TIMED_OUT`, to schedule another Attempt.
+Cancellation, `unknown`, command-start failure, Output or Result limit failure,
+invalid Result publication, and every other mechanical classification remain
+terminal regardless of unused budget. OMQueue never classifies Retry from exit
+code meaning, diagnostic text, Output, Result contents, or Workflow meaning.
+
+The first Retry waits 5,000 milliseconds. Each later delay doubles until the
+300,000-millisecond cap, with no jitter or configurable backoff fields. The Job
+uses public state `retry_wait`, and finalization atomically persists the failed
+Attempt plus the next Attempt number, exact UTC `eligibleAt`, and `delayMs`.
+`JOB_RETRY_SCHEDULED` represents an ordinary retryable failure;
+`JOB_TIMED_OUT` carries the same Retry evidence for a confirmed timeout. Once
+the wait expires, one Dispatcher claim atomically marks that Retry claimed,
+creates the next immutable Attempt on the same Job and snapshot, and changes the
+Job to `running`. Exhausting the immutable budget leaves all Attempts unchanged
+and the Job as an inspectable failed Dead Letter.
+
+A live daemon anchors each pending wait to monotonic time, so UTC clock movement
+does not shorten or extend it. At startup, OMQueue reconstructs remaining time
+once from durable UTC evidence, bounded by the stored delay, and resumes a new
+monotonic measurement. An already elapsed eligibility instant is immediately
+eligible, but Dispatch still begins only after Attempt recovery and Schedule
+accounting. Capacity and Concurrency-key checks remain part of the same claim;
+a Retry cannot overlap another active Attempt for its Job or bypass a reserved
+key.
+
 ## Dispatcher admission
 
 After startup recovery and Schedule accounting, the Dispatcher claims eligible
-queued Jobs by `queuedAt` ascending and then stable `jobId` ascending. It has no
-priority or preemption. A queued Job whose captured literal Concurrency key is
-already reserved is skipped without preventing a later unrelated eligible Job
-from being claimed.
+Jobs by their initial `queuedAt` or automatic-Retry `eligibleAt`, then stable
+`jobId`. A `retry_wait` Job is ineligible until its monotonic deadline expires.
+It has no priority or preemption. An eligible Job whose captured literal
+Concurrency key is already reserved is skipped without preventing a later
+unrelated eligible Job from being claimed.
 
 The loaded `dispatcher.capacity` is one global bound over active Attempts plus
 unresolved Execution holds. Each SQLite claim rechecks that bound and the
@@ -644,8 +680,9 @@ The supervisor atomically publishes one private ownership-fenced terminal packet
 for mechanical success or ordinary failure, including the two Output artifact
 identities, exact terminal byte counts, and a null or validated Result reference.
 Only the daemon converts matching evidence into one immutable Attempt outcome,
-terminal Output and Result metadata, terminal Job state, and one `JOB_SUCCEEDED`
-or `JOB_FAILED` Queue event. A stale or mismatched ownership fence or artifact association cannot finalize the Attempt.
+terminal Output and Result metadata, a durable Job transition, and one terminal
+or automatic-Retry Queue event. A stale or mismatched ownership fence or
+artifact association cannot finalize the Attempt.
 An exact duplicate packet or a packet retained while the daemon was unavailable
 is collected idempotently: replay produces no second transition or terminal
 Queue event. The packet remains private mechanical evidence rather than Queue
@@ -682,14 +719,14 @@ supervisor. The supervisor uses the loaded
 `SIGTERM`, monotonic grace, forced `SIGKILL`, and whole-process-group completion
 boundary as active Cancellation. The supervisor never writes SQLite.
 
-Confirmed timeout termination leaves the Job terminal `failed`, exposes the
-Attempt as `timed_out` with outcome `EXECUTION_TIMED_OUT`, and appends one
-`JOB_TIMED_OUT` event. `job inspect` also exposes `executionTimeout` with its
-request and Attempt identities, `timeoutMs`, `startedAt`, `requestedAt`, status,
-`signalDeliveredAt`, `resolvedAt`, and `automaticRetryEligible`. The latter is
-true only for an ordinary confirmed timeout whose immutable Retry policy permits
-another automatic Attempt. Retry scheduling, backoff, `retry_wait`, and the
-additional Attempt remain deferred.
+Confirmed timeout termination exposes the Attempt as `timed_out` with outcome
+`EXECUTION_TIMED_OUT` and appends one `JOB_TIMED_OUT` event. When the immutable
+Retry policy permits another Attempt, the Job enters `retry_wait` and that event
+includes the exact eligibility instant, delay, and next Attempt number;
+otherwise the Job becomes a failed Dead Letter. `job inspect` also exposes
+`executionTimeout` with its request and Attempt identities, `timeoutMs`,
+`startedAt`, `requestedAt`, status, `signalDeliveredAt`, `resolvedAt`, and
+`automaticRetryEligible`.
 
 Terminal completion before timeout control is durably requested resolves the
 recorded limit as `not_reached`. Natural command completion observed after the
@@ -799,9 +836,10 @@ and artifact-retention consumers. Startup performs this transition before
 becoming ready; runtime stale-lease reconciliation performs the same transition.
 The Job is never redelivered.
 
-Automatic Retry scheduling remains later delivery work.
-
-`job inspect` returns the immutable Job summary and its Attempts ordered by
+`job inspect` returns the immutable Job summary, a derived `deadLetter` marker,
+and durable automatic-Retry history. Each Retry record identifies the failed
+Attempt, failed and next Attempt numbers, exact `eligibleAt`, deterministic
+`delayMs`, and eventual `claimedAt`. It also returns Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
 outcome code, diagnostic, exit code, and signal when terminal. It also returns
 the current active Cancellation request and immutable late, cancelled,

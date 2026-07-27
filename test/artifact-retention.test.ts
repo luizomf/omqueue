@@ -752,6 +752,14 @@ test("schema v16 late evidence gains readable retained metadata and later collec
   const version16 = new DatabaseSync(domain.databasePath);
   try {
     version16.exec(`
+      DROP TRIGGER automatic_retries_history_retained;
+      DROP TRIGGER automatic_retries_claim_immutable;
+      DROP TRIGGER automatic_retries_evidence_immutable;
+      DROP TRIGGER automatic_retries_attempt_valid;
+      DROP INDEX automatic_retries_pending_eligibility;
+      DROP INDEX automatic_retries_one_pending_per_job;
+      DROP TABLE automatic_retries;
+      DELETE FROM omqueue_schema_migrations WHERE version = 20;
       DROP TRIGGER attempt_execution_timeouts_resolution_immutable;
       DROP TRIGGER attempt_execution_timeouts_association_immutable;
       DROP INDEX attempt_execution_timeouts_requested;

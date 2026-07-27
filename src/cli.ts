@@ -943,6 +943,12 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
       ? "Origin: manual.\n"
       : `Origin: Schedule ${job.origin.scheduleId} revision ${job.origin.scheduleRevision} Occurrence ${job.origin.occurrenceId} localMinute=${job.origin.localMinute} timeZone=${job.origin.timeZone} scheduledAt=${job.origin.scheduledAt} latenessMs=${job.origin.latenessMs}.\n`,
   );
+  io.stdout.write(`Dead Letter: ${inspection.deadLetter ? "yes" : "no"}.\n`);
+  for (const retry of inspection.automaticRetries) {
+    io.stdout.write(
+      `Automatic Retry: failedAttemptId=${retry.failedAttemptId} failedAttemptNumber=${retry.failedAttemptNumber} nextAttemptNumber=${retry.nextAttemptNumber} eligibleAt=${retry.eligibleAt} delayMs=${retry.delayMs} claimedAt=${retry.claimedAt ?? "pending"}\n`,
+    );
+  }
   if (inspection.cancellation !== null) {
     const cancellation = inspection.cancellation;
     io.stdout.write(
