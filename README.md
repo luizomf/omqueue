@@ -27,7 +27,11 @@ Restart detects adapter-manifest drift without rewriting Host configuration.
 Removal refuses while any Attempt is active and preserves all durable Queue
 state.
 
-In another process, query the production owner-private protocol through the CLI:
+In another process, query the production owner-private protocol through the CLI.
+Run `node dist/src/bin.js --help` for grouped commands or append `--help` to any
+command or operation for deterministic contextual help; help never contacts the
+daemon. Human output is the default, while explicit `--json` provides stable
+structured output for automation and models.
 
 ```sh
 node dist/src/bin.js status
@@ -52,7 +56,8 @@ node dist/src/bin.js schedule list --limit 25 --json
 node dist/src/bin.js schedule revisions <schedule-id> --json
 node dist/src/bin.js schedule export <schedule-id> [revision]
 node dist/src/bin.js trigger <definition-id> input.json --idempotency-key <key> --json
-node dist/src/bin.js job inspect <job-id> --json
+node dist/src/bin.js job inspect <job-id>
+node dist/src/bin.js output read <artifact-id> --raw
 node dist/src/bin.js event catch-up --limit 50 --json
 node dist/src/bin.js watch [--cursor <cursor>] --json
 ```

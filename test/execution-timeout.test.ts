@@ -462,8 +462,8 @@ test("elapsed monotonic Execution timeouts confirm graceful, forced, descendant,
     installation.env,
   );
   assert.equal(cli.code, 0, cli.stderr);
-  assert.match(cli.stdout, /Execution timeout: status=timed_out/u);
-  assert.match(cli.stdout, /outcome=EXECUTION_TIMED_OUT/u);
+  assert.match(cli.stdout, /Execution timeout\n  Status: timed_out/u);
+  assert.match(cli.stdout, /Outcome: EXECUTION_TIMED_OUT/u);
   const jsonCli = await runCli(
     [
       "job",

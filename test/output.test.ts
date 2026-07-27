@@ -531,6 +531,23 @@ test("Output preserves separate arbitrary bytes through summaries, protocol curs
   assert.equal(humanInspect.stdout.includes(Buffer.from([0xc2, 0x9b])), false);
   assert.match(humanInspect.stdout.toString("utf8"), /\\u001b\[31m/u);
   assert.match(humanInspect.stdout.toString("utf8"), /\\u009b31m/u);
+  assert.match(
+    humanInspect.stdout.toString("utf8"),
+    new RegExp(
+      `stdout:\\n      Artifact: ${attempt.output.stdout.artifactId}\\n` +
+        `      Read full: omqueue output read ${attempt.output.stdout.artifactId} --raw`,
+      "u",
+    ),
+  );
+  assert.match(
+    humanInspect.stdout.toString("utf8"),
+    new RegExp(
+      `stderr:\\n      Artifact: ${attempt.output.stderr.artifactId}\\n` +
+        `      Read full: omqueue output read ${attempt.output.stderr.artifactId} --raw`,
+      "u",
+    ),
+  );
+  assert.match(humanInspect.stdout.toString("utf8"), /Attempt 1\n  ID:/u);
   assert.equal(
     humanInspect.stdout.includes(Buffer.from([0xff, 0x00, 0xfe])),
     false,

@@ -1018,6 +1018,12 @@ currently available snapshot and does not claim terminal completion.
 omqueue job inspect <job-id> [--json]
 ```
 
+Human output groups Job, Attempt, Output, and Result evidence into indented
+sections. Each available stdout and stderr view shows its artifact identity and
+a directly copyable `omqueue output read <artifact-id> --raw` action; expired
+views retain metadata and instead show the required next action. JSON output
+retains the stable protocol shape.
+
 A valid ownership-fenced Terminal packet arriving after an unknown transition
 is attached atomically as late mechanical evidence, including terminal Output
 metadata and optional Result. It releases an active hold and appends one
@@ -1074,6 +1080,20 @@ terminal. A cursor exactly equal to `totalBytes` succeeds with an empty UTF-8
 payload. A cursor beyond it fails with `OUTPUT_CURSOR_OUT_OF_RANGE`; an unknown
 identity fails with `OUTPUT_ARTIFACT_NOT_FOUND`. Neither diagnostic discloses a
 filesystem path.
+
+Top-level and contextual help are available without a running Queue and always
+use deterministic human presentation:
+
+```sh
+omqueue --help
+omqueue output --help
+omqueue output read --help
+```
+
+Bare `omqueue` is equivalent to `omqueue --help`; successful help writes to
+stdout and exits zero. Invalid usage remains `CLI_USAGE_INVALID` and directs the
+caller to the nearest contextual help instead of embedding the complete command
+catalog in Diagnostic evidence.
 
 The production CLI exposes one safe chunk by default or under `--json`:
 
