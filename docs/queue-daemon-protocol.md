@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 18 and the oldest supported existing baseline is
+The current schema version is 19 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, and 17-to-18 steps. Existing supported databases are upgraded to version 18 in
-one transaction and gain
+16-to-17, 17-to-18, and 18-to-19 steps. Existing supported databases are
+upgraded to version 19 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -67,10 +67,13 @@ local calendar minute and a unique Schedule/local-minute/time-zone identity for
 recurring DST decisions. The 16-to-17 step preserves all structured history and
 Idempotency bindings while adding durable artifact expiry and compact retained
 size and digest metadata. Startup derives that metadata for existing attached
-late Terminal evidence before serving inspection. The 17-to-18 step preserves
-all prior state while adding ownership-fenced active Cancellation requests and
-immutable Cancellation outcomes. A database already at version 18 is opened
-idempotently without another migration or backup.
+late Terminal evidence before serving inspection. The 17-to-18 step preserves all prior state while adding ownership-fenced
+active Cancellation requests and immutable Cancellation outcomes. The 18-to-19
+step preserves populated structured history while adding ownership-fenced,
+durable optional Execution-timeout intent and immutable timeout resolution;
+active predecessor Attempts recover timeout timing from their immutable Job
+snapshots. A database already at version 19 is opened idempotently without
+another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -82,7 +85,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 18 fails before backup rotation, writable database
+A schema newer than version 19 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -660,6 +663,48 @@ atomically published during graceful termination; an oversized Result remains
 null, while the earlier Output breach stays authoritative. Output and Result
 resource failures are deterministic and never automatically Retry.
 
+## Optional Execution timeout
+
+A Definition may omit `executionTimeoutMs`. Omission remains in the immutable
+Job snapshot and gives the Job no global, inferred, or guessed deadline. When
+present, each claimed Attempt durably records the positive timeout duration and
+its exact UTC `startedAt` audit instant. The daemon measures the live remaining
+duration with monotonic time; after daemon restart it subtracts UTC elapsed time
+from the durable duration and then resumes monotonic measurement. This avoids
+restricting a valid positive safe-integer duration to the JavaScript `Date`
+range. An already elapsed timeout becomes immediately eligible for control.
+
+At expiry, the Queue daemon first persists one ownership-fenced mechanical
+Execution-timeout request and appends `JOB_EXECUTION_TIMEOUT_REQUESTED`, then
+writes structured private control evidence for the matching independent Attempt
+supervisor. The supervisor uses the loaded
+`supervision.cancellationGraceMs` interval and the same verified graceful
+`SIGTERM`, monotonic grace, forced `SIGKILL`, and whole-process-group completion
+boundary as active Cancellation. The supervisor never writes SQLite.
+
+Confirmed timeout termination leaves the Job terminal `failed`, exposes the
+Attempt as `timed_out` with outcome `EXECUTION_TIMED_OUT`, and appends one
+`JOB_TIMED_OUT` event. `job inspect` also exposes `executionTimeout` with its
+request and Attempt identities, `timeoutMs`, `startedAt`, `requestedAt`, status,
+`signalDeliveredAt`, `resolvedAt`, and `automaticRetryEligible`. The latter is
+true only for an ordinary confirmed timeout whose immutable Retry policy permits
+another automatic Attempt. Retry scheduling, backoff, `retry_wait`, and the
+additional Attempt remain deferred.
+
+Terminal completion before timeout control is durably requested resolves the
+recorded limit as `not_reached`. Natural command completion observed after the
+request but before timeout signal delivery keeps its actual success or failure
+and resolves the timeout as `late`. A fixed
+`OUTPUT_LIMIT_EXCEEDED`, `RESULT_LIMIT_EXCEEDED`, or
+`RESULT_PUBLICATION_INVALID` remains authoritative after timeout signal delivery
+and resolves the timeout as `superseded`; neither case is automatically Retry
+eligible. If termination cannot be confirmed, the Attempt and Job become
+immutable `unknown`, the timeout resolves as `unknown`,
+`JOB_EXECUTION_UNKNOWN` is appended, and a non-expiring Execution hold continues
+to reserve capacity, Concurrency key, Schedule overlap, and artifacts. Timing
+out does not imply rollback and is independent of Schedule lateness, leases,
+reconciliation windows, operator Cancellation, and Workflow meaning.
+
 ## Active Cancellation
 
 Active work is cancelled through one durable Queue operation:
@@ -754,7 +799,7 @@ and artifact-retention consumers. Startup performs this transition before
 becoming ready; runtime stale-lease reconciliation performs the same transition.
 The Job is never redelivered.
 
-Execution timeout and Retry engines remain later delivery work.
+Automatic Retry scheduling remains later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical

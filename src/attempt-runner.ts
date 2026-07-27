@@ -9,6 +9,8 @@ import {
   attemptCancellationRequestPath,
   attemptControlAcknowledgementPath,
   attemptControlRequestPath,
+  attemptExecutionTimeoutAcknowledgementPath,
+  attemptExecutionTimeoutRequestPath,
   attemptSupervisorPath,
   COMMAND_PATH,
   ensureAttemptRuntimeDirectory,
@@ -16,9 +18,12 @@ import {
   isTerminalPacketFileName,
   publishAttemptCancellationControlRequest,
   publishAttemptControlRequest,
+  publishAttemptExecutionTimeoutControlRequest,
   readAttemptCancellationControlAcknowledgement,
   readAttemptCancellationControlRequest,
   readAttemptControlAcknowledgement,
+  readAttemptExecutionTimeoutControlAcknowledgement,
+  readAttemptExecutionTimeoutControlRequest,
   readAttemptSupervisorRecord,
   readTerminalAttemptPacket,
   writeAttemptLaunch,
@@ -95,6 +100,18 @@ async function collectTerminalPackets(
             packet.attemptId,
           ),
         ).catch(() => undefined),
+        unlink(
+          attemptExecutionTimeoutRequestPath(
+            runtimeDirectory,
+            packet.attemptId,
+          ),
+        ).catch(() => undefined),
+        unlink(
+          attemptExecutionTimeoutAcknowledgementPath(
+            runtimeDirectory,
+            packet.attemptId,
+          ),
+        ).catch(() => undefined),
       ]);
     }
   }
@@ -119,6 +136,35 @@ async function collectCancellationAcknowledgements(
           attemptCancellationRequestPath(
             runtimeDirectory,
             cancellation.attemptId,
+          ),
+        ).catch(() => undefined),
+      ]);
+    }
+  }
+}
+
+async function collectExecutionTimeoutAcknowledgements(
+  state: QueueState,
+  runtimeDirectory: string,
+): Promise<void> {
+  for (const timeout of state.listActiveExecutionTimeouts?.() ?? []) {
+    if (timeout.status !== "requested") continue;
+    const acknowledgementPath = attemptExecutionTimeoutAcknowledgementPath(
+      runtimeDirectory,
+      timeout.attemptId,
+    );
+    const acknowledgement =
+      await readAttemptExecutionTimeoutControlAcknowledgement(
+        acknowledgementPath,
+      );
+    if (acknowledgement === undefined) continue;
+    if (state.reconcileExecutionTimeoutUnknown?.(acknowledgement)) {
+      await Promise.all([
+        unlink(acknowledgementPath).catch(() => undefined),
+        unlink(
+          attemptExecutionTimeoutRequestPath(
+            runtimeDirectory,
+            timeout.attemptId,
           ),
         ).catch(() => undefined),
       ]);
@@ -155,6 +201,42 @@ async function signalActiveCancellations(
       jobId: cancellation.jobId,
       ownershipFence: cancellation.ownershipFence,
       requestedAt: cancellation.requestedAt,
+    });
+  }
+}
+
+async function signalActiveExecutionTimeouts(
+  state: QueueState,
+  runtimeDirectory: string,
+  records: ReadonlyMap<string, AttemptSupervisorRecord>,
+): Promise<void> {
+  for (const timeout of state.listActiveExecutionTimeouts?.() ?? []) {
+    if (timeout.status !== "requested" || timeout.requestedAt === null)
+      continue;
+    const record = records.get(timeout.attemptId);
+    if (
+      record === undefined ||
+      record.jobId !== timeout.jobId ||
+      record.ownershipFence !== timeout.ownershipFence ||
+      !(await supervisorIsAlive(record))
+    ) {
+      continue;
+    }
+    const path = attemptExecutionTimeoutRequestPath(
+      runtimeDirectory,
+      timeout.attemptId,
+    );
+    const existing = await readAttemptExecutionTimeoutControlRequest(path);
+    if (existing?.requestId === timeout.requestId) continue;
+    await publishAttemptExecutionTimeoutControlRequest(path, {
+      formatVersion: 1,
+      operation: "execution-timeout",
+      requestId: timeout.requestId,
+      attemptId: timeout.attemptId,
+      jobId: timeout.jobId,
+      ownershipFence: timeout.ownershipFence,
+      timeoutMs: timeout.timeoutMs,
+      requestedAt: timeout.requestedAt,
     });
   }
 }
@@ -280,6 +362,7 @@ export async function recoverAttemptSupervisors(
   const wait = options.wait ?? delay;
   await collectTerminalPackets(state, runtimeDirectory);
   await collectCancellationAcknowledgements(state, runtimeDirectory);
+  await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
   const deadline = monotonicNow() + supervision.reconciliationWindowMs;
   const pending = new Map<string, PendingReconnect>();
   const reconnected = new Set<string>();
@@ -287,6 +370,7 @@ export async function recoverAttemptSupervisors(
   for (;;) {
     await collectTerminalPackets(state, runtimeDirectory);
     await collectCancellationAcknowledgements(state, runtimeDirectory);
+    await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
     const active = state.listActiveAttemptLeases();
     if (active.length === 0) return;
     const currentActiveIds = new Set(
@@ -338,6 +422,7 @@ export async function recoverAttemptSupervisors(
     if (remaining === 0) {
       await collectTerminalPackets(state, runtimeDirectory);
       await collectCancellationAcknowledgements(state, runtimeDirectory);
+      await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
       const unresolved = state.listActiveAttemptLeases();
       for (const attempt of unresolved) {
         if (activeIds.has(attempt.attemptId)) {
@@ -367,6 +452,38 @@ export function startAttemptRunner(
   const observedHeartbeats = new Map<string, ObservedHeartbeat>();
   const pendingReconnects = new Map<string, PendingReconnect>();
   const reconciliationDeadlines = new Map<string, number>();
+  const executionTimeoutDeadlines = new Map<string, number>();
+
+  const requestElapsedExecutionTimeouts = (): void => {
+    const active = state.listActiveExecutionTimeouts?.() ?? [];
+    const activeIds = new Set(active.map((timeout) => timeout.attemptId));
+    for (const attemptId of executionTimeoutDeadlines.keys()) {
+      if (!activeIds.has(attemptId))
+        executionTimeoutDeadlines.delete(attemptId);
+    }
+    const monotonic = monotonicNow();
+    const utcNow = (clock?.now() ?? new Date()).getTime();
+    for (const timeout of active) {
+      if (timeout.status === "requested") continue;
+      const elapsedBeforeThisRunner = Math.max(
+        0,
+        utcNow - Date.parse(timeout.startedAt),
+      );
+      const deadline =
+        executionTimeoutDeadlines.get(timeout.attemptId) ??
+        monotonic + Math.max(0, timeout.timeoutMs - elapsedBeforeThisRunner);
+      executionTimeoutDeadlines.set(timeout.attemptId, deadline);
+      if (monotonic < deadline) continue;
+      if (
+        state.requestExecutionTimeout?.(
+          timeout.attemptId,
+          timeout.ownershipFence,
+        )
+      ) {
+        executionTimeoutDeadlines.delete(timeout.attemptId);
+      }
+    }
+  };
 
   const reconcileSupervisors = async (
     runtimeDirectory: string,
@@ -452,6 +569,12 @@ export function startAttemptRunner(
   const launchOne = async (): Promise<void> => {
     const claimed = state.claimNextQueuedJob();
     if (claimed === undefined) return;
+    if (typeof claimed.executionTimeoutMs === "number") {
+      executionTimeoutDeadlines.set(
+        claimed.attemptId,
+        monotonicNow() + claimed.executionTimeoutMs,
+      );
+    }
     const resolution = resolveDefinitionCommand(
       claimed.command,
       readinessContext,
@@ -492,12 +615,12 @@ export function startAttemptRunner(
       const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
       await collectTerminalPackets(state, runtimeDirectory);
       await collectCancellationAcknowledgements(state, runtimeDirectory);
+      await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
       await reconcileSupervisors(runtimeDirectory);
-      await signalActiveCancellations(
-        state,
-        runtimeDirectory,
-        await readSupervisorRecords(runtimeDirectory),
-      );
+      requestElapsedExecutionTimeouts();
+      const records = await readSupervisorRecords(runtimeDirectory);
+      await signalActiveCancellations(state, runtimeDirectory, records);
+      await signalActiveExecutionTimeouts(state, runtimeDirectory, records);
       await launchOne();
     } catch {
       // A claimed Job remains running and fenced. A later tick or daemon

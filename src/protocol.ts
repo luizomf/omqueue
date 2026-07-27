@@ -65,6 +65,7 @@ import {
   type DurableAttempt,
   type DurableJob,
   type ExecutionHoldReleaseResult,
+  type ExecutionTimeout,
   type JobInspection,
   type TriggerValidationPage,
 } from "./trigger.js";
@@ -4449,6 +4450,7 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
     (value.state !== "running" &&
       value.state !== "succeeded" &&
       value.state !== "failed" &&
+      value.state !== "timed_out" &&
       value.state !== "cancelled" &&
       value.state !== "unknown") ||
     !isExactUtcInstant(value.claimedAt) ||
@@ -4474,6 +4476,19 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
       value.outcome.exitSignal === null &&
       (value.lateEvidence === undefined ||
         isLateTerminalEvidence(value.lateEvidence))
+    );
+  }
+  if (value.state === "timed_out") {
+    return (
+      value.outcome.code === "EXECUTION_TIMED_OUT" &&
+      typeof value.outcome.diagnostic === "string" &&
+      value.outcome.diagnostic.length > 0 &&
+      (value.outcome.exitCode === null ||
+        (Number.isSafeInteger(value.outcome.exitCode) &&
+          (value.outcome.exitCode as number) >= 0)) &&
+      (value.outcome.exitSignal === null ||
+        (typeof value.outcome.exitSignal === "string" &&
+          value.outcome.exitSignal.length > 0))
     );
   }
   if (value.state === "cancelled") {
@@ -4596,6 +4611,33 @@ function isCancellationRequest(value: unknown): value is CancellationRequest {
   );
 }
 
+function isExecutionTimeout(value: unknown): value is ExecutionTimeout {
+  return (
+    isRecord(value) &&
+    typeof value.requestId === "string" &&
+    value.requestId.length > 0 &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0 &&
+    typeof value.jobId === "string" &&
+    value.jobId.length > 0 &&
+    isPositiveSafeInteger(value.timeoutMs) &&
+    isExactUtcInstant(value.startedAt) &&
+    (value.requestedAt === null || isExactUtcInstant(value.requestedAt)) &&
+    (value.status === "pending" ||
+      value.status === "requested" ||
+      value.status === "not_reached" ||
+      value.status === "late" ||
+      value.status === "timed_out" ||
+      value.status === "superseded" ||
+      value.status === "unknown") &&
+    (value.signalDeliveredAt === null ||
+      isExactUtcInstant(value.signalDeliveredAt)) &&
+    (value.resolvedAt === null || isExactUtcInstant(value.resolvedAt)) &&
+    (value.automaticRetryEligible === null ||
+      typeof value.automaticRetryEligible === "boolean")
+  );
+}
+
 function isExecutionHold(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -4622,7 +4664,10 @@ function isJobInspection(value: unknown): value is JobInspection {
     Array.isArray(value.attempts) &&
     value.attempts.every((attempt) => isDurableAttempt(attempt)) &&
     (value.executionHold === null || isExecutionHold(value.executionHold)) &&
-    (value.cancellation === null || isCancellationRequest(value.cancellation))
+    (value.cancellation === null ||
+      isCancellationRequest(value.cancellation)) &&
+    (value.executionTimeout === null ||
+      isExecutionTimeout(value.executionTimeout))
   );
 }
 

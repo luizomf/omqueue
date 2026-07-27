@@ -437,7 +437,10 @@ function attemptLeaseHeartbeat(
   databasePath: string,
   attemptId: string,
 ): string | null {
-  const database = new DatabaseSync(databasePath, { readOnly: true });
+  const database = new DatabaseSync(databasePath, {
+    readOnly: true,
+    timeout: 5_000,
+  });
   try {
     const row = database
       .prepare(

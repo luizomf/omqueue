@@ -949,6 +949,12 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
       `Cancellation: status=${cancellation.status} requestId=${cancellation.requestId} attemptId=${cancellation.attemptId} requestedAt=${cancellation.requestedAt} signalDeliveredAt=${cancellation.signalDeliveredAt ?? "none"} resolvedAt=${cancellation.resolvedAt ?? "none"}\n`,
     );
   }
+  if (inspection.executionTimeout !== null) {
+    const timeout = inspection.executionTimeout;
+    io.stdout.write(
+      `Execution timeout: status=${timeout.status} requestId=${timeout.requestId} attemptId=${timeout.attemptId} timeoutMs=${timeout.timeoutMs} startedAt=${timeout.startedAt} requestedAt=${timeout.requestedAt ?? "none"} signalDeliveredAt=${timeout.signalDeliveredAt ?? "none"} resolvedAt=${timeout.resolvedAt ?? "none"} automaticRetryEligible=${timeout.automaticRetryEligible ?? "pending"}\n`,
+    );
+  }
   if (inspection.executionHold !== null) {
     const hold = inspection.executionHold;
     io.stdout.write(

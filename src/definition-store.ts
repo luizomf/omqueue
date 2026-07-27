@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   parseTerminalAttemptPacket,
   type AttemptCancellationControlAcknowledgement,
+  type AttemptExecutionTimeoutControlAcknowledgement,
   type TerminalAttemptPacket,
 } from "./attempt-protocol.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
@@ -64,6 +65,7 @@ import {
   type DurableJob,
   type ExecutionHold,
   type ExecutionHoldReleaseResult,
+  type ExecutionTimeout,
   type JobInspection,
   type JobState,
   type LateTerminalEvidence,
@@ -508,6 +510,27 @@ interface CancellationRow {
     "requested" | "late" | "cancelled" | "superseded" | "unknown";
 }
 
+interface ExecutionTimeoutRow {
+  readonly request_id: string;
+  readonly attempt_id: string;
+  readonly job_id: string;
+  readonly ownership_fence: string;
+  readonly timeout_ms: number;
+  readonly started_at: string;
+  readonly requested_at: string | null;
+  readonly signal_delivered_at: string | null;
+  readonly resolved_at: string | null;
+  readonly disposition:
+    | "pending"
+    | "requested"
+    | "not_reached"
+    | "late"
+    | "timed_out"
+    | "superseded"
+    | "unknown";
+  readonly automatic_retry_eligible: number | null;
+}
+
 interface AttemptFinalizationRow extends AttemptRow {
   readonly definition_id: string;
   readonly definition_revision: number;
@@ -530,6 +553,17 @@ export interface ActiveCancellation {
   readonly requestedAt: string;
 }
 
+export interface ActiveExecutionTimeout {
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+  readonly timeoutMs: number;
+  readonly startedAt: string;
+  readonly requestedAt: string | null;
+  readonly status: "pending" | "requested";
+}
+
 export interface ClaimedAttempt {
   readonly attemptId: string;
   readonly jobId: string;
@@ -542,6 +576,7 @@ export interface ClaimedAttempt {
   readonly resultArtifactByteLimit: number;
   readonly cancellationGraceMs: number;
   readonly leaseHeartbeatMs: number;
+  readonly executionTimeoutMs: number | null;
   readonly outputArtifacts: {
     readonly stdout: string;
     readonly stderr: string;
@@ -739,11 +774,16 @@ export interface QueueState {
   claimNextQueuedJob(): ClaimedAttempt | undefined;
   listActiveAttemptLeases(): readonly ActiveAttemptLease[];
   listActiveCancellations(): readonly ActiveCancellation[];
+  listActiveExecutionTimeouts(): readonly ActiveExecutionTimeout[];
+  requestExecutionTimeout(attemptId: string, ownershipFence: string): boolean;
   listActiveExecutionHolds(): readonly ExecutionHold[];
   heartbeatAttemptLease(attemptId: string, ownershipFence: string): boolean;
   reconcileAttemptUnknown(attemptId: string, ownershipFence: string): boolean;
   reconcileCancellationUnknown(
     acknowledgement: AttemptCancellationControlAcknowledgement,
+  ): boolean;
+  reconcileExecutionTimeoutUnknown(
+    acknowledgement: AttemptExecutionTimeoutControlAcknowledgement,
   ): boolean;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
@@ -1581,6 +1621,59 @@ function durableCancellation(row: CancellationRow): CancellationRequest {
   };
 }
 
+function durableExecutionTimeout(row: ExecutionTimeoutRow): ExecutionTimeout {
+  if (
+    row.disposition !== "pending" &&
+    row.disposition !== "requested" &&
+    row.disposition !== "not_reached" &&
+    row.disposition !== "late" &&
+    row.disposition !== "timed_out" &&
+    row.disposition !== "superseded" &&
+    row.disposition !== "unknown"
+  ) {
+    throw malformedDefinitionState(
+      "executionTimeout/status",
+      "unknown Execution timeout disposition",
+    );
+  }
+  return {
+    requestId: row.request_id,
+    attemptId: row.attempt_id,
+    jobId: row.job_id,
+    timeoutMs: parsePositiveSafeInteger(
+      row.timeout_ms,
+      "executionTimeout/timeoutMs",
+    ),
+    startedAt: parseExactUtcInstant(
+      row.started_at,
+      "executionTimeout/startedAt",
+    ),
+    requestedAt:
+      row.requested_at === null
+        ? null
+        : parseExactUtcInstant(
+            row.requested_at,
+            "executionTimeout/requestedAt",
+          ),
+    status: row.disposition,
+    signalDeliveredAt:
+      row.signal_delivered_at === null
+        ? null
+        : parseExactUtcInstant(
+            row.signal_delivered_at,
+            "executionTimeout/signalDeliveredAt",
+          ),
+    resolvedAt:
+      row.resolved_at === null
+        ? null
+        : parseExactUtcInstant(row.resolved_at, "executionTimeout/resolvedAt"),
+    automaticRetryEligible:
+      row.automatic_retry_eligible === null
+        ? null
+        : row.automatic_retry_eligible === 1,
+  };
+}
+
 function durableExecutionHold(row: ExecutionHoldRow): ExecutionHold {
   const releaseReason = row.release_reason;
   if (
@@ -1693,6 +1786,7 @@ function durableAttempt(
   unknown?: UnknownOutcomeRow,
   lateEvidence?: LateEvidenceRow,
   cancellation?: CancellationRow,
+  executionTimeout?: ExecutionTimeoutRow,
 ): DurableAttempt {
   const state =
     unknown === undefined ? parseAttemptState(row.state) : "unknown";
@@ -1850,6 +1944,24 @@ function durableAttempt(
     );
   }
   const outcomeCode = parseAttemptOutcomeCode(row.outcome_code);
+  if (executionTimeout?.disposition === "timed_out") {
+    return {
+      attemptId,
+      jobId,
+      attemptNumber,
+      state: "timed_out",
+      claimedAt,
+      output,
+      result,
+      finishedAt: parseExactUtcInstant(row.finished_at, "attempt/finishedAt"),
+      outcome: {
+        code: "EXECUTION_TIMED_OUT",
+        diagnostic: `Execution exceeded its ${executionTimeout.timeout_ms}-millisecond timeout; termination of the owned Attempt process group was confirmed.`,
+        exitCode: row.exit_code,
+        exitSignal: row.exit_signal,
+      },
+    };
+  }
   if (cancellation?.disposition === "cancelled") {
     return {
       attemptId,
@@ -1947,6 +2059,7 @@ function packetMatchesTerminalAttempt(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
   cancellation?: CancellationRow,
+  executionTimeout?: ExecutionTimeoutRow,
 ): boolean {
   const terminalState =
     packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
@@ -1955,7 +2068,11 @@ function packetMatchesTerminalAttempt(
     packet.cancellation?.requestId === cancellation.request_id &&
     packet.cancellation.status === "cancelled"
       ? "cancelled"
-      : terminalState;
+      : executionTimeout?.disposition === "timed_out" &&
+          packet.executionTimeout?.requestId === executionTimeout.request_id &&
+          packet.executionTimeout.status === "timed_out"
+        ? "failed"
+        : terminalState;
   const outputMatches =
     attempt.output_capture === 0
       ? packet.output === undefined &&
@@ -1976,6 +2093,9 @@ function packetMatchesTerminalAttempt(
     attempt.exit_code === packet.exitCode &&
     attempt.exit_signal === packet.exitSignal &&
     attempt.diagnostic === packet.diagnostic &&
+    (executionTimeout?.disposition !== "timed_out" ||
+      (packet.executionTimeout?.requestId === executionTimeout.request_id &&
+        packet.executionTimeout.status === "timed_out")) &&
     outputMatches &&
     packetResultMatches(attempt, packet)
   );
@@ -3429,6 +3549,79 @@ export function openQueueState(
        SET signal_delivered_at = :signalDeliveredAt,
            resolved_at = :resolvedAt,
            disposition = :disposition
+     WHERE request_id = :requestId
+       AND attempt_id = :attemptId
+       AND ownership_fence = :ownershipFence
+       AND disposition = 'requested'
+  `);
+
+  const inspectExecutionTimeoutSql = database.prepare(`
+    SELECT request_id, attempt_id, job_id, ownership_fence, timeout_ms,
+           started_at, requested_at, signal_delivered_at, resolved_at,
+           disposition, automatic_retry_eligible
+      FROM attempt_execution_timeouts
+     WHERE job_id = ?
+     ORDER BY started_at DESC, request_id DESC
+     LIMIT 1
+  `);
+
+  const findExecutionTimeoutByAttemptSql = database.prepare(`
+    SELECT request_id, attempt_id, job_id, ownership_fence, timeout_ms,
+           started_at, requested_at, signal_delivered_at, resolved_at,
+           disposition, automatic_retry_eligible
+      FROM attempt_execution_timeouts
+     WHERE attempt_id = ?
+  `);
+
+  const activeExecutionTimeoutsSql = database.prepare(`
+    SELECT request_id AS requestId, attempt_id AS attemptId,
+           job_id AS jobId, ownership_fence AS ownershipFence,
+           timeout_ms AS timeoutMs, started_at AS startedAt,
+           requested_at AS requestedAt, disposition AS status
+      FROM attempt_execution_timeouts
+     WHERE disposition IN ('pending', 'requested')
+     ORDER BY started_at ASC, request_id ASC
+  `);
+
+  const insertExecutionTimeoutSql = database.prepare(`
+    INSERT INTO attempt_execution_timeouts (
+      request_id, attempt_id, job_id, ownership_fence, timeout_ms,
+      started_at, disposition
+    ) VALUES (
+      :requestId, :attemptId, :jobId, :ownershipFence, :timeoutMs,
+      :startedAt, 'pending'
+    )
+  `);
+
+  const requestExecutionTimeoutSql = database.prepare(`
+    UPDATE attempt_execution_timeouts
+       SET requested_at = :requestedAt,
+           disposition = 'requested'
+     WHERE attempt_id = :attemptId
+       AND ownership_fence = :ownershipFence
+       AND disposition = 'pending'
+       AND EXISTS (
+         SELECT 1 FROM attempts AS a
+          WHERE a.attempt_id = :attemptId AND a.state = 'running'
+       )
+  `);
+
+  const resolveUnelapsedExecutionTimeoutSql = database.prepare(`
+    UPDATE attempt_execution_timeouts
+       SET resolved_at = :resolvedAt,
+           disposition = 'not_reached',
+           automatic_retry_eligible = 0
+     WHERE attempt_id = :attemptId
+       AND ownership_fence = :ownershipFence
+       AND disposition = 'pending'
+  `);
+
+  const resolveExecutionTimeoutSql = database.prepare(`
+    UPDATE attempt_execution_timeouts
+       SET signal_delivered_at = :signalDeliveredAt,
+           resolved_at = :resolvedAt,
+           disposition = :disposition,
+           automatic_retry_eligible = :automaticRetryEligible
      WHERE request_id = :requestId
        AND attempt_id = :attemptId
        AND ownership_fence = :ownershipFence
@@ -5818,6 +6011,8 @@ export function openQueueState(
         ExecutionHoldRow | undefined;
       const cancellation = inspectCancellationSql.get(jobId) as
         CancellationRow | undefined;
+      const executionTimeout = inspectExecutionTimeoutSql.get(jobId) as
+        ExecutionTimeoutRow | undefined;
       return {
         job: durableJob(job),
         attempts: attempts.map((attempt) =>
@@ -5830,11 +6025,18 @@ export function openQueueState(
             cancellation?.attempt_id === attempt.attempt_id
               ? cancellation
               : undefined,
+            executionTimeout?.attempt_id === attempt.attempt_id
+              ? executionTimeout
+              : undefined,
           ),
         ),
         executionHold: hold === undefined ? null : durableExecutionHold(hold),
         cancellation:
           cancellation === undefined ? null : durableCancellation(cancellation),
+        executionTimeout:
+          executionTimeout === undefined
+            ? null
+            : durableExecutionTimeout(executionTimeout),
       };
     },
     requestActiveCancellation(jobId) {
@@ -6122,6 +6324,16 @@ export function openQueueState(
           attemptOutputByteLimit,
           resultArtifactByteLimit,
         });
+        if (payload.executionTimeoutMs !== undefined) {
+          insertExecutionTimeoutSql.run({
+            requestId: randomUUID(),
+            attemptId,
+            jobId: job.job_id,
+            ownershipFence,
+            timeoutMs: payload.executionTimeoutMs,
+            startedAt: now,
+          });
+        }
         database.exec("COMMIT");
         return {
           attemptId,
@@ -6140,6 +6352,7 @@ export function openQueueState(
             readinessContext.hostConfiguration.supervision.cancellationGraceMs,
           leaseHeartbeatMs:
             readinessContext.hostConfiguration.supervision.leaseHeartbeatMs,
+          executionTimeoutMs: payload.executionTimeoutMs ?? null,
           outputArtifacts: {
             stdout: stdoutArtifactId,
             stderr: stderrArtifactId,
@@ -6163,6 +6376,77 @@ export function openQueueState(
     },
     listActiveCancellations() {
       return activeCancellationsSql.all() as unknown as readonly ActiveCancellation[];
+    },
+    listActiveExecutionTimeouts() {
+      return activeExecutionTimeoutsSql.all() as unknown as readonly ActiveExecutionTimeout[];
+    },
+    requestExecutionTimeout(attemptId, ownershipFence) {
+      const requestedAt = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const timeout = findExecutionTimeoutByAttemptSql.get(attemptId) as
+          ExecutionTimeoutRow | undefined;
+        if (
+          timeout === undefined ||
+          timeout.ownership_fence !== ownershipFence
+        ) {
+          database.exec("COMMIT");
+          return false;
+        }
+        if (timeout.disposition !== "pending") {
+          database.exec("COMMIT");
+          return timeout.disposition === "requested";
+        }
+        const attempt = findAttemptSql.get(attemptId) as
+          AttemptFinalizationRow | undefined;
+        const cancellation = findCancellationByAttemptSql.get(attemptId) as
+          CancellationRow | undefined;
+        if (
+          attempt === undefined ||
+          attempt.state !== "running" ||
+          attempt.job_state !== "running" ||
+          cancellation?.disposition === "requested"
+        ) {
+          database.exec("COMMIT");
+          return false;
+        }
+        if (
+          requestExecutionTimeoutSql.run({
+            attemptId,
+            ownershipFence,
+            requestedAt,
+          }).changes !== 1
+        ) {
+          throw new Error("active Execution timeout state changed");
+        }
+        appendEvent({
+          createdAt: requestedAt,
+          eventCode: "JOB_EXECUTION_TIMEOUT_REQUESTED",
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          jobId: attempt.job_id,
+          details: {
+            requestId: timeout.request_id,
+            attemptId,
+            attemptNumber: attempt.attempt_number,
+            timeoutMs: timeout.timeout_ms,
+            startedAt: timeout.started_at,
+            state: "running",
+          },
+        });
+        database.exec("COMMIT");
+        return true;
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "EXECUTION_TIMEOUT_REQUEST_FAILED",
+          "Could not durably request elapsed Execution-timeout control.",
+          { attemptId },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry timeout control without launching the Job.",
+        );
+      }
     },
     listActiveExecutionHolds() {
       return (
@@ -6197,6 +6481,9 @@ export function openQueueState(
         const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
         const cancellation = findCancellationByAttemptSql.get(attemptId) as
           CancellationRow | undefined;
+        const executionTimeout = findExecutionTimeoutByAttemptSql.get(
+          attemptId,
+        ) as ExecutionTimeoutRow | undefined;
         if (cancellation?.disposition === "requested") {
           resolveCancellationSql.run({
             requestId: cancellation.request_id,
@@ -6205,6 +6492,23 @@ export function openQueueState(
             signalDeliveredAt: null,
             resolvedAt: now,
             disposition: "unknown",
+          });
+        }
+        if (executionTimeout?.disposition === "requested") {
+          resolveExecutionTimeoutSql.run({
+            requestId: executionTimeout.request_id,
+            attemptId,
+            ownershipFence,
+            signalDeliveredAt: null,
+            resolvedAt: now,
+            disposition: "unknown",
+            automaticRetryEligible: 0,
+          });
+        } else if (executionTimeout?.disposition === "pending") {
+          resolveUnelapsedExecutionTimeoutSql.run({
+            attemptId,
+            ownershipFence,
+            resolvedAt: now,
           });
         }
         insertUnknownOutcomeSql.run({
@@ -6237,6 +6541,9 @@ export function openQueueState(
             ...(cancellation === undefined
               ? {}
               : { cancellationRequestId: cancellation.request_id }),
+            ...(executionTimeout?.disposition !== "requested"
+              ? {}
+              : { executionTimeoutRequestId: executionTimeout.request_id }),
           },
         });
         database.exec("COMMIT");
@@ -6277,6 +6584,9 @@ export function openQueueState(
           return false;
         }
         const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+        const executionTimeout = findExecutionTimeoutByAttemptSql.get(
+          attempt.attempt_id,
+        ) as ExecutionTimeoutRow | undefined;
         resolveCancellationSql.run({
           requestId: cancellation.request_id,
           attemptId: attempt.attempt_id,
@@ -6285,6 +6595,13 @@ export function openQueueState(
           resolvedAt: now,
           disposition: "unknown",
         });
+        if (executionTimeout?.disposition === "pending") {
+          resolveUnelapsedExecutionTimeoutSql.run({
+            attemptId: attempt.attempt_id,
+            ownershipFence: attempt.ownership_fence,
+            resolvedAt: now,
+          });
+        }
         insertUnknownOutcomeSql.run({
           attemptId: attempt.attempt_id,
           jobId: attempt.job_id,
@@ -6332,6 +6649,87 @@ export function openQueueState(
         );
       }
     },
+    reconcileExecutionTimeoutUnknown(acknowledgement) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const attempt = findAttemptSql.get(acknowledgement.attemptId) as
+          AttemptFinalizationRow | undefined;
+        const executionTimeout = findExecutionTimeoutByAttemptSql.get(
+          acknowledgement.attemptId,
+        ) as ExecutionTimeoutRow | undefined;
+        if (
+          attempt === undefined ||
+          executionTimeout === undefined ||
+          acknowledgement.requestId !== executionTimeout.request_id ||
+          acknowledgement.jobId !== attempt.job_id ||
+          acknowledgement.ownershipFence !== attempt.ownership_fence ||
+          acknowledgement.timeoutMs !== executionTimeout.timeout_ms ||
+          acknowledgement.requestedAt !== executionTimeout.requested_at ||
+          executionTimeout.disposition !== "requested" ||
+          attempt.state !== "running" ||
+          attempt.job_state !== "running"
+        ) {
+          database.exec("COMMIT");
+          return false;
+        }
+        const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+        resolveExecutionTimeoutSql.run({
+          requestId: executionTimeout.request_id,
+          attemptId: attempt.attempt_id,
+          ownershipFence: attempt.ownership_fence,
+          signalDeliveredAt: acknowledgement.signalDeliveredAt,
+          resolvedAt: now,
+          disposition: "unknown",
+          automaticRetryEligible: 0,
+        });
+        insertUnknownOutcomeSql.run({
+          attemptId: attempt.attempt_id,
+          jobId: attempt.job_id,
+          unknownAt: now,
+          diagnostic:
+            "Execution-timeout control could not confirm termination of the owned Attempt process group.",
+        });
+        insertExecutionHoldSql.run({
+          attemptId: attempt.attempt_id,
+          jobId: attempt.job_id,
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          concurrencyKey: payload.concurrencyKey ?? null,
+          createdAt: now,
+        });
+        finalizeJobSql.run({ jobId: attempt.job_id, state: "unknown" });
+        appendEvent({
+          createdAt: now,
+          eventCode: "JOB_EXECUTION_UNKNOWN",
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          jobId: attempt.job_id,
+          details: {
+            attemptId: attempt.attempt_id,
+            attemptNumber: attempt.attempt_number,
+            executionTimeoutRequestId: executionTimeout.request_id,
+            outcomeCode: "EXECUTION_OUTCOME_UNKNOWN",
+            state: "unknown",
+          },
+        });
+        database.exec("COMMIT");
+        return true;
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "ATTEMPT_TIMEOUT_RECONCILIATION_FAILED",
+          "Could not durably finalize uncertain Execution-timeout control.",
+          {
+            attemptId: acknowledgement.attemptId,
+            requestId: acknowledgement.requestId,
+          },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry timeout evidence collection without launching the Job.",
+        );
+      }
+    },
     finalizeAttempt(packet) {
       try {
         database.exec("BEGIN IMMEDIATE");
@@ -6348,6 +6746,9 @@ export function openQueueState(
         const cancellation = findCancellationByAttemptSql.get(
           packet.attemptId,
         ) as CancellationRow | undefined;
+        const executionTimeout = findExecutionTimeoutByAttemptSql.get(
+          packet.attemptId,
+        ) as ExecutionTimeoutRow | undefined;
         const unknown = findUnknownOutcomeSql.get(packet.attemptId) as
           UnknownOutcomeRow | undefined;
         if (unknown !== undefined && unknown.attempt_id === packet.attemptId) {
@@ -6468,7 +6869,14 @@ export function openQueueState(
           database.exec("COMMIT");
           return "late-evidence";
         }
-        if (packetMatchesTerminalAttempt(attempt, packet, cancellation)) {
+        if (
+          packetMatchesTerminalAttempt(
+            attempt,
+            packet,
+            cancellation,
+            executionTimeout,
+          )
+        ) {
           database.exec("COMMIT");
           return "already-finalized";
         }
@@ -6500,6 +6908,26 @@ export function openQueueState(
           database.exec("COMMIT");
           return "ignored";
         }
+        if (
+          packet.executionTimeout !== undefined &&
+          (executionTimeout === undefined ||
+            executionTimeout.disposition !== "requested" ||
+            packet.executionTimeout.requestId !== executionTimeout.request_id ||
+            ((packet.executionTimeout.status === "timed_out" ||
+              packet.executionTimeout.status === "superseded") &&
+              packet.outcomeCode === "COMMAND_START_FAILED") ||
+            (packet.executionTimeout.status === "timed_out" &&
+              (packet.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+                packet.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+                packet.outcomeCode === "RESULT_PUBLICATION_INVALID")) ||
+            (packet.executionTimeout.status === "superseded" &&
+              packet.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+              packet.outcomeCode !== "RESULT_LIMIT_EXCEEDED" &&
+              packet.outcomeCode !== "RESULT_PUBLICATION_INVALID"))
+        ) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
         const output = terminalPacketOutputMetadata(attempt, packet, stateRoot);
         const result = terminalPacketResult(attempt, packet, stateRoot);
         if (
@@ -6519,7 +6947,20 @@ export function openQueueState(
             ? undefined
             : (packet.cancellation?.status ?? "late");
         const cancellationConfirmed = cancellationDisposition === "cancelled";
-        const jobState = cancellationConfirmed ? "cancelled" : state;
+        const pendingExecutionTimeout =
+          executionTimeout?.disposition === "requested"
+            ? executionTimeout
+            : undefined;
+        const executionTimeoutDisposition =
+          pendingExecutionTimeout === undefined
+            ? undefined
+            : (packet.executionTimeout?.status ?? "late");
+        const executionTimedOut = executionTimeoutDisposition === "timed_out";
+        const jobState = cancellationConfirmed
+          ? "cancelled"
+          : executionTimedOut
+            ? "failed"
+            : state;
         const artifactsExpireAt = artifactExpiry(
           packet.finishedAt,
           readinessContext.hostConfiguration.retention.artifactMs,
@@ -6576,6 +7017,29 @@ export function openQueueState(
             disposition: packet.cancellation?.status ?? "late",
           });
         }
+        if (pendingExecutionTimeout !== undefined) {
+          const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+          resolveExecutionTimeoutSql.run({
+            requestId: pendingExecutionTimeout.request_id,
+            attemptId: pendingExecutionTimeout.attempt_id,
+            ownershipFence: pendingExecutionTimeout.ownership_fence,
+            signalDeliveredAt:
+              packet.executionTimeout?.signalDeliveredAt ?? null,
+            resolvedAt: packet.finishedAt,
+            disposition: packet.executionTimeout?.status ?? "late",
+            automaticRetryEligible:
+              executionTimedOut &&
+              payload.retryPolicy.maxAttempts > attempt.attempt_number
+                ? 1
+                : 0,
+          });
+        } else if (executionTimeout?.disposition === "pending") {
+          resolveUnelapsedExecutionTimeoutSql.run({
+            attemptId: executionTimeout.attempt_id,
+            ownershipFence: executionTimeout.ownership_fence,
+            resolvedAt: packet.finishedAt,
+          });
+        }
         finalizeJobSql.run({ jobId: packet.jobId, state: jobState });
         const definitionRevision = parsePositiveSafeInteger(
           attempt.definition_revision,
@@ -6586,6 +7050,21 @@ export function openQueueState(
           "attempt/attemptNumber",
         );
         if (cancellationConfirmed && pendingCancellation !== undefined) {
+          if (pendingExecutionTimeout !== undefined) {
+            appendEvent({
+              createdAt: packet.finishedAt,
+              eventCode: "JOB_EXECUTION_TIMEOUT_LATE",
+              definitionId: attempt.definition_id,
+              definitionRevision,
+              jobId: packet.jobId,
+              details: {
+                attemptId: packet.attemptId,
+                attemptNumber,
+                executionTimeoutRequestId: pendingExecutionTimeout.request_id,
+                state: "cancelled",
+              },
+            });
+          }
           appendEvent({
             createdAt: packet.finishedAt,
             eventCode: "JOB_CANCELLED",
@@ -6598,6 +7077,40 @@ export function openQueueState(
               cancellationRequestId: pendingCancellation.request_id,
               outcomeCode: "CANCELLATION_CONFIRMED",
               state: "cancelled",
+            },
+          });
+        } else if (executionTimedOut && pendingExecutionTimeout !== undefined) {
+          if (pendingCancellation !== undefined) {
+            appendEvent({
+              createdAt: packet.finishedAt,
+              eventCode: "JOB_CANCELLATION_LATE",
+              definitionId: attempt.definition_id,
+              definitionRevision,
+              jobId: packet.jobId,
+              details: {
+                attemptId: packet.attemptId,
+                attemptNumber,
+                cancellationRequestId: pendingCancellation.request_id,
+                state: "failed",
+              },
+            });
+          }
+          appendEvent({
+            createdAt: packet.finishedAt,
+            eventCode: "JOB_TIMED_OUT",
+            definitionId: attempt.definition_id,
+            definitionRevision,
+            jobId: packet.jobId,
+            details: {
+              attemptId: packet.attemptId,
+              attemptNumber,
+              executionTimeoutRequestId: pendingExecutionTimeout.request_id,
+              timeoutMs: pendingExecutionTimeout.timeout_ms,
+              outcomeCode: "EXECUTION_TIMED_OUT",
+              automaticRetryEligible:
+                jobSnapshotPayload(attempt.definition_snapshot_json).retryPolicy
+                  .maxAttempts > attemptNumber,
+              state: "failed",
             },
           });
         } else {
@@ -6618,6 +7131,31 @@ export function openQueueState(
                 ...(cancellationDisposition === "superseded"
                   ? {
                       signalDeliveredAt: packet.cancellation?.signalDeliveredAt,
+                      outcomeCode: packet.outcomeCode,
+                    }
+                  : {}),
+                state,
+              },
+            });
+          }
+          if (pendingExecutionTimeout !== undefined) {
+            appendEvent({
+              createdAt: packet.finishedAt,
+              eventCode:
+                executionTimeoutDisposition === "superseded"
+                  ? "JOB_EXECUTION_TIMEOUT_SUPERSEDED"
+                  : "JOB_EXECUTION_TIMEOUT_LATE",
+              definitionId: attempt.definition_id,
+              definitionRevision,
+              jobId: packet.jobId,
+              details: {
+                attemptId: packet.attemptId,
+                attemptNumber,
+                executionTimeoutRequestId: pendingExecutionTimeout.request_id,
+                ...(executionTimeoutDisposition === "superseded"
+                  ? {
+                      signalDeliveredAt:
+                        packet.executionTimeout?.signalDeliveredAt,
                       outcomeCode: packet.outcomeCode,
                     }
                   : {}),
