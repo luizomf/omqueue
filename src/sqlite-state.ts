@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 23;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 24;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1551,6 +1551,195 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
       `);
     },
   },
+  {
+    fromVersion: 23,
+    toVersion: 24,
+    purpose:
+      "admit overlap-skipped Schedule Occurrences with durable blocker evidence",
+    apply: (database) => {
+      database.exec(`
+        DROP TRIGGER IF EXISTS schedule_occurrences_overlap_blocker_valid;
+        DROP TRIGGER schedule_occurrences_coalescing_valid;
+        DROP TRIGGER schedule_occurrences_local_minute_valid;
+        DROP TRIGGER schedule_occurrences_immutable;
+        DROP TRIGGER jobs_schedule_origin_valid;
+        DROP TRIGGER queue_events_occurrence_reference_valid;
+        DROP TRIGGER schedules_completion_valid;
+
+        CREATE TABLE schedule_occurrences_v24 (
+          occurrence_id TEXT PRIMARY KEY,
+          schedule_id TEXT NOT NULL,
+          schedule_revision INTEGER NOT NULL CHECK (schedule_revision > 0),
+          scheduled_at TEXT NOT NULL,
+          accounted_at TEXT NOT NULL,
+          time_zone TEXT NOT NULL CHECK (length(time_zone) > 0),
+          status TEXT NOT NULL CHECK (
+            status IN ('fired', 'missed', 'overlap_skipped')
+          ),
+          miss_reason TEXT CHECK (
+            miss_reason IS NULL OR miss_reason IN (
+              'definition_disabled',
+              'late_policy_skip',
+              'trigger_input_invalid',
+              'trigger_input_too_large'
+            )
+          ),
+          lateness_ms INTEGER NOT NULL CHECK (lateness_ms >= 0),
+          job_id TEXT UNIQUE,
+          local_minute TEXT NOT NULL,
+          coalesced_by_fire_once INTEGER NOT NULL DEFAULT 0
+            CHECK (coalesced_by_fire_once IN (0, 1)),
+          overlap_blocking_job_id TEXT,
+          overlap_blocking_job_state TEXT CHECK (
+            overlap_blocking_job_state IS NULL OR overlap_blocking_job_state IN (
+              'queued', 'running', 'retry_wait', 'cancel_requested', 'unknown'
+            )
+          ),
+          overlap_blocking_execution_hold_attempt_id TEXT,
+          UNIQUE (schedule_id, scheduled_at),
+          FOREIGN KEY (schedule_id, schedule_revision)
+            REFERENCES schedule_revisions(schedule_id, revision)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+            DEFERRABLE INITIALLY DEFERRED,
+          FOREIGN KEY (overlap_blocking_job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (overlap_blocking_execution_hold_attempt_id)
+            REFERENCES execution_holds(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          CHECK (
+            (status = 'fired' AND miss_reason IS NULL AND job_id IS NOT NULL AND
+              overlap_blocking_job_id IS NULL AND
+              overlap_blocking_job_state IS NULL AND
+              overlap_blocking_execution_hold_attempt_id IS NULL) OR
+            (status = 'missed' AND miss_reason IS NOT NULL AND job_id IS NULL AND
+              overlap_blocking_job_id IS NULL AND
+              overlap_blocking_job_state IS NULL AND
+              overlap_blocking_execution_hold_attempt_id IS NULL) OR
+            (status = 'overlap_skipped' AND miss_reason IS NULL AND
+              job_id IS NULL AND overlap_blocking_job_id IS NOT NULL AND
+              overlap_blocking_job_state IS NOT NULL AND (
+                (overlap_blocking_job_state = 'unknown' AND
+                  overlap_blocking_execution_hold_attempt_id IS NOT NULL) OR
+                (overlap_blocking_job_state != 'unknown' AND
+                  overlap_blocking_execution_hold_attempt_id IS NULL)
+              ))
+          )
+        ) STRICT;
+
+        INSERT INTO schedule_occurrences_v24 (
+          occurrence_id, schedule_id, schedule_revision, scheduled_at,
+          accounted_at, time_zone, status, miss_reason, lateness_ms, job_id,
+          local_minute, coalesced_by_fire_once,
+          overlap_blocking_job_id, overlap_blocking_job_state,
+          overlap_blocking_execution_hold_attempt_id
+        )
+        SELECT
+          occurrence_id, schedule_id, schedule_revision, scheduled_at,
+          accounted_at, time_zone, status, miss_reason, lateness_ms, job_id,
+          local_minute, coalesced_by_fire_once, NULL, NULL, NULL
+        FROM schedule_occurrences;
+
+        DROP TABLE schedule_occurrences;
+        ALTER TABLE schedule_occurrences_v24 RENAME TO schedule_occurrences;
+        CREATE INDEX schedule_occurrences_by_schedule
+          ON schedule_occurrences (schedule_id, scheduled_at, occurrence_id);
+        CREATE UNIQUE INDEX schedule_occurrences_by_local_minute
+          ON schedule_occurrences (schedule_id, local_minute, time_zone);
+        CREATE TRIGGER jobs_schedule_origin_valid
+          BEFORE INSERT ON jobs
+          WHEN
+            (NEW.schedule_id IS NULL) != (NEW.schedule_revision IS NULL) OR
+            (NEW.schedule_id IS NULL) != (NEW.occurrence_id IS NULL) OR
+            (NEW.schedule_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM schedule_occurrences AS o
+               WHERE o.occurrence_id = NEW.occurrence_id
+                 AND o.schedule_id = NEW.schedule_id
+                 AND o.schedule_revision = NEW.schedule_revision
+                 AND o.job_id = NEW.job_id
+                 AND o.status = 'fired'
+            ))
+          BEGIN
+            SELECT RAISE(ABORT, 'Job Schedule origin is invalid');
+          END;
+        CREATE TRIGGER queue_events_occurrence_reference_valid
+          BEFORE INSERT ON queue_events
+          WHEN NEW.occurrence_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM schedule_occurrences AS o
+             WHERE o.occurrence_id = NEW.occurrence_id
+               AND o.schedule_id = NEW.schedule_id
+               AND o.schedule_revision = NEW.schedule_revision
+               AND (NEW.job_id IS NULL OR o.job_id = NEW.job_id)
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Queue event Occurrence reference is invalid');
+          END;
+        CREATE TRIGGER schedules_completion_valid
+          BEFORE UPDATE OF status, completed_at, completion_occurrence_id
+          ON schedules
+          WHEN
+            (NEW.completed_at IS NULL) != (NEW.completion_occurrence_id IS NULL) OR
+            (NEW.completed_at IS NOT NULL AND NEW.status != 'disabled') OR
+            (NEW.completion_occurrence_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM schedule_occurrences AS o
+               WHERE o.occurrence_id = NEW.completion_occurrence_id
+                 AND o.schedule_id = NEW.schedule_id
+            ))
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule completion reference is invalid');
+          END;
+        CREATE TRIGGER schedule_occurrences_local_minute_valid
+          BEFORE INSERT ON schedule_occurrences
+          WHEN
+            length(NEW.local_minute) != 16 OR
+            NEW.local_minute NOT GLOB
+              '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence local minute is invalid');
+          END;
+        CREATE TRIGGER schedule_occurrences_coalescing_valid
+          BEFORE INSERT ON schedule_occurrences
+          WHEN NEW.coalesced_by_fire_once = 1 AND (
+            NEW.status != 'missed' OR NEW.miss_reason != 'late_policy_skip'
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence coalescing evidence is invalid');
+          END;
+        CREATE TRIGGER schedule_occurrences_overlap_blocker_valid
+          BEFORE INSERT ON schedule_occurrences
+          WHEN NEW.status = 'overlap_skipped' AND NOT EXISTS (
+            SELECT 1
+              FROM jobs AS j
+              LEFT JOIN execution_holds AS h
+                ON h.job_id = j.job_id
+               AND h.released_at IS NULL
+             WHERE j.job_id = NEW.overlap_blocking_job_id
+               AND j.schedule_id = NEW.schedule_id
+               AND j.state = NEW.overlap_blocking_job_state
+               AND (
+                 (j.state IN (
+                    'queued', 'running', 'retry_wait', 'cancel_requested'
+                  ) AND
+                  NEW.overlap_blocking_execution_hold_attempt_id IS NULL) OR
+                 (j.state = 'unknown' AND
+                  h.attempt_id =
+                    NEW.overlap_blocking_execution_hold_attempt_id)
+               )
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence overlap blocker is invalid');
+          END;
+        CREATE TRIGGER schedule_occurrences_immutable
+          BEFORE UPDATE ON schedule_occurrences
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (24, 23);
+      `);
+    },
+  },
 ];
 
 export const QUEUE_SCHEMA_MIGRATIONS: readonly QueueSchemaMigration[] =
@@ -1916,6 +2105,7 @@ function migrateTransactionally(
 ): void {
   let transactionOpen = false;
   try {
+    database.exec("PRAGMA foreign_keys = OFF");
     database.exec("BEGIN IMMEDIATE");
     transactionOpen = true;
     for (const step of migrationStepsFrom(fromVersion)) {
@@ -1927,8 +2117,17 @@ function migrateTransactionally(
         purpose: step.purpose,
       });
     }
+    const foreignKeyViolations = database
+      .prepare("PRAGMA foreign_key_check")
+      .all();
+    if (foreignKeyViolations.length > 0) {
+      throw new Error(
+        "Queue migration produced invalid foreign-key references",
+      );
+    }
     database.exec("COMMIT");
     transactionOpen = false;
+    database.exec("PRAGMA foreign_keys = ON");
   } catch (error) {
     let rollbackSucceeded = true;
     if (transactionOpen) {
@@ -1938,6 +2137,7 @@ function migrateTransactionally(
         rollbackSucceeded = false;
       }
     }
+    database.exec("PRAGMA foreign_keys = ON");
     throw new QueueDiagnosticError(
       {
         code: "QUEUE_DATABASE_MIGRATION_FAILED",

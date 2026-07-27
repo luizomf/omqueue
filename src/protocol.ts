@@ -4160,6 +4160,25 @@ function isScheduleLifecycleResult(
   );
 }
 
+function isScheduleOverlapBlocker(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.jobId === "string" &&
+    value.jobId.length > 0 &&
+    (value.state === "queued" ||
+      value.state === "running" ||
+      value.state === "retry_wait" ||
+      value.state === "cancel_requested" ||
+      value.state === "unknown") &&
+    (value.executionHold === null ||
+      (isRecord(value.executionHold) &&
+        typeof value.executionHold.attemptId === "string" &&
+        value.executionHold.attemptId.length > 0)) &&
+    ((value.state === "unknown" && value.executionHold !== null) ||
+      (value.state !== "unknown" && value.executionHold === null))
+  );
+}
+
 function isScheduleOccurrence(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -4174,7 +4193,9 @@ function isScheduleOccurrence(value: unknown): boolean {
     isExactUtcInstant(value.accountedAt) &&
     typeof value.timeZone === "string" &&
     value.timeZone.length > 0 &&
-    (value.status === "fired" || value.status === "missed") &&
+    (value.status === "fired" ||
+      value.status === "missed" ||
+      value.status === "overlap_skipped") &&
     (value.missReason === null ||
       value.missReason === "definition_disabled" ||
       value.missReason === "late_policy_skip" ||
@@ -4184,12 +4205,20 @@ function isScheduleOccurrence(value: unknown): boolean {
     (value.latenessMs as number) >= 0 &&
     (value.jobId === null ||
       (typeof value.jobId === "string" && value.jobId.length > 0)) &&
+    (value.overlapBlocker === null ||
+      isScheduleOverlapBlocker(value.overlapBlocker)) &&
     ((value.status === "fired" &&
       value.missReason === null &&
-      value.jobId !== null) ||
+      value.jobId !== null &&
+      value.overlapBlocker === null) ||
       (value.status === "missed" &&
         value.missReason !== null &&
-        value.jobId === null))
+        value.jobId === null &&
+        value.overlapBlocker === null) ||
+      (value.status === "overlap_skipped" &&
+        value.missReason === null &&
+        value.jobId === null &&
+        value.overlapBlocker !== null))
   );
 }
 

@@ -1029,6 +1029,8 @@ test("recurring Scheduler uses current Schedule and Definition revisions while p
   assert.equal(first[0]?.occurrence.scheduledAt, "2026-08-01T03:45:00.000Z");
   assert.equal(first[0]?.job?.definitionRevision, 2);
   assert.equal(first[0]?.job?.origin.kind, "schedule");
+  assert.ok(first[0]?.job !== undefined);
+  state.requestCancellation(first[0].job.jobId);
   assert.deepEqual(state.accountDueSchedules(), []);
   const afterAccountingEdit = state.applySchedule({
     scheduleId: schedule.scheduleId,
@@ -1566,6 +1568,7 @@ test("populated schema-v22 migration baselines recurring catch-up and preserves 
 
   const version22 = new DatabaseSync(domain.databasePath);
   version22.exec(`
+    DELETE FROM omqueue_schema_migrations WHERE version = 24;
     ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
     DROP TRIGGER schedule_occurrences_coalescing_valid;
     ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;

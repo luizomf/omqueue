@@ -31,6 +31,8 @@ import {
   requestQueueEventCatchUp,
   requestQueueJobInspect,
   requestQueueJobRetry,
+  requestQueueScheduleApply,
+  requestQueueScheduleEnable,
   requestQueueTrigger,
 } from "../src/protocol.js";
 import {
@@ -890,6 +892,142 @@ test("production protocol and CLI make concurrent Manual Retry idempotent and re
   }
 });
 
+test("production protocol and CLI expose Schedule-origin recovery blockers without consuming rejected keys", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock();
+  const controller = new AbortController();
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    onReady: ready,
+  });
+  await readyPromise;
+  t.after(async () => {
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: [installation.fixturePath],
+        workingDirectory: installation.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "* * * * *",
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+
+  const firedJobs = async (): Promise<readonly string[]> =>
+    (await requestQueueEventCatchUp(installation.env, 200)).events
+      .filter(
+        (event) =>
+          event.scheduleId === schedule.scheduleId &&
+          event.eventCode === "SCHEDULE_OCCURRENCE_FIRED" &&
+          event.jobId !== undefined,
+      )
+      .map((event) => event.jobId as string);
+  let jobs = await firedJobs();
+  for (let attempt = 0; jobs.length < 1 && attempt < 100; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    jobs = await firedJobs();
+  }
+  const sourceJobId = jobs[0];
+  assert.ok(sourceJobId !== undefined);
+  await waitForState(installation, sourceJobId, "failed");
+
+  const slowFixturePath = join(installation.root, "slow-fail.mjs");
+  await writeFile(
+    slowFixturePath,
+    "setTimeout(() => process.exit(23), 4000);\n",
+    { mode: 0o600 },
+  );
+  await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      definitionId: definition.definitionId,
+      baseRevision: 1,
+      command: {
+        executable: process.execPath,
+        arguments: [slowFixturePath],
+        workingDirectory: installation.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  clock.advance(60_000);
+  jobs = await firedJobs();
+  for (let attempt = 0; jobs.length < 2 && attempt < 100; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    jobs = await firedJobs();
+  }
+  const blockingJobId = jobs[1];
+  assert.ok(blockingJobId !== undefined);
+  await waitForState(installation, blockingJobId, "running");
+
+  await assert.rejects(
+    requestQueueJobRetry(
+      installation.env,
+      sourceJobId,
+      "protocol-schedule-blocked",
+    ),
+    (error: unknown) => {
+      assert.ok(isQueueDiagnosticError(error));
+      assert.equal(error.diagnostic.code, "MANUAL_RETRY_BLOCKED");
+      assert.deepEqual(error.diagnostic.evidence, {
+        jobId: sourceJobId,
+        scheduleId: schedule.scheduleId,
+        blockingJobId,
+        blockingState: "running",
+      });
+      return true;
+    },
+  );
+  const cli = await runCli(
+    ["job", "retry", sourceJobId, "--recovery-key", "cli-schedule-blocked"],
+    installation.env,
+  );
+  assert.equal(cli.code, 2);
+  assert.match(cli.stderr, /MANUAL_RETRY_BLOCKED/u);
+  assert.ok(cli.stderr.includes(schedule.scheduleId));
+  assert.ok(cli.stderr.includes(blockingJobId));
+
+  await waitForState(installation, blockingJobId, "failed");
+  const accepted = await requestQueueJobRetry(
+    installation.env,
+    sourceJobId,
+    "protocol-schedule-blocked",
+  );
+  assert.equal(accepted.changed, true);
+  await waitForState(installation, sourceJobId, "failed");
+});
+
 test("schema 21 migration preserves populated current history and adds empty durable Recovery bindings", async (t) => {
   const fixture = await createDomain();
   const definitionId = applyDefinition(fixture);
@@ -899,6 +1037,7 @@ test("schema 21 migration preserves populated current history and adds empty dur
 
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    DELETE FROM omqueue_schema_migrations WHERE version = 24;
     DROP TRIGGER schedule_occurrences_coalescing_valid;
     ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
     ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;
@@ -955,6 +1094,7 @@ test("failed schema 21 Manual Retry migration rolls back its complete binding sc
   t.after(async () => rm(fixture.root, { recursive: true, force: true }));
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    DELETE FROM omqueue_schema_migrations WHERE version = 24;
     DROP TRIGGER schedule_occurrences_coalescing_valid;
     ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
     ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;

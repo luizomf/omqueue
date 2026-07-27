@@ -3416,6 +3416,184 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   await new Promise((resolve) => setTimeout(resolve, 100));
 });
 
+test("production protocol exposes overlap-skipped evidence while an unrelated Schedule fires", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-08-01T16:00:30.000Z"));
+  const controller = new AbortController();
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  t.after(async () => {
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForInProcessSocket(installation.socketPath);
+
+  const blockingDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "setTimeout(() => process.exit(0), 5000)"],
+        workingDirectory: tmpdir(),
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    blockingDefinition.definitionId,
+  );
+  const blockedSchedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: blockingDefinition.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "* * * * *",
+  });
+  await requestQueueScheduleEnable(
+    installation.env,
+    blockedSchedule.scheduleId,
+  );
+
+  const unrelatedDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: tmpdir(),
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    unrelatedDefinition.definitionId,
+  );
+  const unrelatedSchedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: unrelatedDefinition.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "1 16 * * *",
+  });
+  await requestQueueScheduleEnable(
+    installation.env,
+    unrelatedSchedule.scheduleId,
+  );
+
+  let events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  for (
+    let attempt = 0;
+    !events.some(
+      (event) =>
+        event.scheduleId === blockedSchedule.scheduleId &&
+        event.eventCode === "SCHEDULE_OCCURRENCE_FIRED",
+    ) && attempt < 30;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  }
+  const first = events.find(
+    (event) =>
+      event.scheduleId === blockedSchedule.scheduleId &&
+      event.eventCode === "SCHEDULE_OCCURRENCE_FIRED",
+  );
+  assert.ok(first?.jobId !== undefined);
+  let blocker = await requestQueueJobInspect(installation.env, first.jobId);
+  for (
+    let attempt = 0;
+    blocker.job.state === "queued" && attempt < 30;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    blocker = await requestQueueJobInspect(installation.env, first.jobId);
+  }
+  assert.equal(blocker.job.state, "running");
+
+  const revisedBlockedSchedule = await requestQueueScheduleApply(
+    installation.env,
+    {
+      scheduleId: blockedSchedule.scheduleId,
+      baseRevision: 1,
+      definitionId: blockingDefinition.definitionId,
+      triggerInput: {},
+      timeZone: "UTC",
+      at: "2026-08-01T16:01:00.000Z",
+    },
+  );
+  assert.equal(revisedBlockedSchedule.revision, 2);
+
+  clock.set("2026-08-01T16:01:30.000Z");
+  for (
+    let attempt = 0;
+    (!events.some(
+      (event) =>
+        event.scheduleId === blockedSchedule.scheduleId &&
+        event.eventCode === "SCHEDULE_OCCURRENCE_OVERLAP_SKIPPED",
+    ) ||
+      !events.some(
+        (event) =>
+          event.scheduleId === unrelatedSchedule.scheduleId &&
+          event.eventCode === "SCHEDULE_OCCURRENCE_FIRED",
+      )) &&
+    attempt < 40;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  }
+  const skipped = events.find(
+    (event) =>
+      event.scheduleId === blockedSchedule.scheduleId &&
+      event.eventCode === "SCHEDULE_OCCURRENCE_OVERLAP_SKIPPED",
+  );
+  assert.deepEqual(skipped?.details.overlapBlocker, {
+    jobId: first.jobId,
+    state: "running",
+    executionHold: null,
+  });
+  assert.equal(skipped?.jobId, undefined);
+  const completed = await requestQueueScheduleInspect(
+    installation.env,
+    blockedSchedule.scheduleId,
+  );
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.completion?.occurrence.status, "overlap_skipped");
+  assert.deepEqual(completed.completion?.occurrence.overlapBlocker, {
+    jobId: first.jobId,
+    state: "running",
+    executionHold: null,
+  });
+  const human = await runCommand(
+    ["schedule", "inspect", blockedSchedule.scheduleId],
+    installation.env,
+  );
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /overlap_skipped/u);
+  assert.ok(human.stdout.includes(`blockerJob=${first.jobId}`));
+  assert.match(human.stdout, /blockerState=running/u);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.scheduleId === unrelatedSchedule.scheduleId &&
+        event.eventCode === "SCHEDULE_OCCURRENCE_FIRED" &&
+        event.jobId !== undefined,
+    ),
+  );
+
+  for (
+    let attempt = 0;
+    blocker.job.state === "running" && attempt < 70;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    blocker = await requestQueueJobInspect(installation.env, first.jobId);
+  }
+  assert.equal(blocker.job.state, "succeeded");
+});
+
 test("recurring DST Occurrences remain observable, unique across restart, and on calendar cadence", async (t) => {
   const installation = await createInstallation();
   const clock = new ControlledClock(new Date("2026-11-01T05:29:00.000Z"));

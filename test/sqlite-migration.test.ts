@@ -905,7 +905,139 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion24ScheduleOverlapSchema(database: DatabaseSync): void {
+  database.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN IMMEDIATE;
+    DROP TRIGGER schedule_occurrences_overlap_blocker_valid;
+    DROP TRIGGER schedule_occurrences_coalescing_valid;
+    DROP TRIGGER schedule_occurrences_local_minute_valid;
+    DROP TRIGGER schedule_occurrences_immutable;
+    DROP TRIGGER jobs_schedule_origin_valid;
+    DROP TRIGGER queue_events_occurrence_reference_valid;
+    DROP TRIGGER schedules_completion_valid;
+    CREATE TABLE schedule_occurrences_v23 (
+      occurrence_id TEXT PRIMARY KEY,
+      schedule_id TEXT NOT NULL,
+      schedule_revision INTEGER NOT NULL CHECK (schedule_revision > 0),
+      scheduled_at TEXT NOT NULL,
+      accounted_at TEXT NOT NULL,
+      time_zone TEXT NOT NULL CHECK (length(time_zone) > 0),
+      status TEXT NOT NULL CHECK (status IN ('fired', 'missed')),
+      miss_reason TEXT CHECK (
+        miss_reason IS NULL OR miss_reason IN (
+          'definition_disabled',
+          'late_policy_skip',
+          'trigger_input_invalid',
+          'trigger_input_too_large'
+        )
+      ),
+      lateness_ms INTEGER NOT NULL CHECK (lateness_ms >= 0),
+      job_id TEXT UNIQUE,
+      local_minute TEXT NOT NULL,
+      coalesced_by_fire_once INTEGER NOT NULL DEFAULT 0
+        CHECK (coalesced_by_fire_once IN (0, 1)),
+      UNIQUE (schedule_id, scheduled_at),
+      FOREIGN KEY (schedule_id, schedule_revision)
+        REFERENCES schedule_revisions(schedule_id, revision)
+        ON DELETE RESTRICT ON UPDATE CASCADE,
+      FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+        ON DELETE RESTRICT ON UPDATE CASCADE
+        DEFERRABLE INITIALLY DEFERRED,
+      CHECK (
+        (status = 'fired' AND miss_reason IS NULL AND job_id IS NOT NULL) OR
+        (status = 'missed' AND miss_reason IS NOT NULL AND job_id IS NULL)
+      )
+    ) STRICT;
+    INSERT INTO schedule_occurrences_v23 (
+      occurrence_id, schedule_id, schedule_revision, scheduled_at,
+      accounted_at, time_zone, status, miss_reason, lateness_ms, job_id,
+      local_minute, coalesced_by_fire_once
+    )
+    SELECT
+      occurrence_id, schedule_id, schedule_revision, scheduled_at,
+      accounted_at, time_zone, status, miss_reason, lateness_ms, job_id,
+      local_minute, coalesced_by_fire_once
+    FROM schedule_occurrences;
+    DROP TABLE schedule_occurrences;
+    ALTER TABLE schedule_occurrences_v23 RENAME TO schedule_occurrences;
+    CREATE INDEX schedule_occurrences_by_schedule
+      ON schedule_occurrences (schedule_id, scheduled_at, occurrence_id);
+    CREATE UNIQUE INDEX schedule_occurrences_by_local_minute
+      ON schedule_occurrences (schedule_id, local_minute, time_zone);
+    CREATE TRIGGER jobs_schedule_origin_valid
+      BEFORE INSERT ON jobs
+      WHEN
+        (NEW.schedule_id IS NULL) != (NEW.schedule_revision IS NULL) OR
+        (NEW.schedule_id IS NULL) != (NEW.occurrence_id IS NULL) OR
+        (NEW.schedule_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM schedule_occurrences AS o
+           WHERE o.occurrence_id = NEW.occurrence_id
+             AND o.schedule_id = NEW.schedule_id
+             AND o.schedule_revision = NEW.schedule_revision
+             AND o.job_id = NEW.job_id
+             AND o.status = 'fired'
+        ))
+      BEGIN
+        SELECT RAISE(ABORT, 'Job Schedule origin is invalid');
+      END;
+    CREATE TRIGGER queue_events_occurrence_reference_valid
+      BEFORE INSERT ON queue_events
+      WHEN NEW.occurrence_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM schedule_occurrences AS o
+         WHERE o.occurrence_id = NEW.occurrence_id
+           AND o.schedule_id = NEW.schedule_id
+           AND o.schedule_revision = NEW.schedule_revision
+           AND (NEW.job_id IS NULL OR o.job_id = NEW.job_id)
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Queue event Occurrence reference is invalid');
+      END;
+    CREATE TRIGGER schedules_completion_valid
+      BEFORE UPDATE OF status, completed_at, completion_occurrence_id
+      ON schedules
+      WHEN
+        (NEW.completed_at IS NULL) != (NEW.completion_occurrence_id IS NULL) OR
+        (NEW.completed_at IS NOT NULL AND NEW.status != 'disabled') OR
+        (NEW.completion_occurrence_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM schedule_occurrences AS o
+           WHERE o.occurrence_id = NEW.completion_occurrence_id
+             AND o.schedule_id = NEW.schedule_id
+        ))
+      BEGIN
+        SELECT RAISE(ABORT, 'Schedule completion reference is invalid');
+      END;
+    CREATE TRIGGER schedule_occurrences_local_minute_valid
+      BEFORE INSERT ON schedule_occurrences
+      WHEN
+        length(NEW.local_minute) != 16 OR
+        NEW.local_minute NOT GLOB
+          '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'
+      BEGIN
+        SELECT RAISE(ABORT, 'Schedule Occurrence local minute is invalid');
+      END;
+    CREATE TRIGGER schedule_occurrences_coalescing_valid
+      BEFORE INSERT ON schedule_occurrences
+      WHEN NEW.coalesced_by_fire_once = 1 AND (
+        NEW.status != 'missed' OR NEW.miss_reason != 'late_policy_skip'
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Schedule Occurrence coalescing evidence is invalid');
+      END;
+    CREATE TRIGGER schedule_occurrences_immutable
+      BEFORE UPDATE ON schedule_occurrences
+      BEGIN
+        SELECT RAISE(ABORT, 'Schedule Occurrence is immutable');
+      END;
+    DELETE FROM omqueue_schema_migrations WHERE version = 24;
+    PRAGMA user_version = 23;
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
 function removeVersion23ScheduleFrontierSchema(database: DatabaseSync): void {
+  removeVersion24ScheduleOverlapSchema(database);
   database.exec(`
     ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
     DROP TRIGGER schedule_occurrences_coalescing_valid;
@@ -1538,6 +1670,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 22,
+        toVersion: 23,
+      },
+      {
+        fromVersion: 23,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1702,7 +1838,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23,
+      22, 23, 24,
     ],
   });
 });
@@ -1730,7 +1866,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23,
+      22, 23, 24,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1854,7 +1990,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
       ).map((row) => row.version),
       [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23,
+        21, 22, 23, 24,
       ],
     );
   } finally {
@@ -3535,6 +3671,213 @@ test("a failed version 3 Definition status migration rolls back its schema and h
     integrity: "ok",
     fixtureRows: [],
   });
+});
+
+test("schema version 23 preserves populated history and admits constrained overlap-skipped Occurrences", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const version23 = new DatabaseSync(installation.databasePath);
+  version23.exec(`
+    INSERT INTO definitions (
+      definition_id, current_revision, status, created_at, updated_at, archived_at
+    ) VALUES (
+      'overlap-migration-definition', 1, 'disabled',
+      '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z', NULL
+    );
+    INSERT INTO definition_revisions (
+      definition_id, revision, created_at, command_executable,
+      command_arguments_json, command_working_directory,
+      trigger_input_schema_json, trigger_input_byte_limit,
+      attempt_output_byte_limit, result_artifact_byte_limit,
+      retry_policy_json, execution_timeout_ms, concurrency_key,
+      definition_snapshot_hash
+    ) VALUES (
+      'overlap-migration-definition', 1, '2026-08-01T00:00:00.000Z',
+      '/bin/sh', '[]', '/tmp', 'true', 1024, 1024, 1024,
+      '{"maxAttempts":1}', NULL, NULL, 'overlap-migration-snapshot'
+    );
+    INSERT INTO schedules (
+      schedule_id, current_revision, status, created_at, updated_at,
+      archived_at, completed_at, completion_occurrence_id,
+      accounting_frontier_at
+    ) VALUES (
+      'overlap-migration-schedule', 1, 'enabled',
+      '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z',
+      NULL, NULL, NULL, '2026-08-01T00:00:00.000Z'
+    );
+    INSERT INTO schedule_revisions (
+      schedule_id, revision, created_at, definition_id, trigger_input_json,
+      time_zone, schedule_kind, at_utc, cron, late_policy,
+      schedule_snapshot_hash
+    ) VALUES (
+      'overlap-migration-schedule', 1, '2026-08-01T00:00:00.000Z',
+      'overlap-migration-definition', 'null', 'UTC', 'cron', NULL,
+      '* * * * *', 'skip',
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    );
+    INSERT INTO schedule_occurrences (
+      occurrence_id, schedule_id, schedule_revision, scheduled_at,
+      accounted_at, time_zone, status, miss_reason, lateness_ms, job_id,
+      local_minute, coalesced_by_fire_once,
+      overlap_blocking_job_id, overlap_blocking_job_state,
+      overlap_blocking_execution_hold_attempt_id
+    ) VALUES (
+      'overlap-preserved-occurrence', 'overlap-migration-schedule', 1,
+      '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:30.000Z', 'UTC',
+      'missed', 'definition_disabled', 0, NULL, '2026-08-01T00:00', 0,
+      NULL, NULL, NULL
+    );
+    INSERT INTO queue_events (
+      created_at, event_code, schedule_id, schedule_revision, occurrence_id,
+      details_json
+    ) VALUES (
+      '2026-08-01T00:00:30.000Z', 'SCHEDULE_OCCURRENCE_MISSED',
+      'overlap-migration-schedule', 1, 'overlap-preserved-occurrence',
+      '{"fixture":true}'
+    );
+    BEGIN;
+    INSERT INTO schedule_occurrences (
+      occurrence_id, schedule_id, schedule_revision, scheduled_at,
+      accounted_at, time_zone, status, miss_reason, lateness_ms, job_id,
+      local_minute, coalesced_by_fire_once,
+      overlap_blocking_job_id, overlap_blocking_job_state,
+      overlap_blocking_execution_hold_attempt_id
+    ) VALUES (
+      'overlap-fired-occurrence', 'overlap-migration-schedule', 1,
+      '2026-08-01T00:01:00.000Z', '2026-08-01T00:01:30.000Z', 'UTC',
+      'fired', NULL, 0, 'overlap-preserved-job', '2026-08-01T00:01', 0,
+      NULL, NULL, NULL
+    );
+    INSERT INTO jobs (
+      job_id, definition_id, definition_revision, state, created_at,
+      queued_at, trigger_input_json, definition_snapshot_json,
+      schedule_id, schedule_revision, occurrence_id
+    ) VALUES (
+      'overlap-preserved-job', 'overlap-migration-definition', 1, 'succeeded',
+      '2026-08-01T00:01:30.000Z', '2026-08-01T00:01:30.000Z', 'null',
+      '{"command":{"arguments":[],"executable":"/bin/sh","workingDirectory":"/tmp"},"resourceLimits":{"attemptOutputBytes":1024,"resultArtifactBytes":1024,"triggerInputBytes":1024},"retryPolicy":{"maxAttempts":1},"triggerInputSchema":true}',
+      'overlap-migration-schedule', 1, 'overlap-fired-occurrence'
+    );
+    COMMIT;
+  `);
+  removeVersion24ScheduleOverlapSchema(version23);
+  assert.deepEqual(
+    version23
+      .prepare("PRAGMA table_info(schedule_occurrences)")
+      .all()
+      .map((column) => (column as { readonly name: string }).name)
+      .filter((name) => name.startsWith("overlap_blocking_")),
+    [],
+  );
+  version23.close();
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 23);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            `SELECT occurrence_id, status, miss_reason, local_minute,
+                    coalesced_by_fire_once, overlap_blocking_job_id
+               FROM schedule_occurrences
+              WHERE occurrence_id = 'overlap-preserved-occurrence'`,
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        occurrence_id: "overlap-preserved-occurrence",
+        status: "missed",
+        miss_reason: "definition_disabled",
+        local_minute: "2026-08-01T00:00",
+        coalesced_by_fire_once: 0,
+        overlap_blocking_job_id: null,
+      },
+    );
+    assert.equal(
+      (
+        migrated
+          .prepare(
+            "SELECT count(*) AS count FROM queue_events WHERE occurrence_id = 'overlap-preserved-occurrence'",
+          )
+          .get() as { readonly count: number }
+      ).count,
+      1,
+    );
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            `SELECT o.status, o.job_id, j.state
+               FROM schedule_occurrences AS o
+               JOIN jobs AS j ON j.job_id = o.job_id
+              WHERE o.occurrence_id = 'overlap-fired-occurrence'`,
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        status: "fired",
+        job_id: "overlap-preserved-job",
+        state: "succeeded",
+      },
+    );
+    const occurrenceSchema = migrated
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'schedule_occurrences'",
+      )
+      .get() as { readonly sql: string };
+    assert.match(occurrenceSchema.sql, /'overlap_skipped'/u);
+    assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    migrated.close();
+  }
+});
+
+test("a failed schema-v23 overlap migration rolls back the complete Occurrence replacement", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const version23 = new DatabaseSync(installation.databasePath);
+  removeVersion24ScheduleOverlapSchema(version23);
+  version23.close();
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 24) {
+          throw new Error("deterministic Schedule overlap migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 23);
+  assert.equal(inspectDatabase(installation.backupPath).version, 23);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(
+      rolledBack
+        .prepare("SELECT 1 FROM omqueue_schema_migrations WHERE version = 24")
+        .get(),
+      undefined,
+    );
+    assert.deepEqual(rolledBack.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    rolledBack.close();
+  }
 });
 
 test("a failed schema-v22 Schedule-frontier migration rolls back the added column", async (t) => {
