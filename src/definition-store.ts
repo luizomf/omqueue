@@ -183,6 +183,7 @@ export type ScheduleStatus = "disabled" | "enabled" | "completed" | "archived";
 export type ScheduleOccurrenceMissReason =
   | "definition_disabled"
   | "late_policy_skip"
+  | "late_policy_coalesced"
   | "trigger_input_invalid"
   | "trigger_input_too_large";
 
@@ -617,6 +618,7 @@ export interface ClaimedAttempt {
 interface DueOneTimeScheduleRow {
   readonly schedule_id: string;
   readonly schedule_revision: number;
+  readonly accounting_frontier_at: string | null;
   readonly definition_id: string;
   readonly trigger_input_json: string;
   readonly time_zone: string;
@@ -627,6 +629,7 @@ interface DueOneTimeScheduleRow {
 interface DueRecurringScheduleRow {
   readonly schedule_id: string;
   readonly schedule_revision: number;
+  readonly accounting_frontier_at: string | null;
   readonly definition_id: string;
   readonly trigger_input_json: string;
   readonly time_zone: string;
@@ -644,6 +647,7 @@ interface DueScheduleDecisionRow {
   readonly localMinute: string;
   readonly latePolicy: LatePolicy;
   readonly oneTime: boolean;
+  coalescedByFireOnce: boolean;
 }
 
 interface ScheduleOccurrenceRow {
@@ -1107,6 +1111,7 @@ function parseOccurrenceMissReason(
   if (
     value === "definition_disabled" ||
     value === "late_policy_skip" ||
+    value === "late_policy_coalesced" ||
     value === "trigger_input_invalid" ||
     value === "trigger_input_too_large"
   ) {
@@ -3437,6 +3442,14 @@ export function openQueueState(
      WHERE schedule_id = :scheduleId
   `);
 
+  const enableScheduleSql = database.prepare(`
+    UPDATE schedules
+       SET status = 'enabled',
+           accounting_frontier_at = :accountingFrontierAt,
+           updated_at = :updatedAt
+     WHERE schedule_id = :scheduleId
+  `);
+
   const updateScheduleStatusSql = database.prepare(`
     UPDATE schedules
        SET status = :status,
@@ -3460,6 +3473,7 @@ export function openQueueState(
     SELECT
       s.schedule_id,
       s.current_revision AS schedule_revision,
+      s.accounting_frontier_at,
       r.definition_id,
       r.trigger_input_json,
       r.time_zone,
@@ -3473,7 +3487,6 @@ export function openQueueState(
        AND s.archived_at IS NULL
        AND s.completed_at IS NULL
        AND r.schedule_kind = 'at'
-       AND r.at_utc <= ?
      ORDER BY r.at_utc ASC, s.schedule_id ASC
   `);
 
@@ -3481,6 +3494,7 @@ export function openQueueState(
     SELECT
       s.schedule_id,
       s.current_revision AS schedule_revision,
+      s.accounting_frontier_at,
       r.definition_id,
       r.trigger_input_json,
       r.time_zone,
@@ -3495,6 +3509,18 @@ export function openQueueState(
        AND s.completed_at IS NULL
        AND r.schedule_kind = 'cron'
      ORDER BY s.schedule_id ASC
+  `);
+
+  const advanceScheduleFrontierSql = database.prepare(`
+    UPDATE schedules
+       SET accounting_frontier_at = :accountingFrontierAt
+     WHERE schedule_id = :scheduleId
+       AND status = 'enabled'
+       AND archived_at IS NULL
+       AND (
+         accounting_frontier_at IS NULL OR
+         accounting_frontier_at < :accountingFrontierAt
+       )
   `);
 
   const occurrenceExistsSql = database.prepare(`
@@ -3512,11 +3538,11 @@ export function openQueueState(
     INSERT INTO schedule_occurrences (
       occurrence_id, schedule_id, schedule_revision, scheduled_at,
       local_minute, accounted_at, time_zone, status, miss_reason,
-      lateness_ms, job_id
+      lateness_ms, job_id, coalesced_by_fire_once
     ) VALUES (
       :occurrenceId, :scheduleId, :scheduleRevision, :scheduledAt,
-      :localMinute, :accountedAt, :timeZone, :status, :missReason,
-      :latenessMs, :jobId
+      :localMinute, :accountedAt, :timeZone, :status, :storedMissReason,
+      :latenessMs, :jobId, :coalescedByFireOnce
     )
   `);
 
@@ -5447,9 +5473,10 @@ export function openQueueState(
           true,
           "schedule enable",
         );
-        updateScheduleStatusSql.run({
+        const enabledMinute = Math.floor(Date.parse(now) / 60_000) * 60_000;
+        enableScheduleSql.run({
           scheduleId,
-          status: "enabled",
+          accountingFrontierAt: new Date(enabledMinute - 60_000).toISOString(),
           updatedAt: now,
         });
         appendEvent({
@@ -5733,20 +5760,35 @@ export function openQueueState(
       const accountedAt = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
-        const oneTimeSchedules = dueOneTimeSchedulesSql.all(
-          accountedAt,
-        ) as unknown as DueOneTimeScheduleRow[];
+        const oneTimeSchedules =
+          dueOneTimeSchedulesSql.all() as unknown as DueOneTimeScheduleRow[];
         const recurringSchedules =
           dueRecurringSchedulesSql.all() as unknown as DueRecurringScheduleRow[];
         const accountedMinuteInstant =
           Math.floor(Date.parse(accountedAt) / 60_000) * 60_000;
-        const dueSchedules: DueScheduleDecisionRow[] = oneTimeSchedules.map(
-          (due) => {
-            const scheduledAt = parseExactUtcInstant(
-              due.at_utc,
-              "schedule/occurrence/scheduledAt",
-            );
-            return {
+        const initialFrontier = accountedMinuteInstant - 60_000;
+        const dueSchedules: DueScheduleDecisionRow[] = [];
+
+        for (const due of oneTimeSchedules) {
+          const scheduledAt = parseExactUtcInstant(
+            due.at_utc,
+            "schedule/occurrence/scheduledAt",
+          );
+          const scheduledInstant = Date.parse(scheduledAt);
+          const frontier =
+            due.accounting_frontier_at === null
+              ? Math.min(initialFrontier, scheduledInstant - 60_000)
+              : Date.parse(
+                  parseExactUtcInstant(
+                    due.accounting_frontier_at,
+                    "schedule/accountingFrontierAt",
+                  ),
+                );
+          if (
+            scheduledInstant > frontier &&
+            scheduledInstant <= accountedMinuteInstant
+          ) {
+            dueSchedules.push({
               scheduleId: due.schedule_id,
               scheduleRevision: due.schedule_revision,
               definitionId: due.definition_id,
@@ -5759,52 +5801,86 @@ export function openQueueState(
               ).localMinute,
               latePolicy: due.late_policy,
               oneTime: true,
-            };
-          },
-        );
+              coalescedByFireOnce: false,
+            });
+          }
+          if (accountedMinuteInstant > frontier) {
+            advanceScheduleFrontierSql.run({
+              scheduleId: due.schedule_id,
+              accountingFrontierAt: new Date(
+                accountedMinuteInstant,
+              ).toISOString(),
+            });
+          }
+        }
+
         const resolvedCalendarMinutes = new Map<string, string | undefined>();
         for (const due of recurringSchedules) {
-          const calendar = scheduleCalendarMinuteAt(
-            accountedMinuteInstant,
-            due.time_zone,
-          );
-          if (!cronMatchesCalendarMinute(due.cron, calendar)) continue;
-          const cacheKey = `${due.time_zone}\0${calendar.localMinute}`;
-          let scheduledAt = resolvedCalendarMinutes.get(cacheKey);
-          if (!resolvedCalendarMinutes.has(cacheKey)) {
-            scheduledAt = resolveScheduleCalendarMinute(
-              calendar,
-              due.time_zone,
-            );
-            resolvedCalendarMinutes.set(cacheKey, scheduledAt);
-          }
-          if (
-            scheduledAt === undefined ||
-            Date.parse(scheduledAt) !== accountedMinuteInstant
+          const frontier =
+            due.accounting_frontier_at === null
+              ? initialFrontier
+              : Date.parse(
+                  parseExactUtcInstant(
+                    due.accounting_frontier_at,
+                    "schedule/accountingFrontierAt",
+                  ),
+                );
+          const scheduleDecisions: DueScheduleDecisionRow[] = [];
+          for (
+            let instant = frontier + 60_000;
+            instant <= accountedMinuteInstant;
+            instant += 60_000
           ) {
-            continue;
-          }
-          if (
-            occurrenceExistsSql.get(
-              due.schedule_id,
+            const calendar = scheduleCalendarMinuteAt(instant, due.time_zone);
+            if (!cronMatchesCalendarMinute(due.cron, calendar)) continue;
+            const cacheKey = `${due.time_zone}\0${calendar.localMinute}`;
+            let scheduledAt = resolvedCalendarMinutes.get(cacheKey);
+            if (!resolvedCalendarMinutes.has(cacheKey)) {
+              scheduledAt = resolveScheduleCalendarMinute(
+                calendar,
+                due.time_zone,
+              );
+              resolvedCalendarMinutes.set(cacheKey, scheduledAt);
+            }
+            if (
+              scheduledAt === undefined ||
+              Date.parse(scheduledAt) !== instant ||
+              occurrenceExistsSql.get(
+                due.schedule_id,
+                scheduledAt,
+                calendar.localMinute,
+                due.time_zone,
+              ) !== undefined
+            ) {
+              continue;
+            }
+            scheduleDecisions.push({
+              scheduleId: due.schedule_id,
+              scheduleRevision: due.schedule_revision,
+              definitionId: due.definition_id,
+              triggerInputJson: due.trigger_input_json,
+              timeZone: due.time_zone,
               scheduledAt,
-              calendar.localMinute,
-              due.time_zone,
-            ) !== undefined
-          ) {
-            continue;
+              localMinute: calendar.localMinute,
+              latePolicy: due.late_policy,
+              oneTime: false,
+              coalescedByFireOnce: false,
+            });
           }
-          dueSchedules.push({
-            scheduleId: due.schedule_id,
-            scheduleRevision: due.schedule_revision,
-            definitionId: due.definition_id,
-            triggerInputJson: due.trigger_input_json,
-            timeZone: due.time_zone,
-            scheduledAt,
-            localMinute: calendar.localMinute,
-            latePolicy: due.late_policy,
-            oneTime: false,
-          });
+          if (due.late_policy === "fire_once" && scheduleDecisions.length > 1) {
+            for (const decision of scheduleDecisions.slice(0, -1)) {
+              decision.coalescedByFireOnce = true;
+            }
+          }
+          dueSchedules.push(...scheduleDecisions);
+          if (accountedMinuteInstant > frontier) {
+            advanceScheduleFrontierSql.run({
+              scheduleId: due.schedule_id,
+              accountingFrontierAt: new Date(
+                accountedMinuteInstant,
+              ).toISOString(),
+            });
+          }
         }
         dueSchedules.sort(
           (left, right) =>
@@ -5824,6 +5900,7 @@ export function openQueueState(
             timeZone,
             latePolicy,
             oneTime,
+            coalescedByFireOnce,
           } = due;
           const scheduledMinute = Math.floor(Date.parse(scheduledAt) / 60_000);
           const accountedMinute = Math.floor(Date.parse(accountedAt) / 60_000);
@@ -5845,8 +5922,10 @@ export function openQueueState(
 
           if (definitionStatus !== "enabled") {
             missReason = "definition_disabled";
-          } else if (late && latePolicy === "skip") {
-            missReason = "late_policy_skip";
+          } else if (late && (latePolicy === "skip" || coalescedByFireOnce)) {
+            missReason = coalescedByFireOnce
+              ? "late_policy_coalesced"
+              : "late_policy_skip";
           } else {
             selectedDefinition = inspectRevisionRow(
               revisionRow(database, definitionId, definition.current_revision),
@@ -5899,9 +5978,13 @@ export function openQueueState(
             accountedAt,
             timeZone,
             status: missReason === null ? "fired" : "missed",
-            missReason,
+            storedMissReason:
+              missReason === "late_policy_coalesced"
+                ? "late_policy_skip"
+                : missReason,
             latenessMs,
             jobId,
+            coalescedByFireOnce: missReason === "late_policy_coalesced" ? 1 : 0,
           });
 
           let job: DurableJob | undefined;
@@ -5975,6 +6058,9 @@ export function openQueueState(
               latenessMs,
               status: occurrence.status,
               ...(missReason === null ? {} : { missReason }),
+              ...(missReason === "late_policy_coalesced"
+                ? { coalescedByFireOnce: true }
+                : {}),
               ...(jobId === null ? {} : { jobId }),
             },
           });

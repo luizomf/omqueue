@@ -899,6 +899,10 @@ test("schema 21 migration preserves populated current history and adds empty dur
 
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    DROP TRIGGER schedule_occurrences_coalescing_valid;
+    ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
+    ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;
+    DELETE FROM omqueue_schema_migrations WHERE version = 23;
     DROP TRIGGER manual_retries_history_retained;
     DROP TRIGGER manual_retries_claim_immutable;
     DROP TRIGGER manual_retries_claim_valid;
@@ -951,6 +955,10 @@ test("failed schema 21 Manual Retry migration rolls back its complete binding sc
   t.after(async () => rm(fixture.root, { recursive: true, force: true }));
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    DROP TRIGGER schedule_occurrences_coalescing_valid;
+    ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
+    ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;
+    DELETE FROM omqueue_schema_migrations WHERE version = 23;
     DROP TRIGGER manual_retries_history_retained;
     DROP TRIGGER manual_retries_claim_immutable;
     DROP TRIGGER manual_retries_claim_valid;

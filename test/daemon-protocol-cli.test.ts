@@ -3584,6 +3584,148 @@ test("recurring DST Occurrences remain observable, unique across restart, and on
   await new Promise((resolve) => setTimeout(resolve, 100));
 });
 
+test("startup catch-up stays behind recovery and fire_once exposes one late Job without a burst", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-08-01T12:00:30.000Z"));
+  let controller = new AbortController();
+  let daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  let releaseRecovery: (() => void) | undefined;
+  t.after(async () => {
+    releaseRecovery?.();
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForInProcessSocket(installation.socketPath);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: tmpdir(),
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "1-3 12 * * *",
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  controller.abort();
+  await daemon;
+
+  clock.set("2026-08-01T12:04:30.000Z");
+  controller = new AbortController();
+  let recoveryEntered!: () => void;
+  const entered = new Promise<void>((resolve) => (recoveryEntered = resolve));
+  const blocked = new Promise<void>((resolve) => (releaseRecovery = resolve));
+  daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    recoverAttempts: async () => {
+      recoveryEntered();
+      await blocked;
+    },
+    stopSignal: controller.signal,
+  });
+  await waitForInProcessSocket(installation.socketPath);
+  await entered;
+  const whileRecovering = (
+    await requestQueueEventCatchUp(installation.env, 200)
+  ).events.filter((event) => event.scheduleId === schedule.scheduleId);
+  assert.equal(
+    whileRecovering.some((event) =>
+      event.eventCode.startsWith("SCHEDULE_OCCURRENCE_"),
+    ),
+    false,
+  );
+
+  releaseRecovery?.();
+  releaseRecovery = undefined;
+  let events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  for (
+    let attempt = 0;
+    events.filter(
+      (event) =>
+        event.scheduleId === schedule.scheduleId &&
+        event.eventCode.startsWith("SCHEDULE_OCCURRENCE_"),
+    ).length !== 3 && attempt < 30;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    events = (await requestQueueEventCatchUp(installation.env, 200)).events;
+  }
+  const scheduleEvents = events.filter(
+    (event) => event.scheduleId === schedule.scheduleId,
+  );
+  const occurrenceEvents = scheduleEvents.filter((event) =>
+    event.eventCode.startsWith("SCHEDULE_OCCURRENCE_"),
+  );
+  assert.deepEqual(
+    occurrenceEvents.map((event) => [
+      event.eventCode,
+      event.details.localMinute,
+      event.details.latenessMs,
+    ]),
+    [
+      ["SCHEDULE_OCCURRENCE_MISSED", "2026-08-01T12:01", 210_000],
+      ["SCHEDULE_OCCURRENCE_MISSED", "2026-08-01T12:02", 150_000],
+      ["SCHEDULE_OCCURRENCE_FIRED", "2026-08-01T12:03", 90_000],
+    ],
+  );
+  const queuedEvents = scheduleEvents.filter(
+    (event) => event.eventCode === "JOB_QUEUED",
+  );
+  assert.equal(queuedEvents.length, 1);
+  assert.ok(queuedEvents[0]?.jobId !== undefined);
+  let lateJob = await requestQueueJobInspect(
+    installation.env,
+    queuedEvents[0].jobId,
+  );
+  assert.equal(lateJob.job.origin.kind, "schedule");
+  if (lateJob.job.origin.kind === "schedule") {
+    assert.equal(lateJob.job.origin.latenessMs, 90_000);
+    assert.equal(lateJob.job.origin.localMinute, "2026-08-01T12:03");
+  }
+  for (
+    let attempt = 0;
+    (lateJob.job.state === "queued" || lateJob.job.state === "running") &&
+    attempt < 50;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    lateJob = await requestQueueJobInspect(
+      installation.env,
+      queuedEvents[0].jobId,
+    );
+  }
+  assert.equal(lateJob.job.state, "succeeded");
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(
+      (
+        database
+          .prepare("SELECT count(*) AS count FROM jobs WHERE schedule_id = ?")
+          .get(schedule.scheduleId) as { readonly count: number }
+      ).count,
+      1,
+    );
+  } finally {
+    database.close();
+  }
+});
+
 test("Definition protection Diagnostic pages enforce count and byte bounds", async (t) => {
   const installation = await createInstallation();
   const daemon = startDaemon(installation);

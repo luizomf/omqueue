@@ -905,7 +905,18 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion23ScheduleFrontierSchema(database: DatabaseSync): void {
+  database.exec(`
+    ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
+    DROP TRIGGER schedule_occurrences_coalescing_valid;
+    ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;
+    DELETE FROM omqueue_schema_migrations WHERE version = 23;
+    PRAGMA user_version = 22;
+  `);
+}
+
 function removeVersion22ManualRetrySchema(database: DatabaseSync): void {
+  removeVersion23ScheduleFrontierSchema(database);
   database.exec(`
     DROP TRIGGER manual_retries_history_retained;
     DROP TRIGGER manual_retries_claim_immutable;
@@ -1523,6 +1534,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 21,
+        toVersion: 22,
+      },
+      {
+        fromVersion: 22,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1687,7 +1702,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22,
+      22, 23,
     ],
   });
 });
@@ -1715,7 +1730,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22,
+      22, 23,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1839,7 +1854,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
       ).map((row) => row.version),
       [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22,
+        21, 22, 23,
       ],
     );
   } finally {
@@ -3520,6 +3535,51 @@ test("a failed version 3 Definition status migration rolls back its schema and h
     integrity: "ok",
     fixtureRows: [],
   });
+});
+
+test("a failed schema-v22 Schedule-frontier migration rolls back the added column", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const version22 = new DatabaseSync(installation.databasePath);
+  removeVersion23ScheduleFrontierSchema(version22);
+  version22.close();
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 23) {
+          throw new Error("deterministic Schedule frontier migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 22);
+  assert.equal(inspectDatabase(installation.backupPath).version, 22);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const scheduleColumns = (
+      rolledBack.prepare("PRAGMA table_info(schedules)").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(scheduleColumns.includes("accounting_frontier_at"), false);
+    const occurrenceColumns = (
+      rolledBack
+        .prepare("PRAGMA table_info(schedule_occurrences)")
+        .all() as unknown as { readonly name: string }[]
+    ).map(({ name }) => name);
+    assert.equal(occurrenceColumns.includes("coalesced_by_fire_once"), false);
+  } finally {
+    rolledBack.close();
+  }
 });
 
 test("a failed migration rolls back, keeps prior data usable, and never opens the socket", async (t) => {
