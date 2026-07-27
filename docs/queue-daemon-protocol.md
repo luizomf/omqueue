@@ -26,12 +26,13 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 22 and the oldest supported existing baseline is
+The current schema version is 23 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, and 21-to-22 steps. Existing
-supported databases are upgraded to version 22 in one transaction and gain
+16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, and 22-to-23
+steps. Existing supported databases are upgraded to version 23 in one
+transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -78,7 +79,12 @@ empty durable automatic-Retry eligibility and backoff history. The 20-to-21
 step preserves populated version-20 structured history while adding empty
 durable waiting-Job Cancellation evidence. The 21-to-22 step preserves
 populated version-21 structured history while adding empty durable Manual Retry
-bindings and reserved Attempt identities. A database already at version 22 is
+bindings and reserved Attempt identities. The 22-to-23 step preserves populated
+Schedule, Occurrence, Job, and event history while adding durable accounting
+frontiers. On the first version-23 startup, each enabled recurring Schedule
+establishes its frontier at the current calendar minute: older pre-version-23
+instants are not accounted and create no upgrade-time Job, while a matching
+current on-time minute remains eligible. A database already at version 23 is
 opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
@@ -91,7 +97,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 22 fails before backup rotation, writable database
+A schema newer than version 23 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -431,8 +437,13 @@ omqueue schedule export <schedule-id> [revision] [--json]
 
 After Startup recovery completes, the daemon Scheduler immediately accounts for
 due enabled Schedules before Dispatch begins, then continues ticking once per
-second while the daemon runs. A one-time instant is on time throughout its UTC
-calendar minute; lateness begins at the next minute. Its atomic decision creates
+second while the daemon runs. Each enabled Schedule advances one durable UTC
+minute accounting frontier atomically with all Occurrences, Jobs, and Queue
+events decided through that minute. Disabling or archiving closes the enabled
+window; enabling or re-enabling starts a new window that excludes older disabled
+time while still admitting a matching current on-time calendar minute. A
+one-time instant is on time throughout its UTC calendar minute; lateness begins
+at the next minute. Its atomic decision creates
 one immutable Occurrence and completes the Schedule exactly once.
 
 An on-time instant fires one queued Schedule-originated Job. A late instant
@@ -471,9 +482,23 @@ Occurrence. An autumn repeated local minute resolves to its earlier UTC instant,
 and the durable Schedule/local-minute/time-zone identity prevents a second
 Occurrence during the later duplicate or after daemon restart. Queue events and
 Schedule-originated Job views expose `localMinute`, `timeZone`, the resolved
-`scheduledAt`, and the Schedule revision. Multi-instant downtime and
-forward-clock catch-up, Late-policy coalescing, overlap-skipped Occurrences,
-Schedule overlap fences, and Schedule-origin Manual Retry remain deferred.
+`scheduledAt`, and the Schedule revision.
+
+After downtime or a forward clock jump, catch-up examines every UTC minute after
+the durable frontier through the current minute. The default `skip` policy
+records every matching late instant as a missed Occurrence with reason
+`late_policy_skip`, exact lateness, and no late Job. `fire_once` records older
+matching instants as missed with reason `late_policy_coalesced` and selects
+only the newest matching instant for a late Job. A disabled Definition takes
+precedence for every due instant. `skip` and older coalesced instants do not
+attempt to fire; the newest `fire_once` candidate undergoes firing-time Trigger
+input validation and may instead be missed with the corresponding validation
+reason. Every decision retains its Schedule revision, resolved UTC instant,
+local minute, time zone, accounting instant, exact lateness, result, reason,
+direct Job link when fired, and Queue-event evidence in one transaction. Recurring cadence remains calendar-based and a one-time
+Schedule completes when its admitted instant is fired or missed. Overlap-skipped
+Occurrences, Schedule overlap fences, and Schedule-origin Manual Retry remain
+deferred.
 
 ## Manual Trigger and canonical input
 

@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 22;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 23;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1525,6 +1525,29 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (22, 21);
+      `);
+    },
+  },
+  {
+    fromVersion: 22,
+    toVersion: 23,
+    purpose: "add durable enabled-window Schedule accounting frontiers",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE schedules ADD COLUMN accounting_frontier_at TEXT;
+        ALTER TABLE schedule_occurrences
+          ADD COLUMN coalesced_by_fire_once INTEGER NOT NULL DEFAULT 0
+            CHECK (coalesced_by_fire_once IN (0, 1));
+        CREATE TRIGGER schedule_occurrences_coalescing_valid
+          BEFORE INSERT ON schedule_occurrences
+          WHEN NEW.coalesced_by_fire_once = 1 AND (
+            NEW.status != 'missed' OR NEW.miss_reason != 'late_policy_skip'
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Schedule Occurrence coalescing evidence is invalid');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (23, 22);
       `);
     },
   },

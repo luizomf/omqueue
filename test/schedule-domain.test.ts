@@ -1089,12 +1089,12 @@ test("recurring day-field OR matches both calendar lanes against durable state",
 
   assert.equal(domain.state.accountDueSchedules().length, 1);
   clock.set("2026-07-13T09:00:00.000Z");
-  assert.equal(domain.state.accountDueSchedules().length, 1);
+  assert.equal(domain.state.accountDueSchedules().length, 4);
   clock.set("2026-08-13T09:00:00.000Z");
-  assert.equal(domain.state.accountDueSchedules().length, 1);
+  assert.equal(domain.state.accountDueSchedules().length, 5);
   clock.set("2026-08-14T09:00:00.000Z");
   assert.deepEqual(domain.state.accountDueSchedules(), []);
-  assert.equal(counts(domain.databasePath).occurrences, 3);
+  assert.equal(counts(domain.databasePath).occurrences, 10);
 });
 
 test("recurring DST accounting skips spring gaps and deduplicates the autumn minute across competing ticks and restart", async (t) => {
@@ -1111,13 +1111,13 @@ test("recurring DST accounting skips spring gaps and deduplicates the autumn min
     definitionId: definition.definitionId,
     triggerInput: { count: 1 },
     timeZone: "America/New_York",
-    cron: "30 2 * * *",
+    cron: "30 2 8 3 *",
   });
   const autumn = state.applySchedule({
     definitionId: definition.definitionId,
     triggerInput: { count: 2 },
     timeZone: "America/New_York",
-    cron: "30 1 * * *",
+    cron: "30 1 1 11 *",
   });
   state.enableSchedule(spring.scheduleId);
   state.enableSchedule(autumn.scheduleId);
@@ -1317,4 +1317,288 @@ test("one-time Scheduler durably misses schema-invalid and oversized stored inpu
   );
   assert.equal(counts(domain.databasePath).jobs, 0);
   assert.equal(counts(domain.databasePath).occurrences, 2);
+});
+
+test("Schedule catch-up accounts every due instant and fire_once creates only the newest late Job", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:00:30.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const create = (latePolicy: "skip" | "fire_once") => {
+    const schedule = domain.state.applySchedule({
+      definitionId: definition.definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      cron: "1-3 12 * * *",
+      latePolicy,
+    });
+    domain.state.enableSchedule(schedule.scheduleId);
+    return schedule;
+  };
+  const skipped = create("skip");
+  const firedOnce = create("fire_once");
+  assert.deepEqual(domain.state.accountDueSchedules(), []);
+
+  clock.set("2026-08-01T12:04:30.000Z");
+  const decisions = domain.state.accountDueSchedules();
+  const forSchedule = (scheduleId: string) =>
+    decisions.filter(({ occurrence }) => occurrence.scheduleId === scheduleId);
+  const skippedDecisions = forSchedule(skipped.scheduleId);
+  assert.deepEqual(
+    skippedDecisions.map(({ occurrence }) => [
+      occurrence.localMinute,
+      occurrence.status,
+      occurrence.missReason,
+      occurrence.latenessMs,
+    ]),
+    [
+      ["2026-08-01T12:01", "missed", "late_policy_skip", 210_000],
+      ["2026-08-01T12:02", "missed", "late_policy_skip", 150_000],
+      ["2026-08-01T12:03", "missed", "late_policy_skip", 90_000],
+    ],
+  );
+  const fireOnceDecisions = forSchedule(firedOnce.scheduleId);
+  assert.deepEqual(
+    fireOnceDecisions.map(({ occurrence }) => [
+      occurrence.localMinute,
+      occurrence.status,
+      occurrence.missReason,
+      occurrence.latenessMs,
+    ]),
+    [
+      ["2026-08-01T12:01", "missed", "late_policy_coalesced", 210_000],
+      ["2026-08-01T12:02", "missed", "late_policy_coalesced", 150_000],
+      ["2026-08-01T12:03", "fired", null, 90_000],
+    ],
+  );
+  assert.equal(
+    fireOnceDecisions.filter(({ job }) => job !== undefined).length,
+    1,
+  );
+  assert.equal(counts(domain.databasePath).occurrences, 6);
+  assert.equal(counts(domain.databasePath).jobs, 1);
+  const database = new DatabaseSync(domain.databasePath, { readOnly: true });
+  try {
+    assert.deepEqual(
+      database
+        .prepare(
+          `SELECT local_minute, coalesced_by_fire_once
+             FROM schedule_occurrences
+            WHERE schedule_id = ?
+            ORDER BY scheduled_at`,
+        )
+        .all(firedOnce.scheduleId)
+        .map((row) => ({ ...row })),
+      [
+        { local_minute: "2026-08-01T12:01", coalesced_by_fire_once: 1 },
+        { local_minute: "2026-08-01T12:02", coalesced_by_fire_once: 1 },
+        { local_minute: "2026-08-01T12:03", coalesced_by_fire_once: 0 },
+      ],
+    );
+  } finally {
+    database.close();
+  }
+  assert.deepEqual(domain.state.accountDueSchedules(), []);
+});
+
+test("catch-up applies Late policy before validating only the fire_once firing candidate", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:00:30.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const create = (latePolicy: "skip" | "fire_once") => {
+    const schedule = domain.state.applySchedule({
+      definitionId: definition.definitionId,
+      triggerInput: { count: 1 },
+      timeZone: "UTC",
+      cron: "1-2 12 * * *",
+      latePolicy,
+    });
+    domain.state.enableSchedule(schedule.scheduleId);
+    return schedule;
+  };
+  const skipped = create("skip");
+  const firedOnce = create("fire_once");
+  assert.deepEqual(domain.state.accountDueSchedules(), []);
+  domain.state.disableDefinition(definition.definitionId);
+  domain.state.applyDefinition({
+    ...definitionDocument(),
+    definitionId: definition.definitionId,
+    baseRevision: 1,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: ["name"],
+      properties: { name: { type: "string" } },
+      additionalProperties: false,
+    },
+  });
+  domain.state.enableDefinition(definition.definitionId);
+
+  clock.set("2026-08-01T12:03:30.000Z");
+  const decisions = domain.state.accountDueSchedules();
+  const reasons = (scheduleId: string) =>
+    decisions
+      .filter(({ occurrence }) => occurrence.scheduleId === scheduleId)
+      .map(({ occurrence }) => occurrence.missReason);
+  assert.deepEqual(reasons(skipped.scheduleId), [
+    "late_policy_skip",
+    "late_policy_skip",
+  ]);
+  assert.deepEqual(reasons(firedOnce.scheduleId), [
+    "late_policy_coalesced",
+    "trigger_input_invalid",
+  ]);
+  assert.equal(counts(domain.databasePath).jobs, 0);
+});
+
+test("Schedule enablement frontier excludes disabled minutes but admits the matching current minute", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:00:30.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const schedule = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "* * * * *",
+  });
+  domain.state.enableSchedule(schedule.scheduleId);
+  assert.equal(
+    domain.state.accountDueSchedules()[0]?.occurrence.localMinute,
+    "2026-08-01T12:00",
+  );
+  domain.state.disableSchedule(schedule.scheduleId);
+
+  clock.set("2026-08-01T12:03:30.000Z");
+  domain.state.enableSchedule(schedule.scheduleId);
+  const afterDisabledWindow = domain.state.accountDueSchedules();
+  assert.deepEqual(
+    afterDisabledWindow.map(({ occurrence }) => occurrence.localMinute),
+    ["2026-08-01T12:03"],
+  );
+  assert.equal(counts(domain.databasePath).occurrences, 2);
+});
+
+test("a catch-up failure rolls back Occurrences, events, Jobs, and the accounting frontier", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:00:30.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const schedule = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "1-2 12 * * *",
+    latePolicy: "fire_once",
+  });
+  domain.state.enableSchedule(schedule.scheduleId);
+  assert.deepEqual(domain.state.accountDueSchedules(), []);
+  const database = new DatabaseSync(domain.databasePath);
+  database.exec(`
+    CREATE TRIGGER reject_second_catch_up_occurrence
+      BEFORE INSERT ON schedule_occurrences
+      WHEN NEW.local_minute = '2026-08-01T12:02'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated catch-up crash');
+      END;
+  `);
+  database.close();
+
+  clock.set("2026-08-01T12:03:30.000Z");
+  assert.throws(
+    () => domain.state.accountDueSchedules(),
+    assertCode("SCHEDULE_ACCOUNTING_FAILED"),
+  );
+  assert.equal(counts(domain.databasePath).occurrences, 0);
+  assert.equal(counts(domain.databasePath).jobs, 0);
+  const repair = new DatabaseSync(domain.databasePath);
+  repair.exec("DROP TRIGGER reject_second_catch_up_occurrence");
+  repair.close();
+  assert.equal(domain.state.accountDueSchedules().length, 2);
+  assert.equal(counts(domain.databasePath).occurrences, 2);
+  assert.equal(counts(domain.databasePath).jobs, 1);
+});
+
+test("populated schema-v22 migration baselines recurring catch-up and preserves due one-time accounting", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:00:30.000Z"));
+  const domain = await createDomain(clock);
+  let state = domain.state;
+  t.after(async () => {
+    state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const definition = state.applyDefinition(definitionDocument());
+  state.enableDefinition(definition.definitionId);
+  const schedule = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "* * * * *",
+    latePolicy: "fire_once",
+  });
+  state.enableSchedule(schedule.scheduleId);
+  const oneTime = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 2 },
+    timeZone: "UTC",
+    at: "2026-08-01T12:01:00.000Z",
+    latePolicy: "fire_once",
+  });
+  state.enableSchedule(oneTime.scheduleId);
+  state.close();
+
+  const version22 = new DatabaseSync(domain.databasePath);
+  version22.exec(`
+    ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
+    DROP TRIGGER schedule_occurrences_coalescing_valid;
+    ALTER TABLE schedule_occurrences DROP COLUMN coalesced_by_fire_once;
+    DELETE FROM omqueue_schema_migrations WHERE version = 23;
+    PRAGMA user_version = 22;
+  `);
+  version22.close();
+  clock.set("2026-08-01T12:05:30.000Z");
+  const migration = await runQueueMigrationGate(join(domain.root, "state"));
+  assert.equal(migration.migratedFrom, 22);
+  state = openQueueState(
+    migration.databasePath,
+    {
+      hostConfiguration: JSON.parse(
+        JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+      ) as typeof DEFAULT_HOST_CONFIGURATION,
+      hostConfigurationFile: join(domain.root, "config.json"),
+    },
+    { clock },
+  );
+  const decisions = state.accountDueSchedules();
+  assert.deepEqual(
+    decisions.map(({ occurrence }) => [
+      occurrence.scheduleId,
+      occurrence.localMinute,
+      occurrence.latenessMs,
+    ]),
+    [
+      [oneTime.scheduleId, "2026-08-01T12:01", 270_000],
+      [schedule.scheduleId, "2026-08-01T12:05", 0],
+    ],
+  );
+  assert.equal(state.inspectSchedule(oneTime.scheduleId).status, "completed");
+  assert.equal(counts(domain.databasePath).occurrences, 2);
+  assert.equal(counts(domain.databasePath).jobs, 2);
 });
