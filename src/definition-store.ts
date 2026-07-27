@@ -71,6 +71,8 @@ import {
   type JobInspection,
   type JobState,
   type LateTerminalEvidence,
+  type ManualRetry,
+  type ManualRetryResult,
   type TriggerValidationEvaluation,
 } from "./trigger.js";
 import {
@@ -549,6 +551,16 @@ interface AutomaticRetryRow {
   readonly claimed_at: string | null;
 }
 
+interface ManualRetryRow {
+  readonly recovery_key: string;
+  readonly job_id: string;
+  readonly attempt_id: string;
+  readonly attempt_number: number;
+  readonly requested_at: string;
+  readonly claimed_at: string | null;
+  readonly duplicate_effects_acknowledged: number;
+}
+
 interface AttemptFinalizationRow extends AttemptRow {
   readonly definition_id: string;
   readonly definition_revision: number;
@@ -786,6 +798,11 @@ export interface QueueState {
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
   inspectJob(jobId: string): JobInspection;
+  retryJob(
+    jobId: string,
+    recoveryKey: string,
+    acknowledgeDuplicateEffects: boolean,
+  ): ManualRetryResult;
   requestCancellation(jobId: string): CancellationRequestResult;
   releaseExecutionHold(jobId: string): ExecutionHoldReleaseResult;
   readOutput(artifactId: string, cursor: number): OutputReadResult;
@@ -1685,6 +1702,25 @@ function durableAutomaticRetry(row: AutomaticRetryRow): AutomaticRetry {
       row.claimed_at === null
         ? null
         : parseExactUtcInstant(row.claimed_at, "automaticRetry/claimedAt"),
+  };
+}
+
+function durableManualRetry(row: ManualRetryRow): ManualRetry {
+  return {
+    attemptId: row.attempt_id,
+    attemptNumber: parsePositiveSafeInteger(
+      row.attempt_number,
+      "manualRetry/attemptNumber",
+    ),
+    requestedAt: parseExactUtcInstant(
+      row.requested_at,
+      "manualRetry/requestedAt",
+    ),
+    claimedAt:
+      row.claimed_at === null
+        ? null
+        : parseExactUtcInstant(row.claimed_at, "manualRetry/claimedAt"),
+    duplicateEffectsAcknowledged: row.duplicate_effects_acknowledged === 1,
   };
 }
 
@@ -2597,6 +2633,16 @@ function invalidTriggerIdempotencyKey(reason: string): QueueDiagnosticError {
     evidence: { path: "/idempotencyKey", reason },
     nextAction:
       "Set '/idempotencyKey' to a non-empty well-formed Unicode caller key for this Trigger invocation, then retry.",
+  });
+}
+
+function invalidRecoveryKey(reason: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "RECOVERY_IDEMPOTENCY_KEY_INVALID",
+    message: "Manual Retry requires one caller-supplied Recovery key.",
+    evidence: { path: "/recoveryKey", reason },
+    nextAction:
+      "Set '/recoveryKey' to a non-empty well-formed Unicode caller key for this recovery operation, then retry.",
   });
 }
 
@@ -3613,6 +3659,67 @@ export function openQueueState(
      ORDER BY next_attempt_number ASC
   `);
 
+  const inspectManualRetriesSql = database.prepare(`
+    SELECT recovery_key, job_id, attempt_id, attempt_number, requested_at,
+           claimed_at, duplicate_effects_acknowledged
+      FROM manual_retries
+     WHERE job_id = ?
+     ORDER BY attempt_number ASC
+  `);
+
+  const findManualRetryByKeySql = database.prepare(`
+    SELECT recovery_key, job_id, attempt_id, attempt_number, requested_at,
+           claimed_at, duplicate_effects_acknowledged
+      FROM manual_retries
+     WHERE recovery_key = ?
+  `);
+
+  const pendingManualRetrySql = database.prepare(`
+    SELECT recovery_key, job_id, attempt_id, attempt_number, requested_at,
+           claimed_at, duplicate_effects_acknowledged
+      FROM manual_retries
+     WHERE job_id = ? AND claimed_at IS NULL
+  `);
+
+  const findManualRetryByAttemptSql = database.prepare(`
+    SELECT recovery_key, job_id, attempt_id, attempt_number, requested_at,
+           claimed_at, duplicate_effects_acknowledged
+      FROM manual_retries
+     WHERE attempt_id = ?
+  `);
+
+  const insertManualRetrySql = database.prepare(`
+    INSERT INTO manual_retries (
+      recovery_key, job_id, attempt_id, attempt_number, requested_at,
+      duplicate_effects_acknowledged
+    ) VALUES (
+      :recoveryKey, :jobId, :attemptId, :attemptNumber, :requestedAt,
+      :duplicateEffectsAcknowledged
+    )
+  `);
+
+  const claimManualRetrySql = database.prepare(`
+    UPDATE manual_retries
+       SET claimed_at = :claimedAt
+     WHERE attempt_id = :attemptId AND claimed_at IS NULL
+  `);
+
+  const latestAttemptNumberSql = database.prepare(`
+    SELECT max(attempt_number) AS attempt_number
+      FROM attempts
+     WHERE job_id = ?
+  `);
+
+  const pendingAutomaticRetryForJobSql = database.prepare(`
+    SELECT 1 FROM automatic_retries
+     WHERE job_id = ? AND claimed_at IS NULL
+  `);
+
+  const queueManualRetryJobSql = database.prepare(`
+    UPDATE jobs SET state = 'queued'
+     WHERE job_id = :jobId AND state = :expectedState
+  `);
+
   const inspectUnknownOutcomesSql = database.prepare(`
     SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic
       FROM attempt_unknown_outcomes
@@ -3872,7 +3979,13 @@ export function openQueueState(
        )
      ORDER BY
        CASE
-         WHEN j.state = 'queued' THEN j.queued_at
+         WHEN j.state = 'queued' THEN coalesce(
+           (SELECT pending_manual.requested_at
+              FROM manual_retries AS pending_manual
+             WHERE pending_manual.job_id = j.job_id
+               AND pending_manual.claimed_at IS NULL),
+           j.queued_at
+         )
          ELSE (
            SELECT pending_retry.eligible_at
              FROM automatic_retries AS pending_retry
@@ -6223,6 +6336,9 @@ export function openQueueState(
       const automaticRetries = (
         inspectAutomaticRetriesSql.all(jobId) as unknown as AutomaticRetryRow[]
       ).map(durableAutomaticRetry);
+      const manualRetries = (
+        inspectManualRetriesSql.all(jobId) as unknown as ManualRetryRow[]
+      ).map(durableManualRetry);
       const hold = inspectExecutionHoldSql.get(jobId) as
         ExecutionHoldRow | undefined;
       const cancellation = inspectCancellationSql.get(jobId) as
@@ -6254,6 +6370,7 @@ export function openQueueState(
           ),
         ),
         automaticRetries,
+        manualRetries,
         deadLetter: job.state === "failed",
         executionHold: hold === undefined ? null : durableExecutionHold(hold),
         cancellation:
@@ -6267,6 +6384,225 @@ export function openQueueState(
             ? null
             : durableExecutionTimeout(executionTimeout),
       };
+    },
+    retryJob(jobId, recoveryKey, acknowledgeDuplicateEffects) {
+      if (recoveryKey.length === 0) {
+        throw invalidRecoveryKey("expected non-empty string");
+      }
+      if (!isWellFormedUnicode(recoveryKey)) {
+        throw invalidRecoveryKey(
+          "expected well-formed Unicode without unpaired surrogate code units",
+        );
+      }
+      const requestedAt = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const existing = findManualRetryByKeySql.get(recoveryKey) as
+          ManualRetryRow | undefined;
+        if (existing !== undefined) {
+          if (existing.job_id !== jobId) {
+            throw new QueueDiagnosticError({
+              code: "RECOVERY_IDEMPOTENCY_CONFLICT",
+              message: "Recovery key is already bound to another Manual Retry.",
+              evidence: {
+                requestedJobId: jobId,
+                originalJobId: existing.job_id,
+                originalAttemptId: existing.attempt_id,
+                recoveryKeySha256: hashUtf8(recoveryKey),
+              },
+              nextAction:
+                "Retry the original Job to retrieve its Manual Retry Attempt, or use a new Recovery key for this intentional recovery.",
+            });
+          }
+          const replayJob = inspectJobSql.get(jobId) as JobRow | undefined;
+          if (replayJob === undefined) throw missingJob(jobId);
+          database.exec("COMMIT");
+          return {
+            changed: false,
+            job: durableJob(replayJob),
+            manualRetry: durableManualRetry(existing),
+          };
+        }
+
+        const job = inspectJobSql.get(jobId) as JobRow | undefined;
+        if (job === undefined) throw missingJob(jobId);
+        if (job.state === "succeeded" || job.state === "cancelled") {
+          throw new QueueDiagnosticError({
+            code: "MANUAL_RETRY_NEW_TRIGGER_REQUIRED",
+            message: "Terminal Job outcome is not eligible for Manual Retry.",
+            evidence: {
+              jobId,
+              state: job.state,
+              definitionId: job.definition_id,
+            },
+            nextAction:
+              "Create a new Trigger from the current enabled Definition with a new Trigger Idempotency key.",
+          });
+        }
+        if (
+          job.state === "queued" ||
+          job.state === "running" ||
+          job.state === "retry_wait" ||
+          job.state === "cancel_requested"
+        ) {
+          throw new QueueDiagnosticError({
+            code: "MANUAL_RETRY_BLOCKED",
+            message: "Job has nonterminal progress that blocks Manual Retry.",
+            evidence: { jobId, state: job.state },
+            nextAction:
+              "Wait for the Job to become terminal, or inspect and Cancel active work before choosing a recovery action.",
+          });
+        }
+        if (job.state !== "failed" && job.state !== "unknown") {
+          throw malformedDefinitionState(
+            "job/state",
+            "Manual Retry encountered an unsupported terminal state",
+          );
+        }
+        if (
+          job.state === "failed" &&
+          pendingAutomaticRetryForJobSql.get(jobId) !== undefined
+        ) {
+          throw new QueueDiagnosticError({
+            code: "MANUAL_RETRY_BLOCKED",
+            message: "Job still has automatic Retry progress remaining.",
+            evidence: { jobId, state: job.state, automaticProgress: true },
+            nextAction:
+              "Inspect the Job's automatic Retry evidence and wait for that progress to finish before requesting Manual Retry.",
+          });
+        }
+        if (job.state === "unknown" && !acknowledgeDuplicateEffects) {
+          throw new QueueDiagnosticError({
+            code: "DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED",
+            message:
+              "Retrying an unknown Job requires duplicate-effect acknowledgement.",
+            evidence: {
+              path: "/acknowledgeDuplicateEffects",
+              jobId,
+              state: "unknown",
+            },
+            nextAction:
+              "Set '/acknowledgeDuplicateEffects' to literal true only after accepting that the original execution may still produce effects, then retry with the same Recovery key.",
+          });
+        }
+
+        const latestAttempt = latestAttemptNumberSql.get(jobId) as
+          { readonly attempt_number: number | null } | undefined;
+        if (
+          latestAttempt?.attempt_number === null ||
+          latestAttempt?.attempt_number === undefined
+        ) {
+          throw malformedDefinitionState(
+            "manualRetry/attemptNumber",
+            "eligible Job has no prior Attempt",
+          );
+        }
+        const attemptNumber =
+          parsePositiveSafeInteger(
+            latestAttempt.attempt_number,
+            "manualRetry/priorAttemptNumber",
+          ) + 1;
+        if (!Number.isSafeInteger(attemptNumber)) {
+          throw malformedDefinitionState(
+            "manualRetry/attemptNumber",
+            "next Attempt number exceeds safe integer range",
+          );
+        }
+        const attemptId = randomUUID();
+        const hold = inspectExecutionHoldSql.get(jobId) as
+          ExecutionHoldRow | undefined;
+        if (job.state === "unknown" && hold === undefined) {
+          throw malformedDefinitionState(
+            "executionHold",
+            "unknown Job is missing Execution-hold history",
+          );
+        }
+        if (job.state === "unknown" && hold?.released_at === null) {
+          releaseExecutionHoldSql.run({
+            attemptId: hold.attempt_id,
+            releasedAt: requestedAt,
+            releaseReason: "duplicate_effects_acknowledged",
+            acknowledged: 1,
+          });
+          setAttemptArtifactExpirySql.run({
+            attemptId: hold.attempt_id,
+            artifactsExpireAt: artifactExpiry(
+              requestedAt,
+              readinessContext.hostConfiguration.retention.artifactMs,
+            ),
+          });
+          appendEvent({
+            createdAt: requestedAt,
+            eventCode: "EXECUTION_HOLD_RELEASED",
+            definitionId: hold.definition_id,
+            definitionRevision: hold.definition_revision,
+            jobId,
+            details: {
+              attemptId: hold.attempt_id,
+              jobId,
+              releaseReason: "duplicate_effects_acknowledged",
+            },
+          });
+        }
+        insertManualRetrySql.run({
+          recoveryKey,
+          jobId,
+          attemptId,
+          attemptNumber,
+          requestedAt,
+          duplicateEffectsAcknowledged: acknowledgeDuplicateEffects ? 1 : 0,
+        });
+        if (
+          queueManualRetryJobSql.run({
+            jobId,
+            expectedState: job.state,
+          }).changes !== 1
+        ) {
+          throw new Error("Manual Retry Job eligibility changed");
+        }
+        appendEvent({
+          createdAt: requestedAt,
+          eventCode: "JOB_MANUAL_RETRY_QUEUED",
+          definitionId: job.definition_id,
+          definitionRevision: job.definition_revision,
+          ...(job.schedule_id === null
+            ? {}
+            : {
+                scheduleId: job.schedule_id,
+                scheduleRevision: job.schedule_revision as number,
+                occurrenceId: job.occurrence_id as string,
+              }),
+          jobId,
+          details: {
+            jobId,
+            attemptId,
+            attemptNumber,
+            previousState: job.state,
+            state: "queued",
+            duplicateEffectsAcknowledged: acknowledgeDuplicateEffects,
+          },
+        });
+        const resultingJob = inspectJobSql.get(jobId) as unknown as JobRow;
+        const manualRetry = findManualRetryByKeySql.get(
+          recoveryKey,
+        ) as unknown as ManualRetryRow;
+        database.exec("COMMIT");
+        return {
+          changed: true,
+          job: durableJob(resultingJob),
+          manualRetry: durableManualRetry(manualRetry),
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "MANUAL_RETRY_REQUEST_FAILED",
+          "Could not atomically create the Manual Retry Attempt.",
+          { jobId, recoveryKeySha256: hashUtf8(recoveryKey) },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry the same recovery with the same Recovery key.",
+        );
+      }
     },
     requestCancellation(jobId) {
       const now = nowIsoString(clock);
@@ -6581,6 +6917,11 @@ export function openQueueState(
             ? (pendingAutomaticRetrySql.get(job.job_id) as
                 AutomaticRetryRow | undefined)
             : undefined;
+        const manualRetry =
+          job.state === "queued"
+            ? (pendingManualRetrySql.get(job.job_id) as
+                ManualRetryRow | undefined)
+            : undefined;
         if (job.state === "retry_wait" && retry === undefined) {
           throw malformedDefinitionState(
             "automaticRetry",
@@ -6589,14 +6930,24 @@ export function openQueueState(
         }
         const parsedRetry =
           retry === undefined ? undefined : durableAutomaticRetry(retry);
-        const attemptNumber = parsedRetry?.nextAttemptNumber ?? 1;
-        const attemptId = randomUUID();
+        const parsedManualRetry =
+          manualRetry === undefined
+            ? undefined
+            : durableManualRetry(manualRetry);
+        const attemptNumber =
+          parsedManualRetry?.attemptNumber ??
+          parsedRetry?.nextAttemptNumber ??
+          1;
+        const attemptId = parsedManualRetry?.attemptId ?? randomUUID();
         const ownershipFence = randomUUID();
         const stdoutArtifactId = randomUUID();
         const stderrArtifactId = randomUUID();
         const resultArtifactId = randomUUID();
         const payload = jobPayload(job);
-        if (payload.retryPolicy.maxAttempts < attemptNumber) {
+        if (
+          parsedManualRetry === undefined &&
+          payload.retryPolicy.maxAttempts < attemptNumber
+        ) {
           throw malformedDefinitionState(
             "automaticRetry",
             "pending Retry exceeds the immutable Job policy budget",
@@ -6639,6 +6990,12 @@ export function openQueueState(
           attemptOutputByteLimit,
           resultArtifactByteLimit,
         });
+        if (
+          parsedManualRetry !== undefined &&
+          claimManualRetrySql.run({ attemptId, claimedAt: now }).changes !== 1
+        ) {
+          throw new Error("pending Manual Retry claim state changed");
+        }
         if (payload.executionTimeoutMs !== undefined) {
           insertExecutionTimeoutSql.run({
             requestId: randomUUID(),
@@ -7070,6 +7427,9 @@ export function openQueueState(
         const executionTimeout = findExecutionTimeoutByAttemptSql.get(
           packet.attemptId,
         ) as ExecutionTimeoutRow | undefined;
+        const manualRetry = findManualRetryByAttemptSql.get(
+          packet.attemptId,
+        ) as ManualRetryRow | undefined;
         const unknown = findUnknownOutcomeSql.get(packet.attemptId) as
           UnknownOutcomeRow | undefined;
         if (unknown !== undefined && unknown.attempt_id === packet.attemptId) {
@@ -7277,6 +7637,7 @@ export function openQueueState(
         );
         const automaticRetryScheduled =
           pendingCancellation === undefined &&
+          manualRetry === undefined &&
           payload.retryPolicy.maxAttempts > attemptNumber &&
           (executionTimedOut ||
             (state === "failed" &&

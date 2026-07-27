@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 21 and the oldest supported existing baseline is
+The current schema version is 22 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, 17-to-18, 18-to-19, 19-to-20, and 20-to-21 steps. Existing supported
-databases are upgraded to version 21 in one transaction and gain
+16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, and 21-to-22 steps. Existing
+supported databases are upgraded to version 22 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -76,7 +76,9 @@ snapshots. The 19-to-20 step preserves populated version-19 Jobs, Attempts,
 Definitions, Schedules, Idempotency bindings, and Queue events while adding
 empty durable automatic-Retry eligibility and backoff history. The 20-to-21
 step preserves populated version-20 structured history while adding empty
-durable waiting-Job Cancellation evidence. A database already at version 21 is
+durable waiting-Job Cancellation evidence. The 21-to-22 step preserves
+populated version-21 structured history while adding empty durable Manual Retry
+bindings and reserved Attempt identities. A database already at version 22 is
 opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
@@ -89,7 +91,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 21 fails before backup rotation, writable database
+A schema newer than version 22 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -142,7 +144,8 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, manual `trigger`, `job inspect`, `job cancel`, `job execution-hold release`,
+support `status`, manual `trigger`, `job inspect`, `job cancel`, `job retry`,
+`job execution-hold release`,
 `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
@@ -593,6 +596,65 @@ eligible, but Dispatch still begins only after Attempt recovery and Schedule
 accounting. Capacity and Concurrency-key checks remain part of the same claim;
 a Retry cannot overlap another active Attempt for its Job or bypass a reserved
 key.
+
+## Manual Retry recovery
+
+`job retry` grants one explicit Attempt from an eligible Job's immutable
+snapshot. It does not create a new Job, rewrite prior Attempts or outcomes, or
+reset the snapshot's automatic Retry budget:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "recovery-1",
+  "operation": "job retry",
+  "jobId": "job-identity",
+  "recoveryKey": "caller-recovery-operation"
+}
+```
+
+```sh
+omqueue job retry <job-id> --recovery-key <key> \
+  [--acknowledge-duplicate-effects] [--json]
+```
+
+The Recovery key is a required non-empty well-formed Unicode caller string in a
+namespace separate from manual Trigger Idempotency keys. Its first successful
+use atomically binds the target Job, one reserved Attempt identity and number,
+and one `JOB_MANUAL_RETRY_QUEUED` event. Exact replay returns that same binding
+with `changed: false`, including after daemon restart and while the resulting
+Job is queued, running, or terminal. Reuse for another Job fails as
+`RECOVERY_IDEMPOTENCY_CONFLICT`; rejected requests do not consume the key.
+Bindings are retained with structured history.
+
+A newly accepted recovery changes the same Job to `queued`; the ordinary
+Dispatcher later claims the reserved Attempt under the normal capacity and
+Concurrency-key checks and launches it through the existing structured Command
+boundary. Inspection exposes `manualRetries` with each stable `attemptId`,
+`attemptNumber`, `requestedAt`, nullable `claimedAt`, and duplicate-effect
+acknowledgement. Once that Attempt terminates, it cannot schedule automatic
+progress even if the immutable policy had unused Attempts. A later intentional
+recovery of another eligible terminal outcome uses a fresh Recovery key for one
+further Attempt.
+
+Only a terminal `failed` Job with no automatic progress remaining or a terminal
+`unknown` Job is eligible for a new recovery. `queued`, `running`,
+`retry_wait`, and `cancel_requested` fail as `MANUAL_RETRY_BLOCKED` with the
+blocking state. `succeeded` and `cancelled` fail as
+`MANUAL_RETRY_NEW_TRIGGER_REQUIRED` and direct the operator to create a new
+Trigger from the current enabled Definition with a new Trigger Idempotency key.
+
+Every `unknown` recovery requires literal
+`"acknowledgeDuplicateEffects": true`, exposed by the CLI flag above. If its
+Execution hold is active, acceptance releases it in the same SQLite transaction,
+appends the existing `EXECUTION_HOLD_RELEASED` evidence, and leaves the unknown
+Attempt and outcome unchanged. An already released hold remains released and no
+second release event is emitted. Failed requests neither release the hold nor
+partially queue recovery work.
+
+Schedule-originated Jobs currently follow this generic recovery behavior and
+retain their Schedule revision and Occurrence origin. Schedule overlap fencing
+for recovery remains deferred.
 
 ## Dispatcher admission
 

@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 21;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 22;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1463,6 +1463,68 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (21, 20);
+      `);
+    },
+  },
+  {
+    fromVersion: 21,
+    toVersion: 22,
+    purpose:
+      "persist idempotent Manual Retry bindings and reserved Attempt identities",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE manual_retries (
+          recovery_key TEXT PRIMARY KEY
+            CHECK (length(CAST(recovery_key AS BLOB)) > 0),
+          job_id TEXT NOT NULL,
+          attempt_id TEXT NOT NULL UNIQUE CHECK (length(attempt_id) > 0),
+          attempt_number INTEGER NOT NULL CHECK (attempt_number > 1),
+          requested_at TEXT NOT NULL,
+          claimed_at TEXT,
+          duplicate_effects_acknowledged INTEGER NOT NULL
+            CHECK (duplicate_effects_acknowledged IN (0, 1)),
+          UNIQUE (job_id, attempt_number),
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+        ) STRICT;
+        CREATE UNIQUE INDEX manual_retries_one_pending_per_job
+          ON manual_retries (job_id)
+          WHERE claimed_at IS NULL;
+        CREATE INDEX manual_retries_by_job
+          ON manual_retries (job_id, attempt_number);
+        CREATE TRIGGER manual_retries_binding_immutable
+          BEFORE UPDATE OF
+            recovery_key, job_id, attempt_id, attempt_number, requested_at,
+            duplicate_effects_acknowledged
+          ON manual_retries
+          BEGIN
+            SELECT RAISE(ABORT, 'Manual Retry binding is immutable');
+          END;
+        CREATE TRIGGER manual_retries_claim_valid
+          BEFORE UPDATE OF claimed_at ON manual_retries
+          WHEN NEW.claimed_at IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM attempts AS a
+             WHERE a.attempt_id = NEW.attempt_id
+               AND a.job_id = NEW.job_id
+               AND a.attempt_number = NEW.attempt_number
+               AND a.state = 'running'
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'Manual Retry Attempt claim is invalid');
+          END;
+        CREATE TRIGGER manual_retries_claim_immutable
+          BEFORE UPDATE OF claimed_at ON manual_retries
+          WHEN OLD.claimed_at IS NOT NULL
+          BEGIN
+            SELECT RAISE(ABORT, 'Manual Retry claim is immutable');
+          END;
+        CREATE TRIGGER manual_retries_history_retained
+          BEFORE DELETE ON manual_retries
+          BEGIN
+            SELECT RAISE(ABORT, 'Manual Retry history is retained');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (22, 21);
       `);
     },
   },
