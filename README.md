@@ -14,6 +14,13 @@ node dist/src/bin.js config apply ./host.json
 node dist/src/bin.js daemon run
 ```
 
+On macOS, delegate optional background startup to the verified launchd user
+adapter instead of running the attached daemon:
+
+```sh
+node dist/src/bin.js startup start [--json]
+```
+
 In another process, query the production owner-private protocol through the CLI:
 
 ```sh
@@ -48,4 +55,6 @@ See [Host configuration](docs/host-configuration.md) for the strict versioned
 shape, defaults, XDG roots, and private-permission rules. See
 [Foreground Queue daemon and protocol](docs/queue-daemon-protocol.md) for
 ownership, startup migrations, socket privacy, framing, and current status
-evidence.
+evidence. See [launchd user startup adapter](docs/startup-adapter.md) for
+background installation, convergence, ownership verification, readiness, and
+failure behavior.

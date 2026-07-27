@@ -15,6 +15,7 @@ import {
 } from "./diagnostic.js";
 import { parseDefinitionApplyDocument } from "./definition.js";
 import { parseScheduleApplyDocument } from "./schedule.js";
+import { startInstalledQueue, type StartupStartResult } from "./startup.js";
 import {
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
@@ -78,6 +79,9 @@ export interface CliContext {
   ) => Promise<ApplyResult>;
   readonly status?: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>;
   readonly runDaemon?: typeof runForegroundDaemon;
+  readonly startupStart?: (
+    env: NodeJS.ProcessEnv,
+  ) => Promise<StartupStartResult>;
 }
 
 const defaultContext: CliContext = {
@@ -88,6 +92,7 @@ const defaultContext: CliContext = {
   apply: applyHostConfiguration,
   status: requestQueueStatus,
   runDaemon: runForegroundDaemon,
+  startupStart: (env) => startInstalledQueue({ env }),
 };
 
 function usageDiagnostic(): QueueDiagnosticError {
@@ -96,10 +101,10 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job retry <job-id> --recovery-key <key> [--acknowledge-duplicate-effects] [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue startup start [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job retry <job-id> --recovery-key <key> [--acknowledge-duplicate-effects] [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
-      "Run a supported daemon, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
+      "Run a supported daemon, startup, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
   });
 }
 
@@ -1568,6 +1573,37 @@ export async function runCli(
         renderJson(context.io, { ok: true, operation: "status", status });
       } else {
         renderStatus(context.io, status);
+      }
+      return 0;
+    }
+
+    if (
+      positional.length === 2 &&
+      positional[0] === "startup" &&
+      positional[1] === "start"
+    ) {
+      const result = await (
+        context.startupStart ?? ((env) => startInstalledQueue({ env }))
+      )(context.env);
+      if (json) {
+        renderJson(context.io, {
+          ok: true,
+          operation: "startup start",
+          result,
+        });
+      } else {
+        context.io.stdout.write(
+          `Startup adapter: platform=${result.platform} label=${result.label} target=${result.target}\n`,
+        );
+        context.io.stdout.write(
+          `Manifest: path=${JSON.stringify(result.manifestPath)} changed=${result.manifestChanged}\n`,
+        );
+        context.io.stdout.write(
+          `Service: state=${result.service.state} pid=${result.service.pid}\n`,
+        );
+        context.io.stdout.write(
+          `Queue: state=${result.queue.state} ownerId=${result.queue.ownerId} pid=${result.queue.pid} startedAt=${result.queue.startedAt} processStartEvidence=${JSON.stringify(result.queue.processStartEvidence)}\n`,
+        );
       }
       return 0;
     }

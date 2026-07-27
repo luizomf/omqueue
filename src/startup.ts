@@ -1,0 +1,911 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+} from "node:fs/promises";
+import { userInfo } from "node:os";
+import { performance } from "node:perf_hooks";
+import { isAbsolute, join, resolve } from "node:path";
+import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import { requestQueueStatus, type QueueStatus } from "./protocol.js";
+
+export const LAUNCHD_LABEL = "com.omqueue.daemon";
+export const LAUNCHD_MANIFEST_NAME = `${LAUNCHD_LABEL}.plist`;
+const STARTUP_READINESS_TIMEOUT_MS = 60_000;
+const STARTUP_READINESS_POLL_MS = 100;
+const LAUNCHCTL_TIMEOUT_MS = 5_000;
+const LAUNCHCTL_OUTPUT_BYTES = 8 * 1024;
+const DIAGNOSTIC_OUTPUT_BYTES = 2 * 1024;
+const FIXED_PATH =
+  "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+export interface PlatformServiceState {
+  readonly loaded: boolean;
+  readonly state: string;
+  readonly pid?: number;
+  readonly lastExitCode?: number;
+}
+
+export interface PlatformStartupService {
+  readonly platform: "launchd";
+  readonly label: string;
+  readonly target: string;
+  inspect(): Promise<PlatformServiceState>;
+  bootstrap(manifestPath: string): Promise<void>;
+  bootout(): Promise<void>;
+  kickstart(): Promise<void>;
+}
+
+interface StartupQueueStatus {
+  readonly queue: QueueStatus["queue"];
+  readonly daemon: QueueStatus["daemon"];
+}
+
+export interface StartupStartResult {
+  readonly platform: "launchd";
+  readonly label: string;
+  readonly target: string;
+  readonly manifestPath: string;
+  readonly manifestChanged: boolean;
+  readonly service: {
+    readonly state: "running";
+    readonly pid: number;
+  };
+  readonly queue: {
+    readonly state: "ready";
+    readonly ownerId: string;
+    readonly pid: number;
+    readonly startedAt: string;
+    readonly processStartEvidence: string;
+  };
+}
+
+export interface StartupStartOptions {
+  readonly env: NodeJS.ProcessEnv;
+  /** Narrow deterministic seam for atomic-manifest replacement failures. */
+  readonly manifestFileOperations?: {
+    readonly rename: (oldPath: string, newPath: string) => Promise<void>;
+  };
+  readonly platform?: string;
+  readonly service?: PlatformStartupService;
+  readonly command?: {
+    readonly executable: string;
+    readonly arguments: readonly string[];
+  };
+  readonly installationUser?: {
+    readonly uid: number;
+    readonly username: string;
+  };
+  readonly status?: (env: NodeJS.ProcessEnv) => Promise<StartupQueueStatus>;
+  readonly readinessTimeoutMs?: number;
+  readonly readinessPollMs?: number;
+  readonly monotonicNow?: () => number;
+  readonly sleep?: (milliseconds: number) => Promise<void>;
+}
+
+interface ManifestConvergence {
+  readonly path: string;
+  readonly changed: boolean;
+}
+
+interface LaunchctlResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+function isNodeError(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function xmlText(value: string): string {
+  for (const character of value) {
+    const codePoint = character.codePointAt(0) as number;
+    const valid =
+      codePoint === 0x09 ||
+      codePoint === 0x0a ||
+      codePoint === 0x0d ||
+      (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
+      (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
+      (codePoint >= 0x10000 && codePoint <= 0x10ffff);
+    if (!valid) {
+      throw new QueueDiagnosticError({
+        code: "STARTUP_MANIFEST_INVALID",
+        message:
+          "Startup adapter value cannot be represented in a launchd manifest.",
+        evidence: { reason: "value contains a character excluded by XML 1.0" },
+        nextAction:
+          "Use installation and executable paths representable in XML 1.0, then retry 'omqueue startup start'.",
+      });
+    }
+  }
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function launchdEnvironment(
+  env: NodeJS.ProcessEnv,
+  username: string,
+): Readonly<Record<string, string>> {
+  const home = env.HOME;
+  if (!home || !isAbsolute(home)) {
+    throw new QueueDiagnosticError({
+      code: "XDG_HOME_INVALID",
+      message: "HOME must be an absolute path.",
+      evidence: { home: home ?? "unset" },
+      nextAction:
+        "Set HOME to the installation user's absolute home path, then retry.",
+    });
+  }
+  const fixed: Record<string, string> = {
+    HOME: resolve(home),
+    LOGNAME: username,
+    PATH: FIXED_PATH,
+    USER: username,
+  };
+  for (const name of [
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+  ] as const) {
+    const value = env[name];
+    if (value && isAbsolute(value)) fixed[name] = resolve(value);
+  }
+  return fixed;
+}
+
+export function generateLaunchdManifest(
+  command: {
+    readonly executable: string;
+    readonly arguments: readonly string[];
+  },
+  environment: Readonly<Record<string, string>>,
+): string {
+  if (!isAbsolute(command.executable)) {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_MANIFEST_INVALID",
+      message: "Startup adapter executable must be an absolute path.",
+      evidence: { executable: command.executable },
+      nextAction:
+        "Install OMQueue with an absolute Node.js executable path, then retry 'omqueue startup start'.",
+    });
+  }
+  const argumentsXml = [command.executable, ...command.arguments]
+    .map((argument) => `      <string>${xmlText(argument)}</string>`)
+    .join("\n");
+  const environmentXml = Object.keys(environment)
+    .sort()
+    .map(
+      (name) =>
+        `      <key>${xmlText(name)}</key>\n      <string>${xmlText(environment[name] ?? "")}</string>`,
+    )
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+${argumentsXml}
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+${environmentXml}
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+`;
+}
+
+async function inspectManifest(path: string): Promise<Buffer | undefined> {
+  try {
+    const stat = await lstat(path);
+    const uid = process.getuid?.();
+    if (
+      uid === undefined ||
+      !stat.isFile() ||
+      stat.isSymbolicLink() ||
+      stat.uid !== uid ||
+      (stat.mode & 0o7777) !== 0o600
+    ) {
+      throw new QueueDiagnosticError({
+        code: "STARTUP_MANIFEST_UNSAFE",
+        message:
+          "OMQueue launchd manifest is not an owner-private regular file.",
+        evidence: {
+          manifestPath: path,
+          expectedUid: uid ?? "unavailable",
+          actualUid: stat.uid,
+          expectedMode: "0600",
+          actualMode: (stat.mode & 0o7777).toString(8).padStart(4, "0"),
+        },
+        nextAction: `Move ${JSON.stringify(path)} aside for inspection, then retry 'omqueue startup start'.`,
+      });
+    }
+    return await readFile(path);
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function prepareManifestDirectory(path: string): Promise<void> {
+  try {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    const stat = await lstat(path);
+    const uid = process.getuid?.();
+    if (
+      uid === undefined ||
+      !stat.isDirectory() ||
+      stat.isSymbolicLink() ||
+      stat.uid !== uid
+    ) {
+      throw new QueueDiagnosticError({
+        code: "STARTUP_MANIFEST_DIRECTORY_UNSAFE",
+        message: "launchd user manifest directory is not owned safely.",
+        evidence: {
+          directory: path,
+          expectedUid: uid ?? "unavailable",
+          actualUid: stat.uid,
+        },
+        nextAction: `Restore ${JSON.stringify(path)} as a real directory owned by the installation user, then retry 'omqueue startup start'.`,
+      });
+    }
+  } catch (error) {
+    if (isQueueDiagnosticError(error)) throw error;
+    throw new QueueDiagnosticError(
+      {
+        code: "STARTUP_MANIFEST_DIRECTORY_FAILED",
+        message: "launchd user manifest directory could not be prepared.",
+        evidence: {
+          directory: path,
+          errorCode: isNodeError(error) ? (error.code ?? "UNKNOWN") : "UNKNOWN",
+        },
+        nextAction:
+          "Make the installation user's Library/LaunchAgents directory writable, then retry 'omqueue startup start'.",
+      },
+      { cause: error },
+    );
+  }
+}
+
+async function convergeManifest(
+  path: string,
+  content: string,
+  fileOperations: {
+    readonly rename: (oldPath: string, newPath: string) => Promise<void>;
+  } = { rename },
+): Promise<ManifestConvergence> {
+  const directory = resolve(path, "..");
+  await prepareManifestDirectory(directory);
+  const expected = Buffer.from(content, "utf8");
+  const existing = await inspectManifest(path);
+  if (existing?.equals(expected)) return { path, changed: false };
+
+  const temporaryPath = join(
+    directory,
+    `.${LAUNCHD_MANIFEST_NAME}.${randomUUID()}.tmp`,
+  );
+  let complete = false;
+  let installed = false;
+  try {
+    const handle = await open(temporaryPath, "wx", 0o600);
+    try {
+      await handle.chmod(0o600);
+      await handle.writeFile(expected);
+      await handle.sync();
+      complete = true;
+    } finally {
+      await handle.close();
+    }
+    await fileOperations.rename(temporaryPath, path);
+    installed = true;
+    await chmod(path, 0o600);
+    await inspectManifest(path);
+    return { path, changed: true };
+  } catch (error) {
+    if (!complete) await unlink(temporaryPath).catch(() => undefined);
+    const inspectableGeneratedPath = installed
+      ? path
+      : complete
+        ? temporaryPath
+        : path;
+    throw new QueueDiagnosticError(
+      {
+        code: "STARTUP_MANIFEST_REPLACE_FAILED",
+        message: "launchd user manifest could not be replaced atomically.",
+        evidence: {
+          manifestPath: path,
+          inspectableGeneratedPath,
+          priorManifestPreserved: !installed && existing !== undefined,
+          errorCode: isNodeError(error) ? (error.code ?? "UNKNOWN") : "UNKNOWN",
+        },
+        nextAction:
+          complete || installed
+            ? `Inspect ${JSON.stringify(inspectableGeneratedPath)}, resolve the filesystem error, then retry 'omqueue startup start'.`
+            : `Resolve the filesystem error for ${JSON.stringify(directory)}, then retry 'omqueue startup start'.`,
+      },
+      { cause: error },
+    );
+  }
+}
+
+function boundedOutput(value: string): string {
+  const bytes = Buffer.from(value.trim(), "utf8");
+  if (bytes.length <= DIAGNOSTIC_OUTPUT_BYTES) return bytes.toString("utf8");
+  return `${bytes.subarray(0, DIAGNOSTIC_OUTPUT_BYTES).toString("utf8")}…`;
+}
+
+async function runLaunchctl(
+  arguments_: readonly string[],
+  environment: Readonly<Record<string, string>>,
+): Promise<LaunchctlResult> {
+  return await new Promise<LaunchctlResult>((resolveResult, reject) => {
+    const child = spawn("/bin/launchctl", arguments_, {
+      env: { ...environment, LC_ALL: "C", TZ: "UTC0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let overflow = false;
+    const capture = (
+      chunks: Buffer[],
+      chunk: Buffer,
+      current: number,
+    ): number => {
+      const remaining = LAUNCHCTL_OUTPUT_BYTES - current;
+      if (remaining <= 0) {
+        overflow = true;
+        return current;
+      }
+      chunks.push(chunk.subarray(0, remaining));
+      if (chunk.length > remaining) overflow = true;
+      return current + Math.min(chunk.length, remaining);
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes = capture(stdout, chunk, stdoutBytes);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBytes = capture(stderr, chunk, stderrBytes);
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), LAUNCHCTL_TIMEOUT_MS);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (signal !== null) {
+        reject(new Error(`launchctl terminated by ${signal}`));
+        return;
+      }
+      const suffix = overflow ? "\n[output truncated]" : "";
+      resolveResult({
+        exitCode: code ?? 1,
+        stdout: `${Buffer.concat(stdout).toString("utf8")}${suffix}`,
+        stderr: `${Buffer.concat(stderr).toString("utf8")}${suffix}`,
+      });
+    });
+  });
+}
+
+function launchctlFailure(
+  operation: string,
+  target: string,
+  result: LaunchctlResult,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "STARTUP_SERVICE_CONTROL_FAILED",
+    message: `launchd could not ${operation} the OMQueue user service.`,
+    evidence: {
+      operation,
+      target,
+      exitCode: result.exitCode,
+      output: boundedOutput(result.stderr || result.stdout) || "none",
+    },
+    nextAction: `Run '/bin/launchctl print ${target}' as the installation user, resolve the reported launchd error, then retry 'omqueue startup start'.`,
+  });
+}
+
+class LaunchdUserService implements PlatformStartupService {
+  readonly platform = "launchd" as const;
+  readonly label = LAUNCHD_LABEL;
+  readonly target: string;
+  readonly #domain: string;
+  readonly #environment: Readonly<Record<string, string>>;
+
+  constructor(uid: number, environment: Readonly<Record<string, string>>) {
+    this.#domain = `gui/${uid}`;
+    this.target = `${this.#domain}/${this.label}`;
+    this.#environment = environment;
+  }
+
+  async inspect(): Promise<PlatformServiceState> {
+    let result: LaunchctlResult;
+    try {
+      result = await runLaunchctl(["print", this.target], this.#environment);
+    } catch (error) {
+      throw new QueueDiagnosticError(
+        {
+          code: "STARTUP_SERVICE_INSPECTION_FAILED",
+          message: "launchd user service could not be inspected.",
+          evidence: { target: this.target },
+          nextAction: `Run '/bin/launchctl print ${this.target}' as the installation user, resolve the launchd error, then retry 'omqueue startup start'.`,
+        },
+        { cause: error },
+      );
+    }
+    const missingOutput = `${result.stdout}\n${result.stderr}`.toLowerCase();
+    if (
+      result.exitCode === 113 ||
+      missingOutput.includes("could not find service") ||
+      missingOutput.includes("service not found")
+    ) {
+      return { loaded: false, state: "not_loaded" };
+    }
+    if (result.exitCode !== 0) {
+      throw launchctlFailure("inspect", this.target, result);
+    }
+    const state =
+      /^\s*state = (\S+)\s*$/mu.exec(result.stdout)?.[1] ?? "unknown";
+    const pidText = /^\s*pid = (\d+)\s*$/mu.exec(result.stdout)?.[1];
+    const exitText = /^\s*last exit code = (-?\d+)\s*$/mu.exec(
+      result.stdout,
+    )?.[1];
+    const pid = pidText === undefined ? undefined : Number(pidText);
+    const lastExitCode = exitText === undefined ? undefined : Number(exitText);
+    if (Number.isSafeInteger(pid) && (pid as number) > 0) {
+      return Number.isSafeInteger(lastExitCode)
+        ? {
+            loaded: true,
+            state,
+            pid: pid as number,
+            lastExitCode: lastExitCode as number,
+          }
+        : { loaded: true, state, pid: pid as number };
+    }
+    return Number.isSafeInteger(lastExitCode)
+      ? { loaded: true, state, lastExitCode: lastExitCode as number }
+      : { loaded: true, state };
+  }
+
+  async bootstrap(manifestPath: string): Promise<void> {
+    const result = await runLaunchctl(
+      ["bootstrap", this.#domain, manifestPath],
+      this.#environment,
+    );
+    if (result.exitCode !== 0) {
+      throw launchctlFailure("bootstrap", this.target, result);
+    }
+  }
+
+  async bootout(): Promise<void> {
+    const result = await runLaunchctl(
+      ["bootout", this.target],
+      this.#environment,
+    );
+    if (result.exitCode !== 0) {
+      throw launchctlFailure("boot out", this.target, result);
+    }
+  }
+
+  async kickstart(): Promise<void> {
+    const result = await runLaunchctl(
+      ["kickstart", this.target],
+      this.#environment,
+    );
+    if (result.exitCode !== 0) {
+      throw launchctlFailure("kick-start", this.target, result);
+    }
+  }
+}
+
+function foregroundDaemonDiagnostic(
+  service: PlatformStartupService,
+  serviceState: PlatformServiceState,
+  status: StartupQueueStatus,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "STARTUP_FOREGROUND_DAEMON_RUNNING",
+    message:
+      "A Queue daemon not owned by the launchd service owns this installation.",
+    evidence: {
+      label: service.label,
+      target: service.target,
+      serviceLoaded: serviceState.loaded,
+      serviceState: serviceState.state,
+      servicePid: serviceState.pid ?? "none",
+      daemonOwnerId: status.daemon.ownerId,
+      daemonPid: status.daemon.pid,
+      daemonStartedAt: status.daemon.startedAt,
+      daemonProcessStartEvidence: status.daemon.processStartEvidence,
+    },
+    nextAction: `Stop foreground daemon PID ${status.daemon.pid} with 'kill -TERM ${status.daemon.pid}', wait for it to exit, then retry 'omqueue startup start'.`,
+  });
+}
+
+function statusUnavailable(error: unknown): boolean {
+  return (
+    isQueueDiagnosticError(error) &&
+    error.diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+  );
+}
+
+type DeadlineResult<T> =
+  | { readonly completed: true; readonly value: T }
+  | { readonly completed: false };
+
+async function beforeDeadline<T>(
+  operation: Promise<T>,
+  deadline: number,
+  monotonicNow: () => number,
+): Promise<DeadlineResult<T>> {
+  const remaining = Math.ceil(deadline - monotonicNow());
+  if (remaining <= 0) return { completed: false };
+  return await new Promise<DeadlineResult<T>>((resolveResult, reject) => {
+    const timer = setTimeout(
+      () => resolveResult({ completed: false }),
+      remaining,
+    );
+    operation.then(
+      (value) => {
+        clearTimeout(timer);
+        resolveResult({ completed: true, value });
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function readinessTimeoutDiagnostic(
+  service: PlatformStartupService,
+  manifestPath: string,
+  timeoutMs: number,
+  serviceState: PlatformServiceState,
+  queueState: string,
+  queuePid: number | undefined,
+  queueErrorCode: string,
+): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "STARTUP_READINESS_TIMEOUT",
+    message:
+      "launchd did not produce a verified ready Queue daemon before the startup deadline.",
+    evidence: {
+      label: service.label,
+      target: service.target,
+      manifestPath,
+      timeoutMs,
+      serviceLoaded: serviceState.loaded,
+      serviceState: serviceState.state,
+      servicePid: serviceState.pid ?? "none",
+      serviceLastExitCode: serviceState.lastExitCode ?? "none",
+      queueState,
+      queuePid: queuePid ?? "none",
+      queueErrorCode,
+    },
+    nextAction: `Inspect ${JSON.stringify(manifestPath)} and run '/bin/launchctl print ${service.target}'; repair the reported daemon or Host-configuration failure, then retry 'omqueue startup start'.`,
+  });
+}
+
+async function preflightForegroundOwner(
+  service: PlatformStartupService,
+  serviceState: PlatformServiceState,
+  status: (env: NodeJS.ProcessEnv) => Promise<StartupQueueStatus>,
+  env: NodeJS.ProcessEnv,
+  manifestPath: string,
+  timeoutMs: number,
+  deadline: number,
+  monotonicNow: () => number,
+): Promise<void> {
+  try {
+    const observed = await beforeDeadline(status(env), deadline, monotonicNow);
+    if (!observed.completed) {
+      throw readinessTimeoutDiagnostic(
+        service,
+        manifestPath,
+        timeoutMs,
+        serviceState,
+        "unavailable",
+        undefined,
+        "STARTUP_READINESS_TIMEOUT",
+      );
+    }
+    if (serviceState.pid !== observed.value.daemon.pid) {
+      throw foregroundDaemonDiagnostic(service, serviceState, observed.value);
+    }
+  } catch (error) {
+    if (statusUnavailable(error)) return;
+    throw error;
+  }
+}
+
+async function controlService(
+  operation: "bootstrap" | "bootout" | "kickstart",
+  service: PlatformStartupService,
+  manifestPath?: string,
+): Promise<void> {
+  try {
+    if (operation === "bootstrap") {
+      if (manifestPath === undefined) throw new Error("manifest path missing");
+      await service.bootstrap(manifestPath);
+    } else if (operation === "bootout") {
+      await service.bootout();
+    } else {
+      await service.kickstart();
+    }
+  } catch (error) {
+    if (isQueueDiagnosticError(error)) throw error;
+    throw new QueueDiagnosticError(
+      {
+        code: "STARTUP_SERVICE_CONTROL_FAILED",
+        message: `launchd could not ${operation} the OMQueue user service.`,
+        evidence: {
+          operation,
+          target: service.target,
+          reason: error instanceof Error ? error.message : "unknown error",
+        },
+        nextAction: `Run '/bin/launchctl print ${service.target}' as the installation user, resolve the launchd error, then retry 'omqueue startup start'.`,
+      },
+      { cause: error },
+    );
+  }
+}
+
+async function waitForReady(
+  service: PlatformStartupService,
+  manifestPath: string,
+  status: (env: NodeJS.ProcessEnv) => Promise<StartupQueueStatus>,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  deadline: number,
+  pollMs: number,
+  monotonicNow: () => number,
+  sleep: (milliseconds: number) => Promise<void>,
+): Promise<{
+  readonly service: PlatformServiceState & { readonly pid: number };
+  readonly status: StartupQueueStatus & {
+    readonly queue: { readonly state: "ready" };
+  };
+}> {
+  let lastService: PlatformServiceState = {
+    loaded: false,
+    state: "not_inspected",
+  };
+  let lastQueueState = "unavailable";
+  let lastQueuePid: number | undefined;
+  let lastQueueError = "QUEUE_DAEMON_UNAVAILABLE";
+
+  for (;;) {
+    const inspected = await beforeDeadline(
+      service.inspect(),
+      deadline,
+      monotonicNow,
+    );
+    if (!inspected.completed) break;
+    lastService = inspected.value;
+    if (
+      lastService.loaded &&
+      lastService.state === "running" &&
+      lastService.pid !== undefined
+    ) {
+      try {
+        const observed = await beforeDeadline(
+          status(env),
+          deadline,
+          monotonicNow,
+        );
+        if (!observed.completed) {
+          lastQueueError = "STARTUP_READINESS_TIMEOUT";
+          break;
+        }
+        const queueStatus = observed.value;
+        lastQueueState = queueStatus.queue.state;
+        lastQueuePid = queueStatus.daemon.pid;
+        lastQueueError = "none";
+        if (queueStatus.daemon.pid !== lastService.pid) {
+          throw foregroundDaemonDiagnostic(service, lastService, queueStatus);
+        }
+        if (queueStatus.queue.state === "ready") {
+          return {
+            service: { ...lastService, pid: lastService.pid },
+            status: {
+              ...queueStatus,
+              queue: { state: "ready" },
+            },
+          };
+        }
+      } catch (error) {
+        if (!statusUnavailable(error)) throw error;
+        lastQueueState = "unavailable";
+        lastQueueError = "QUEUE_DAEMON_UNAVAILABLE";
+      }
+    }
+
+    const remaining = deadline - monotonicNow();
+    if (remaining <= 0) break;
+    const slept = await beforeDeadline(
+      sleep(Math.min(pollMs, remaining)),
+      deadline,
+      monotonicNow,
+    );
+    if (!slept.completed) break;
+  }
+
+  throw readinessTimeoutDiagnostic(
+    service,
+    manifestPath,
+    timeoutMs,
+    lastService,
+    lastQueueState,
+    lastQueuePid,
+    lastQueueError,
+  );
+}
+
+function positiveDuration(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+export async function startInstalledQueue(
+  options: StartupStartOptions,
+): Promise<StartupStartResult> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_PLATFORM_UNSUPPORTED",
+      message: "Installed background startup is unsupported on this platform.",
+      evidence: { platform },
+      nextAction:
+        "Use 'omqueue daemon run' for attached foreground operation; install launchd startup only on macOS.",
+    });
+  }
+
+  const owner = options.installationUser ?? {
+    uid: process.getuid?.() ?? -1,
+    username: userInfo().username,
+  };
+  if (!Number.isSafeInteger(owner.uid) || owner.uid < 0) {
+    throw new QueueDiagnosticError({
+      code: "HOST_PLATFORM_UNSUPPORTED",
+      message: "OMQueue requires per-user service ownership support.",
+      evidence: { platform },
+      nextAction:
+        "Run OMQueue on macOS as the installation user, then retry 'omqueue startup start'.",
+    });
+  }
+  const environment = launchdEnvironment(options.env, owner.username);
+  const service =
+    options.service ?? new LaunchdUserService(owner.uid, environment);
+  const status = options.status ?? requestQueueStatus;
+  const timeoutMs = positiveDuration(
+    options.readinessTimeoutMs ?? STARTUP_READINESS_TIMEOUT_MS,
+    "readinessTimeoutMs",
+  );
+  const pollMs = positiveDuration(
+    options.readinessPollMs ?? STARTUP_READINESS_POLL_MS,
+    "readinessPollMs",
+  );
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const deadline = monotonicNow() + timeoutMs;
+  const command = options.command ?? {
+    executable: process.execPath,
+    arguments: [
+      resolve(process.argv[1] ?? "dist/src/bin.js"),
+      "daemon",
+      "run",
+      "--json",
+    ],
+  };
+  const home = environment.HOME;
+  if (home === undefined) throw new Error("launchd HOME is unavailable");
+  const manifestPath = join(
+    home,
+    "Library",
+    "LaunchAgents",
+    LAUNCHD_MANIFEST_NAME,
+  );
+  const initialInspection = await beforeDeadline(
+    service.inspect(),
+    deadline,
+    monotonicNow,
+  );
+  if (!initialInspection.completed) {
+    throw readinessTimeoutDiagnostic(
+      service,
+      manifestPath,
+      timeoutMs,
+      { loaded: false, state: "not_inspected" },
+      "unavailable",
+      undefined,
+      "STARTUP_READINESS_TIMEOUT",
+    );
+  }
+  const initialServiceState = initialInspection.value;
+  await preflightForegroundOwner(
+    service,
+    initialServiceState,
+    status,
+    options.env,
+    manifestPath,
+    timeoutMs,
+    deadline,
+    monotonicNow,
+  );
+
+  const manifest = generateLaunchdManifest(command, environment);
+  const convergence = await convergeManifest(
+    manifestPath,
+    manifest,
+    options.manifestFileOperations,
+  );
+
+  if (!initialServiceState.loaded) {
+    await controlService("bootstrap", service, convergence.path);
+  } else if (convergence.changed) {
+    await controlService("bootout", service);
+    await controlService("bootstrap", service, convergence.path);
+  } else if (
+    initialServiceState.state !== "running" ||
+    initialServiceState.pid === undefined
+  ) {
+    await controlService("kickstart", service);
+  }
+
+  const ready = await waitForReady(
+    service,
+    manifestPath,
+    status,
+    options.env,
+    timeoutMs,
+    deadline,
+    pollMs,
+    monotonicNow,
+    options.sleep ??
+      ((milliseconds) =>
+        new Promise<void>((resolveSleep) =>
+          setTimeout(resolveSleep, milliseconds),
+        )),
+  );
+
+  return {
+    platform: "launchd",
+    label: service.label,
+    target: service.target,
+    manifestPath,
+    manifestChanged: convergence.changed,
+    service: { state: "running", pid: ready.service.pid },
+    queue: {
+      state: "ready",
+      ownerId: ready.status.daemon.ownerId,
+      pid: ready.status.daemon.pid,
+      startedAt: ready.status.daemon.startedAt,
+      processStartEvidence: ready.status.daemon.processStartEvidence,
+    },
+  };
+}
