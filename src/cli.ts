@@ -952,7 +952,7 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   if (inspection.cancellation !== null) {
     const cancellation = inspection.cancellation;
     io.stdout.write(
-      `Cancellation: status=${cancellation.status} requestId=${cancellation.requestId} attemptId=${cancellation.attemptId} requestedAt=${cancellation.requestedAt} signalDeliveredAt=${cancellation.signalDeliveredAt ?? "none"} resolvedAt=${cancellation.resolvedAt ?? "none"}\n`,
+      `Cancellation: status=${cancellation.status} requestId=${cancellation.requestId} attemptId=${cancellation.attemptId ?? "none"} requestedAt=${cancellation.requestedAt} signalDeliveredAt=${cancellation.signalDeliveredAt ?? "none"} resolvedAt=${cancellation.resolvedAt ?? "none"}\n`,
     );
   }
   if (inspection.executionTimeout !== null) {
@@ -1029,7 +1029,7 @@ async function runJobCancel(
     });
   } else {
     context.io.stdout.write(
-      `Cancellation request: changed=${result.changed} status=${result.cancellation.status} requestId=${result.cancellation.requestId} attemptId=${result.cancellation.attemptId} jobId=${result.cancellation.jobId} requestedAt=${result.cancellation.requestedAt} signalDeliveredAt=${result.cancellation.signalDeliveredAt ?? "none"} resolvedAt=${result.cancellation.resolvedAt ?? "none"}.\n`,
+      `Cancellation request: changed=${result.changed} status=${result.cancellation.status} requestId=${result.cancellation.requestId} attemptId=${result.cancellation.attemptId ?? "none"} jobId=${result.cancellation.jobId} requestedAt=${result.cancellation.requestedAt} signalDeliveredAt=${result.cancellation.signalDeliveredAt ?? "none"} resolvedAt=${result.cancellation.resolvedAt ?? "none"}.\n`,
     );
     context.io.stdout.write(
       `Job ${result.job.jobId} ${result.job.state} from Definition ${result.job.definitionId} revision ${result.job.definitionRevision} createdAt=${result.job.createdAt} queuedAt=${result.job.queuedAt}.\n`,

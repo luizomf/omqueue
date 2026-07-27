@@ -1996,7 +1996,7 @@ function parseJobCancelRequest(
     throw requestError(
       protocolError(
         "PROTOCOL_REQUEST_INVALID",
-        "Active Cancellation requires a valid Job identity.",
+        "Job Cancellation requires a valid Job identity.",
         { path: "/jobId", reason: "expected non-empty string" },
         "Set '/jobId' to the Job identity returned by Trigger or job inspect.",
       ),
@@ -3201,7 +3201,7 @@ function dispatchOrdinaryRequest(
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
   } else if (request.operation === "job cancel") {
-    result = definitionState.requestActiveCancellation(request.jobId);
+    result = definitionState.requestCancellation(request.jobId);
   } else if (request.operation === "job execution-hold release") {
     result = definitionState.releaseExecutionHold(request.jobId);
   } else if (request.operation === "output read") {
@@ -4600,15 +4600,27 @@ function isAutomaticRetry(value: unknown): value is AutomaticRetry {
 }
 
 function isCancellationRequest(value: unknown): value is CancellationRequest {
+  if (
+    !isRecord(value) ||
+    typeof value.requestId !== "string" ||
+    value.requestId.length === 0 ||
+    typeof value.jobId !== "string" ||
+    value.jobId.length === 0 ||
+    !isExactUtcInstant(value.requestedAt)
+  ) {
+    return false;
+  }
+  if (value.attemptId === null) {
+    return (
+      value.status === "cancelled" &&
+      value.signalDeliveredAt === null &&
+      isExactUtcInstant(value.resolvedAt) &&
+      value.resolvedAt === value.requestedAt
+    );
+  }
   return (
-    isRecord(value) &&
-    typeof value.requestId === "string" &&
-    value.requestId.length > 0 &&
     typeof value.attemptId === "string" &&
     value.attemptId.length > 0 &&
-    typeof value.jobId === "string" &&
-    value.jobId.length > 0 &&
-    isExactUtcInstant(value.requestedAt) &&
     (value.status === "requested" ||
       value.status === "late" ||
       value.status === "cancelled" ||

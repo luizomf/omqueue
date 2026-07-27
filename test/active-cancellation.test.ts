@@ -19,7 +19,6 @@ import {
   readAttemptSupervisorRecord,
 } from "../src/attempt-protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
-import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
   DEFAULT_HOST_CONFIGURATION,
   type HostConfiguration,
@@ -535,7 +534,7 @@ test("resource and Result failures stay authoritative without rewriting a delive
   );
 });
 
-test("waiting Jobs reject active Cancellation without exposing cancel_requested", async (t) => {
+test("a queued Job cancels directly without creating an Attempt", async (t) => {
   const installation = await createInstallation();
   const daemon = startDaemon(installation);
   t.after(async () => {
@@ -559,26 +558,33 @@ test("waiting Jobs reject active Cancellation without exposing cancel_requested"
     suffix,
     null,
   );
-  const queuedInspection = await requestQueueJobInspect(
+  const cancelled = await requestQueueJobCancel(installation.env, queued.jobId);
+  assert.equal(cancelled.changed, true);
+  assert.equal(cancelled.job.state, "cancelled");
+  assert.equal(cancelled.cancellation.attemptId, null);
+  assert.equal(cancelled.cancellation.status, "cancelled");
+  assert.equal(cancelled.cancellation.signalDeliveredAt, null);
+  assert.equal(
+    cancelled.cancellation.resolvedAt,
+    cancelled.cancellation.requestedAt,
+  );
+  const inspection = await requestQueueJobInspect(
     installation.env,
     queued.jobId,
   );
-  assert.equal(queuedInspection.job.state, "queued");
-  assert.equal(queuedInspection.attempts.length, 0);
-  assert.equal(queuedInspection.cancellation, null);
-  await assert.rejects(
-    requestQueueJobCancel(installation.env, queued.jobId),
-    (error: unknown) =>
-      isQueueDiagnosticError(error) &&
-      error.diagnostic.code === "JOB_CANCELLATION_NOT_ACTIVE",
-  );
-  const unchanged = await requestQueueJobInspect(
+  assert.equal(inspection.job.state, "cancelled");
+  assert.equal(inspection.attempts.length, 0);
+  assert.deepEqual(inspection.cancellation, cancelled.cancellation);
+  const repeatedCli = await runCli(
+    ["job", "cancel", queued.jobId],
     installation.env,
-    queued.jobId,
   );
-  assert.equal(unchanged.job.state, "queued");
-  assert.equal(unchanged.attempts.length, 0);
-  assert.equal(unchanged.cancellation, null);
+  assert.equal(repeatedCli.code, 0, repeatedCli.stderr);
+  assert.match(
+    repeatedCli.stdout,
+    /Cancellation request: changed=false status=cancelled .*attemptId=none/u,
+  );
+  assert.match(repeatedCli.stdout, /Job .* cancelled/u);
 
   await requestQueueJobCancel(installation.env, active.job.jobId);
   await waitForJobState(installation, active.job.jobId, "cancelled");

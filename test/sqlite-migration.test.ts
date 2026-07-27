@@ -905,7 +905,20 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion21WaitingCancellationSchema(
+  database: DatabaseSync,
+): void {
+  database.exec(`
+    DROP TRIGGER waiting_job_cancellations_history_retained;
+    DROP TRIGGER waiting_job_cancellations_immutable;
+    DROP TABLE waiting_job_cancellations;
+    DELETE FROM omqueue_schema_migrations WHERE version = 21;
+    PRAGMA user_version = 20;
+  `);
+}
+
 function removeVersion20AutomaticRetrySchema(database: DatabaseSync): void {
+  removeVersion21WaitingCancellationSchema(database);
   database.exec(`
     DROP TRIGGER automatic_retries_history_retained;
     DROP TRIGGER automatic_retries_claim_immutable;
@@ -1167,6 +1180,17 @@ async function createVersion19Database(path: string): Promise<void> {
   const database = new DatabaseSync(path);
   try {
     removeVersion20AutomaticRetrySchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion20Database(path: string): Promise<void> {
+  await createVersion19Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion21WaitingCancellationSchema(database);
   } finally {
     database.close();
   }
@@ -1476,6 +1500,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 19,
+        toVersion: 20,
+      },
+      {
+        fromVersion: 20,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1639,7 +1667,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
     ],
   });
 });
@@ -1666,7 +1694,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1788,7 +1816,10 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+      [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21,
+      ],
     );
   } finally {
     migrated.close();
@@ -2507,6 +2538,108 @@ test("populated schema version 19 gains durable automatic Retry evidence without
     database.close();
   }
   assert.equal(inspectDatabase(installation.backupPath).version, 19);
+});
+
+test("populated schema version 20 gains waiting-Job Cancellation evidence without rewriting history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion20Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const before = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  let jobsBefore: readonly Record<string, unknown>[];
+  let attemptsBefore: readonly Record<string, unknown>[];
+  let eventsBefore: readonly Record<string, unknown>[];
+  try {
+    jobsBefore = before.prepare("SELECT * FROM jobs ORDER BY job_id").all();
+    attemptsBefore = before
+      .prepare("SELECT * FROM attempts ORDER BY attempt_id")
+      .all();
+    eventsBefore = before
+      .prepare("SELECT * FROM queue_events ORDER BY event_id")
+      .all();
+  } finally {
+    before.close();
+  }
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 20);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      database.prepare("SELECT * FROM jobs ORDER BY job_id").all(),
+      jobsBefore,
+    );
+    assert.deepEqual(
+      database.prepare("SELECT * FROM attempts ORDER BY attempt_id").all(),
+      attemptsBefore,
+    );
+    assert.deepEqual(
+      database.prepare("SELECT * FROM queue_events ORDER BY event_id").all(),
+      eventsBefore,
+    );
+    assert.equal(tableExists(database, "waiting_job_cancellations"), true);
+    assert.equal(
+      (
+        database
+          .prepare("SELECT count(*) AS count FROM waiting_job_cancellations")
+          .get() as { readonly count: number }
+      ).count,
+      0,
+    );
+    for (const name of [
+      "waiting_job_cancellations_immutable",
+      "waiting_job_cancellations_history_retained",
+    ]) {
+      assert.ok(
+        database
+          .prepare("SELECT 1 FROM sqlite_schema WHERE name = ?")
+          .get(name) !== undefined,
+      );
+    }
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 20);
+});
+
+test("a failed schema version 20 waiting-Job Cancellation migration rolls back its complete evidence schema", async (t) => {
+  const installation = await createInstallation();
+  await createVersion20Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep(step) {
+        if (step.toVersion === 21) {
+          throw new Error(
+            "deterministic waiting-Job Cancellation migration failure",
+          );
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(database, "waiting_job_cancellations"), false);
+    assert.equal(inspectDatabase(installation.databasePath).version, 20);
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 20);
 });
 
 test("a failed schema version 19 automatic Retry migration rolls back its complete evidence schema", async (t) => {

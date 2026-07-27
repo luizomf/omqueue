@@ -41,6 +41,7 @@ import {
 } from "./process-identity.js";
 import type {
   ActiveAttemptLease,
+  ClaimedAttempt,
   QueueClock,
   QueueState,
 } from "./definition-store.js";
@@ -52,6 +53,11 @@ const POLL_INTERVAL_MS = 100;
 
 export interface AttemptRunner {
   stop(): void;
+}
+
+export interface AttemptRunnerOptions {
+  /** Narrow deterministic seam for the atomic claim boundary. */
+  readonly afterClaim?: (attempt: ClaimedAttempt) => Promise<void>;
 }
 
 interface ObservedHeartbeat {
@@ -444,6 +450,7 @@ export function startAttemptRunner(
   commandIdentity: AttemptCommandIdentity,
   readinessContext: DefinitionReadinessContext,
   clock?: QueueClock,
+  options: AttemptRunnerOptions = {},
 ): AttemptRunner {
   let stopped = false;
   let ticking = false;
@@ -569,6 +576,7 @@ export function startAttemptRunner(
   const launchOne = async (): Promise<void> => {
     const claimed = state.claimNextQueuedJob();
     if (claimed === undefined) return;
+    await options.afterClaim?.(claimed);
     if (typeof claimed.executionTimeoutMs === "number") {
       executionTimeoutDeadlines.set(
         claimed.attemptId,

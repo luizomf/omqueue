@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 20;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 21;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1435,6 +1435,34 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (20, 19);
+      `);
+    },
+  },
+  {
+    fromVersion: 20,
+    toVersion: 21,
+    purpose: "persist direct waiting-Job Cancellation evidence",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE waiting_job_cancellations (
+          request_id TEXT PRIMARY KEY CHECK (length(request_id) > 0),
+          job_id TEXT NOT NULL UNIQUE,
+          requested_at TEXT NOT NULL,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE
+        ) STRICT;
+        CREATE TRIGGER waiting_job_cancellations_immutable
+          BEFORE UPDATE ON waiting_job_cancellations
+          BEGIN
+            SELECT RAISE(ABORT, 'Waiting Job Cancellation is immutable');
+          END;
+        CREATE TRIGGER waiting_job_cancellations_history_retained
+          BEFORE DELETE ON waiting_job_cancellations
+          BEGIN
+            SELECT RAISE(ABORT, 'Waiting Job Cancellation history is retained');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (21, 20);
       `);
     },
   },

@@ -821,7 +821,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   assert.equal(state.finalizeAttempt(invalidPublicationWithResult), "ignored");
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
 
-  const cancellation = state.requestActiveCancellation(claimed.jobId);
+  const cancellation = state.requestCancellation(claimed.jobId);
   assert.equal(cancellation.changed, true);
   const impossibleCancellationPacket = {
     ...packet,
