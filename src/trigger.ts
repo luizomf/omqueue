@@ -67,7 +67,7 @@ export interface DurableJob {
 }
 
 export type AttemptState =
-  "running" | "succeeded" | "failed" | "cancelled" | "unknown";
+  "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "unknown";
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -77,6 +77,7 @@ export type AttemptOutcomeCode =
   | "OUTPUT_LIMIT_EXCEEDED"
   | "RESULT_LIMIT_EXCEEDED"
   | "RESULT_PUBLICATION_INVALID"
+  | "EXECUTION_TIMED_OUT"
   | "CANCELLATION_CONFIRMED"
   | "EXECUTION_OUTCOME_UNKNOWN";
 
@@ -157,11 +158,32 @@ export interface CancellationRequestResult {
   readonly cancellation: CancellationRequest;
 }
 
+export interface ExecutionTimeout {
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly timeoutMs: number;
+  readonly startedAt: string;
+  readonly requestedAt: string | null;
+  readonly status:
+    | "pending"
+    | "requested"
+    | "not_reached"
+    | "late"
+    | "timed_out"
+    | "superseded"
+    | "unknown";
+  readonly signalDeliveredAt: string | null;
+  readonly resolvedAt: string | null;
+  readonly automaticRetryEligible: boolean | null;
+}
+
 export interface JobInspection {
   readonly job: DurableJob;
   readonly attempts: readonly DurableAttempt[];
   readonly executionHold: ExecutionHold | null;
   readonly cancellation: CancellationRequest | null;
+  readonly executionTimeout: ExecutionTimeout | null;
 }
 
 export interface TriggerValidationEvaluation {

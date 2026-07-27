@@ -26,6 +26,8 @@ const CONTROL_FILE_SUFFIX = ".control.json";
 const CONTROL_ACK_FILE_SUFFIX = ".control-ack.json";
 const CANCELLATION_FILE_SUFFIX = ".cancel.json";
 const CANCELLATION_ACK_FILE_SUFFIX = ".cancel-ack.json";
+const EXECUTION_TIMEOUT_FILE_SUFFIX = ".timeout.json";
+const EXECUTION_TIMEOUT_ACK_FILE_SUFFIX = ".timeout-ack.json";
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -111,6 +113,29 @@ export interface TerminalAttemptCancellation {
   readonly signalDeliveredAt: string | null;
 }
 
+export interface AttemptExecutionTimeoutControlRequest {
+  readonly formatVersion: 1;
+  readonly operation: "execution-timeout";
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+  readonly timeoutMs: number;
+  readonly requestedAt: string;
+}
+
+export interface AttemptExecutionTimeoutControlAcknowledgement extends AttemptExecutionTimeoutControlRequest {
+  readonly outcome: "termination_unconfirmed";
+  readonly signalDeliveredAt: string | null;
+  readonly observedAt: string;
+}
+
+export interface TerminalAttemptExecutionTimeout {
+  readonly requestId: string;
+  readonly status: "late" | "timed_out" | "superseded";
+  readonly signalDeliveredAt: string | null;
+}
+
 export interface TerminalAttemptPacket {
   readonly formatVersion: 1;
   readonly attemptId: string;
@@ -127,6 +152,8 @@ export interface TerminalAttemptPacket {
   readonly result?: ResultArtifactReference | null;
   /** Present when this packet resolves a durable active Cancellation request. */
   readonly cancellation?: TerminalAttemptCancellation;
+  /** Present when this packet resolves a durable elapsed Execution timeout. */
+  readonly executionTimeout?: TerminalAttemptExecutionTimeout;
 }
 
 export interface ClaimedAttemptLaunchInput {
@@ -398,6 +425,23 @@ export function attemptCancellationAcknowledgementPath(
   return join(runtimeDirectory, `${attemptId}${CANCELLATION_ACK_FILE_SUFFIX}`);
 }
 
+export function attemptExecutionTimeoutRequestPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(runtimeDirectory, `${attemptId}${EXECUTION_TIMEOUT_FILE_SUFFIX}`);
+}
+
+export function attemptExecutionTimeoutAcknowledgementPath(
+  runtimeDirectory: string,
+  attemptId: string,
+): string {
+  return join(
+    runtimeDirectory,
+    `${attemptId}${EXECUTION_TIMEOUT_ACK_FILE_SUFFIX}`,
+  );
+}
+
 export function attemptRuntimeDirectory(stateRoot: string): string {
   return join(stateRoot, ATTEMPT_RUNTIME_DIRECTORY_NAME);
 }
@@ -626,17 +670,20 @@ export function parseTerminalAttemptPacket(
   const hasOutput = Object.hasOwn(value, "output");
   const hasResult = Object.hasOwn(value, "result");
   const hasCancellation = Object.hasOwn(value, "cancellation");
+  const hasExecutionTimeout = Object.hasOwn(value, "executionTimeout");
   if (
     Object.keys(value).length !==
       expectedFields.length +
         (hasOutput ? 1 : 0) +
         (hasResult ? 1 : 0) +
-        (hasCancellation ? 1 : 0) ||
+        (hasCancellation ? 1 : 0) +
+        (hasExecutionTimeout ? 1 : 0) ||
     Object.keys(value).some(
       (field) =>
         field !== "output" &&
         field !== "result" &&
         field !== "cancellation" &&
+        field !== "executionTimeout" &&
         !expectedFields.includes(field),
     ) ||
     value.formatVersion !== 1 ||
@@ -681,6 +728,30 @@ export function parseTerminalAttemptPacket(
           value.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
           value.outcomeCode !== "RESULT_LIMIT_EXCEEDED" &&
           value.outcomeCode !== "RESULT_PUBLICATION_INVALID"))) ||
+    (hasExecutionTimeout &&
+      (!isRecord(value.executionTimeout) ||
+        Object.keys(value.executionTimeout).length !== 3 ||
+        !isUuid(value.executionTimeout.requestId) ||
+        (value.executionTimeout.status !== "late" &&
+          value.executionTimeout.status !== "timed_out" &&
+          value.executionTimeout.status !== "superseded") ||
+        (value.executionTimeout.signalDeliveredAt !== null &&
+          !isExactUtcInstant(value.executionTimeout.signalDeliveredAt)) ||
+        (value.executionTimeout.status === "late" &&
+          value.executionTimeout.signalDeliveredAt !== null) ||
+        ((value.executionTimeout.status === "timed_out" ||
+          value.executionTimeout.status === "superseded") &&
+          (value.executionTimeout.signalDeliveredAt === null ||
+            value.outcomeCode === "COMMAND_START_FAILED")) ||
+        (value.executionTimeout.status === "timed_out" &&
+          (value.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+            value.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+            value.outcomeCode === "RESULT_PUBLICATION_INVALID")) ||
+        (value.executionTimeout.status === "superseded" &&
+          value.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+          value.outcomeCode !== "RESULT_LIMIT_EXCEEDED" &&
+          value.outcomeCode !== "RESULT_PUBLICATION_INVALID"))) ||
+    (hasCancellation && hasExecutionTimeout) ||
     ((value.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
       value.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
       (!hasResult || value.result !== null)) ||
@@ -723,6 +794,12 @@ export function parseTerminalAttemptPacket(
       : {}),
     ...(hasCancellation
       ? { cancellation: value.cancellation as TerminalAttemptCancellation }
+      : {}),
+    ...(hasExecutionTimeout
+      ? {
+          executionTimeout:
+            value.executionTimeout as TerminalAttemptExecutionTimeout,
+        }
       : {}),
   };
 }
@@ -927,6 +1004,91 @@ export async function publishAttemptCancellationControlAcknowledgement(
   acknowledgement: AttemptCancellationControlAcknowledgement,
 ): Promise<void> {
   await writePrivateAtomic(path, JSON.stringify(acknowledgement));
+}
+
+function parseAttemptExecutionTimeoutControlRequest(
+  value: unknown,
+): AttemptExecutionTimeoutControlRequest | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 8 ||
+    value.formatVersion !== 1 ||
+    value.operation !== "execution-timeout" ||
+    !isUuid(value.requestId) ||
+    !isUuid(value.attemptId) ||
+    !isUuid(value.jobId) ||
+    !isUuid(value.ownershipFence) ||
+    !Number.isSafeInteger(value.timeoutMs) ||
+    (value.timeoutMs as number) <= 0 ||
+    !isExactUtcInstant(value.requestedAt)
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptExecutionTimeoutControlRequest;
+}
+
+function parseAttemptExecutionTimeoutControlAcknowledgement(
+  value: unknown,
+): AttemptExecutionTimeoutControlAcknowledgement | undefined {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 11 ||
+    parseAttemptExecutionTimeoutControlRequest({
+      formatVersion: value.formatVersion,
+      operation: value.operation,
+      requestId: value.requestId,
+      attemptId: value.attemptId,
+      jobId: value.jobId,
+      ownershipFence: value.ownershipFence,
+      timeoutMs: value.timeoutMs,
+      requestedAt: value.requestedAt,
+    }) === undefined ||
+    value.outcome !== "termination_unconfirmed" ||
+    (value.signalDeliveredAt !== null &&
+      !isExactUtcInstant(value.signalDeliveredAt)) ||
+    !isExactUtcInstant(value.observedAt)
+  ) {
+    return undefined;
+  }
+  return value as unknown as AttemptExecutionTimeoutControlAcknowledgement;
+}
+
+export async function publishAttemptExecutionTimeoutControlRequest(
+  path: string,
+  request: AttemptExecutionTimeoutControlRequest,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(request));
+}
+
+export async function readAttemptExecutionTimeoutControlRequest(
+  path: string,
+): Promise<AttemptExecutionTimeoutControlRequest | undefined> {
+  try {
+    return parseAttemptExecutionTimeoutControlRequest(
+      JSON.parse(await readFile(path, "utf8")),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export async function publishAttemptExecutionTimeoutControlAcknowledgement(
+  path: string,
+  acknowledgement: AttemptExecutionTimeoutControlAcknowledgement,
+): Promise<void> {
+  await writePrivateAtomic(path, JSON.stringify(acknowledgement));
+}
+
+export async function readAttemptExecutionTimeoutControlAcknowledgement(
+  path: string,
+): Promise<AttemptExecutionTimeoutControlAcknowledgement | undefined> {
+  try {
+    return parseAttemptExecutionTimeoutControlAcknowledgement(
+      JSON.parse(await readFile(path, "utf8")),
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export async function readAttemptCancellationControlAcknowledgement(

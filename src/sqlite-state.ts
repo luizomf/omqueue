@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 18;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 19;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1251,6 +1251,119 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (18, 17);
+      `);
+    },
+  },
+  {
+    fromVersion: 18,
+    toVersion: 19,
+    purpose: "persist ownership-fenced Execution timeout intent and resolution",
+    apply: (database) => {
+      database.exec(`
+        CREATE TABLE attempt_execution_timeouts (
+          request_id TEXT PRIMARY KEY CHECK (length(request_id) > 0),
+          attempt_id TEXT NOT NULL UNIQUE,
+          job_id TEXT NOT NULL,
+          ownership_fence TEXT NOT NULL CHECK (length(ownership_fence) > 0),
+          timeout_ms INTEGER NOT NULL CHECK (timeout_ms > 0),
+          started_at TEXT NOT NULL,
+          requested_at TEXT,
+          signal_delivered_at TEXT,
+          resolved_at TEXT,
+          disposition TEXT NOT NULL CHECK (
+            disposition IN ('pending', 'requested', 'not_reached', 'late', 'timed_out', 'superseded', 'unknown')
+          ),
+          automatic_retry_eligible INTEGER CHECK (
+            automatic_retry_eligible IN (0, 1)
+          ),
+          FOREIGN KEY (attempt_id) REFERENCES attempts(attempt_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+            ON DELETE RESTRICT ON UPDATE CASCADE,
+          CHECK (
+            (disposition = 'pending' AND requested_at IS NULL AND signal_delivered_at IS NULL AND resolved_at IS NULL AND automatic_retry_eligible IS NULL) OR
+            (disposition = 'requested' AND requested_at IS NOT NULL AND signal_delivered_at IS NULL AND resolved_at IS NULL AND automatic_retry_eligible IS NULL) OR
+            (disposition = 'not_reached' AND requested_at IS NULL AND signal_delivered_at IS NULL AND resolved_at IS NOT NULL AND automatic_retry_eligible = 0) OR
+            (disposition = 'late' AND requested_at IS NOT NULL AND signal_delivered_at IS NULL AND resolved_at IS NOT NULL AND automatic_retry_eligible = 0) OR
+            (disposition IN ('timed_out', 'superseded') AND requested_at IS NOT NULL AND signal_delivered_at IS NOT NULL AND resolved_at IS NOT NULL AND automatic_retry_eligible IS NOT NULL) OR
+            (disposition = 'unknown' AND requested_at IS NOT NULL AND resolved_at IS NOT NULL AND automatic_retry_eligible = 0)
+          )
+        ) STRICT;
+        CREATE INDEX attempt_execution_timeouts_by_job
+          ON attempt_execution_timeouts (job_id, started_at, request_id);
+        CREATE INDEX attempt_execution_timeouts_pending
+          ON attempt_execution_timeouts (started_at, request_id)
+          WHERE disposition = 'pending';
+        CREATE INDEX attempt_execution_timeouts_requested
+          ON attempt_execution_timeouts (requested_at, request_id)
+          WHERE disposition = 'requested';
+        CREATE TRIGGER attempt_execution_timeouts_association_immutable
+          BEFORE UPDATE OF
+            request_id, attempt_id, job_id, ownership_fence, timeout_ms,
+            started_at
+          ON attempt_execution_timeouts
+          BEGIN
+            SELECT RAISE(ABORT, 'Execution timeout association is immutable');
+          END;
+        CREATE TRIGGER attempt_execution_timeouts_resolution_immutable
+          BEFORE UPDATE OF
+            requested_at, signal_delivered_at, resolved_at, disposition,
+            automatic_retry_eligible
+          ON attempt_execution_timeouts
+          WHEN OLD.disposition NOT IN ('pending', 'requested')
+          BEGIN
+            SELECT RAISE(ABORT, 'Execution timeout resolution is immutable');
+          END;
+      `);
+      const activeAttempts = database
+        .prepare(
+          `
+          SELECT a.attempt_id, a.job_id, a.ownership_fence, a.claimed_at,
+                 j.definition_snapshot_json
+            FROM attempts AS a
+            JOIN jobs AS j ON j.job_id = a.job_id
+           WHERE a.state = 'running'
+             AND NOT EXISTS (
+               SELECT 1 FROM attempt_unknown_outcomes AS u
+                WHERE u.attempt_id = a.attempt_id
+             )
+        `,
+        )
+        .all() as unknown as readonly {
+        readonly attempt_id: string;
+        readonly job_id: string;
+        readonly ownership_fence: string;
+        readonly claimed_at: string;
+        readonly definition_snapshot_json: string;
+      }[];
+      const insertTimeout = database.prepare(`
+        INSERT INTO attempt_execution_timeouts (
+          request_id, attempt_id, job_id, ownership_fence, timeout_ms,
+          started_at, disposition
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending')
+      `);
+      for (const attempt of activeAttempts) {
+        const snapshot = JSON.parse(attempt.definition_snapshot_json) as {
+          readonly executionTimeoutMs?: unknown;
+        };
+        if (
+          !Number.isSafeInteger(snapshot.executionTimeoutMs) ||
+          (snapshot.executionTimeoutMs as number) <= 0
+        ) {
+          continue;
+        }
+        insertTimeout.run(
+          randomUUID(),
+          attempt.attempt_id,
+          attempt.job_id,
+          attempt.ownership_fence,
+          snapshot.executionTimeoutMs as number,
+          attempt.claimed_at,
+        );
+      }
+      database.exec(`
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (19, 18);
       `);
     },
   },

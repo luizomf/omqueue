@@ -905,7 +905,21 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion19ExecutionTimeoutSchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER attempt_execution_timeouts_resolution_immutable;
+    DROP TRIGGER attempt_execution_timeouts_association_immutable;
+    DROP INDEX attempt_execution_timeouts_requested;
+    DROP INDEX attempt_execution_timeouts_pending;
+    DROP INDEX attempt_execution_timeouts_by_job;
+    DROP TABLE attempt_execution_timeouts;
+    DELETE FROM omqueue_schema_migrations WHERE version = 19;
+    PRAGMA user_version = 18;
+  `);
+}
+
 function removeVersion18CancellationSchema(database: DatabaseSync): void {
+  removeVersion19ExecutionTimeoutSchema(database);
   database.exec(`
     DROP TRIGGER attempt_cancellations_outcome_immutable;
     DROP TRIGGER attempt_cancellations_association_immutable;
@@ -1092,6 +1106,41 @@ async function createVersion17Database(path: string): Promise<void> {
   const database = new DatabaseSync(path);
   try {
     removeVersion18CancellationSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion18Database(path: string): Promise<void> {
+  await createVersion17Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion19ExecutionTimeoutSchema(database);
+    database.exec(`
+      INSERT INTO jobs (
+        job_id, definition_id, definition_revision, state, created_at,
+        queued_at, trigger_input_json, definition_snapshot_json,
+        schedule_id, schedule_revision, occurrence_id
+      ) VALUES (
+        'version-18-active-timeout-job', 'version-3-definition', 1, 'running',
+        '2026-01-01T00:01:00.000Z', '2026-01-01T00:01:00.000Z', 'null',
+        '{"command":{"arguments":[],"executable":"/bin/sh","workingDirectory":"/tmp"},"executionTimeoutMs":9007199254740991,"resourceLimits":{"attemptOutputBytes":2048,"resultArtifactBytes":4096,"triggerInputBytes":1024},"retryPolicy":{"maxAttempts":2},"triggerInputSchema":true}',
+        NULL, NULL, NULL
+      );
+      INSERT INTO attempts (
+        attempt_id, job_id, attempt_number, ownership_fence, state,
+        claimed_at, output_capture, stdout_artifact_id, stderr_artifact_id,
+        result_capture, result_artifact_id, lease_heartbeat_at,
+        attempt_output_byte_limit, result_artifact_byte_limit
+      ) VALUES (
+        'version-18-active-timeout-attempt',
+        'version-18-active-timeout-job', 1, 'version-18-timeout-fence',
+        'running', '2026-01-01T00:01:01.000Z', 1,
+        'version-18-timeout-stdout', 'version-18-timeout-stderr', 1,
+        'version-18-timeout-result', '2026-01-01T00:01:01.000Z', 2048, 4096
+      );
+    `);
   } finally {
     database.close();
   }
@@ -1393,6 +1442,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 17,
+        toVersion: 18,
+      },
+      {
+        fromVersion: 18,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1548,7 +1601,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ],
   });
 });
@@ -1575,7 +1628,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     queueEvents: true,
     definitionStatusColumn: true,
     migrationVersions: [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1697,7 +1750,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
           )
           .all() as unknown as ReadonlyArray<{ readonly version: number }>
       ).map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
     );
   } finally {
     migrated.close();
@@ -2282,6 +2335,92 @@ test("schema version 17 gains durable active Cancellation requests without rewri
     database.close();
   }
   assert.equal(inspectDatabase(installation.backupPath).version, 17);
+});
+
+test("populated schema version 18 gains durable Execution-timeout intent without rewriting history", async (t) => {
+  const installation = await createInstallation();
+  await createVersion18Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 18);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(database, "attempt_execution_timeouts"), true);
+    assert.equal(
+      (
+        database.prepare("SELECT count(*) AS count FROM attempts").get() as {
+          readonly count: number;
+        }
+      ).count,
+      2,
+    );
+    assert.deepEqual(
+      {
+        ...(database
+          .prepare(
+            `
+            SELECT attempt_id, timeout_ms, started_at, disposition
+              FROM attempt_execution_timeouts
+          `,
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        attempt_id: "version-18-active-timeout-attempt",
+        timeout_ms: Number.MAX_SAFE_INTEGER,
+        started_at: "2026-01-01T00:01:01.000Z",
+        disposition: "pending",
+      },
+    );
+    assert.equal(
+      (
+        database
+          .prepare("SELECT count(*) AS count FROM trigger_idempotency_bindings")
+          .get() as { readonly count: number }
+      ).count,
+      1,
+    );
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 18);
+});
+
+test("a failed schema version 18 Execution-timeout migration rolls back its complete intent schema", async (t) => {
+  const installation = await createInstallation();
+  await createVersion18Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep(step) {
+        if (step.toVersion === 19) {
+          throw new Error("deterministic Execution-timeout migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  const database = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.equal(tableExists(database, "attempt_execution_timeouts"), false);
+    assert.equal(inspectDatabase(installation.databasePath).version, 18);
+  } finally {
+    database.close();
+  }
+  assert.equal(inspectDatabase(installation.backupPath).version, 18);
 });
 
 test("a failed schema version 17 Cancellation migration rolls back its complete request schema", async (t) => {
