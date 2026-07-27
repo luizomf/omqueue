@@ -873,6 +873,7 @@ export interface QueueState {
     definitionId: string,
     revision?: number,
   ): DefinitionReadinessEvaluation;
+  readAllDefinitionReadiness(): readonly DefinitionReadinessEvaluation[];
   triggerJob(
     definitionId: string,
     idempotencyKey: string,
@@ -3509,6 +3510,11 @@ export function openQueueState(
   const listSchedulesSql = listSchedulesStatement(database);
   const listScheduleRevisionsSql = listScheduleRevisionsStatement(database);
   const inspectLatestSql = inspectLatestStatement(database);
+  const listAllDefinitionIdsSql = database.prepare(`
+    SELECT definition_id
+      FROM definitions
+     ORDER BY definition_id ASC
+  `);
   const inspectLatestScheduleSql = inspectLatestScheduleStatement(database);
   const enabledScheduleReferencesSql = database.prepare(`
     SELECT
@@ -6505,6 +6511,12 @@ export function openQueueState(
         definitionPayload(definition),
         readinessContext,
       );
+    },
+    readAllDefinitionReadiness() {
+      const rows = listAllDefinitionIdsSql.all() as unknown as readonly {
+        readonly definition_id: string;
+      }[];
+      return rows.map((row) => this.readDefinitionReadiness(row.definition_id));
     },
     triggerJob(definitionId, idempotencyKey, input, cursorExpectation) {
       if (idempotencyKey.length === 0) {

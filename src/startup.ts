@@ -12,7 +12,11 @@ import {
 import { userInfo } from "node:os";
 import { performance } from "node:perf_hooks";
 import { isAbsolute, join, resolve } from "node:path";
-import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import {
+  isQueueDiagnosticError,
+  QueueDiagnosticError,
+  type QueueDiagnostic,
+} from "./diagnostic.js";
 import {
   requestQueueStatus,
   requestStartupRemovalCancel,
@@ -88,6 +92,19 @@ export interface StartupStartResult {
     readonly startedAt: string;
     readonly processStartEvidence: string;
   };
+}
+
+export interface StartupIntegrationObservation {
+  readonly platform: "launchd" | "systemd";
+  readonly label: string;
+  readonly target: string;
+  readonly manifestPath: string;
+  readonly installed: boolean;
+  readonly manifestMatchesExpected: boolean | null;
+  readonly expectedSha256: string;
+  readonly observedSha256: string | null;
+  readonly service: PlatformServiceState | null;
+  readonly serviceDiagnostic: QueueDiagnostic | null;
 }
 
 export interface StartupStartOptions {
@@ -1470,7 +1487,7 @@ function installedAdapterContext(
     StartupStartOptions,
     "env" | "platform" | "service" | "installationUser"
   >,
-  operation: "restart" | "remove",
+  operation: "restart" | "remove" | "check",
 ): InstalledAdapterContext {
   const platform = options.platform ?? process.platform;
   if (platform !== "darwin" && platform !== "linux") {
@@ -1492,7 +1509,7 @@ function installedAdapterContext(
       code: "HOST_PLATFORM_UNSUPPORTED",
       message: "OMQueue requires per-user service ownership support.",
       evidence: { platform },
-      nextAction: `Run OMQueue on ${platform === "darwin" ? "macOS" : "Linux"} as the installation user, then retry 'omqueue startup ${operation}'.`,
+      nextAction: `Run OMQueue on ${platform === "darwin" ? "macOS" : "Linux"} as the installation user, then retry '${operation === "check" ? "omqueue check" : `omqueue startup ${operation}`}'.`,
     });
   }
   const environment: Readonly<Record<string, string>> = {
@@ -1527,6 +1544,82 @@ function installedAdapterContext(
 
 function manifestSha256(content: Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+/** Observe optional startup integration without creating, rewriting, or controlling it. */
+export async function observeStartupIntegration(
+  options: Pick<
+    StartupStartOptions,
+    "env" | "platform" | "service" | "installationUser" | "command"
+  >,
+): Promise<StartupIntegrationObservation> {
+  const context = installedAdapterContext(options, "check");
+  const command = options.command ?? {
+    executable: process.execPath,
+    arguments: [
+      resolve(process.argv[1] ?? "dist/src/bin.js"),
+      "daemon",
+      "run",
+      "--json",
+    ],
+  };
+  const expected =
+    context.adapter === "launchd"
+      ? generateLaunchdManifest(command, context.environment)
+      : generateSystemdUnit(command, context.environment);
+  const expectedBytes = Buffer.from(expected, "utf8");
+  const actual = await inspectManifest(context.manifestPath, context.adapter);
+  if (actual === undefined) {
+    return {
+      platform: context.adapter,
+      label: context.service.label,
+      target: context.service.target,
+      manifestPath: context.manifestPath,
+      installed: false,
+      manifestMatchesExpected: null,
+      expectedSha256: manifestSha256(expectedBytes),
+      observedSha256: null,
+      service: null,
+      serviceDiagnostic: null,
+    };
+  }
+
+  let service: PlatformServiceState | null = null;
+  let serviceDiagnostic: QueueDiagnostic | null = null;
+  try {
+    service = await context.service.inspect();
+  } catch (error) {
+    const diagnostic = isQueueDiagnosticError(error)
+      ? error.diagnostic
+      : undefined;
+    serviceDiagnostic = {
+      code: "STARTUP_SERVICE_INSPECTION_FAILED",
+      message: "Startup adapter service metadata could not be inspected.",
+      evidence: {
+        platform: context.adapter,
+        target: context.service.target,
+        errorCode:
+          diagnostic?.code ??
+          (isNodeError(error) ? (error.code ?? "UNKNOWN") : "UNKNOWN"),
+      },
+      nextAction:
+        context.adapter === "launchd"
+          ? `Run '/bin/launchctl print ${context.service.target}' as the installation user, resolve the reported launchd error, then retry 'omqueue check'.`
+          : `Run '/usr/bin/systemctl --user status ${context.service.target} --no-pager' as the installation user, resolve the reported systemd error, then retry 'omqueue check'.`,
+    };
+  }
+  return {
+    platform: context.adapter,
+    label: context.service.label,
+    target: context.service.target,
+    manifestPath: context.manifestPath,
+    installed: true,
+    manifestMatchesExpected: actual.equals(expectedBytes),
+    expectedSha256: manifestSha256(expectedBytes),
+    observedSha256: manifestSha256(actual),
+    service,
+    serviceDiagnostic,
+  };
 }
 
 async function requireMatchingManifest(

@@ -163,3 +163,15 @@ The configuration commands return a stable Queue code, concise evidence, and a
 
 A failed validation never changes `config.json`. A failed atomic replacement
 removes its temporary file and preserves the prior `config.json`.
+
+## Observational host check
+
+Run `omqueue check [--limit <count>] [--cursor <cursor>] [--json]` against the
+running Queue daemon to compare the loaded and disk bootstrap configuration,
+verify owner-private OMQueue paths, and evaluate every declared Path-root target
+together with Startup integration, socket, storage, and every Job Definition's
+readiness. The check reports all known findings through bounded Diagnostic pages
+and never applies configuration, creates roots, changes permissions, restarts a
+daemon, controls a user service, or reads application-owned file contents. A
+Path root remains a portability alias: check reports its declared and resolved
+target availability without treating it as containment or authorization.

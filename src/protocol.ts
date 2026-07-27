@@ -3,6 +3,13 @@ import { performance } from "node:perf_hooks";
 import { TextDecoder } from "node:util";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import {
+  buildQueueCheckPage,
+  DEFAULT_CHECK_PAGE_BYTES,
+  MAX_CHECK_PAGE_BYTES,
+  type QueueCheckEvaluation,
+  type QueueCheckPage,
+} from "./check.js";
+import {
   isQueueDiagnosticError,
   QueueDiagnosticError,
   type QueueDiagnostic,
@@ -210,6 +217,15 @@ interface ProtocolStatusRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
   readonly operation: "status";
+}
+
+interface ProtocolCheckRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "check";
+  readonly limit: number;
+  readonly cursor?: string;
+  readonly pageBytes: number;
 }
 
 interface ProtocolStartupRemovalPreflightRequest {
@@ -422,6 +438,7 @@ interface ProtocolWatchRequest {
 
 type ProtocolRequest =
   | ProtocolStatusRequest
+  | ProtocolCheckRequest
   | ProtocolStartupRemovalPreflightRequest
   | ProtocolStartupRemovalCancelRequest
   | ProtocolDefinitionApplyRequest
@@ -512,6 +529,7 @@ export interface QueueEventWatchConnection {
 
 type ProtocolSuccessResult =
   | QueueStatus
+  | QueueCheckPage
   | StartupRemovalBlockers
   | StartupRemovalCancellation
   | DefinitionApplyResult
@@ -634,6 +652,16 @@ interface StartupRemovalCursorPayload {
   readonly daemonPid: number;
   readonly limit: number;
   readonly offset: number;
+  readonly fingerprint: string;
+}
+
+interface CheckCursorPayload {
+  readonly schema: 1;
+  readonly operation: "check";
+  readonly limit: number;
+  readonly pageBytes: number;
+  readonly offset: number;
+  readonly checkedAt: string;
   readonly fingerprint: string;
 }
 
@@ -1244,6 +1272,10 @@ function encodeTriggerValidationCursor(
 function encodeStartupRemovalCursor(
   payload: StartupRemovalCursorPayload,
 ): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeCheckCursor(payload: CheckCursorPayload): string {
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
@@ -2549,6 +2581,79 @@ function parseStatusRequest(
   };
 }
 
+function parseCheckRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolCheckRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    requestId,
+  );
+  const limit = parseLimit(parsed.limit, "/limit");
+  let cursor: CheckCursorPayload | undefined;
+  if (parsed.cursor !== undefined) {
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Queue check cursor is invalid.",
+          { path: "/cursor", reason: "expected a non-empty token" },
+          "Use the opaque cursor returned by the preceding Queue check page.",
+        ),
+        requestId,
+      );
+    }
+    const decoded = decodeCursor(parsed.cursor);
+    if (
+      !isRecord(decoded) ||
+      decoded.schema !== 1 ||
+      decoded.operation !== "check" ||
+      !Number.isSafeInteger(decoded.limit) ||
+      !Number.isSafeInteger(decoded.pageBytes) ||
+      !Number.isSafeInteger(decoded.offset) ||
+      (decoded.offset as number) <= 0 ||
+      !isExactUtcInstant(decoded.checkedAt) ||
+      typeof decoded.fingerprint !== "string" ||
+      decoded.fingerprint.length === 0
+    ) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_CURSOR_INVALID",
+          "Queue cursor is bound to a different or invalid operation.",
+          { path: "/cursor", operation: "check" },
+          "Restart 'omqueue check' without a cursor.",
+        ),
+        requestId,
+      );
+    }
+    cursor = decoded as unknown as CheckCursorPayload;
+    if (cursor.limit !== limit) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_CURSOR_MISMATCH",
+          "Queue check cursor does not match the current query.",
+          { path: "/cursor", cursorLimit: cursor.limit, requestedLimit: limit },
+          `Repeat Queue check with limit ${cursor.limit} and the unchanged cursor.`,
+        ),
+        requestId,
+      );
+    }
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "check",
+    limit,
+    pageBytes:
+      cursor?.pageBytes ??
+      (parsed.limit === undefined
+        ? DEFAULT_CHECK_PAGE_BYTES
+        : MAX_CHECK_PAGE_BYTES),
+    ...(typeof parsed.cursor === "string" ? { cursor: parsed.cursor } : {}),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseStartupRemovalRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -2765,6 +2870,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "status") {
     return parseStatusRequest(parsed, requestId);
   }
+  if (parsed.operation === "check") {
+    return parseCheckRequest(parsed, requestId);
+  }
   if (
     parsed.operation === "startup removal preflight" ||
     parsed.operation === "startup removal cancel"
@@ -2856,9 +2964,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
+          "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
       },
-      "Set 'operation' to a supported status, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
+      "Set 'operation' to a supported status, check, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
     ),
     requestId,
   );
@@ -3259,14 +3367,15 @@ function assertStartupRemovalOwner(
   }
 }
 
-function dispatchOrdinaryRequest(
+async function dispatchOrdinaryRequest(
   readStatus: () => QueueStatus,
   readQueueState: () => QueueStatus["queue"],
   definitionState: QueueState,
   request: Exclude<ProtocolRequest, ProtocolWatchRequest>,
+  readCheck?: () => Promise<QueueCheckEvaluation>,
   prepareStartupRemoval?: () => void,
   cancelStartupRemoval?: () => void,
-): ProtocolSuccessResult {
+): Promise<ProtocolSuccessResult> {
   const effectful =
     request.operation === "trigger" ||
     request.operation === "definition apply" ||
@@ -3302,6 +3411,81 @@ function dispatchOrdinaryRequest(
 
   if (request.operation === "status") {
     result = readStatus();
+  } else if (request.operation === "check") {
+    if (readCheck === undefined) {
+      throw new QueueDiagnosticError({
+        code: "QUEUE_CHECK_UNAVAILABLE",
+        message: "Queue check is unavailable in this daemon integration.",
+        evidence: {},
+        nextAction:
+          "Restart the Queue with the production daemon integration, then retry 'omqueue check'.",
+      });
+    }
+    const evaluation = await readCheck();
+    const cursor =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as CheckCursorPayload);
+    if (cursor !== undefined && cursor.fingerprint !== evaluation.fingerprint) {
+      throw protocolError(
+        "PROTOCOL_CURSOR_STALE",
+        "Queue check cursor refers to changed diagnostic source state.",
+        { path: "/cursor", operation: "check" },
+        "Restart 'omqueue check' without the stale cursor to evaluate all current sources again.",
+      );
+    }
+    const offset = cursor?.offset ?? 0;
+    const pagedEvaluation =
+      cursor === undefined
+        ? evaluation
+        : { ...evaluation, checkedAt: cursor.checkedAt };
+    const provisional = buildQueueCheckPage(
+      pagedEvaluation,
+      request.limit,
+      offset,
+      request.pageBytes === MAX_CHECK_PAGE_BYTES,
+    );
+    const nextOffset = offset + provisional.findings.length;
+    if (provisional.hasMore && nextOffset === offset) {
+      throw new QueueDiagnosticError({
+        code: "QUEUE_CHECK_FINDING_TOO_LARGE",
+        message:
+          "A Queue check finding cannot fit within the Diagnostic page bound.",
+        evidence: { offset, maximumBytes: request.pageBytes },
+        nextAction:
+          "Shorten the referenced OMQueue path evidence, then restart 'omqueue check' without a cursor.",
+      });
+    }
+    if (!provisional.hasMore) {
+      result = provisional;
+    } else {
+      const nextCursor = encodeCheckCursor({
+        schema: 1,
+        operation: "check",
+        limit: request.limit,
+        pageBytes: request.pageBytes,
+        offset: nextOffset,
+        checkedAt: pagedEvaluation.checkedAt,
+        fingerprint: evaluation.fingerprint,
+      });
+      const nextRequest = {
+        protocolVersion: PROTOCOL_MAJOR,
+        operation: "check" as const,
+        limit: request.limit,
+        cursor: nextCursor,
+      };
+      result = buildQueueCheckPage(
+        pagedEvaluation,
+        request.limit,
+        offset,
+        request.pageBytes === MAX_CHECK_PAGE_BYTES,
+        {
+          cursor: nextCursor,
+          nextRequest,
+          nextAction: `Run ${JSON.stringify(`omqueue check --limit ${request.limit} --cursor ${nextCursor}`)} or send ${JSON.stringify(nextRequest)} on a new connection to fetch the next Diagnostic page.`,
+        },
+      );
+    }
   } else if (request.operation === "startup removal preflight") {
     assertStartupRemovalOwner(readStatus, request);
     const activeAttempts = definitionState
@@ -3915,6 +4099,7 @@ export function createQueueProtocolServer(
   definitionState: QueueState,
   options: {
     readonly clock?: QueueClock;
+    readonly readCheck?: () => Promise<QueueCheckEvaluation>;
     readonly prepareStartupRemoval?: () => void;
     readonly cancelStartupRemoval?: () => void;
   } = {},
@@ -4137,7 +4322,7 @@ export function createQueueProtocolServer(
       }
     });
 
-    socket.once("end", () => {
+    socket.once("end", async () => {
       if (closed) return;
       if (mode === "watch") {
         if (buffer.length > 0) {
@@ -4178,11 +4363,12 @@ export function createQueueProtocolServer(
       }
 
       try {
-        const result = dispatchOrdinaryRequest(
+        const result = await dispatchOrdinaryRequest(
           readStatus,
           readQueueState,
           definitionState,
           ordinaryRequest,
+          options.readCheck,
           options.prepareStartupRemoval,
           options.cancelStartupRemoval,
         );
@@ -5606,6 +5792,91 @@ function isDefinitionReadinessPage(
   );
 }
 
+function isQueueCheckReference(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    (value.kind === "definition" ||
+      value.kind === "host_configuration" ||
+      value.kind === "path_root" ||
+      value.kind === "socket" ||
+      value.kind === "startup_adapter" ||
+      value.kind === "storage") &&
+    typeof value.id === "string" &&
+    value.id.length > 0
+  );
+}
+
+function isQueueCheckPage(value: unknown): value is QueueCheckPage {
+  if (
+    !isRecord(value) ||
+    typeof value.healthy !== "boolean" ||
+    !isExactUtcInstant(value.checkedAt) ||
+    !Array.isArray(value.summary) ||
+    !value.summary.every((entry) => isDiagnosticSummaryEntry(entry)) ||
+    !Array.isArray(value.sources) ||
+    !value.sources.every(
+      (source) =>
+        isRecord(source) &&
+        (source.source === "host_configuration" ||
+          source.source === "startup_adapter" ||
+          source.source === "socket" ||
+          source.source === "storage" ||
+          source.source === "path_root" ||
+          source.source === "definition") &&
+        (source.health === "healthy" ||
+          source.health === "degraded" ||
+          source.health === "unavailable") &&
+        isNonNegativeSafeInteger(source.checkedCount) &&
+        isNonNegativeSafeInteger(source.findingCount),
+    ) ||
+    !isNonNegativeSafeInteger(value.findingCount) ||
+    !isPositiveSafeInteger(value.limit) ||
+    !Array.isArray(value.findings) ||
+    !value.findings.every(
+      (finding) =>
+        isRecord(finding) &&
+        (finding.source === "host_configuration" ||
+          finding.source === "startup_adapter" ||
+          finding.source === "socket" ||
+          finding.source === "storage" ||
+          finding.source === "path_root" ||
+          finding.source === "definition") &&
+        typeof finding.code === "string" &&
+        finding.code.length > 0 &&
+        finding.severity === "error" &&
+        typeof finding.message === "string" &&
+        finding.message.length > 0 &&
+        isRecord(finding.evidence) &&
+        Object.values(finding.evidence).every(
+          (entry) =>
+            typeof entry === "string" ||
+            typeof entry === "number" ||
+            typeof entry === "boolean",
+        ) &&
+        Array.isArray(finding.references) &&
+        finding.references.every((reference) =>
+          isQueueCheckReference(reference),
+        ) &&
+        typeof finding.nextAction === "string" &&
+        finding.nextAction.length > 0,
+    ) ||
+    !hasValidContinuation(value)
+  ) {
+    return false;
+  }
+  if (value.healthy !== (value.findingCount === 0)) return false;
+  if (value.hasMore) {
+    return (
+      isRecord(value.nextRequest) &&
+      value.nextRequest.protocolVersion === PROTOCOL_MAJOR &&
+      value.nextRequest.operation === "check" &&
+      value.nextRequest.limit === value.limit &&
+      value.nextRequest.cursor === value.nextCursor
+    );
+  }
+  return !Object.hasOwn(value, "nextRequest");
+}
+
 function isQueueDiagnostic(value: unknown): value is QueueDiagnostic {
   if (!isRecord(value) || !isRecord(value.evidence)) return false;
   return (
@@ -5711,6 +5982,7 @@ function parseWatchFrame(input: Buffer): QueueEventWatchFrame {
 function queueDaemonUnavailableDiagnostic(
   socketPath: string,
   error: NodeJS.ErrnoException,
+  retryOperation: "status" | "check" = "status",
 ): QueueDiagnosticError {
   return new QueueDiagnosticError(
     {
@@ -5720,8 +5992,7 @@ function queueDaemonUnavailableDiagnostic(
         socketPath,
         errorCode: error.code ?? "UNKNOWN",
       },
-      nextAction:
-        "Start the Queue with 'omqueue daemon run', then retry 'omqueue status'.",
+      nextAction: `Start the Queue with 'omqueue daemon run', then retry 'omqueue ${retryOperation}'.`,
     },
     { cause: error },
   );
@@ -5837,7 +6108,15 @@ async function requestWithShape<T extends ProtocolSuccessResult>(
       receivedBytes += chunk.length;
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
-      reject(queueDaemonUnavailableDiagnostic(socketPath, error));
+      reject(
+        queueDaemonUnavailableDiagnostic(
+          socketPath,
+          error,
+          "operation" in request && request.operation === "check"
+            ? "check"
+            : "status",
+        ),
+      );
     });
     socket.once("close", () => {
       try {
@@ -5864,6 +6143,23 @@ export async function requestQueueStatus(
     env,
     { protocolVersion: PROTOCOL_MAJOR, operation: "status" },
     isQueueStatus,
+  );
+}
+
+export async function requestQueueCheck(
+  env: NodeJS.ProcessEnv,
+  limit?: number,
+  cursor?: string,
+): Promise<QueueCheckPage> {
+  return requestWithShape<QueueCheckPage>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "check",
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isQueueCheckPage,
   );
 }
 

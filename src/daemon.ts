@@ -23,6 +23,7 @@ import {
 import { join } from "node:path";
 import type { Server, Socket } from "node:net";
 import { type AttemptCommandIdentity } from "./attempt-protocol.js";
+import { evaluateQueueCheck, type QueueCheckEvaluation } from "./check.js";
 import {
   recoverAttemptSupervisors,
   startAttemptRunner,
@@ -58,6 +59,7 @@ import {
   type QueueClock,
   type QueueState,
 } from "./definition-store.js";
+import type { PlatformStartupService } from "./startup.js";
 
 const DAEMON_VERSION = "0.0.0";
 const ARTIFACT_COLLECTION_INTERVAL_MS = 60 * 60 * 1_000;
@@ -96,6 +98,13 @@ export interface ForegroundDaemonOptions {
   readonly schedulerTick?: (state: QueueState) => void;
   /** Identifies an OMQueue-owned platform launch for restart guidance only. */
   readonly startupAdapter?: "launchd" | "systemd";
+  /** Controlled read-only platform-service seam for comprehensive Queue check. */
+  readonly checkStartupService?: PlatformStartupService;
+  readonly checkStartupPlatform?: string;
+  readonly checkStartupCommand?: {
+    readonly executable: string;
+    readonly arguments: readonly string[];
+  };
   /** Narrow deterministic seam; abandoned removal preparation resumes automatically. */
   readonly startupRemovalPauseMs?: number;
   readonly stopSignal?: AbortSignal;
@@ -639,6 +648,7 @@ async function closePrivateSocketListener(
 async function listenOnPrivateSocket(
   socketPath: string,
   readStatus: () => QueueStatus,
+  readCheck: () => Promise<QueueCheckEvaluation>,
   readQueueState: () => QueueStatus["queue"],
   definitionState: QueueState,
   prepareStartupRemoval: () => void,
@@ -651,6 +661,7 @@ async function listenOnPrivateSocket(
     definitionState,
     {
       ...(clock === undefined ? {} : { clock }),
+      readCheck,
       prepareStartupRemoval,
       cancelStartupRemoval,
     },
@@ -1366,9 +1377,37 @@ export async function runForegroundDaemon(
       queue: recoveryQueue,
     };
     const readStatus = (): QueueStatus => readQueueStatus(statusRuntime);
+    const readCheck = async (): Promise<QueueCheckEvaluation> => {
+      const { observeStartupIntegration } = await import("./startup.js");
+      return await evaluateQueueCheck({
+        loaded,
+        socketPath,
+        databasePath: migration.databasePath,
+        state: statusRuntime.state,
+        ...(startupAdapter === undefined ? {} : { startupAdapter }),
+        readStatus,
+        observeStartup: async () =>
+          await observeStartupIntegration({
+            env: options.env,
+            ...(options.checkStartupPlatform === undefined
+              ? {}
+              : { platform: options.checkStartupPlatform }),
+            ...(options.checkStartupService === undefined
+              ? {}
+              : { service: options.checkStartupService }),
+            ...(options.checkStartupCommand === undefined
+              ? {}
+              : { command: options.checkStartupCommand }),
+          }),
+        ...(options.clock === undefined
+          ? {}
+          : { now: () => options.clock?.now() ?? new Date() }),
+      });
+    };
     listener = await listenOnPrivateSocket(
       socketPath,
       readStatus,
+      readCheck,
       () => recoveryQueue,
       definitionState,
       prepareStartupRemoval,
