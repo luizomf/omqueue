@@ -8,11 +8,12 @@ omqueue daemon run
 ```
 
 `daemon run` stays attached and never self-daemonizes. Stop it with `SIGINT` or
-`SIGTERM`. On macOS, `omqueue startup start [--json]` instead delegates optional
-background operation to the owned launchd user adapter and reports success only
-after launchd PID ownership and production-protocol `queue.state === "ready"`
-agree. See [launchd user startup adapter](startup-adapter.md). Starting another
-daemon for the same Queue installation fails with
+`SIGTERM`. On macOS or Linux, `omqueue startup start [--json]` instead delegates
+optional background operation to the owned launchd or systemd user adapter and
+reports success only after platform-service PID ownership and
+production-protocol `queue.state === "ready"` agree. See
+[user startup adapters](startup-adapter.md). Starting another daemon for the
+same Queue installation fails with
 `DAEMON_ALREADY_RUNNING`; the diagnostic identifies the owner by owner ID, PID,
 UTC start instant, operating-system process-start evidence, and the exact stop
 and retry action.
