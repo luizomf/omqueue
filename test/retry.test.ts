@@ -718,8 +718,8 @@ test("production Queue protocol and CLI expose Retry wait, immutable history, ev
   );
   assert.equal(retryCli.code, 0, retryCli.stderr);
   assert.match(retryCli.stdout, /Dead Letter: no/u);
-  assert.match(retryCli.stdout, /Automatic Retry:/u);
-  assert.match(retryCli.stdout, /delayMs=5000/u);
+  assert.match(retryCli.stdout, /Automatic Retry\n/u);
+  assert.match(retryCli.stdout, /Delay: 5000 ms/u);
 
   const deadDefinition = await applyProtocolDefinition(
     installation,

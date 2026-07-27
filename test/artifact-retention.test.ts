@@ -292,7 +292,7 @@ test("startup and hourly collection expose expiry through production protocol an
     installation.env,
   );
   assert.equal(human.code, 0, human.stderr);
-  assert.match(human.stdout, /availability=expired/u);
+  assert.match(human.stdout, /Availability: expired/u);
   assert.match(human.stdout, /fresh Output is required/u);
   const json = await runCli(
     ["job", "inspect", firstJob.jobId, "--json"],

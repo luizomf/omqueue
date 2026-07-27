@@ -3265,7 +3265,11 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   assert.equal(jobHuman.code, 0, jobHuman.stderr);
   assert.match(
     jobHuman.stdout,
-    new RegExp(`Origin: Schedule ${schedule.scheduleId} revision 1 Occurrence`),
+    new RegExp(
+      `Origin: Schedule ${schedule.scheduleId}\\n` +
+        `    Revision: 1\\n` +
+        `    Occurrence:`,
+    ),
   );
 
   const events = await requestQueueEventCatchUp(installation.env, 50);
@@ -3692,8 +3696,8 @@ test("recurring DST Occurrences remain observable, unique across restart, and on
     installation.env,
   );
   assert.equal(firstJobCli.code, 0, firstJobCli.stderr);
-  assert.match(firstJobCli.stdout, /localMinute=2026-11-01T01:30/u);
-  assert.match(firstJobCli.stdout, /timeZone=America\/New_York/u);
+  assert.match(firstJobCli.stdout, /Local minute: 2026-11-01T01:30/u);
+  assert.match(firstJobCli.stdout, /Time zone: America\/New_York/u);
   let firstJobState = firstJob.job.state;
   for (
     let attempt = 0;

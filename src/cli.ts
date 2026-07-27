@@ -124,16 +124,348 @@ const defaultContext: CliContext = {
     }),
 };
 
-function usageDiagnostic(): QueueDiagnosticError {
+function renderTopLevelHelp(io: CliIo): void {
+  io.stdout.write(`OMQueue — durable local Job queue and Scheduler
+
+Usage:
+  omqueue <command> [options]
+
+Observe:
+  status       Show a fast Queue health summary
+  check        Run comprehensive Queue diagnostics
+  watch        Stream live Queue events
+  event        Catch up on retained Queue events
+
+Manage work:
+  definition   Manage immutable Job Definitions
+  schedule     Manage durable Schedules
+  trigger      Create a Job from a Definition
+  job          Inspect and recover Jobs
+  output       Read captured stdout and stderr
+
+Operate:
+  daemon       Run the Queue daemon in the foreground
+  startup      Manage the user startup adapter
+  config       Validate or apply Host configuration
+
+Global option:
+  --json       Emit stable structured operational output
+
+Run 'omqueue <command> --help' for contextual help.
+`);
+}
+
+const CONTEXTUAL_HELP: Readonly<Record<string, string>> = {
+  status: `Show fast Queue health without exhaustive host probes.
+
+Usage:
+  omqueue status [--json]
+`,
+  check: `Run comprehensive read-only Queue diagnostics.
+
+Usage:
+  omqueue check [--limit <count>] [--cursor <cursor>] [--json]
+`,
+  watch: `Stream Queue events and heartbeat frames.
+
+Usage:
+  omqueue watch [--cursor <cursor>] [--json]
+`,
+  event: `Read retained Queue events.
+
+Usage:
+  omqueue event <command> [options]
+
+Commands:
+  catch-up   Read one retained event page
+`,
+  "event catch-up": `Read one page of retained Queue events.
+
+Usage:
+  omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]
+`,
+  definition: `Manage immutable Job Definitions.
+
+Usage:
+  omqueue definition <command> [options]
+
+Commands:
+  apply       Create or revise a Definition from a JSON document
+  enable      Enable a ready Definition
+  disable     Prevent future Triggers
+  archive     Hide a Definition while preserving history
+  restore     Restore an archived Definition as disabled
+  inspect     Show one Definition revision
+  list        List active Definitions
+  revisions   List immutable revisions
+  readiness   Check host readiness
+  export      Write a portable apply document
+`,
+  "definition apply": `Create or converge a Job Definition.
+
+Usage:
+  omqueue definition apply <document.json> [--limit <count>]
+      [--cursor <cursor>] [--json]
+`,
+  "definition enable": `Enable a ready Job Definition.
+
+Usage:
+  omqueue definition enable <definition-id> [--json]
+`,
+  "definition disable": `Prevent future Triggers for a Job Definition.
+
+Usage:
+  omqueue definition disable <definition-id> [--json]
+`,
+  "definition archive": `Archive a Job Definition while preserving history.
+
+Usage:
+  omqueue definition archive <definition-id> [--limit <count>]
+      [--cursor <cursor>] [--json]
+`,
+  "definition restore": `Restore an archived Job Definition as disabled.
+
+Usage:
+  omqueue definition restore <definition-id> [--json]
+`,
+  "definition inspect": `Inspect the current or a numbered Job Definition revision.
+
+Usage:
+  omqueue definition inspect <definition-id> [revision] [--json]
+`,
+  "definition list": `List active Job Definitions.
+
+Usage:
+  omqueue definition list [--limit <count>] [--cursor <cursor>] [--json]
+`,
+  "definition revisions": `List immutable revisions for a Job Definition.
+
+Usage:
+  omqueue definition revisions <definition-id> [--limit <count>]
+      [--cursor <cursor>] [--json]
+`,
+  "definition readiness": `Check host readiness for a Job Definition revision.
+
+Usage:
+  omqueue definition readiness <definition-id> [revision] [--limit <count>]
+      [--cursor <cursor>] [--json]
+`,
+  "definition export": `Export a portable Job Definition document.
+
+Usage:
+  omqueue definition export <definition-id> [revision] [--json]
+`,
+  schedule: `Manage durable Schedules.
+
+Usage:
+  omqueue schedule <command> [options]
+
+Commands:
+  apply       Create or revise a Schedule from a JSON document
+  enable      Enable future Occurrences
+  disable     Prevent future Occurrences
+  archive     Hide a Schedule while preserving history
+  restore     Restore an archived Schedule as disabled
+  inspect     Show one Schedule revision and occurrence summary
+  list        List active Schedules
+  revisions   List immutable revisions
+  export      Write a portable apply document
+`,
+  "schedule apply": `Create or converge a Schedule.
+
+Usage:
+  omqueue schedule apply <document.json> [--json]
+`,
+  "schedule enable": `Enable future Schedule Occurrences.
+
+Usage:
+  omqueue schedule enable <schedule-id> [--json]
+`,
+  "schedule disable": `Prevent future Schedule Occurrences.
+
+Usage:
+  omqueue schedule disable <schedule-id> [--json]
+`,
+  "schedule archive": `Archive a Schedule while preserving history.
+
+Usage:
+  omqueue schedule archive <schedule-id> [--json]
+`,
+  "schedule restore": `Restore an archived Schedule as disabled.
+
+Usage:
+  omqueue schedule restore <schedule-id> [--json]
+`,
+  "schedule inspect": `Inspect the current or a numbered Schedule revision.
+
+Usage:
+  omqueue schedule inspect <schedule-id> [revision] [--limit <count>]
+      [--cursor <cursor>] [--json]
+`,
+  "schedule list": `List active Schedules.
+
+Usage:
+  omqueue schedule list [--limit <count>] [--cursor <cursor>] [--json]
+`,
+  "schedule revisions": `List immutable revisions for a Schedule.
+
+Usage:
+  omqueue schedule revisions <schedule-id> [--limit <count>]
+      [--cursor <cursor>] [--json]
+`,
+  "schedule export": `Export a portable Schedule document.
+
+Usage:
+  omqueue schedule export <schedule-id> [revision] [--json]
+`,
+  trigger: `Create a Job from a Job Definition and JSON Trigger input.
+
+Usage:
+  omqueue trigger <definition-id> <input.json> --idempotency-key <key>
+      [--limit <count>] [--cursor <cursor>] [--json]
+`,
+  job: `Inspect Job history or request explicit recovery.
+
+Usage:
+  omqueue job <command> [options]
+
+Commands:
+  inspect          Show Job, Attempt, Output, and Result evidence
+  cancel           Request durable Cancellation
+  retry            Add one Manual Retry Attempt
+  execution-hold   Manage an uncertainty fence
+`,
+  "job inspect": `Show structured Job history and artifact references.
+
+Usage:
+  omqueue job inspect <job-id> [--json]
+`,
+  "job cancel": `Request durable Job Cancellation.
+
+Usage:
+  omqueue job cancel <job-id> [--json]
+`,
+  "job retry": `Add one idempotent Manual Retry Attempt.
+
+Usage:
+  omqueue job retry <job-id> --recovery-key <key>
+      [--acknowledge-duplicate-effects] [--json]
+`,
+  "job execution-hold": `Manage an Execution hold attached to an unknown Job.
+
+Usage:
+  omqueue job execution-hold <command> [options]
+
+Commands:
+  release   Release a hold after acknowledging possible duplicate effects
+`,
+  "job execution-hold release": `Release an Execution hold without changing the Job outcome.
+
+Usage:
+  omqueue job execution-hold release <job-id>
+      --acknowledge-duplicate-effects [--json]
+`,
+  output: `Read captured stdout or stderr by artifact identity.
+
+Usage:
+  omqueue output <command> [options]
+
+Commands:
+  read   Read one safe chunk or explicitly stream exact raw bytes
+`,
+  "output read": `Read captured stdout or stderr bytes.
+
+Usage:
+  omqueue output read <artifact-id> [--cursor <byte-offset>] [--json]
+  omqueue output read <artifact-id> [--cursor <byte-offset>] --raw
+
+Use 'omqueue job inspect <job-id>' to find Output artifact identities.
+`,
+  daemon: `Run the portable Queue daemon in the foreground.
+
+Usage:
+  omqueue daemon <command> [options]
+
+Commands:
+  run   Run attached until interrupted
+`,
+  "daemon run": `Run the Queue daemon attached in the foreground.
+
+Usage:
+  omqueue daemon run [--json]
+`,
+  startup: `Manage the user-level platform startup adapter.
+
+Usage:
+  omqueue startup <command> [options]
+
+Commands:
+  start     Install or converge the adapter and start the Queue
+  restart   Restart the installed Queue explicitly
+  remove    Remove the adapter while preserving durable Queue state
+`,
+  "startup start": `Install or converge the startup adapter and start the Queue.
+
+Usage:
+  omqueue startup start [--json]
+`,
+  "startup restart": `Restart the Queue through its installed startup adapter.
+
+Usage:
+  omqueue startup restart [--json]
+`,
+  "startup remove": `Remove the startup adapter without deleting durable Queue state.
+
+Usage:
+  omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json]
+`,
+  config: `Validate or atomically apply Host configuration.
+
+Usage:
+  omqueue config <command> [options]
+
+Commands:
+  validate   Validate a document without writing it
+  apply      Atomically replace the Host configuration
+`,
+  "config validate": `Validate a Host configuration document.
+
+Usage:
+  omqueue config validate <document.json> [--json]
+`,
+  "config apply": `Validate and atomically apply a Host configuration document.
+
+Usage:
+  omqueue config apply <document.json> [--json]
+`,
+};
+
+function contextualHelpKey(argv: readonly string[]): string | undefined {
+  const command = argv.filter(
+    (argument) => argument !== "--help" && argument !== "--json",
+  );
+  while (command.length > 0) {
+    const key = command.join(" ");
+    if (CONTEXTUAL_HELP[key] !== undefined) return key;
+    command.pop();
+  }
+  return undefined;
+}
+
+function renderContextualHelp(io: CliIo, key: string): void {
+  const help = CONTEXTUAL_HELP[key];
+  if (help === undefined) return;
+  io.stdout.write(`${help}\n`);
+}
+
+function usageDiagnostic(helpKey?: string): QueueDiagnosticError {
+  const helpCommand =
+    helpKey === undefined ? "omqueue --help" : `omqueue ${helpKey} --help`;
   return new QueueDiagnosticError({
     code: "CLI_USAGE_INVALID",
     message: "Invalid OMQueue command.",
-    evidence: {
-      usage:
-        "omqueue daemon run [--json] | omqueue startup <start|restart> [--json] | omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json] | omqueue status [--json] | omqueue check [--limit <count>] [--cursor <cursor>] [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job retry <job-id> --recovery-key <key> [--acknowledge-duplicate-effects] [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
-    },
-    nextAction:
-      "Run a supported daemon, startup, status, check, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
+    evidence: {},
+    nextAction: `Run '${helpCommand}' and retry with a supported command.`,
   });
 }
 
@@ -1062,70 +1394,173 @@ function renderOutputView(
   stream: "stdout" | "stderr",
   output: OutputView,
 ): void {
+  io.stdout.write(`    ${stream}:\n`);
+  io.stdout.write(`      Artifact: ${output.artifactId}\n`);
+  if (output.availability !== "expired") {
+    io.stdout.write(
+      `      Read full: omqueue output read ${output.artifactId} --raw\n`,
+    );
+  }
+  io.stdout.write(`      Availability: ${output.availability}\n`);
   io.stdout.write(
-    `Output ${stream}: artifactId=${output.artifactId} availability=${output.availability} totalBytes=${output.totalBytes} sha256=${output.sha256 ?? "pending"} expiresAt=${output.expiresAt ?? "pending"} expiredAt=${output.expiredAt ?? "none"} omittedBytes=${output.omittedBytes} first=${terminalSafeJson(output.first)} tail=${terminalSafeJson(output.tail)}${output.availability === "expired" ? " next=Trigger a new Job only if fresh Output is required." : ""}\n`,
+    `      Bytes: ${output.totalBytes} (${output.omittedBytes} omitted)\n`,
   );
+  io.stdout.write(`      SHA-256: ${output.sha256 ?? "pending"}\n`);
+  io.stdout.write(`      Expires: ${output.expiresAt ?? "pending"}\n`);
+  if (output.expiredAt !== null) {
+    io.stdout.write(`      Expired: ${output.expiredAt}\n`);
+  }
+  io.stdout.write(`      First preview: ${terminalSafeJson(output.first)}\n`);
+  io.stdout.write(`      Tail preview: ${terminalSafeJson(output.tail)}\n`);
+  if (output.availability === "expired") {
+    io.stdout.write(
+      "      Next action: Trigger a new Job only if fresh Output is required.\n",
+    );
+  }
 }
 
 function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   const { job } = inspection;
+  io.stdout.write("Job\n");
+  io.stdout.write(`  ID: ${job.jobId}\n`);
+  io.stdout.write(`  State: ${job.state}\n`);
   io.stdout.write(
-    `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
+    `  Definition: ${job.definitionId} (revision ${job.definitionRevision})\n`,
   );
-  io.stdout.write(
-    job.origin.kind === "manual"
-      ? "Origin: manual.\n"
-      : `Origin: Schedule ${job.origin.scheduleId} revision ${job.origin.scheduleRevision} Occurrence ${job.origin.occurrenceId} localMinute=${job.origin.localMinute} timeZone=${job.origin.timeZone} scheduledAt=${job.origin.scheduledAt} latenessMs=${job.origin.latenessMs}.\n`,
-  );
-  io.stdout.write(`Dead Letter: ${inspection.deadLetter ? "yes" : "no"}.\n`);
+  io.stdout.write(`  Created: ${job.createdAt}\n`);
+  io.stdout.write(`  Queued: ${job.queuedAt}\n`);
+  if (job.origin.kind === "manual") {
+    io.stdout.write("  Origin: manual\n");
+  } else {
+    io.stdout.write(`  Origin: Schedule ${job.origin.scheduleId}\n`);
+    io.stdout.write(`    Revision: ${job.origin.scheduleRevision}\n`);
+    io.stdout.write(`    Occurrence: ${job.origin.occurrenceId}\n`);
+    io.stdout.write(`    Local minute: ${job.origin.localMinute}\n`);
+    io.stdout.write(`    Time zone: ${job.origin.timeZone}\n`);
+    io.stdout.write(`    Scheduled: ${job.origin.scheduledAt}\n`);
+    io.stdout.write(`    Lateness: ${job.origin.latenessMs} ms\n`);
+  }
+  io.stdout.write(`  Dead Letter: ${inspection.deadLetter ? "yes" : "no"}\n`);
+
   for (const retry of inspection.automaticRetries) {
-    io.stdout.write(
-      `Automatic Retry: failedAttemptId=${retry.failedAttemptId} failedAttemptNumber=${retry.failedAttemptNumber} nextAttemptNumber=${retry.nextAttemptNumber} eligibleAt=${retry.eligibleAt} delayMs=${retry.delayMs} claimedAt=${retry.claimedAt ?? "pending"}\n`,
-    );
+    io.stdout.write("\nAutomatic Retry\n");
+    io.stdout.write(`  Failed Attempt: ${retry.failedAttemptId}\n`);
+    io.stdout.write(`  Failed number: ${retry.failedAttemptNumber}\n`);
+    io.stdout.write(`  Next number: ${retry.nextAttemptNumber}\n`);
+    io.stdout.write(`  Eligible: ${retry.eligibleAt}\n`);
+    io.stdout.write(`  Delay: ${retry.delayMs} ms\n`);
+    io.stdout.write(`  Claimed: ${retry.claimedAt ?? "pending"}\n`);
   }
   for (const retry of inspection.manualRetries) {
+    io.stdout.write("\nManual Retry\n");
     io.stdout.write(
-      `Manual Retry: attemptId=${retry.attemptId} attemptNumber=${retry.attemptNumber} requestedAt=${retry.requestedAt} claimedAt=${retry.claimedAt ?? "pending"} duplicateEffectsAcknowledged=${retry.duplicateEffectsAcknowledged}\n`,
+      `  Attempt: ${retry.attemptId} (number ${retry.attemptNumber})\n`,
+    );
+    io.stdout.write(`  Requested: ${retry.requestedAt}\n`);
+    io.stdout.write(`  Claimed: ${retry.claimedAt ?? "pending"}\n`);
+    io.stdout.write(
+      `  Duplicate effects acknowledged: ${retry.duplicateEffectsAcknowledged}\n`,
     );
   }
   if (inspection.cancellation !== null) {
     const cancellation = inspection.cancellation;
+    io.stdout.write("\nCancellation\n");
+    io.stdout.write(`  Status: ${cancellation.status}\n`);
+    io.stdout.write(`  Request: ${cancellation.requestId}\n`);
+    io.stdout.write(`  Attempt: ${cancellation.attemptId ?? "none"}\n`);
+    io.stdout.write(`  Requested: ${cancellation.requestedAt}\n`);
     io.stdout.write(
-      `Cancellation: status=${cancellation.status} requestId=${cancellation.requestId} attemptId=${cancellation.attemptId ?? "none"} requestedAt=${cancellation.requestedAt} signalDeliveredAt=${cancellation.signalDeliveredAt ?? "none"} resolvedAt=${cancellation.resolvedAt ?? "none"}\n`,
+      `  Signal delivered: ${cancellation.signalDeliveredAt ?? "none"}\n`,
     );
+    io.stdout.write(`  Resolved: ${cancellation.resolvedAt ?? "none"}\n`);
   }
   if (inspection.executionTimeout !== null) {
     const timeout = inspection.executionTimeout;
+    io.stdout.write("\nExecution timeout\n");
+    io.stdout.write(`  Status: ${timeout.status}\n`);
+    io.stdout.write(`  Request: ${timeout.requestId}\n`);
+    io.stdout.write(`  Attempt: ${timeout.attemptId}\n`);
+    io.stdout.write(`  Limit: ${timeout.timeoutMs} ms\n`);
+    io.stdout.write(`  Started: ${timeout.startedAt}\n`);
+    io.stdout.write(`  Requested: ${timeout.requestedAt ?? "none"}\n`);
     io.stdout.write(
-      `Execution timeout: status=${timeout.status} requestId=${timeout.requestId} attemptId=${timeout.attemptId} timeoutMs=${timeout.timeoutMs} startedAt=${timeout.startedAt} requestedAt=${timeout.requestedAt ?? "none"} signalDeliveredAt=${timeout.signalDeliveredAt ?? "none"} resolvedAt=${timeout.resolvedAt ?? "none"} automaticRetryEligible=${timeout.automaticRetryEligible ?? "pending"}\n`,
+      `  Signal delivered: ${timeout.signalDeliveredAt ?? "none"}\n`,
+    );
+    io.stdout.write(`  Resolved: ${timeout.resolvedAt ?? "none"}\n`);
+    io.stdout.write(
+      `  Automatic Retry eligible: ${timeout.automaticRetryEligible ?? "pending"}\n`,
     );
   }
   if (inspection.executionHold !== null) {
     const hold = inspection.executionHold;
+    io.stdout.write("\nExecution hold\n");
+    io.stdout.write(`  Status: ${hold.status}\n`);
+    io.stdout.write(`  Attempt: ${hold.attemptId}\n`);
+    io.stdout.write(`  Created: ${hold.createdAt}\n`);
+    io.stdout.write(`  Released: ${hold.releasedAt ?? "none"}\n`);
+    io.stdout.write(`  Release reason: ${hold.releaseReason ?? "none"}\n`);
     io.stdout.write(
-      `Execution hold: status=${hold.status} attemptId=${hold.attemptId} createdAt=${hold.createdAt} releasedAt=${hold.releasedAt ?? "none"} releaseReason=${hold.releaseReason ?? "none"} duplicateEffectsAcknowledged=${hold.duplicateEffectsAcknowledged} concurrencyKey=${hold.concurrencyKey ?? "none"}\n`,
+      `  Duplicate effects acknowledged: ${hold.duplicateEffectsAcknowledged}\n`,
     );
+    io.stdout.write(`  Concurrency key: ${hold.concurrencyKey ?? "none"}\n`);
   }
+
   for (const attempt of inspection.attempts) {
-    const outcome =
-      attempt.outcome === undefined
-        ? ""
-        : ` outcome=${attempt.outcome.code} exitCode=${attempt.outcome.exitCode ?? "none"} exitSignal=${attempt.outcome.exitSignal ?? "none"} diagnostic=${JSON.stringify(attempt.outcome.diagnostic)}`;
-    io.stdout.write(
-      `Attempt ${attempt.attemptNumber} ${attempt.attemptId} ${attempt.state} claimedAt=${attempt.claimedAt}${attempt.finishedAt === undefined ? "" : ` finishedAt=${attempt.finishedAt}`}${outcome}\n`,
-    );
+    io.stdout.write(`\nAttempt ${attempt.attemptNumber}\n`);
+    io.stdout.write(`  ID: ${attempt.attemptId}\n`);
+    io.stdout.write(`  State: ${attempt.state}\n`);
+    io.stdout.write(`  Claimed: ${attempt.claimedAt}\n`);
+    if (attempt.finishedAt !== undefined) {
+      io.stdout.write(`  Finished: ${attempt.finishedAt}\n`);
+    }
+    if (attempt.outcome !== undefined) {
+      io.stdout.write(`  Outcome: ${attempt.outcome.code}\n`);
+      io.stdout.write(`    Exit code: ${attempt.outcome.exitCode ?? "none"}\n`);
+      io.stdout.write(
+        `    Exit signal: ${attempt.outcome.exitSignal ?? "none"}\n`,
+      );
+      io.stdout.write(`    Diagnostic: ${attempt.outcome.diagnostic}\n`);
+    }
+    io.stdout.write("  Output\n");
     renderOutputView(io, "stdout", attempt.output.stdout);
     renderOutputView(io, "stderr", attempt.output.stderr);
     if (attempt.lateEvidence !== undefined) {
+      io.stdout.write("  Late evidence\n");
+      io.stdout.write(`    Attached: ${attempt.lateEvidence.attachedAt}\n`);
+      io.stdout.write(`    Finished: ${attempt.lateEvidence.finishedAt}\n`);
+      io.stdout.write(`    Outcome: ${attempt.lateEvidence.outcome.code}\n`);
       io.stdout.write(
-        `  Late evidence: attachedAt=${attempt.lateEvidence.attachedAt} finishedAt=${attempt.lateEvidence.finishedAt} outcome=${attempt.lateEvidence.outcome.code} exitCode=${attempt.lateEvidence.outcome.exitCode ?? "none"} exitSignal=${attempt.lateEvidence.outcome.exitSignal ?? "none"} diagnostic=${JSON.stringify(attempt.lateEvidence.outcome.diagnostic)} output=${terminalSafeJson(attempt.lateEvidence.output)} result=${terminalSafeJson(attempt.lateEvidence.result)}\n`,
+        `    Exit code: ${attempt.lateEvidence.outcome.exitCode ?? "none"}\n`,
+      );
+      io.stdout.write(
+        `    Exit signal: ${attempt.lateEvidence.outcome.exitSignal ?? "none"}\n`,
+      );
+      io.stdout.write(
+        `    Diagnostic: ${attempt.lateEvidence.outcome.diagnostic}\n`,
+      );
+      io.stdout.write(
+        `    Output: ${terminalSafeJson(attempt.lateEvidence.output)}\n`,
+      );
+      io.stdout.write(
+        `    Result: ${terminalSafeJson(attempt.lateEvidence.result)}\n`,
       );
     }
-    io.stdout.write(
-      attempt.result === null
-        ? "  Result: none\n"
-        : `  Result: artifactId=${attempt.result.artifactId} availability=${attempt.result.availability} totalBytes=${attempt.result.totalBytes} sha256=${attempt.result.sha256} expiresAt=${attempt.result.expiresAt} expiredAt=${attempt.result.expiredAt ?? "none"}${attempt.result.availability === "expired" ? " next=Trigger a new Job only if fresh Result bytes are required." : ""}\n`,
-    );
+    if (attempt.result === null) {
+      io.stdout.write("  Result: none\n");
+    } else {
+      io.stdout.write("  Result\n");
+      io.stdout.write(`    Artifact: ${attempt.result.artifactId}\n`);
+      io.stdout.write(`    Availability: ${attempt.result.availability}\n`);
+      io.stdout.write(`    Bytes: ${attempt.result.totalBytes}\n`);
+      io.stdout.write(`    SHA-256: ${attempt.result.sha256}\n`);
+      io.stdout.write(`    Expires: ${attempt.result.expiresAt}\n`);
+      if (attempt.result.expiredAt !== null) {
+        io.stdout.write(`    Expired: ${attempt.result.expiredAt}\n`);
+        io.stdout.write(
+          "    Next action: Trigger a new Job only if fresh Result bytes are required.\n",
+        );
+      }
+    }
   }
 }
 
@@ -1623,6 +2058,21 @@ export async function runCli(
   const positional = argv.filter((argument) => argument !== "--json");
 
   try {
+    if (
+      argv.length === 0 ||
+      (positional.length === 1 && positional[0] === "--help")
+    ) {
+      renderTopLevelHelp(context.io);
+      return 0;
+    }
+
+    if (argv.includes("--help")) {
+      const key = contextualHelpKey(argv);
+      if (key === undefined) throw usageDiagnostic();
+      renderContextualHelp(context.io, key);
+      return 0;
+    }
+
     if (positional.length === 1 && positional[0] === "status") {
       const status = await (context.status ?? requestQueueStatus)(context.env);
       if (json) {
@@ -2008,7 +2458,9 @@ export async function runCli(
     throw usageDiagnostic();
   } catch (error) {
     const diagnostic = isQueueDiagnosticError(error)
-      ? error.diagnostic
+      ? error.diagnostic.code === "CLI_USAGE_INVALID"
+        ? usageDiagnostic(contextualHelpKey(argv)).diagnostic
+        : error.diagnostic
       : {
           code: "OMQUEUE_INTERNAL_ERROR",
           message: "OMQueue encountered an unexpected error.",
