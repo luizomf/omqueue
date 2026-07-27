@@ -26,12 +26,12 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 23 and the oldest supported existing baseline is
+The current schema version is 24 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, and 22-to-23
-steps. Existing supported databases are upgraded to version 23 in one
+16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, 22-to-23, and
+23-to-24 steps. Existing supported databases are upgraded to version 24 in one
 transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
@@ -84,8 +84,11 @@ Schedule, Occurrence, Job, and event history while adding durable accounting
 frontiers. On the first version-23 startup, each enabled recurring Schedule
 establishes its frontier at the current calendar minute: older pre-version-23
 instants are not accounted and create no upgrade-time Job, while a matching
-current on-time minute remains eligible. A database already at version 23 is
-opened idempotently without another migration or backup.
+current on-time minute remains eligible. The 23-to-24 step preserves populated
+Schedule, Occurrence, Job, Execution-hold, and Queue-event history while
+admitting immutable `overlap_skipped` Occurrences with direct blocking Job
+state and optional unresolved Execution-hold identity. A database already at
+version 24 is opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -97,7 +100,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 23 fails before backup rotation, writable database
+A schema newer than version 24 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -460,8 +463,11 @@ Schedule-originated Jobs do not use the manual Trigger Idempotency-key namespace
 `schedule inspect` and `schedule list` expose `status: "completed"` plus a
 `completion` object containing the exact completion instant and direct
 Occurrence and optional Job links. The Occurrence carries `scheduledAt`,
-`localMinute`, `accountedAt`, `timeZone`, `latenessMs`, fired-or-missed status,
-and its stable miss reason. `job inspect`, Queue events, and human and JSON CLI
+`localMinute`, `accountedAt`, `timeZone`, `latenessMs`, status, and its stable
+miss reason. An `overlap_skipped` Occurrence instead carries `missReason: null`,
+`jobId: null`, and `overlapBlocker` with the blocking Job identity and public
+state plus its unresolved Execution-hold Attempt identity when the blocker is
+`unknown`. `job inspect`, Queue events, and human and JSON CLI
 forms expose the same Schedule revision and Occurrence origin. A completed
 one-time Schedule cannot be edited, enabled, or archived; create a new Schedule
 for another intended instant.
@@ -495,10 +501,17 @@ attempt to fire; the newest `fire_once` candidate undergoes firing-time Trigger
 input validation and may instead be missed with the corresponding validation
 reason. Every decision retains its Schedule revision, resolved UTC instant,
 local minute, time zone, accounting instant, exact lateness, result, reason,
-direct Job link when fired, and Queue-event evidence in one transaction. Recurring cadence remains calendar-based and a one-time
-Schedule completes when its admitted instant is fired or missed. Overlap-skipped
-Occurrences, Schedule overlap fences, and Schedule-origin Manual Retry remain
-deferred.
+direct Job link when fired, and Queue-event evidence in one transaction. An
+Occurrence that would otherwise fire first checks the same Schedule for a Job in
+`queued`, `running`, `retry_wait`, or `cancel_requested`, or an `unknown` Job
+with an unresolved Execution hold. A conflict records immutable status
+`overlap_skipped`, creates no Job or backlog, and appends the distinct
+`SCHEDULE_OCCURRENCE_OVERLAP_SKIPPED` event with the same `overlapBlocker`
+evidence. Disabled-Definition and Late-policy missed decisions retain
+precedence, while overlap admission precedes firing-time Trigger-input
+validation. Unrelated Schedules remain eligible in the same accounting
+transaction. Recurring cadence remains calendar-based and a one-time Schedule
+completes when its admitted instant is fired, missed, or overlap-skipped.
 
 ## Manual Trigger and canonical input
 
@@ -677,9 +690,19 @@ Attempt and outcome unchanged. An already released hold remains released and no
 second release event is emitted. Failed requests neither release the hold nor
 partially queue recovery work.
 
-Schedule-originated Jobs currently follow this generic recovery behavior and
-retain their Schedule revision and Occurrence origin. Schedule overlap fencing
-for recovery remains deferred.
+Schedule-originated Jobs retain their Schedule revision and Occurrence origin.
+A fresh Manual Retry additionally checks for another Job from that Schedule in
+`queued`, `running`, `retry_wait`, or `cancel_requested`, or another `unknown`
+Job with an unresolved Execution hold. A conflict returns
+`MANUAL_RETRY_BLOCKED` with `scheduleId`, `blockingJobId`, `blockingState`, and,
+when applicable, `blockingExecutionHoldAttemptId`, consumes no Recovery key,
+and releases no hold. The target Job is excluded from this check: its own
+unknown Execution hold may be acknowledged and released atomically before that
+same Job is requeued and occupies the Schedule fence. Exact Recovery-key replay
+still returns the prior Manual Retry without reevaluating current overlap.
+Schedule firing, fresh recovery, own-hold release, binding, requeue, and Queue
+events serialize through one SQLite transaction, so a race admits at most one
+Schedule effect.
 
 ## Dispatcher admission
 

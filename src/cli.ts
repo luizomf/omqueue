@@ -791,7 +791,7 @@ async function runScheduleInspect(
     if (schedule.completion !== null) {
       const occurrence = schedule.completion.occurrence;
       context.io.stdout.write(
-        `Completed: ${schedule.completion.completedAt} Occurrence: ${occurrence.occurrenceId} ${occurrence.status} localMinute=${occurrence.localMinute} timeZone=${occurrence.timeZone} scheduledAt=${occurrence.scheduledAt} latenessMs=${occurrence.latenessMs}${occurrence.missReason === null ? "" : ` reason=${occurrence.missReason}`}${occurrence.jobId === null ? "" : ` job=${occurrence.jobId}`}\n`,
+        `Completed: ${schedule.completion.completedAt} Occurrence: ${occurrence.occurrenceId} ${occurrence.status} localMinute=${occurrence.localMinute} timeZone=${occurrence.timeZone} scheduledAt=${occurrence.scheduledAt} latenessMs=${occurrence.latenessMs}${occurrence.missReason === null ? "" : ` reason=${occurrence.missReason}`}${occurrence.jobId === null ? "" : ` job=${occurrence.jobId}`}${occurrence.overlapBlocker === null ? "" : ` blockerJob=${occurrence.overlapBlocker.jobId} blockerState=${occurrence.overlapBlocker.state}${occurrence.overlapBlocker.executionHold === null ? "" : ` blockerExecutionHoldAttempt=${occurrence.overlapBlocker.executionHold.attemptId}`}`}\n`,
       );
     }
     context.io.stdout.write(

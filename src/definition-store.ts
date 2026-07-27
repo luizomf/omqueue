@@ -187,6 +187,15 @@ export type ScheduleOccurrenceMissReason =
   | "trigger_input_invalid"
   | "trigger_input_too_large";
 
+export type ScheduleOverlapBlockingState =
+  "queued" | "running" | "retry_wait" | "cancel_requested" | "unknown";
+
+export interface ScheduleOverlapBlocker {
+  readonly jobId: string;
+  readonly state: ScheduleOverlapBlockingState;
+  readonly executionHold: { readonly attemptId: string } | null;
+}
+
 export interface ScheduleOccurrence {
   readonly occurrenceId: string;
   readonly scheduleId: string;
@@ -195,10 +204,11 @@ export interface ScheduleOccurrence {
   readonly localMinute: string;
   readonly accountedAt: string;
   readonly timeZone: string;
-  readonly status: "fired" | "missed";
+  readonly status: "fired" | "missed" | "overlap_skipped";
   readonly missReason: ScheduleOccurrenceMissReason | null;
   readonly latenessMs: number;
   readonly jobId: string | null;
+  readonly overlapBlocker: ScheduleOverlapBlocker | null;
 }
 
 export interface ScheduleCompletion {
@@ -374,6 +384,9 @@ interface ScheduleCompletionColumns {
   readonly occurrence_miss_reason: string | null;
   readonly occurrence_lateness_ms: number | null;
   readonly occurrence_job_id: string | null;
+  readonly occurrence_overlap_blocking_job_id: string | null;
+  readonly occurrence_overlap_blocking_job_state: string | null;
+  readonly occurrence_overlap_blocking_execution_hold_attempt_id: string | null;
 }
 
 interface ScheduleSummaryRow extends ScheduleCompletionColumns {
@@ -662,6 +675,15 @@ interface ScheduleOccurrenceRow {
   readonly miss_reason: string | null;
   readonly lateness_ms: number;
   readonly job_id: string | null;
+  readonly overlap_blocking_job_id: string | null;
+  readonly overlap_blocking_job_state: string | null;
+  readonly overlap_blocking_execution_hold_attempt_id: string | null;
+}
+
+interface ScheduleOverlapBlockerRow {
+  readonly job_id: string;
+  readonly state: string;
+  readonly execution_hold_attempt_id: string | null;
 }
 
 interface QueueEventRow {
@@ -1123,6 +1145,41 @@ function parseOccurrenceMissReason(
   );
 }
 
+function durableScheduleOverlapBlocker(
+  row: ScheduleOverlapBlockerRow,
+): ScheduleOverlapBlocker {
+  const state = row.state;
+  if (
+    state !== "queued" &&
+    state !== "running" &&
+    state !== "retry_wait" &&
+    state !== "cancel_requested" &&
+    state !== "unknown"
+  ) {
+    throw malformedDefinitionState(
+      "schedule/overlapBlocker/state",
+      "Schedule overlap blocker has an ineligible Job state",
+    );
+  }
+  if (
+    row.job_id.length === 0 ||
+    (state === "unknown") !== (row.execution_hold_attempt_id !== null)
+  ) {
+    throw malformedDefinitionState(
+      "schedule/overlapBlocker",
+      "Schedule overlap blocker evidence is inconsistent",
+    );
+  }
+  return {
+    jobId: row.job_id,
+    state,
+    executionHold:
+      row.execution_hold_attempt_id === null
+        ? null
+        : { attemptId: row.execution_hold_attempt_id },
+  };
+}
+
 function durableScheduleOccurrence(
   row: ScheduleOccurrenceRow,
 ): ScheduleOccurrence {
@@ -1132,10 +1189,25 @@ function durableScheduleOccurrence(
     row.scheduled_at,
     "schedule/occurrence/scheduledAt",
   );
+  const hasNoOverlapBlocker =
+    row.overlap_blocking_job_id === null &&
+    row.overlap_blocking_job_state === null &&
+    row.overlap_blocking_execution_hold_attempt_id === null;
+  const hasCompleteOverlapBlocker =
+    row.overlap_blocking_job_id !== null &&
+    row.overlap_blocking_job_state !== null;
   if (
-    (status !== "fired" && status !== "missed") ||
-    (status === "fired" && (missReason !== null || row.job_id === null)) ||
-    (status === "missed" && (missReason === null || row.job_id !== null)) ||
+    (status !== "fired" &&
+      status !== "missed" &&
+      status !== "overlap_skipped") ||
+    (status === "fired" &&
+      (missReason !== null || row.job_id === null || !hasNoOverlapBlocker)) ||
+    (status === "missed" &&
+      (missReason === null || row.job_id !== null || !hasNoOverlapBlocker)) ||
+    (status === "overlap_skipped" &&
+      (missReason !== null ||
+        row.job_id !== null ||
+        !hasCompleteOverlapBlocker)) ||
     !Number.isSafeInteger(row.lateness_ms) ||
     row.lateness_ms < 0 ||
     scheduleCalendarMinuteAt(Date.parse(scheduledAt), row.time_zone)
@@ -1164,6 +1236,15 @@ function durableScheduleOccurrence(
     missReason,
     latenessMs: row.lateness_ms,
     jobId: row.job_id,
+    overlapBlocker:
+      status !== "overlap_skipped"
+        ? null
+        : durableScheduleOverlapBlocker({
+            job_id: row.overlap_blocking_job_id as string,
+            state: row.overlap_blocking_job_state as string,
+            execution_hold_attempt_id:
+              row.overlap_blocking_execution_hold_attempt_id,
+          }),
   };
 }
 
@@ -1204,6 +1285,10 @@ function scheduleCompletion(
       miss_reason: row.occurrence_miss_reason,
       lateness_ms: row.occurrence_lateness_ms,
       job_id: row.occurrence_job_id,
+      overlap_blocking_job_id: row.occurrence_overlap_blocking_job_id,
+      overlap_blocking_job_state: row.occurrence_overlap_blocking_job_state,
+      overlap_blocking_execution_hold_attempt_id:
+        row.occurrence_overlap_blocking_execution_hold_attempt_id,
     }),
   };
 }
@@ -2891,7 +2976,11 @@ function listSchedulesStatement(database: DatabaseSync) {
       o.status AS occurrence_status,
       o.miss_reason AS occurrence_miss_reason,
       o.lateness_ms AS occurrence_lateness_ms,
-      o.job_id AS occurrence_job_id
+      o.job_id AS occurrence_job_id,
+      o.overlap_blocking_job_id AS occurrence_overlap_blocking_job_id,
+      o.overlap_blocking_job_state AS occurrence_overlap_blocking_job_state,
+      o.overlap_blocking_execution_hold_attempt_id
+        AS occurrence_overlap_blocking_execution_hold_attempt_id
       FROM schedules AS s
       LEFT JOIN schedule_occurrences AS o
         ON o.occurrence_id = s.completion_occurrence_id
@@ -2985,7 +3074,11 @@ function inspectLatestScheduleStatement(database: DatabaseSync) {
       o.status AS occurrence_status,
       o.miss_reason AS occurrence_miss_reason,
       o.lateness_ms AS occurrence_lateness_ms,
-      o.job_id AS occurrence_job_id
+      o.job_id AS occurrence_job_id,
+      o.overlap_blocking_job_id AS occurrence_overlap_blocking_job_id,
+      o.overlap_blocking_job_state AS occurrence_overlap_blocking_job_state,
+      o.overlap_blocking_execution_hold_attempt_id
+        AS occurrence_overlap_blocking_execution_hold_attempt_id
     FROM schedules AS s
     JOIN schedule_revisions AS r
       ON r.schedule_id = s.schedule_id
@@ -3013,7 +3106,11 @@ function inspectScheduleRevisionStatement(database: DatabaseSync) {
       o.status AS occurrence_status,
       o.miss_reason AS occurrence_miss_reason,
       o.lateness_ms AS occurrence_lateness_ms,
-      o.job_id AS occurrence_job_id
+      o.job_id AS occurrence_job_id,
+      o.overlap_blocking_job_id AS occurrence_overlap_blocking_job_id,
+      o.overlap_blocking_job_state AS occurrence_overlap_blocking_job_state,
+      o.overlap_blocking_execution_hold_attempt_id
+        AS occurrence_overlap_blocking_execution_hold_attempt_id
     FROM schedule_revisions AS r
     JOIN schedules AS s ON s.schedule_id = r.schedule_id
     LEFT JOIN schedule_occurrences AS o
@@ -3036,7 +3133,11 @@ function scheduleSummaryStatement(database: DatabaseSync) {
       o.status AS occurrence_status,
       o.miss_reason AS occurrence_miss_reason,
       o.lateness_ms AS occurrence_lateness_ms,
-      o.job_id AS occurrence_job_id
+      o.job_id AS occurrence_job_id,
+      o.overlap_blocking_job_id AS occurrence_overlap_blocking_job_id,
+      o.overlap_blocking_job_state AS occurrence_overlap_blocking_job_state,
+      o.overlap_blocking_execution_hold_attempt_id
+        AS occurrence_overlap_blocking_execution_hold_attempt_id
       FROM schedules AS s
       LEFT JOIN schedule_occurrences AS o
         ON o.occurrence_id = s.completion_occurrence_id
@@ -3368,7 +3469,11 @@ export function openQueueState(
       o.status AS occurrence_status,
       o.miss_reason AS occurrence_miss_reason,
       o.lateness_ms AS occurrence_lateness_ms,
-      o.job_id AS occurrence_job_id
+      o.job_id AS occurrence_job_id,
+      o.overlap_blocking_job_id AS occurrence_overlap_blocking_job_id,
+      o.overlap_blocking_job_state AS occurrence_overlap_blocking_job_state,
+      o.overlap_blocking_execution_hold_attempt_id
+        AS occurrence_overlap_blocking_execution_hold_attempt_id
     FROM schedules AS s
     JOIN schedule_revisions AS r
       ON r.schedule_id = s.schedule_id
@@ -3538,12 +3643,35 @@ export function openQueueState(
     INSERT INTO schedule_occurrences (
       occurrence_id, schedule_id, schedule_revision, scheduled_at,
       local_minute, accounted_at, time_zone, status, miss_reason,
-      lateness_ms, job_id, coalesced_by_fire_once
+      lateness_ms, job_id, coalesced_by_fire_once,
+      overlap_blocking_job_id, overlap_blocking_job_state,
+      overlap_blocking_execution_hold_attempt_id
     ) VALUES (
       :occurrenceId, :scheduleId, :scheduleRevision, :scheduledAt,
       :localMinute, :accountedAt, :timeZone, :status, :storedMissReason,
-      :latenessMs, :jobId, :coalescedByFireOnce
+      :latenessMs, :jobId, :coalescedByFireOnce,
+      :overlapBlockingJobId, :overlapBlockingJobState,
+      :overlapBlockingExecutionHoldAttemptId
     )
+  `);
+
+  const findScheduleOverlapBlockerSql = database.prepare(`
+    SELECT
+      j.job_id,
+      j.state,
+      h.attempt_id AS execution_hold_attempt_id
+    FROM jobs AS j
+    LEFT JOIN execution_holds AS h
+      ON h.job_id = j.job_id
+     AND h.released_at IS NULL
+    WHERE j.schedule_id = :scheduleId
+      AND (:excludedJobId IS NULL OR j.job_id != :excludedJobId)
+      AND (
+        j.state IN ('queued', 'running', 'retry_wait', 'cancel_requested') OR
+        (j.state = 'unknown' AND h.attempt_id IS NOT NULL)
+      )
+    ORDER BY j.created_at ASC, j.job_id ASC, h.attempt_id ASC
+    LIMIT 1
   `);
 
   const completeScheduleSql = database.prepare(`
@@ -5916,6 +6044,7 @@ export function openQueueState(
             "status",
           );
           let missReason: ScheduleOccurrenceMissReason | null = null;
+          let overlapBlocker: ScheduleOverlapBlocker | null = null;
           let selectedDefinition: DefinitionInspectResult | undefined;
           let definitionSnapshotJson: string | undefined;
           let triggerInput: unknown;
@@ -5927,48 +6056,69 @@ export function openQueueState(
               ? "late_policy_coalesced"
               : "late_policy_skip";
           } else {
-            selectedDefinition = inspectRevisionRow(
-              revisionRow(database, definitionId, definition.current_revision),
-            );
-            const payload = definitionPayload(selectedDefinition);
-            triggerInput = parseJsonText(
-              triggerInputJson,
-              "schedule/triggerInput",
-            );
-            if (canonicalJson(triggerInput) !== triggerInputJson) {
-              throw malformedDefinitionState(
-                "schedule/triggerInput",
-                "expected canonical OMQueue JSON",
-              );
-            }
-            const effectiveInputByteLimit = Math.min(
-              payload.resourceLimits.triggerInputBytes,
-              readinessContext.hostConfiguration.resources.triggerInputBytes,
-            );
-            if (
-              Buffer.byteLength(triggerInputJson, "utf8") >
-              effectiveInputByteLimit
-            ) {
-              missReason = "trigger_input_too_large";
+            const blocker = findScheduleOverlapBlockerSql.get({
+              scheduleId,
+              excludedJobId: null,
+            }) as ScheduleOverlapBlockerRow | undefined;
+            if (blocker !== undefined) {
+              overlapBlocker = durableScheduleOverlapBlocker(blocker);
             } else {
-              const evaluation = evaluateTriggerInput(
-                definitionId,
-                selectedDefinition.revision,
-                payload.triggerInputSchema,
-                triggerInput,
-                triggerInputJson,
-                effectiveInputByteLimit,
+              selectedDefinition = inspectRevisionRow(
+                revisionRow(
+                  database,
+                  definitionId,
+                  definition.current_revision,
+                ),
               );
-              if (evaluation.findings.length > 0) {
-                missReason = "trigger_input_invalid";
+              const payload = definitionPayload(selectedDefinition);
+              triggerInput = parseJsonText(
+                triggerInputJson,
+                "schedule/triggerInput",
+              );
+              if (canonicalJson(triggerInput) !== triggerInputJson) {
+                throw malformedDefinitionState(
+                  "schedule/triggerInput",
+                  "expected canonical OMQueue JSON",
+                );
+              }
+              const effectiveInputByteLimit = Math.min(
+                payload.resourceLimits.triggerInputBytes,
+                readinessContext.hostConfiguration.resources.triggerInputBytes,
+              );
+              if (
+                Buffer.byteLength(triggerInputJson, "utf8") >
+                effectiveInputByteLimit
+              ) {
+                missReason = "trigger_input_too_large";
               } else {
-                definitionSnapshotJson =
-                  canonicalDefinitionApplyPayload(payload);
+                const evaluation = evaluateTriggerInput(
+                  definitionId,
+                  selectedDefinition.revision,
+                  payload.triggerInputSchema,
+                  triggerInput,
+                  triggerInputJson,
+                  effectiveInputByteLimit,
+                );
+                if (evaluation.findings.length > 0) {
+                  missReason = "trigger_input_invalid";
+                } else {
+                  definitionSnapshotJson =
+                    canonicalDefinitionApplyPayload(payload);
+                }
               }
             }
           }
 
-          const jobId = missReason === null ? randomUUID() : null;
+          const jobId =
+            missReason === null && overlapBlocker === null
+              ? randomUUID()
+              : null;
+          const occurrenceStatus =
+            overlapBlocker !== null
+              ? "overlap_skipped"
+              : missReason === null
+                ? "fired"
+                : "missed";
           insertOccurrenceSql.run({
             occurrenceId,
             scheduleId,
@@ -5977,7 +6127,7 @@ export function openQueueState(
             localMinute,
             accountedAt,
             timeZone,
-            status: missReason === null ? "fired" : "missed",
+            status: occurrenceStatus,
             storedMissReason:
               missReason === "late_policy_coalesced"
                 ? "late_policy_skip"
@@ -5985,6 +6135,10 @@ export function openQueueState(
             latenessMs,
             jobId,
             coalescedByFireOnce: missReason === "late_policy_coalesced" ? 1 : 0,
+            overlapBlockingJobId: overlapBlocker?.jobId ?? null,
+            overlapBlockingJobState: overlapBlocker?.state ?? null,
+            overlapBlockingExecutionHoldAttemptId:
+              overlapBlocker?.executionHold?.attemptId ?? null,
           });
 
           let job: DurableJob | undefined;
@@ -6032,17 +6186,23 @@ export function openQueueState(
             local_minute: localMinute,
             accounted_at: accountedAt,
             time_zone: timeZone,
-            status: missReason === null ? "fired" : "missed",
+            status: occurrenceStatus,
             miss_reason: missReason,
             lateness_ms: latenessMs,
             job_id: jobId,
+            overlap_blocking_job_id: overlapBlocker?.jobId ?? null,
+            overlap_blocking_job_state: overlapBlocker?.state ?? null,
+            overlap_blocking_execution_hold_attempt_id:
+              overlapBlocker?.executionHold?.attemptId ?? null,
           });
           appendEvent({
             createdAt: accountedAt,
             eventCode:
-              missReason === null
-                ? "SCHEDULE_OCCURRENCE_FIRED"
-                : "SCHEDULE_OCCURRENCE_MISSED",
+              overlapBlocker !== null
+                ? "SCHEDULE_OCCURRENCE_OVERLAP_SKIPPED"
+                : missReason === null
+                  ? "SCHEDULE_OCCURRENCE_FIRED"
+                  : "SCHEDULE_OCCURRENCE_MISSED",
             scheduleId,
             scheduleRevision,
             occurrenceId,
@@ -6061,6 +6221,7 @@ export function openQueueState(
               ...(missReason === "late_policy_coalesced"
                 ? { coalescedByFireOnce: true }
                 : {}),
+              ...(overlapBlocker === null ? {} : { overlapBlocker }),
               ...(jobId === null ? {} : { jobId }),
             },
           });
@@ -6570,6 +6731,33 @@ export function openQueueState(
             nextAction:
               "Set '/acknowledgeDuplicateEffects' to literal true only after accepting that the original execution may still produce effects, then retry with the same Recovery key.",
           });
+        }
+        if (job.schedule_id !== null) {
+          const blockerRow = findScheduleOverlapBlockerSql.get({
+            scheduleId: job.schedule_id,
+            excludedJobId: jobId,
+          }) as ScheduleOverlapBlockerRow | undefined;
+          if (blockerRow !== undefined) {
+            const blocker = durableScheduleOverlapBlocker(blockerRow);
+            throw new QueueDiagnosticError({
+              code: "MANUAL_RETRY_BLOCKED",
+              message:
+                "Another Job from the Schedule blocks this Manual Retry.",
+              evidence: {
+                jobId,
+                scheduleId: job.schedule_id,
+                blockingJobId: blocker.jobId,
+                blockingState: blocker.state,
+                ...(blocker.executionHold === null
+                  ? {}
+                  : {
+                      blockingExecutionHoldAttemptId:
+                        blocker.executionHold.attemptId,
+                    }),
+              },
+              nextAction: `Inspect blocking Job ${JSON.stringify(blocker.jobId)} and wait for terminal completion or explicitly resolve its Execution hold before retrying this Job with the same Recovery key.`,
+            });
+          }
         }
 
         const latestAttempt = latestAttemptNumberSql.get(jobId) as
