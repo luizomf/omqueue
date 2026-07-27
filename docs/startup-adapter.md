@@ -5,7 +5,10 @@ Queue startup with one command:
 
 ```sh
 omqueue startup start
-omqueue startup start --json
+omqueue startup restart
+omqueue startup remove
+
+# Add --json to any command for stable structured output.
 ```
 
 `startup start` is not a self-daemonizing mode. It atomically writes an
@@ -22,9 +25,11 @@ Both manifests directly run the current absolute Node.js executable with the
 current absolute OMQueue CLI entry point and the fixed arguments `daemon run
 --json`. They contain no shell command. The service receives only absolute
 `HOME`, the operating-system account's `USER` and `LOGNAME`, OMQueue's fixed
-`PATH`, and valid absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, or
-`XDG_RUNTIME_DIR` values used by the installation. It does not receive the
-invoking client's other environment variables. Platform syntax is escaped so
+`PATH`, the fixed internal `OMQUEUE_STARTUP_ADAPTER` launch marker, and valid
+absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, or `XDG_RUNTIME_DIR` values used
+by the installation. The marker selects installed-daemon restart guidance; it
+is not configuration or an authorization boundary. The service does not
+receive the invoking client's other environment variables. Platform syntax is escaped so
 paths and arguments are passed as literal values rather than evaluated as shell,
 systemd variable, or systemd specifier text.
 
@@ -52,6 +57,57 @@ An unchanged stopped unit is enabled and started without an additional restart.
 A matching running but disabled unit is enabled without restarting it. OMQueue
 does not fork, detach, construct shell text, or directly launch another Queue
 daemon on either platform.
+
+## Explicit restart and manifest drift
+
+`omqueue startup restart [--json]` restarts only an installed adapter-owned
+Queue daemon and verifies the replacement daemon through the same service-PID
+and ready Queue-protocol checks as `startup start`. Restart preserves durable
+Queue state and does not cancel active Attempts: independent Attempt supervisors
+continue while the Queue daemon restarts and reconnects to them.
+
+Before service control, restart compares the owner-private installed manifest
+with the exact manifest generated for the current OMQueue executable,
+arguments, installation roots, user identity, and platform. Missing integration
+fails as `STARTUP_ADAPTER_NOT_INSTALLED`. Different content fails as
+`STARTUP_MANIFEST_DRIFT` with the manifest path and expected and observed
+SHA-256 evidence. Restart neither rewrites the manifest nor edits public Host
+configuration; inspect the drift and run `omqueue startup start` to converge the
+adapter explicitly.
+
+A Queue daemon owned by a different PID is never restarted. In particular,
+`startup restart` reports `STARTUP_FOREGROUND_DAEMON_RUNNING` with daemon and
+adapter identities and directs the operator to stop and rerun `omqueue daemon
+run`, preserving attached foreground operation.
+
+## Safe adapter removal
+
+`omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json]`
+removes only the installed startup integration. It reads the production Queue
+protocol before any platform or filesystem effect and refuses as
+`STARTUP_ACTIVE_ATTEMPTS` while any Attempt is active. The bounded diagnostic
+pages default to 50 blockers and cap at 200, exposing every blocking Attempt and
+associated Job identity across deterministic continuation, plus the Queue
+daemon owner identity and PID, service label or unit, service target and PID,
+manifest path, and the exact action to continue inspection, wait for terminal
+completion, or explicitly cancel and confirm termination before retrying.
+
+The preflight binds the exact Queue owner identity and PID already matched to
+the platform service, then, when there are no active Attempts, pauses new
+Attempt admission before replying. This prevents both daemon replacement and a
+new claim between the blocker check and service stop. A platform-control
+failure explicitly resumes admission; an abandoned preparation resumes after
+30 seconds. Removal stops and unloads or disables the service, confirms it
+stopped, and removes only the OMQueue launchd plist or systemd unit. Systemd
+then reloads its user manager. It never deletes or edits Host configuration,
+SQLite, Jobs, Attempts, artifacts, structured history, Queue events, or any
+other durable Queue state. A later `startup start` reinstalls the adapter
+against that intact state. A pre-stop failure resumes admission and directs a
+retry of `startup remove`; a post-stop manifest or systemd reload failure gives
+the exact `startup start`/`startup remove` or `systemctl --user daemon-reload`
+recovery sequence needed to converge safely. An unavailable Queue cannot prove
+that Attempts are inactive and fails closed as
+`STARTUP_REMOVAL_QUEUE_UNAVAILABLE`.
 
 Before manifest or service mutation, OMQueue inspects the platform service and
 the production Queue protocol for an existing installation owner. If a
@@ -98,6 +154,6 @@ written. Platform command execution and captured output are bounded; the regular
 test suite uses controlled platform-service boundaries and does not require a
 live launchd or systemd user manager.
 
-This command does not implement startup restart, drift checking, adapter
-removal, automatic restart after Host configuration changes, or comprehensive
-Queue check.
+These commands do not automatically restart after Host configuration writes,
+watch configuration, repair drift without an explicit operator command, delete
+durable Queue state, or implement comprehensive Queue check.

@@ -10,6 +10,7 @@ import { test } from "node:test";
 import type { TerminalAttemptPacket } from "../src/attempt-protocol.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
+import { QueueDiagnosticError } from "../src/diagnostic.js";
 import {
   openQueueState,
   type ClaimedAttempt,
@@ -25,7 +26,12 @@ import {
 } from "../src/output.js";
 import {
   requestQueueDefinitionApply,
+  requestQueueDefinitionEnable,
+  requestQueueJobInspect,
   requestQueueStatus,
+  requestQueueTrigger,
+  requestStartupRemovalCancel,
+  requestStartupRemovalPreflight,
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 
@@ -313,6 +319,192 @@ async function seedEveryJobState(
   }
 }
 
+test("startup removal blocker inspection returns every active Attempt and Job through the production Queue protocol", async (t) => {
+  const installation = await createInstallation((configuration) => {
+    (configuration.dispatcher as { capacity: number }).capacity = 3;
+  });
+  const clock = new ControlledClock("2026-08-01T00:00:00.000Z");
+  const jobs = await seedEveryJobState(installation, clock);
+  const daemon = await startDaemon(installation, {
+    recoverAttempts: async () => undefined,
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const status = await requestQueueStatus(installation.env);
+  const firstBlockers = await requestStartupRemovalPreflight(
+    installation.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+    1,
+  );
+  assert.equal(firstBlockers.activeAttemptCount, 2);
+  assert.equal(firstBlockers.activeAttempts.length, 1);
+  assert.equal(firstBlockers.hasMore, true);
+  assert.ok(firstBlockers.nextCursor !== undefined);
+  const secondBlockers = await requestStartupRemovalPreflight(
+    installation.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+    1,
+    firstBlockers.nextCursor,
+  );
+  assert.equal(secondBlockers.activeAttemptCount, 2);
+  assert.equal(secondBlockers.activeAttempts.length, 1);
+  assert.equal(secondBlockers.hasMore, false);
+  const running = await requestQueueJobInspect(
+    installation.env,
+    jobs.running as string,
+  );
+  const cancelRequested = await requestQueueJobInspect(
+    installation.env,
+    jobs.cancel_requested as string,
+  );
+  assert.deepEqual(
+    [...firstBlockers.activeAttempts, ...secondBlockers.activeAttempts].sort(
+      (left, right) => left.attemptId.localeCompare(right.attemptId),
+    ),
+    [
+      {
+        attemptId: cancelRequested.attempts[0]?.attemptId as string,
+        jobId: jobs.cancel_requested,
+      },
+      {
+        attemptId: running.attempts[0]?.attemptId as string,
+        jobId: jobs.running,
+      },
+    ].sort((left, right) => left.attemptId.localeCompare(right.attemptId)),
+  );
+});
+
+test("successful startup removal preflight pauses new Attempt admission before service stop", async (t) => {
+  const installation = await createInstallation();
+  const daemon = await startDaemon(installation);
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const applied = await requestQueueDefinitionApply(
+    installation.env,
+    definition(1, installation.root),
+  );
+  await requestQueueDefinitionEnable(installation.env, applied.definitionId);
+
+  const status = await requestQueueStatus(installation.env);
+  assert.deepEqual(
+    await requestStartupRemovalPreflight(
+      installation.env,
+      status.daemon.ownerId,
+      status.daemon.pid,
+    ),
+    {
+      activeAttemptCount: 0,
+      limit: 50,
+      activeAttempts: [],
+      admissionPaused: true,
+      hasMore: false,
+    },
+  );
+  const job = await requestQueueTrigger(
+    installation.env,
+    applied.definitionId,
+    "removal-preflight-admission-pause",
+    null,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, job.jobId)).job.state,
+    "queued",
+  );
+  assert.deepEqual(
+    await requestStartupRemovalCancel(
+      installation.env,
+      status.daemon.ownerId,
+      status.daemon.pid,
+    ),
+    { admissionPaused: false },
+  );
+});
+
+test("startup removal preparation binds daemon ownership and automatically resumes abandoned admission pauses", async (t) => {
+  const installation = await createInstallation();
+  const daemon = await startDaemon(installation, {
+    startupRemovalPauseMs: 20,
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const applied = await requestQueueDefinitionApply(
+    installation.env,
+    definition(1, installation.root),
+  );
+  await requestQueueDefinitionEnable(installation.env, applied.definitionId);
+  const status = await requestQueueStatus(installation.env);
+
+  await assert.rejects(
+    requestStartupRemovalPreflight(
+      installation.env,
+      "replaced-owner",
+      status.daemon.pid,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_DAEMON_CHANGED");
+      return true;
+    },
+  );
+  const unaffected = await requestQueueTrigger(
+    installation.env,
+    applied.definitionId,
+    "removal-owner-mismatch",
+    null,
+  );
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (
+      (await requestQueueJobInspect(installation.env, unaffected.jobId)).job
+        .state !== "queued"
+    ) {
+      break;
+    }
+    if (attempt === 99) throw new Error("owner mismatch paused admission");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  while (
+    (await requestQueueJobInspect(installation.env, unaffected.jobId)).job
+      .state === "running"
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await requestStartupRemovalPreflight(
+    installation.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+  );
+  const resumed = await requestQueueTrigger(
+    installation.env,
+    applied.definitionId,
+    "abandoned-removal-preparation",
+    null,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.notEqual(
+    (await requestQueueJobInspect(installation.env, resumed.jobId)).job.state,
+    "queued",
+  );
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const state = (
+      await requestQueueJobInspect(installation.env, resumed.jobId)
+    ).job.state;
+    if (state !== "queued" && state !== "running") break;
+    if (attempt === 99) throw new Error("resumed Job did not become terminal");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+});
+
 test("complete fast status exposes healthy zero-valued dimensions through protocol and both CLI views without exhaustive probes", async (t) => {
   const installation = await createInstallation((configuration) => {
     (configuration.pathRoots as Record<string, string>).missing = join(
@@ -595,6 +787,37 @@ test("status keeps drift and partial or degraded dimensions present with actiona
     );
     assert.equal(status.capacity.configured, 2);
   });
+
+  await t.test(
+    "installed-daemon drift directs an explicit startup restart",
+    async (t) => {
+      const installation = await createInstallation();
+      const daemon = await startDaemon(installation, {
+        startupAdapter: "systemd",
+      });
+      t.after(async () => {
+        await daemon.stop();
+        await rm(installation.root, { recursive: true, force: true });
+      });
+      const changed = structuredClone(installation.configuration);
+      (changed.dispatcher as { capacity: number }).capacity = 3;
+      await applyHostConfiguration(JSON.stringify(changed), installation.env);
+
+      const status = await requestQueueStatus(installation.env);
+      assert.equal(
+        status.hostConfiguration.disk.diagnostic?.code,
+        "HOST_CONFIGURATION_DRIFT",
+      );
+      assert.match(
+        status.hostConfiguration.disk.diagnostic?.nextAction ?? "",
+        /omqueue startup restart/u,
+      );
+      assert.doesNotMatch(
+        status.hostConfiguration.disk.diagnostic?.nextAction ?? "",
+        /daemon run/u,
+      );
+    },
+  );
 
   await t.test("storage failure produces a partial status", async (t) => {
     const installation = await createInstallation();
