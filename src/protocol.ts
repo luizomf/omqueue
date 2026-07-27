@@ -53,6 +53,7 @@ import type {
   QueueClock,
   QueueState,
   QueueEvent,
+  QueueDurableRecordCounts,
   QueueEventCatchUpBatch,
   QueueEventCursor,
 } from "./definition-store.js";
@@ -88,10 +89,42 @@ const MAX_LIST_LIMIT = 200;
 const WATCH_HEARTBEAT_MS = 5_000;
 const WATCH_POLL_INTERVAL_MS = 25;
 
+export type QueueStatusDimensionHealth =
+  "healthy" | "recovering" | "degraded" | "unavailable";
+
+export interface QueueStatusReference {
+  readonly kind:
+    "attempt" | "database" | "daemon" | "host_configuration" | "job";
+  readonly id: string;
+}
+
+export interface QueueStatusDiagnostic {
+  readonly code: string;
+  readonly message: string;
+  readonly evidence: Readonly<Record<string, string | number | boolean>>;
+  readonly references: readonly QueueStatusReference[];
+  readonly observedAt: string;
+  readonly nextAction: string;
+}
+
+export interface QueueStatusDimension {
+  readonly health: QueueStatusDimensionHealth;
+  readonly observedAt: string;
+  readonly diagnostic: QueueStatusDiagnostic | null;
+}
+
 export interface QueueStatus {
+  readonly overall: {
+    readonly health: "healthy" | "recovering" | "degraded" | "partial";
+    readonly observedAt: string;
+  };
   readonly queue: {
     readonly state: "ready" | "recovering";
     readonly retryAfterMs?: number;
+  };
+  readonly recovery: QueueStatusDimension & {
+    readonly phase: "reconciling_attempts" | "complete";
+    readonly retryAfterMs: number | null;
   };
   readonly protocol: {
     readonly major: typeof PROTOCOL_MAJOR;
@@ -103,14 +136,57 @@ export interface QueueStatus {
     readonly startedAt: string;
     readonly processStartEvidence: string;
   };
+  readonly scheduler: QueueStatusDimension & {
+    readonly heartbeatAt: string | null;
+    readonly intervalMs: number;
+  };
+  readonly storage: QueueStatusDimension & {
+    readonly databaseSizeBytes: number | null;
+  };
+  readonly migration: QueueStatusDimension & {
+    readonly schemaVersion: number | null;
+    readonly supportedSchemaVersion: number;
+    readonly migratedFrom: number | null;
+    readonly backupCreated: boolean;
+  };
   readonly hostConfiguration: {
     readonly version: number;
     readonly loadedAt: string;
     readonly file: string;
+    readonly disk: QueueStatusDimension & {
+      readonly matchesLoaded: boolean | null;
+      readonly version: number | null;
+    };
   };
   readonly socket: {
     readonly path: string;
     readonly mode: "0600";
+  };
+  readonly durableRecords: QueueStatusDimension & {
+    readonly counts: QueueDurableRecordCounts | null;
+  };
+  readonly queueDepth: QueueStatusDimension & {
+    readonly byState: {
+      readonly queued: number | null;
+      readonly running: number | null;
+      readonly retry_wait: number | null;
+      readonly succeeded: number | null;
+      readonly failed: number | null;
+      readonly cancel_requested: number | null;
+      readonly cancelled: number | null;
+      readonly unknown: number | null;
+    };
+  };
+  readonly deadLetters: QueueStatusDimension & {
+    readonly count: number | null;
+  };
+  readonly capacity: QueueStatusDimension & {
+    readonly configured: number;
+    readonly activeAttempts: number | null;
+    readonly executionHolds: number | null;
+    readonly used: number | null;
+    readonly available: number | null;
+    readonly referencesTruncated: boolean;
   };
 }
 
@@ -2985,7 +3061,8 @@ function throwDefinitionProtectionPage(
 }
 
 function dispatchOrdinaryRequest(
-  status: QueueStatus,
+  readStatus: () => QueueStatus,
+  readQueueState: () => QueueStatus["queue"],
   definitionState: QueueState,
   request: Exclude<ProtocolRequest, ProtocolWatchRequest>,
 ): ProtocolSuccessResult {
@@ -3004,21 +3081,24 @@ function dispatchOrdinaryRequest(
     request.operation === "job cancel" ||
     request.operation === "job retry" ||
     request.operation === "job execution-hold release";
-  if (status.queue.state === "recovering" && effectful) {
-    throw new QueueDiagnosticError({
-      code: "QUEUE_RECOVERING",
-      message: "Queue startup recovery has not completed.",
-      evidence: {
-        retryAfterMs: status.queue.retryAfterMs ?? 1,
-        queueState: "recovering",
-      },
-      nextAction: `Wait ${status.queue.retryAfterMs ?? 1} ms, confirm 'omqueue status' reports queue state 'ready', then retry this effectful request unchanged.`,
-    });
+  if (effectful) {
+    const queue = readQueueState();
+    if (queue.state === "recovering") {
+      throw new QueueDiagnosticError({
+        code: "QUEUE_RECOVERING",
+        message: "Queue startup recovery has not completed.",
+        evidence: {
+          retryAfterMs: queue.retryAfterMs ?? 1,
+          queueState: "recovering",
+        },
+        nextAction: `Wait ${queue.retryAfterMs ?? 1} ms, confirm 'omqueue status' reports queue state 'ready', then retry this effectful request unchanged.`,
+      });
+    }
   }
   let result: ProtocolSuccessResult | undefined;
 
   if (request.operation === "status") {
-    result = status;
+    result = readStatus();
   } else if (request.operation === "definition apply") {
     const cursor =
       request.cursor === undefined
@@ -3592,7 +3672,8 @@ function createWatchStream(
 }
 
 export function createQueueProtocolServer(
-  status: QueueStatus,
+  readStatus: () => QueueStatus,
+  readQueueState: () => QueueStatus["queue"],
   definitionState: QueueState,
   options: { readonly clock?: QueueClock } = {},
 ): Server {
@@ -3856,7 +3937,8 @@ export function createQueueProtocolServer(
 
       try {
         const result = dispatchOrdinaryRequest(
-          status,
+          readStatus,
+          readQueueState,
           definitionState,
           ordinaryRequest,
         );
@@ -3883,43 +3965,387 @@ function isExactUtcInstant(value: unknown): value is string {
   );
 }
 
-function isQueueStatus(value: unknown): value is QueueStatus {
-  if (!isRecord(value)) return false;
-  const queue = value.queue;
-  const protocol = value.protocol;
-  const daemon = value.daemon;
-  const hostConfiguration = value.hostConfiguration;
-  const socket = value.socket;
+function hasRequiredFields(
+  value: Record<string, unknown>,
+  fields: readonly string[],
+): boolean {
+  return fields.every((field) => Object.hasOwn(value, field));
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isQueueStatusDiagnostic(value: unknown, observedAt: string): boolean {
+  if (!isRecord(value) || !isRecord(value.evidence)) return false;
   return (
-    isRecord(queue) &&
-    (queue.state === "ready" || queue.state === "recovering") &&
-    (queue.retryAfterMs === undefined ||
-      (typeof queue.retryAfterMs === "number" &&
-        Number.isSafeInteger(queue.retryAfterMs) &&
-        queue.retryAfterMs >= 0)) &&
-    isRecord(protocol) &&
-    protocol.major === PROTOCOL_MAJOR &&
-    isRecord(daemon) &&
-    typeof daemon.version === "string" &&
-    daemon.version.length > 0 &&
-    typeof daemon.ownerId === "string" &&
-    daemon.ownerId.length > 0 &&
-    Number.isSafeInteger(daemon.pid) &&
-    (daemon.pid as number) > 0 &&
-    isExactUtcInstant(daemon.startedAt) &&
-    typeof daemon.processStartEvidence === "string" &&
-    daemon.processStartEvidence.length > 0 &&
-    isRecord(hostConfiguration) &&
-    Number.isSafeInteger(hostConfiguration.version) &&
-    (hostConfiguration.version as number) > 0 &&
-    isExactUtcInstant(hostConfiguration.loadedAt) &&
-    typeof hostConfiguration.file === "string" &&
-    hostConfiguration.file.length > 0 &&
-    isRecord(socket) &&
-    typeof socket.path === "string" &&
-    socket.path.length > 0 &&
-    socket.mode === "0600"
+    hasRequiredFields(value, [
+      "code",
+      "message",
+      "evidence",
+      "references",
+      "observedAt",
+      "nextAction",
+    ]) &&
+    typeof value.code === "string" &&
+    value.code.length > 0 &&
+    typeof value.message === "string" &&
+    value.message.length > 0 &&
+    Array.isArray(value.references) &&
+    value.references.every(
+      (reference) =>
+        isRecord(reference) &&
+        hasRequiredFields(reference, ["kind", "id"]) &&
+        (reference.kind === "attempt" ||
+          reference.kind === "database" ||
+          reference.kind === "daemon" ||
+          reference.kind === "host_configuration" ||
+          reference.kind === "job") &&
+        typeof reference.id === "string" &&
+        reference.id.length > 0,
+    ) &&
+    value.observedAt === observedAt &&
+    typeof value.nextAction === "string" &&
+    value.nextAction.length > 0
   );
+}
+
+function isQueueStatusDimension(value: unknown): value is QueueStatusDimension {
+  if (!isRecord(value) || !isExactUtcInstant(value.observedAt)) return false;
+  const validHealth =
+    value.health === "healthy" ||
+    value.health === "recovering" ||
+    value.health === "degraded" ||
+    value.health === "unavailable";
+  return (
+    validHealth &&
+    (value.health === "healthy"
+      ? value.diagnostic === null
+      : isQueueStatusDiagnostic(value.diagnostic, value.observedAt))
+  );
+}
+
+function isNullableCount(value: unknown): value is number | null {
+  return value === null || isNonNegativeSafeInteger(value);
+}
+
+function fieldsEvery(
+  value: unknown,
+  fields: readonly string[],
+  predicate: (fieldValue: unknown) => boolean,
+): boolean {
+  return isRecord(value) && fields.every((field) => predicate(value[field]));
+}
+
+const DURABLE_RECORD_COUNT_FIELDS = [
+  "definitions",
+  "definitionRevisions",
+  "schedules",
+  "scheduleRevisions",
+  "scheduleOccurrences",
+  "jobs",
+  "attempts",
+  "automaticRetries",
+  "manualRetries",
+  "executionHolds",
+  "unknownOutcomes",
+  "lateTerminalEvidence",
+  "triggerIdempotencyBindings",
+  "attemptCancellations",
+  "waitingCancellations",
+  "executionTimeouts",
+  "attemptArtifacts",
+  "queueEvents",
+] as const;
+
+const JOB_STATE_COUNT_FIELDS = [
+  "queued",
+  "running",
+  "retry_wait",
+  "succeeded",
+  "failed",
+  "cancel_requested",
+  "cancelled",
+  "unknown",
+] as const;
+
+function isQueueStatus(value: unknown): value is QueueStatus {
+  if (
+    !isRecord(value) ||
+    !hasRequiredFields(value, [
+      "overall",
+      "queue",
+      "recovery",
+      "protocol",
+      "daemon",
+      "scheduler",
+      "storage",
+      "migration",
+      "hostConfiguration",
+      "socket",
+      "durableRecords",
+      "queueDepth",
+      "deadLetters",
+      "capacity",
+    ])
+  ) {
+    return false;
+  }
+  const {
+    overall,
+    queue,
+    recovery,
+    protocol,
+    daemon,
+    scheduler,
+    storage,
+    migration,
+    hostConfiguration,
+    socket,
+    durableRecords,
+    queueDepth,
+    deadLetters,
+    capacity,
+  } = value;
+  if (
+    !isRecord(overall) ||
+    !hasRequiredFields(overall, ["health", "observedAt"]) ||
+    (overall.health !== "healthy" &&
+      overall.health !== "recovering" &&
+      overall.health !== "degraded" &&
+      overall.health !== "partial") ||
+    !isExactUtcInstant(overall.observedAt) ||
+    !isRecord(queue) ||
+    (queue.state !== "ready" && queue.state !== "recovering") ||
+    !hasRequiredFields(queue, ["state"]) ||
+    (queue.retryAfterMs !== undefined &&
+      !isNonNegativeSafeInteger(queue.retryAfterMs)) ||
+    (queue.state === "recovering" && queue.retryAfterMs === undefined) ||
+    !isRecord(recovery) ||
+    !isQueueStatusDimension(recovery) ||
+    !hasRequiredFields(recovery, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "phase",
+      "retryAfterMs",
+    ]) ||
+    (queue.state === "recovering"
+      ? recovery.health !== "recovering" ||
+        recovery.phase !== "reconciling_attempts" ||
+        recovery.retryAfterMs !== queue.retryAfterMs
+      : recovery.health !== "healthy" ||
+        recovery.phase !== "complete" ||
+        recovery.retryAfterMs !== null) ||
+    !isRecord(protocol) ||
+    !hasRequiredFields(protocol, ["major"]) ||
+    protocol.major !== PROTOCOL_MAJOR ||
+    !isRecord(daemon) ||
+    !hasRequiredFields(daemon, [
+      "version",
+      "ownerId",
+      "pid",
+      "startedAt",
+      "processStartEvidence",
+    ]) ||
+    typeof daemon.version !== "string" ||
+    daemon.version.length === 0 ||
+    typeof daemon.ownerId !== "string" ||
+    daemon.ownerId.length === 0 ||
+    !Number.isSafeInteger(daemon.pid) ||
+    (daemon.pid as number) <= 0 ||
+    !isExactUtcInstant(daemon.startedAt) ||
+    typeof daemon.processStartEvidence !== "string" ||
+    daemon.processStartEvidence.length === 0 ||
+    !isRecord(scheduler) ||
+    !isQueueStatusDimension(scheduler) ||
+    !hasRequiredFields(scheduler, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "heartbeatAt",
+      "intervalMs",
+    ]) ||
+    (scheduler.heartbeatAt !== null &&
+      !isExactUtcInstant(scheduler.heartbeatAt)) ||
+    !isPositiveSafeInteger(scheduler.intervalMs) ||
+    !isRecord(storage) ||
+    !isQueueStatusDimension(storage) ||
+    !hasRequiredFields(storage, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "databaseSizeBytes",
+    ]) ||
+    !isNullableCount(storage.databaseSizeBytes) ||
+    (storage.health === "unavailable") !==
+      (storage.databaseSizeBytes === null) ||
+    !isRecord(migration) ||
+    !isQueueStatusDimension(migration) ||
+    !hasRequiredFields(migration, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "schemaVersion",
+      "supportedSchemaVersion",
+      "migratedFrom",
+      "backupCreated",
+    ]) ||
+    !isNullableCount(migration.schemaVersion) ||
+    !isPositiveSafeInteger(migration.supportedSchemaVersion) ||
+    !isNullableCount(migration.migratedFrom) ||
+    typeof migration.backupCreated !== "boolean" ||
+    !isRecord(hostConfiguration) ||
+    !hasRequiredFields(hostConfiguration, [
+      "version",
+      "loadedAt",
+      "file",
+      "disk",
+    ]) ||
+    !isPositiveSafeInteger(hostConfiguration.version) ||
+    !isExactUtcInstant(hostConfiguration.loadedAt) ||
+    typeof hostConfiguration.file !== "string" ||
+    hostConfiguration.file.length === 0 ||
+    !isRecord(hostConfiguration.disk) ||
+    !isQueueStatusDimension(hostConfiguration.disk) ||
+    !hasRequiredFields(hostConfiguration.disk, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "matchesLoaded",
+      "version",
+    ]) ||
+    (hostConfiguration.disk.matchesLoaded !== null &&
+      typeof hostConfiguration.disk.matchesLoaded !== "boolean") ||
+    !isNullableCount(hostConfiguration.disk.version) ||
+    !isRecord(socket) ||
+    !hasRequiredFields(socket, ["path", "mode"]) ||
+    typeof socket.path !== "string" ||
+    socket.path.length === 0 ||
+    socket.mode !== "0600" ||
+    !isRecord(durableRecords) ||
+    !isQueueStatusDimension(durableRecords) ||
+    !hasRequiredFields(durableRecords, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "counts",
+    ]) ||
+    (durableRecords.counts !== null &&
+      (!isRecord(durableRecords.counts) ||
+        !hasRequiredFields(
+          durableRecords.counts,
+          DURABLE_RECORD_COUNT_FIELDS,
+        ) ||
+        !fieldsEvery(
+          durableRecords.counts,
+          DURABLE_RECORD_COUNT_FIELDS,
+          isNonNegativeSafeInteger,
+        ))) ||
+    !isRecord(queueDepth) ||
+    !isQueueStatusDimension(queueDepth) ||
+    !hasRequiredFields(queueDepth, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "byState",
+    ]) ||
+    !isRecord(queueDepth.byState) ||
+    !hasRequiredFields(queueDepth.byState, JOB_STATE_COUNT_FIELDS) ||
+    !fieldsEvery(queueDepth.byState, JOB_STATE_COUNT_FIELDS, isNullableCount) ||
+    !isRecord(deadLetters) ||
+    !isQueueStatusDimension(deadLetters) ||
+    !hasRequiredFields(deadLetters, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "count",
+    ]) ||
+    !isNullableCount(deadLetters.count) ||
+    !isRecord(capacity) ||
+    !isQueueStatusDimension(capacity) ||
+    !hasRequiredFields(capacity, [
+      "health",
+      "observedAt",
+      "diagnostic",
+      "configured",
+      "activeAttempts",
+      "executionHolds",
+      "used",
+      "available",
+      "referencesTruncated",
+    ]) ||
+    !isPositiveSafeInteger(capacity.configured) ||
+    !isNullableCount(capacity.activeAttempts) ||
+    !isNullableCount(capacity.executionHolds) ||
+    !isNullableCount(capacity.used) ||
+    !isNullableCount(capacity.available) ||
+    typeof capacity.referencesTruncated !== "boolean"
+  ) {
+    return false;
+  }
+
+  const unavailable = [
+    recovery,
+    scheduler,
+    storage,
+    migration,
+    hostConfiguration.disk,
+    durableRecords,
+    queueDepth,
+    deadLetters,
+    capacity,
+  ].some((dimension) => dimension.health === "unavailable");
+  const degraded = [
+    scheduler,
+    storage,
+    migration,
+    hostConfiguration.disk,
+    durableRecords,
+    queueDepth,
+    deadLetters,
+    capacity,
+  ].some((dimension) => dimension.health === "degraded");
+  const expectedOverall = unavailable
+    ? "partial"
+    : recovery.health === "recovering"
+      ? "recovering"
+      : degraded
+        ? "degraded"
+        : "healthy";
+  if (overall.health !== expectedOverall) return false;
+  if (
+    (durableRecords.health === "unavailable") !==
+      (durableRecords.counts === null) ||
+    (queueDepth.health === "unavailable") !==
+      fieldsEvery(
+        queueDepth.byState,
+        JOB_STATE_COUNT_FIELDS,
+        (count) => count === null,
+      ) ||
+    (queueDepth.health !== "unavailable" &&
+      !fieldsEvery(
+        queueDepth.byState,
+        JOB_STATE_COUNT_FIELDS,
+        (count) => count !== null,
+      )) ||
+    (deadLetters.health === "unavailable") !== (deadLetters.count === null) ||
+    (capacity.health === "unavailable") !== (capacity.used === null) ||
+    (capacity.used === null &&
+      (capacity.activeAttempts !== null ||
+        capacity.executionHolds !== null ||
+        capacity.available !== null)) ||
+    (capacity.used !== null &&
+      (capacity.activeAttempts === null ||
+        capacity.executionHolds === null ||
+        capacity.available === null ||
+        capacity.used !== capacity.activeAttempts + capacity.executionHolds ||
+        capacity.available !==
+          Math.max(0, capacity.configured - capacity.used)))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isPositiveSafeInteger(value: unknown): value is number {
