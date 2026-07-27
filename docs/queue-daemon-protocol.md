@@ -26,11 +26,11 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 17 and the oldest supported existing baseline is
+The current schema version is 18 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-and 16-to-17 steps. Existing supported databases are upgraded to version 17 in
+16-to-17, and 17-to-18 steps. Existing supported databases are upgraded to version 18 in
 one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
@@ -67,7 +67,9 @@ local calendar minute and a unique Schedule/local-minute/time-zone identity for
 recurring DST decisions. The 16-to-17 step preserves all structured history and
 Idempotency bindings while adding durable artifact expiry and compact retained
 size and digest metadata. Startup derives that metadata for existing attached
-late Terminal evidence before serving inspection. A database already at version 17 is opened
+late Terminal evidence before serving inspection. The 17-to-18 step preserves
+all prior state while adding ownership-fenced active Cancellation requests and
+immutable Cancellation outcomes. A database already at version 18 is opened
 idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
@@ -80,7 +82,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 17 fails before backup rotation, writable database
+A schema newer than version 18 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -133,7 +135,7 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, manual `trigger`, `job inspect`, `job execution-hold release`,
+support `status`, manual `trigger`, `job inspect`, `job cancel`, `job execution-hold release`,
 `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
@@ -658,6 +660,65 @@ atomically published during graceful termination; an oversized Result remains
 null, while the earlier Output breach stays authoritative. Output and Result
 resource failures are deterministic and never automatically Retry.
 
+## Active Cancellation
+
+Active work is cancelled through one durable Queue operation:
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "cancel-1",
+  "operation": "job cancel",
+  "jobId": "job-identity"
+}
+```
+
+```sh
+omqueue job cancel <job-id> [--json]
+```
+
+The first accepted request atomically binds a generated Cancellation request to
+the currently claimed Attempt and ownership fence, changes the Job from
+`running` to `cancel_requested`, and appends one
+`JOB_CANCELLATION_REQUESTED` event before the daemon writes supervisor control
+evidence. Repeating the operation returns the same request with `changed:
+false`; it neither sends another logical Cancellation nor appends another
+request event. `job inspect` exposes the request identity, Attempt identity,
+`requestedAt`, status, signal-delivery instant when one exists, and resolution
+instant. A Job cannot expose `cancel_requested` before an Attempt claim.
+
+This operation intentionally rejects `queued` and `retry_wait` Jobs with
+`JOB_CANCELLATION_NOT_ACTIVE`; atomic waiting-Job Cancellation and its claim race
+are a separate delivery. Terminal Jobs likewise keep their immutable outcome.
+The operation is effectful and returns `QUEUE_RECOVERING` during startup
+recovery.
+
+The matching Attempt supervisor verifies the ownership-fenced process group,
+sends `SIGTERM`, waits the loaded `supervision.cancellationGraceMs` using
+monotonic time, and sends `SIGKILL` to the complete group when live members
+remain. A confirmed group termination finalizes the Job as `cancelled`, exposes
+Attempt outcome `CANCELLATION_CONFIRMED`, and appends one `JOB_CANCELLED` event.
+The Queue makes no rollback claim for filesystem, network, remote, escaped, or
+other external effects.
+
+If the group naturally terminates before Cancellation signal delivery, its
+actual immutable success or failure wins. The Cancellation becomes `late`,
+`JOB_CANCELLATION_LATE` is appended, and the ordinary terminal event remains.
+
+A fixed `OUTPUT_LIMIT_EXCEEDED`, `RESULT_LIMIT_EXCEEDED`, or
+`RESULT_PUBLICATION_INVALID` failure also remains authoritative when a
+Cancellation signal was delivered and owned-group termination was confirmed.
+The Cancellation becomes `superseded`, retains its exact `signalDeliveredAt`,
+and appends `JOB_CANCELLATION_SUPERSEDED` before the ordinary `JOB_FAILED`
+event. It never becomes `late` or emits `JOB_CANCELLED` in this race.
+
+If the supervisor or daemon cannot confirm termination, the Attempt and Job
+become immutable `unknown`, `JOB_EXECUTION_UNKNOWN` is appended, and one
+non-expiring Execution hold continues to reserve capacity and the captured
+Concurrency key. Later trustworthy terminal evidence may release that hold but
+never relabels the unknown outcome. Deliberately escaped process groups and
+remote resources remain wrapper-owned.
+
 ## Startup recovery barrier
 
 After migration, the daemon opens the private protocol socket in `recovering`
@@ -693,12 +754,13 @@ and artifact-retention consumers. Startup performs this transition before
 becoming ready; runtime stale-lease reconciliation performs the same transition.
 The Job is never redelivered.
 
-Public Cancellation requests and outcomes, timeout, and Retry engines remain
-later delivery work.
+Execution timeout and Retry engines remain later delivery work.
 
 `job inspect` returns the immutable Job summary and its Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical
-outcome code, diagnostic, exit code, and signal when terminal. For an uncertain
+outcome code, diagnostic, exit code, and signal when terminal. It also returns
+the current active Cancellation request and immutable late, cancelled,
+superseded, or unknown resolution when one exists. For an uncertain
 Attempt it exposes `EXECUTION_OUTCOME_UNKNOWN`, the current Execution-hold
 status, creation and release timestamps, release reason, duplicate-effect
 acknowledgement, captured Concurrency key, and any attached late evidence. Every Attempt,

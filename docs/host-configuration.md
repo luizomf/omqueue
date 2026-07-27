@@ -93,6 +93,17 @@ terminating the verified process group; the durable outcome is
 fails as `RESULT_LIMIT_EXCEEDED`. Both resource outcomes are deterministic and
 never automatically Retry.
 
+`supervision.cancellationGraceMs` is the graceful active-Cancellation interval,
+defaulting to ten seconds. After a durable request reaches the matching
+ownership-fenced Attempt supervisor, it sends `SIGTERM`, measures this interval
+with monotonic time, and sends `SIGKILL` to the complete owned process group only
+when verified members remain. The interval does not imply rollback or control of
+escaped processes or remote resources. A `cancelled` outcome requires confirmed
+owned-group termination; failed confirmation produces immutable `unknown` and
+an Execution hold. A simultaneous Output-limit, Result-limit, or invalid-Result
+failure remains authoritative and records the delivered Cancellation as
+`superseded` with its signal instant instead of falsely calling it `late`.
+
 `pathRoots` maps non-empty names to non-empty declared path strings. Values are
 stored exactly as declared: OMQueue performs no shell-variable or tilde
 expansion. Absolute paths, relative paths, `..` components, and symlink targets

@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   parseTerminalAttemptPacket,
+  type AttemptCancellationControlAcknowledgement,
   type TerminalAttemptPacket,
 } from "./attempt-protocol.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
@@ -57,6 +58,8 @@ import {
   isWellFormedUnicode,
   type AttemptOutcomeCode,
   type AttemptState,
+  type CancellationRequest,
+  type CancellationRequestResult,
   type DurableAttempt,
   type DurableJob,
   type ExecutionHold,
@@ -493,6 +496,18 @@ interface LateEvidenceRow {
   readonly packet_json: string;
 }
 
+interface CancellationRow {
+  readonly request_id: string;
+  readonly attempt_id: string;
+  readonly job_id: string;
+  readonly ownership_fence: string;
+  readonly requested_at: string;
+  readonly signal_delivered_at: string | null;
+  readonly resolved_at: string | null;
+  readonly disposition:
+    "requested" | "late" | "cancelled" | "superseded" | "unknown";
+}
+
 interface AttemptFinalizationRow extends AttemptRow {
   readonly definition_id: string;
   readonly definition_revision: number;
@@ -505,6 +520,14 @@ export interface ActiveAttemptLease {
   readonly jobId: string;
   readonly ownershipFence: string;
   readonly leaseHeartbeatAt: string | null;
+}
+
+export interface ActiveCancellation {
+  readonly requestId: string;
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly ownershipFence: string;
+  readonly requestedAt: string;
 }
 
 export interface ClaimedAttempt {
@@ -710,13 +733,18 @@ export interface QueueState {
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
   inspectJob(jobId: string): JobInspection;
+  requestActiveCancellation(jobId: string): CancellationRequestResult;
   releaseExecutionHold(jobId: string): ExecutionHoldReleaseResult;
   readOutput(artifactId: string, cursor: number): OutputReadResult;
   claimNextQueuedJob(): ClaimedAttempt | undefined;
   listActiveAttemptLeases(): readonly ActiveAttemptLease[];
+  listActiveCancellations(): readonly ActiveCancellation[];
   listActiveExecutionHolds(): readonly ExecutionHold[];
   heartbeatAttemptLease(attemptId: string, ownershipFence: string): boolean;
   reconcileAttemptUnknown(attemptId: string, ownershipFence: string): boolean;
+  reconcileCancellationUnknown(
+    acknowledgement: AttemptCancellationControlAcknowledgement,
+  ): boolean;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
   ): "finalized" | "late-evidence" | "already-finalized" | "ignored";
@@ -1517,6 +1545,42 @@ function durableResult(
   };
 }
 
+function durableCancellation(row: CancellationRow): CancellationRequest {
+  if (
+    row.disposition !== "requested" &&
+    row.disposition !== "late" &&
+    row.disposition !== "cancelled" &&
+    row.disposition !== "superseded" &&
+    row.disposition !== "unknown"
+  ) {
+    throw malformedDefinitionState(
+      "cancellation/status",
+      "unknown Cancellation disposition",
+    );
+  }
+  return {
+    requestId: row.request_id,
+    attemptId: row.attempt_id,
+    jobId: row.job_id,
+    requestedAt: parseExactUtcInstant(
+      row.requested_at,
+      "cancellation/requestedAt",
+    ),
+    status: row.disposition,
+    signalDeliveredAt:
+      row.signal_delivered_at === null
+        ? null
+        : parseExactUtcInstant(
+            row.signal_delivered_at,
+            "cancellation/signalDeliveredAt",
+          ),
+    resolvedAt:
+      row.resolved_at === null
+        ? null
+        : parseExactUtcInstant(row.resolved_at, "cancellation/resolvedAt"),
+  };
+}
+
 function durableExecutionHold(row: ExecutionHoldRow): ExecutionHold {
   const releaseReason = row.release_reason;
   if (
@@ -1628,6 +1692,7 @@ function durableAttempt(
   artifacts: ReadonlyMap<string, ArtifactRow>,
   unknown?: UnknownOutcomeRow,
   lateEvidence?: LateEvidenceRow,
+  cancellation?: CancellationRow,
 ): DurableAttempt {
   const state =
     unknown === undefined ? parseAttemptState(row.state) : "unknown";
@@ -1785,6 +1850,25 @@ function durableAttempt(
     );
   }
   const outcomeCode = parseAttemptOutcomeCode(row.outcome_code);
+  if (cancellation?.disposition === "cancelled") {
+    return {
+      attemptId,
+      jobId,
+      attemptNumber,
+      state: "cancelled",
+      claimedAt,
+      output,
+      result,
+      finishedAt: parseExactUtcInstant(row.finished_at, "attempt/finishedAt"),
+      outcome: {
+        code: "CANCELLATION_CONFIRMED",
+        diagnostic:
+          "Cancellation terminated the owned Attempt process group and confirmed its completion.",
+        exitCode: row.exit_code,
+        exitSignal: row.exit_signal,
+      },
+    };
+  }
   if (
     (state === "succeeded" && outcomeCode !== "COMMAND_SUCCEEDED") ||
     (state === "failed" && outcomeCode === "COMMAND_SUCCEEDED") ||
@@ -1862,9 +1946,16 @@ function packetResultMatches(
 function packetMatchesTerminalAttempt(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
+  cancellation?: CancellationRow,
 ): boolean {
   const terminalState =
     packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
+  const terminalJobState =
+    cancellation?.disposition === "cancelled" &&
+    packet.cancellation?.requestId === cancellation.request_id &&
+    packet.cancellation.status === "cancelled"
+      ? "cancelled"
+      : terminalState;
   const outputMatches =
     attempt.output_capture === 0
       ? packet.output === undefined &&
@@ -1879,7 +1970,7 @@ function packetMatchesTerminalAttempt(
     attempt.job_id === packet.jobId &&
     attempt.ownership_fence === packet.ownershipFence &&
     attempt.state === terminalState &&
-    attempt.job_state === terminalState &&
+    attempt.job_state === terminalJobState &&
     attempt.finished_at === packet.finishedAt &&
     attempt.outcome_code === packet.outcomeCode &&
     attempt.exit_code === packet.exitCode &&
@@ -3291,6 +3382,59 @@ export function openQueueState(
      )
   `);
 
+  const inspectCancellationSql = database.prepare(`
+    SELECT request_id, attempt_id, job_id, ownership_fence, requested_at,
+           signal_delivered_at, resolved_at, disposition
+      FROM attempt_cancellations
+     WHERE job_id = ?
+     ORDER BY requested_at DESC, request_id DESC
+     LIMIT 1
+  `);
+
+  const findCancellationByAttemptSql = database.prepare(`
+    SELECT request_id, attempt_id, job_id, ownership_fence, requested_at,
+           signal_delivered_at, resolved_at, disposition
+      FROM attempt_cancellations
+     WHERE attempt_id = ?
+  `);
+
+  const activeCancellationsSql = database.prepare(`
+    SELECT request_id AS requestId, attempt_id AS attemptId,
+           job_id AS jobId, ownership_fence AS ownershipFence,
+           requested_at AS requestedAt
+      FROM attempt_cancellations
+     WHERE disposition = 'requested'
+     ORDER BY requested_at ASC, request_id ASC
+  `);
+
+  const insertCancellationSql = database.prepare(`
+    INSERT INTO attempt_cancellations (
+      request_id, attempt_id, job_id, ownership_fence, requested_at,
+      disposition
+    ) VALUES (
+      :requestId, :attemptId, :jobId, :ownershipFence, :requestedAt,
+      'requested'
+    )
+  `);
+
+  const requestCancellationSql = database.prepare(`
+    UPDATE jobs
+       SET state = 'cancel_requested'
+     WHERE job_id = :jobId
+       AND state = 'running'
+  `);
+
+  const resolveCancellationSql = database.prepare(`
+    UPDATE attempt_cancellations
+       SET signal_delivered_at = :signalDeliveredAt,
+           resolved_at = :resolvedAt,
+           disposition = :disposition
+     WHERE request_id = :requestId
+       AND attempt_id = :attemptId
+       AND ownership_fence = :ownershipFence
+       AND disposition = 'requested'
+  `);
+
   const nextQueuedJobSql = database.prepare(`
     SELECT
       j.job_id,
@@ -3643,7 +3787,7 @@ export function openQueueState(
     UPDATE jobs
        SET state = :state
      WHERE job_id = :jobId
-       AND state = 'running'
+       AND state IN ('running', 'cancel_requested')
   `);
 
   const deleteEventsByAgeSql = database.prepare(`
@@ -5672,6 +5816,8 @@ export function openQueueState(
       );
       const hold = inspectExecutionHoldSql.get(jobId) as
         ExecutionHoldRow | undefined;
+      const cancellation = inspectCancellationSql.get(jobId) as
+        CancellationRow | undefined;
       return {
         job: durableJob(job),
         attempts: attempts.map((attempt) =>
@@ -5681,10 +5827,95 @@ export function openQueueState(
             artifacts,
             unknownOutcomes.get(attempt.attempt_id),
             lateEvidence.get(attempt.attempt_id),
+            cancellation?.attempt_id === attempt.attempt_id
+              ? cancellation
+              : undefined,
           ),
         ),
         executionHold: hold === undefined ? null : durableExecutionHold(hold),
+        cancellation:
+          cancellation === undefined ? null : durableCancellation(cancellation),
       };
+    },
+    requestActiveCancellation(jobId) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const job = inspectJobSql.get(jobId) as JobRow | undefined;
+        if (job === undefined) throw missingJob(jobId);
+        const existing = inspectCancellationSql.get(jobId) as
+          CancellationRow | undefined;
+        if (existing !== undefined) {
+          database.exec("COMMIT");
+          return {
+            changed: false,
+            job: durableJob(job),
+            cancellation: durableCancellation(existing),
+          };
+        }
+        const attempts = inspectJobAttemptsSql.all(
+          jobId,
+        ) as unknown as AttemptRow[];
+        const activeAttempt = attempts.find(
+          (attempt) => attempt.state === "running",
+        );
+        if (job.state !== "running" || activeAttempt === undefined) {
+          throw new QueueDiagnosticError({
+            code: "JOB_CANCELLATION_NOT_ACTIVE",
+            message:
+              "Job does not have active work that this operation can cancel.",
+            evidence: { jobId, state: job.state },
+            nextAction:
+              job.state === "queued" || job.state === "retry_wait"
+                ? "Waiting-Job Cancellation is deferred to issue #23; inspect the Job and retry only after an Attempt claim if active-work Cancellation is still intended."
+                : "Inspect the immutable terminal Job outcome; use a new Trigger for another intended execution.",
+          });
+        }
+        const requestId = randomUUID();
+        insertCancellationSql.run({
+          requestId,
+          attemptId: activeAttempt.attempt_id,
+          jobId,
+          ownershipFence: activeAttempt.ownership_fence,
+          requestedAt: now,
+        });
+        if (requestCancellationSql.run({ jobId }).changes !== 1) {
+          throw new Error("active Job Cancellation state changed");
+        }
+        appendEvent({
+          createdAt: now,
+          eventCode: "JOB_CANCELLATION_REQUESTED",
+          definitionId: job.definition_id,
+          definitionRevision: job.definition_revision,
+          jobId,
+          details: {
+            requestId,
+            attemptId: activeAttempt.attempt_id,
+            jobId,
+            state: "cancel_requested",
+          },
+        });
+        const resultingJob = inspectJobSql.get(jobId) as unknown as JobRow;
+        const cancellation = inspectCancellationSql.get(
+          jobId,
+        ) as unknown as CancellationRow;
+        database.exec("COMMIT");
+        return {
+          changed: true,
+          job: durableJob(resultingJob),
+          cancellation: durableCancellation(cancellation),
+        };
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "JOB_CANCELLATION_REQUEST_FAILED",
+          "Could not durably request active Cancellation.",
+          { jobId },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry the same Job Cancellation request.",
+        );
+      }
     },
     releaseExecutionHold(jobId) {
       const now = nowIsoString(clock);
@@ -5930,6 +6161,9 @@ export function openQueueState(
     listActiveAttemptLeases() {
       return activeAttemptLeasesSql.all() as unknown as readonly ActiveAttemptLease[];
     },
+    listActiveCancellations() {
+      return activeCancellationsSql.all() as unknown as readonly ActiveCancellation[];
+    },
     listActiveExecutionHolds() {
       return (
         activeExecutionHoldsSql.all() as unknown as ExecutionHoldRow[]
@@ -5954,12 +6188,25 @@ export function openQueueState(
           attempt === undefined ||
           attempt.ownership_fence !== ownershipFence ||
           attempt.state !== "running" ||
-          attempt.job_state !== "running"
+          (attempt.job_state !== "running" &&
+            attempt.job_state !== "cancel_requested")
         ) {
           database.exec("COMMIT");
           return false;
         }
         const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+        const cancellation = findCancellationByAttemptSql.get(attemptId) as
+          CancellationRow | undefined;
+        if (cancellation?.disposition === "requested") {
+          resolveCancellationSql.run({
+            requestId: cancellation.request_id,
+            attemptId,
+            ownershipFence,
+            signalDeliveredAt: null,
+            resolvedAt: now,
+            disposition: "unknown",
+          });
+        }
         insertUnknownOutcomeSql.run({
           attemptId,
           jobId: attempt.job_id,
@@ -5987,6 +6234,9 @@ export function openQueueState(
             attemptNumber: attempt.attempt_number,
             outcomeCode: "EXECUTION_OUTCOME_UNKNOWN",
             state: "unknown",
+            ...(cancellation === undefined
+              ? {}
+              : { cancellationRequestId: cancellation.request_id }),
           },
         });
         database.exec("COMMIT");
@@ -6003,6 +6253,85 @@ export function openQueueState(
         );
       }
     },
+    reconcileCancellationUnknown(acknowledgement) {
+      const now = nowIsoString(clock);
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const attempt = findAttemptSql.get(acknowledgement.attemptId) as
+          AttemptFinalizationRow | undefined;
+        const cancellation = findCancellationByAttemptSql.get(
+          acknowledgement.attemptId,
+        ) as CancellationRow | undefined;
+        if (
+          attempt === undefined ||
+          cancellation === undefined ||
+          acknowledgement.requestId !== cancellation.request_id ||
+          acknowledgement.jobId !== attempt.job_id ||
+          acknowledgement.ownershipFence !== attempt.ownership_fence ||
+          acknowledgement.requestedAt !== cancellation.requested_at ||
+          cancellation.disposition !== "requested" ||
+          attempt.state !== "running" ||
+          attempt.job_state !== "cancel_requested"
+        ) {
+          database.exec("COMMIT");
+          return false;
+        }
+        const payload = jobSnapshotPayload(attempt.definition_snapshot_json);
+        resolveCancellationSql.run({
+          requestId: cancellation.request_id,
+          attemptId: attempt.attempt_id,
+          ownershipFence: attempt.ownership_fence,
+          signalDeliveredAt: acknowledgement.signalDeliveredAt,
+          resolvedAt: now,
+          disposition: "unknown",
+        });
+        insertUnknownOutcomeSql.run({
+          attemptId: attempt.attempt_id,
+          jobId: attempt.job_id,
+          unknownAt: now,
+          diagnostic:
+            "Cancellation could not confirm termination of the owned Attempt process group.",
+        });
+        insertExecutionHoldSql.run({
+          attemptId: attempt.attempt_id,
+          jobId: attempt.job_id,
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          concurrencyKey: payload.concurrencyKey ?? null,
+          createdAt: now,
+        });
+        finalizeJobSql.run({ jobId: attempt.job_id, state: "unknown" });
+        appendEvent({
+          createdAt: now,
+          eventCode: "JOB_EXECUTION_UNKNOWN",
+          definitionId: attempt.definition_id,
+          definitionRevision: attempt.definition_revision,
+          jobId: attempt.job_id,
+          details: {
+            attemptId: attempt.attempt_id,
+            attemptNumber: attempt.attempt_number,
+            cancellationRequestId: cancellation.request_id,
+            outcomeCode: "EXECUTION_OUTCOME_UNKNOWN",
+            state: "unknown",
+          },
+        });
+        database.exec("COMMIT");
+        return true;
+      } catch (error) {
+        rollback(database);
+        if (isQueueDiagnosticError(error)) throw error;
+        throw definitionMutationFailure(
+          "ATTEMPT_CANCELLATION_RECONCILIATION_FAILED",
+          "Could not durably finalize uncertain Cancellation.",
+          {
+            attemptId: acknowledgement.attemptId,
+            requestId: acknowledgement.requestId,
+          },
+          error,
+          "Stop external SQLite writers, verify Queue storage health, then retry Cancellation evidence collection without launching the Job.",
+        );
+      }
+    },
     finalizeAttempt(packet) {
       try {
         database.exec("BEGIN IMMEDIATE");
@@ -6016,6 +6345,9 @@ export function openQueueState(
           database.exec("COMMIT");
           return "ignored";
         }
+        const cancellation = findCancellationByAttemptSql.get(
+          packet.attemptId,
+        ) as CancellationRow | undefined;
         const unknown = findUnknownOutcomeSql.get(packet.attemptId) as
           UnknownOutcomeRow | undefined;
         if (unknown !== undefined && unknown.attempt_id === packet.attemptId) {
@@ -6136,11 +6468,35 @@ export function openQueueState(
           database.exec("COMMIT");
           return "late-evidence";
         }
-        if (packetMatchesTerminalAttempt(attempt, packet)) {
+        if (packetMatchesTerminalAttempt(attempt, packet, cancellation)) {
           database.exec("COMMIT");
           return "already-finalized";
         }
-        if (attempt.state !== "running" || attempt.job_state !== "running") {
+        if (
+          attempt.state !== "running" ||
+          (attempt.job_state !== "running" &&
+            attempt.job_state !== "cancel_requested")
+        ) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
+        if (
+          packet.cancellation !== undefined &&
+          (cancellation === undefined ||
+            cancellation.disposition !== "requested" ||
+            packet.cancellation.requestId !== cancellation.request_id ||
+            ((packet.cancellation.status === "cancelled" ||
+              packet.cancellation.status === "superseded") &&
+              packet.outcomeCode === "COMMAND_START_FAILED") ||
+            (packet.cancellation.status === "cancelled" &&
+              (packet.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+                packet.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+                packet.outcomeCode === "RESULT_PUBLICATION_INVALID")) ||
+            (packet.cancellation.status === "superseded" &&
+              packet.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+              packet.outcomeCode !== "RESULT_LIMIT_EXCEEDED" &&
+              packet.outcomeCode !== "RESULT_PUBLICATION_INVALID"))
+        ) {
           database.exec("COMMIT");
           return "ignored";
         }
@@ -6156,6 +6512,14 @@ export function openQueueState(
         }
         const state =
           packet.outcomeCode === "COMMAND_SUCCEEDED" ? "succeeded" : "failed";
+        const pendingCancellation =
+          cancellation?.disposition === "requested" ? cancellation : undefined;
+        const cancellationDisposition =
+          pendingCancellation === undefined
+            ? undefined
+            : (packet.cancellation?.status ?? "late");
+        const cancellationConfirmed = cancellationDisposition === "cancelled";
+        const jobState = cancellationConfirmed ? "cancelled" : state;
         const artifactsExpireAt = artifactExpiry(
           packet.finishedAt,
           readinessContext.hostConfiguration.retention.artifactMs,
@@ -6202,26 +6566,79 @@ export function openQueueState(
           resultSha256: result.sha256,
           artifactsExpireAt,
         });
-        finalizeJobSql.run({ jobId: packet.jobId, state });
-        appendEvent({
-          createdAt: packet.finishedAt,
-          eventCode: state === "succeeded" ? "JOB_SUCCEEDED" : "JOB_FAILED",
-          definitionId: attempt.definition_id,
-          definitionRevision: parsePositiveSafeInteger(
-            attempt.definition_revision,
-            "job/definitionRevision",
-          ),
-          jobId: packet.jobId,
-          details: {
-            attemptId: packet.attemptId,
-            attemptNumber: parsePositiveSafeInteger(
-              attempt.attempt_number,
-              "attempt/attemptNumber",
-            ),
-            outcomeCode: packet.outcomeCode,
-            state,
-          },
-        });
+        if (pendingCancellation !== undefined) {
+          resolveCancellationSql.run({
+            requestId: pendingCancellation.request_id,
+            attemptId: pendingCancellation.attempt_id,
+            ownershipFence: pendingCancellation.ownership_fence,
+            signalDeliveredAt: packet.cancellation?.signalDeliveredAt ?? null,
+            resolvedAt: packet.finishedAt,
+            disposition: packet.cancellation?.status ?? "late",
+          });
+        }
+        finalizeJobSql.run({ jobId: packet.jobId, state: jobState });
+        const definitionRevision = parsePositiveSafeInteger(
+          attempt.definition_revision,
+          "job/definitionRevision",
+        );
+        const attemptNumber = parsePositiveSafeInteger(
+          attempt.attempt_number,
+          "attempt/attemptNumber",
+        );
+        if (cancellationConfirmed && pendingCancellation !== undefined) {
+          appendEvent({
+            createdAt: packet.finishedAt,
+            eventCode: "JOB_CANCELLED",
+            definitionId: attempt.definition_id,
+            definitionRevision,
+            jobId: packet.jobId,
+            details: {
+              attemptId: packet.attemptId,
+              attemptNumber,
+              cancellationRequestId: pendingCancellation.request_id,
+              outcomeCode: "CANCELLATION_CONFIRMED",
+              state: "cancelled",
+            },
+          });
+        } else {
+          if (pendingCancellation !== undefined) {
+            appendEvent({
+              createdAt: packet.finishedAt,
+              eventCode:
+                cancellationDisposition === "superseded"
+                  ? "JOB_CANCELLATION_SUPERSEDED"
+                  : "JOB_CANCELLATION_LATE",
+              definitionId: attempt.definition_id,
+              definitionRevision,
+              jobId: packet.jobId,
+              details: {
+                attemptId: packet.attemptId,
+                attemptNumber,
+                cancellationRequestId: pendingCancellation.request_id,
+                ...(cancellationDisposition === "superseded"
+                  ? {
+                      signalDeliveredAt: packet.cancellation?.signalDeliveredAt,
+                      outcomeCode: packet.outcomeCode,
+                    }
+                  : {}),
+                state,
+              },
+            });
+          }
+          appendEvent({
+            createdAt: packet.finishedAt,
+            eventCode: state === "succeeded" ? "JOB_SUCCEEDED" : "JOB_FAILED",
+            definitionId: attempt.definition_id,
+            definitionRevision,
+            jobId: packet.jobId,
+            details: {
+              attemptId: packet.attemptId,
+              attemptNumber,
+              outcomeCode: packet.outcomeCode,
+              state,
+            },
+          });
+        }
         database.exec("COMMIT");
         return "finalized";
       } catch (error) {

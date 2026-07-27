@@ -23,6 +23,7 @@ import {
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueExecutionHoldRelease,
+  requestQueueJobCancel,
   requestQueueJobInspect,
   requestQueueOutputRead,
   requestQueueDefinitionList,
@@ -94,7 +95,7 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
       "Run a supported daemon, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
@@ -942,6 +943,12 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
       ? "Origin: manual.\n"
       : `Origin: Schedule ${job.origin.scheduleId} revision ${job.origin.scheduleRevision} Occurrence ${job.origin.occurrenceId} localMinute=${job.origin.localMinute} timeZone=${job.origin.timeZone} scheduledAt=${job.origin.scheduledAt} latenessMs=${job.origin.latenessMs}.\n`,
   );
+  if (inspection.cancellation !== null) {
+    const cancellation = inspection.cancellation;
+    io.stdout.write(
+      `Cancellation: status=${cancellation.status} requestId=${cancellation.requestId} attemptId=${cancellation.attemptId} requestedAt=${cancellation.requestedAt} signalDeliveredAt=${cancellation.signalDeliveredAt ?? "none"} resolvedAt=${cancellation.resolvedAt ?? "none"}\n`,
+    );
+  }
   if (inspection.executionHold !== null) {
     const hold = inspection.executionHold;
     io.stdout.write(
@@ -983,6 +990,38 @@ async function runJobInspect(
     renderJson(context.io, { ok: true, operation: "job inspect", job });
   } else {
     renderJobInspection(context.io, job);
+  }
+  return 0;
+}
+
+async function runJobCancel(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const jobId = positional[2];
+  if (
+    positional.length !== 3 ||
+    positional[0] !== "job" ||
+    positional[1] !== "cancel" ||
+    jobId === undefined
+  ) {
+    throw usageDiagnostic();
+  }
+  const result = await requestQueueJobCancel(context.env, jobId);
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "job cancel",
+      result,
+    });
+  } else {
+    context.io.stdout.write(
+      `Cancellation request: changed=${result.changed} status=${result.cancellation.status} requestId=${result.cancellation.requestId} attemptId=${result.cancellation.attemptId} jobId=${result.cancellation.jobId} requestedAt=${result.cancellation.requestedAt} signalDeliveredAt=${result.cancellation.signalDeliveredAt ?? "none"} resolvedAt=${result.cancellation.resolvedAt ?? "none"}.\n`,
+    );
+    context.io.stdout.write(
+      `Job ${result.job.jobId} ${result.job.state} from Definition ${result.job.definitionId} revision ${result.job.definitionRevision} createdAt=${result.job.createdAt} queuedAt=${result.job.queuedAt}.\n`,
+    );
   }
   return 0;
 }
@@ -1487,6 +1526,14 @@ export async function runCli(
       positional[1] === "inspect"
     ) {
       return await runJobInspect(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "job" &&
+      positional[1] === "cancel"
+    ) {
+      return await runJobCancel(positional, context, json);
     }
 
     if (

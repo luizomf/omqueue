@@ -60,6 +60,8 @@ import {
   buildTriggerValidationPage,
   isWellFormedUnicode,
   pageTriggerDiagnosticFindingLimit,
+  type CancellationRequest,
+  type CancellationRequestResult,
   type DurableAttempt,
   type DurableJob,
   type ExecutionHoldReleaseResult,
@@ -238,6 +240,13 @@ interface ProtocolJobInspectRequest {
   readonly jobId: string;
 }
 
+interface ProtocolJobCancelRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "job cancel";
+  readonly jobId: string;
+}
+
 interface ProtocolExecutionHoldReleaseRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -306,6 +315,7 @@ type ProtocolRequest =
   | ProtocolScheduleListRequest
   | ProtocolScheduleRevisionsRequest
   | ProtocolJobInspectRequest
+  | ProtocolJobCancelRequest
   | ProtocolExecutionHoldReleaseRequest
   | ProtocolOutputReadRequest
   | ProtocolTriggerRequest
@@ -398,6 +408,7 @@ type ProtocolSuccessResult =
   | ScheduleApplyExport
   | DurableJob
   | JobInspection
+  | CancellationRequestResult
   | ExecutionHoldReleaseResult
   | OutputReadResult
   | QueueEventCatchUpResponse;
@@ -1970,6 +1981,34 @@ function parseJobInspectRequest(
   };
 }
 
+function parseJobCancelRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolJobCancelRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "jobId"],
+    requestId,
+  );
+  if (typeof parsed.jobId !== "string" || parsed.jobId.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Active Cancellation requires a valid Job identity.",
+        { path: "/jobId", reason: "expected non-empty string" },
+        "Set '/jobId' to the Job identity returned by Trigger or job inspect.",
+      ),
+      requestId,
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "job cancel",
+    jobId: parsed.jobId,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseExecutionHoldReleaseRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -2484,6 +2523,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "job inspect") {
     return parseJobInspectRequest(parsed, requestId);
   }
+  if (parsed.operation === "job cancel") {
+    return parseJobCancelRequest(parsed, requestId);
+  }
   if (parsed.operation === "job execution-hold release") {
     return parseExecutionHoldReleaseRequest(parsed, requestId);
   }
@@ -2507,7 +2549,7 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job execution-hold release | output read | trigger | event catch-up | watch",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job cancel | job execution-hold release | output read | trigger | event catch-up | watch",
       },
       "Set 'operation' to a supported status, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
     ),
@@ -2865,6 +2907,7 @@ function dispatchOrdinaryRequest(
     request.operation === "schedule disable" ||
     request.operation === "schedule archive" ||
     request.operation === "schedule restore" ||
+    request.operation === "job cancel" ||
     request.operation === "job execution-hold release";
   if (status.queue.state === "recovering" && effectful) {
     throw new QueueDiagnosticError({
@@ -3155,6 +3198,8 @@ function dispatchOrdinaryRequest(
     };
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
+  } else if (request.operation === "job cancel") {
+    result = definitionState.requestActiveCancellation(request.jobId);
   } else if (request.operation === "job execution-hold release") {
     result = definitionState.releaseExecutionHold(request.jobId);
   } else if (request.operation === "output read") {
@@ -4404,6 +4449,7 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
     (value.state !== "running" &&
       value.state !== "succeeded" &&
       value.state !== "failed" &&
+      value.state !== "cancelled" &&
       value.state !== "unknown") ||
     !isExactUtcInstant(value.claimedAt) ||
     !isRecord(value.output) ||
@@ -4428,6 +4474,19 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
       value.outcome.exitSignal === null &&
       (value.lateEvidence === undefined ||
         isLateTerminalEvidence(value.lateEvidence))
+    );
+  }
+  if (value.state === "cancelled") {
+    return (
+      value.outcome.code === "CANCELLATION_CONFIRMED" &&
+      typeof value.outcome.diagnostic === "string" &&
+      value.outcome.diagnostic.length > 0 &&
+      (value.outcome.exitCode === null ||
+        (Number.isSafeInteger(value.outcome.exitCode) &&
+          (value.outcome.exitCode as number) >= 0)) &&
+      (value.outcome.exitSignal === null ||
+        (typeof value.outcome.exitSignal === "string" &&
+          value.outcome.exitSignal.length > 0))
     );
   }
   return (
@@ -4510,6 +4569,33 @@ function isLateTerminalEvidence(value: unknown): boolean {
   );
 }
 
+function isCancellationRequest(value: unknown): value is CancellationRequest {
+  return (
+    isRecord(value) &&
+    typeof value.requestId === "string" &&
+    value.requestId.length > 0 &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0 &&
+    typeof value.jobId === "string" &&
+    value.jobId.length > 0 &&
+    isExactUtcInstant(value.requestedAt) &&
+    (value.status === "requested" ||
+      value.status === "late" ||
+      value.status === "cancelled" ||
+      value.status === "superseded" ||
+      value.status === "unknown") &&
+    (value.signalDeliveredAt === null ||
+      isExactUtcInstant(value.signalDeliveredAt)) &&
+    (value.resolvedAt === null || isExactUtcInstant(value.resolvedAt)) &&
+    (value.status === "requested"
+      ? value.signalDeliveredAt === null && value.resolvedAt === null
+      : value.resolvedAt !== null) &&
+    ((value.status !== "cancelled" && value.status !== "superseded") ||
+      value.signalDeliveredAt !== null) &&
+    (value.status !== "late" || value.signalDeliveredAt === null)
+  );
+}
+
 function isExecutionHold(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -4535,7 +4621,19 @@ function isJobInspection(value: unknown): value is JobInspection {
     isDurableJob(value.job) &&
     Array.isArray(value.attempts) &&
     value.attempts.every((attempt) => isDurableAttempt(attempt)) &&
-    (value.executionHold === null || isExecutionHold(value.executionHold))
+    (value.executionHold === null || isExecutionHold(value.executionHold)) &&
+    (value.cancellation === null || isCancellationRequest(value.cancellation))
+  );
+}
+
+function isCancellationRequestResult(
+  value: unknown,
+): value is CancellationRequestResult {
+  return (
+    isRecord(value) &&
+    typeof value.changed === "boolean" &&
+    isDurableJob(value.job) &&
+    isCancellationRequest(value.cancellation)
   );
 }
 
@@ -5131,6 +5229,21 @@ export async function requestQueueJobInspect(
       jobId,
     },
     isJobInspection,
+  );
+}
+
+export async function requestQueueJobCancel(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<CancellationRequestResult> {
+  return requestWithShape<CancellationRequestResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "job cancel",
+      jobId,
+    },
+    isCancellationRequestResult,
   );
 }
 

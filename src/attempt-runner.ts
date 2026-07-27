@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
+  attemptCancellationAcknowledgementPath,
+  attemptCancellationRequestPath,
   attemptControlAcknowledgementPath,
   attemptControlRequestPath,
   attemptSupervisorPath,
@@ -12,7 +14,10 @@ import {
   ensureAttemptRuntimeDirectory,
   isSupervisorRecordFileName,
   isTerminalPacketFileName,
+  publishAttemptCancellationControlRequest,
   publishAttemptControlRequest,
+  readAttemptCancellationControlAcknowledgement,
+  readAttemptCancellationControlRequest,
   readAttemptControlAcknowledgement,
   readAttemptSupervisorRecord,
   readTerminalAttemptPacket,
@@ -81,8 +86,76 @@ async function collectTerminalPackets(
         unlink(
           attemptControlAcknowledgementPath(runtimeDirectory, packet.attemptId),
         ).catch(() => undefined),
+        unlink(
+          attemptCancellationRequestPath(runtimeDirectory, packet.attemptId),
+        ).catch(() => undefined),
+        unlink(
+          attemptCancellationAcknowledgementPath(
+            runtimeDirectory,
+            packet.attemptId,
+          ),
+        ).catch(() => undefined),
       ]);
     }
+  }
+}
+
+async function collectCancellationAcknowledgements(
+  state: QueueState,
+  runtimeDirectory: string,
+): Promise<void> {
+  for (const cancellation of state.listActiveCancellations?.() ?? []) {
+    const acknowledgementPath = attemptCancellationAcknowledgementPath(
+      runtimeDirectory,
+      cancellation.attemptId,
+    );
+    const acknowledgement =
+      await readAttemptCancellationControlAcknowledgement(acknowledgementPath);
+    if (acknowledgement === undefined) continue;
+    if (state.reconcileCancellationUnknown(acknowledgement)) {
+      await Promise.all([
+        unlink(acknowledgementPath).catch(() => undefined),
+        unlink(
+          attemptCancellationRequestPath(
+            runtimeDirectory,
+            cancellation.attemptId,
+          ),
+        ).catch(() => undefined),
+      ]);
+    }
+  }
+}
+
+async function signalActiveCancellations(
+  state: QueueState,
+  runtimeDirectory: string,
+  records: ReadonlyMap<string, AttemptSupervisorRecord>,
+): Promise<void> {
+  for (const cancellation of state.listActiveCancellations?.() ?? []) {
+    const record = records.get(cancellation.attemptId);
+    if (
+      record === undefined ||
+      record.jobId !== cancellation.jobId ||
+      record.ownershipFence !== cancellation.ownershipFence ||
+      !(await supervisorIsAlive(record))
+    ) {
+      continue;
+    }
+    const path = attemptCancellationRequestPath(
+      runtimeDirectory,
+      cancellation.attemptId,
+    );
+    const existing = await readAttemptCancellationControlRequest(path);
+    if (existing?.requestId === cancellation.requestId) continue;
+    await publishAttemptCancellationControlRequest(path, {
+      formatVersion: 1,
+      operation: "cancel",
+      requestId: cancellation.requestId,
+      attemptId: cancellation.attemptId,
+      jobId: cancellation.jobId,
+      ownershipFence: cancellation.ownershipFence,
+      requestedAt: cancellation.requestedAt,
+    });
   }
 }
 
@@ -206,12 +279,14 @@ export async function recoverAttemptSupervisors(
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const wait = options.wait ?? delay;
   await collectTerminalPackets(state, runtimeDirectory);
+  await collectCancellationAcknowledgements(state, runtimeDirectory);
   const deadline = monotonicNow() + supervision.reconciliationWindowMs;
   const pending = new Map<string, PendingReconnect>();
   const reconnected = new Set<string>();
 
   for (;;) {
     await collectTerminalPackets(state, runtimeDirectory);
+    await collectCancellationAcknowledgements(state, runtimeDirectory);
     const active = state.listActiveAttemptLeases();
     if (active.length === 0) return;
     const currentActiveIds = new Set(
@@ -262,6 +337,7 @@ export async function recoverAttemptSupervisors(
     options.onProgress?.(remaining);
     if (remaining === 0) {
       await collectTerminalPackets(state, runtimeDirectory);
+      await collectCancellationAcknowledgements(state, runtimeDirectory);
       const unresolved = state.listActiveAttemptLeases();
       for (const attempt of unresolved) {
         if (activeIds.has(attempt.attemptId)) {
@@ -415,7 +491,13 @@ export function startAttemptRunner(
     try {
       const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
       await collectTerminalPackets(state, runtimeDirectory);
+      await collectCancellationAcknowledgements(state, runtimeDirectory);
       await reconcileSupervisors(runtimeDirectory);
+      await signalActiveCancellations(
+        state,
+        runtimeDirectory,
+        await readSupervisorRecords(runtimeDirectory),
+      );
       await launchOne();
     } catch {
       // A claimed Job remains running and fenced. A later tick or daemon

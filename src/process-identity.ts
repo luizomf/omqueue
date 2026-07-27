@@ -248,15 +248,67 @@ function delay(milliseconds: number): Promise<void> {
 async function signalVerifiedProcessGroup(
   group: ExclusiveProcessGroup,
   signal: "SIGTERM" | "SIGKILL",
-): Promise<void> {
-  if (!(await hasVerifiedLiveGroupMember(group))) return;
+): Promise<boolean> {
+  if (!(await hasVerifiedLiveGroupMember(group))) return false;
   try {
     // The command is the leader of a detached Runner-only process group, so
     // one group-scoped signal reaches every current non-escaped member without
     // a verify-then-signal operation on individually reusable PIDs.
     process.kill(-group.processGroupId, signal);
+    return true;
   } catch (error) {
     if (!isNodeError(error) || error.code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
+export interface ProcessGroupCancellationResult {
+  readonly status: "late" | "terminated";
+}
+
+export class ProcessGroupTerminationUnconfirmedError extends Error {
+  readonly signalDelivered: boolean;
+
+  constructor(signalDelivered: boolean, options?: ErrorOptions) {
+    super("Attempt process-group termination could not be confirmed", options);
+    this.name = "ProcessGroupTerminationUnconfirmedError";
+    this.signalDelivered = signalDelivered;
+  }
+}
+
+export async function cancelExclusiveProcessGroup(
+  group: ExclusiveProcessGroup,
+  graceMilliseconds: number,
+  onGracefulSignalDelivered?: () => void,
+): Promise<ProcessGroupCancellationResult> {
+  if (!Number.isSafeInteger(graceMilliseconds) || graceMilliseconds <= 0) {
+    throw new Error("Attempt termination grace must be a positive integer");
+  }
+  let signalDelivered = false;
+  try {
+    signalDelivered = await signalVerifiedProcessGroup(group, "SIGTERM");
+    if (!signalDelivered) {
+      return { status: "late" };
+    }
+    onGracefulSignalDelivered?.();
+    const forceAt = performance.now() + graceMilliseconds;
+    for (;;) {
+      if (!(await hasVerifiedLiveGroupMember(group))) {
+        return { status: "terminated" };
+      }
+      const remaining = forceAt - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(PROCESS_GROUP_POLL_INTERVAL_MS, remaining));
+    }
+    while (await hasVerifiedLiveGroupMember(group)) {
+      await signalVerifiedProcessGroup(group, "SIGKILL");
+      await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
+    }
+    return { status: "terminated" };
+  } catch (error) {
+    throw new ProcessGroupTerminationUnconfirmedError(signalDelivered, {
+      cause: error,
+    });
   }
 }
 
@@ -264,21 +316,7 @@ export async function terminateExclusiveProcessGroup(
   group: ExclusiveProcessGroup,
   graceMilliseconds: number,
 ): Promise<void> {
-  if (!Number.isSafeInteger(graceMilliseconds) || graceMilliseconds <= 0) {
-    throw new Error("Attempt termination grace must be a positive integer");
-  }
-  await signalVerifiedProcessGroup(group, "SIGTERM");
-  const forceAt = performance.now() + graceMilliseconds;
-  for (;;) {
-    if (!(await hasVerifiedLiveGroupMember(group))) return;
-    const remaining = forceAt - performance.now();
-    if (remaining <= 0) break;
-    await delay(Math.min(PROCESS_GROUP_POLL_INTERVAL_MS, remaining));
-  }
-  while (await hasVerifiedLiveGroupMember(group)) {
-    await signalVerifiedProcessGroup(group, "SIGKILL");
-    await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
-  }
+  await cancelExclusiveProcessGroup(group, graceMilliseconds);
 }
 
 export async function waitForExclusiveProcessGroupCompletion(
