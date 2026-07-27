@@ -905,9 +905,24 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion22ManualRetrySchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER manual_retries_history_retained;
+    DROP TRIGGER manual_retries_claim_immutable;
+    DROP TRIGGER manual_retries_claim_valid;
+    DROP TRIGGER manual_retries_binding_immutable;
+    DROP INDEX manual_retries_by_job;
+    DROP INDEX manual_retries_one_pending_per_job;
+    DROP TABLE manual_retries;
+    DELETE FROM omqueue_schema_migrations WHERE version = 22;
+    PRAGMA user_version = 21;
+  `);
+}
+
 function removeVersion21WaitingCancellationSchema(
   database: DatabaseSync,
 ): void {
+  removeVersion22ManualRetrySchema(database);
   database.exec(`
     DROP TRIGGER waiting_job_cancellations_history_retained;
     DROP TRIGGER waiting_job_cancellations_immutable;
@@ -1504,6 +1519,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 20,
+        toVersion: 21,
+      },
+      {
+        fromVersion: 21,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1668,6 +1687,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+      22,
     ],
   });
 });
@@ -1695,6 +1715,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+      22,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1818,7 +1839,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
       ).map((row) => row.version),
       [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21,
+        21, 22,
       ],
     );
   } finally {

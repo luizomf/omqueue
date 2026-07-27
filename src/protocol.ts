@@ -68,6 +68,8 @@ import {
   type ExecutionHoldReleaseResult,
   type ExecutionTimeout,
   type JobInspection,
+  type ManualRetry,
+  type ManualRetryResult,
   type TriggerValidationPage,
 } from "./trigger.js";
 import {
@@ -249,6 +251,15 @@ interface ProtocolJobCancelRequest {
   readonly jobId: string;
 }
 
+interface ProtocolJobRetryRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "job retry";
+  readonly jobId: string;
+  readonly recoveryKey: string;
+  readonly acknowledgeDuplicateEffects: boolean;
+}
+
 interface ProtocolExecutionHoldReleaseRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -318,6 +329,7 @@ type ProtocolRequest =
   | ProtocolScheduleRevisionsRequest
   | ProtocolJobInspectRequest
   | ProtocolJobCancelRequest
+  | ProtocolJobRetryRequest
   | ProtocolExecutionHoldReleaseRequest
   | ProtocolOutputReadRequest
   | ProtocolTriggerRequest
@@ -411,6 +423,7 @@ type ProtocolSuccessResult =
   | DurableJob
   | JobInspection
   | CancellationRequestResult
+  | ManualRetryResult
   | ExecutionHoldReleaseResult
   | OutputReadResult
   | QueueEventCatchUpResponse;
@@ -2011,6 +2024,82 @@ function parseJobCancelRequest(
   };
 }
 
+function parseJobRetryRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolJobRetryRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "jobId",
+      "recoveryKey",
+      "acknowledgeDuplicateEffects",
+    ],
+    requestId,
+  );
+  if (typeof parsed.jobId !== "string" || parsed.jobId.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Manual Retry requires a valid Job identity.",
+        { path: "/jobId", reason: "expected non-empty string" },
+        "Set '/jobId' to the Job identity returned by Trigger or job inspect.",
+      ),
+      requestId,
+    );
+  }
+  if (
+    typeof parsed.recoveryKey !== "string" ||
+    parsed.recoveryKey.length === 0 ||
+    !isWellFormedUnicode(parsed.recoveryKey)
+  ) {
+    throw requestError(
+      protocolError(
+        "RECOVERY_IDEMPOTENCY_KEY_INVALID",
+        "Manual Retry requires one caller-supplied Recovery key.",
+        {
+          path: "/recoveryKey",
+          reason:
+            typeof parsed.recoveryKey === "string" &&
+            parsed.recoveryKey.length > 0
+              ? "expected well-formed Unicode without unpaired surrogate code units"
+              : "expected non-empty string",
+        },
+        "Set '/recoveryKey' to a non-empty well-formed Unicode stable caller key for this recovery operation, then retry.",
+      ),
+      requestId,
+    );
+  }
+  if (
+    Object.hasOwn(parsed, "acknowledgeDuplicateEffects") &&
+    parsed.acknowledgeDuplicateEffects !== true
+  ) {
+    throw requestError(
+      protocolError(
+        "DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED",
+        "Manual Retry duplicate-effect acknowledgement must be literal true when provided.",
+        {
+          path: "/acknowledgeDuplicateEffects",
+          reason: "expected literal true or omission",
+        },
+        "Set '/acknowledgeDuplicateEffects' to literal true only when accepting possible duplicate effects, or omit it for a failed Job.",
+      ),
+      requestId,
+    );
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "job retry",
+    jobId: parsed.jobId,
+    recoveryKey: parsed.recoveryKey,
+    acknowledgeDuplicateEffects: parsed.acknowledgeDuplicateEffects === true,
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseExecutionHoldReleaseRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -2528,6 +2617,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "job cancel") {
     return parseJobCancelRequest(parsed, requestId);
   }
+  if (parsed.operation === "job retry") {
+    return parseJobRetryRequest(parsed, requestId);
+  }
   if (parsed.operation === "job execution-hold release") {
     return parseExecutionHoldReleaseRequest(parsed, requestId);
   }
@@ -2551,7 +2643,7 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job cancel | job execution-hold release | output read | trigger | event catch-up | watch",
+          "status | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
       },
       "Set 'operation' to a supported status, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
     ),
@@ -2910,6 +3002,7 @@ function dispatchOrdinaryRequest(
     request.operation === "schedule archive" ||
     request.operation === "schedule restore" ||
     request.operation === "job cancel" ||
+    request.operation === "job retry" ||
     request.operation === "job execution-hold release";
   if (status.queue.state === "recovering" && effectful) {
     throw new QueueDiagnosticError({
@@ -3202,6 +3295,12 @@ function dispatchOrdinaryRequest(
     result = definitionState.inspectJob(request.jobId);
   } else if (request.operation === "job cancel") {
     result = definitionState.requestCancellation(request.jobId);
+  } else if (request.operation === "job retry") {
+    result = definitionState.retryJob(
+      request.jobId,
+      request.recoveryKey,
+      request.acknowledgeDuplicateEffects,
+    );
   } else if (request.operation === "job execution-hold release") {
     result = definitionState.releaseExecutionHold(request.jobId);
   } else if (request.operation === "output read") {
@@ -4599,6 +4698,18 @@ function isAutomaticRetry(value: unknown): value is AutomaticRetry {
   );
 }
 
+function isManualRetry(value: unknown): value is ManualRetry {
+  return (
+    isRecord(value) &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0 &&
+    isPositiveSafeInteger(value.attemptNumber) &&
+    isExactUtcInstant(value.requestedAt) &&
+    (value.claimedAt === null || isExactUtcInstant(value.claimedAt)) &&
+    typeof value.duplicateEffectsAcknowledged === "boolean"
+  );
+}
+
 function isCancellationRequest(value: unknown): value is CancellationRequest {
   if (
     !isRecord(value) ||
@@ -4692,6 +4803,8 @@ function isJobInspection(value: unknown): value is JobInspection {
     value.attempts.every((attempt) => isDurableAttempt(attempt)) &&
     Array.isArray(value.automaticRetries) &&
     value.automaticRetries.every((retry) => isAutomaticRetry(retry)) &&
+    Array.isArray(value.manualRetries) &&
+    value.manualRetries.every((retry) => isManualRetry(retry)) &&
     typeof value.deadLetter === "boolean" &&
     value.deadLetter === ((value.job as DurableJob).state === "failed") &&
     (value.executionHold === null || isExecutionHold(value.executionHold)) &&
@@ -4710,6 +4823,15 @@ function isCancellationRequestResult(
     typeof value.changed === "boolean" &&
     isDurableJob(value.job) &&
     isCancellationRequest(value.cancellation)
+  );
+}
+
+function isManualRetryResult(value: unknown): value is ManualRetryResult {
+  return (
+    isRecord(value) &&
+    typeof value.changed === "boolean" &&
+    isDurableJob(value.job) &&
+    isManualRetry(value.manualRetry)
   );
 }
 
@@ -5320,6 +5442,27 @@ export async function requestQueueJobCancel(
       jobId,
     },
     isCancellationRequestResult,
+  );
+}
+
+export async function requestQueueJobRetry(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+  recoveryKey: string,
+  acknowledgeDuplicateEffects = false,
+): Promise<ManualRetryResult> {
+  return requestWithShape<ManualRetryResult>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "job retry",
+      jobId,
+      recoveryKey,
+      ...(acknowledgeDuplicateEffects
+        ? { acknowledgeDuplicateEffects: true }
+        : {}),
+    },
+    isManualRetryResult,
   );
 }
 

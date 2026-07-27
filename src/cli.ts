@@ -25,6 +25,7 @@ import {
   requestQueueExecutionHoldRelease,
   requestQueueJobCancel,
   requestQueueJobInspect,
+  requestQueueJobRetry,
   requestQueueOutputRead,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
@@ -95,7 +96,7 @@ function usageDiagnostic(): QueueDiagnosticError {
     message: "Invalid OMQueue command.",
     evidence: {
       usage:
-        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
+        "omqueue daemon run [--json] | omqueue status [--json] | omqueue watch [--cursor <cursor>] [--json] | omqueue config <validate|apply> <document.json> [--json] | omqueue definition apply <document.json> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition archive <definition-id> [--limit <count>] [--cursor <cursor>] [--json] | omqueue definition <enable|disable|restore|inspect|list|revisions|readiness|export> ... [--json] | omqueue schedule <apply|enable|disable|archive|restore|inspect|list|revisions|export> ... [--json] | omqueue job inspect <job-id> [--json] | omqueue job cancel <job-id> [--json] | omqueue job retry <job-id> --recovery-key <key> [--acknowledge-duplicate-effects] [--json] | omqueue job execution-hold release <job-id> --acknowledge-duplicate-effects [--json] | omqueue output read <artifact-id> [--cursor <byte-offset>] [--json|--raw] | omqueue trigger <definition-id> <input.json> --idempotency-key <key> [--limit <count>] [--cursor <cursor>] [--json] | omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
     },
     nextAction:
       "Run a supported daemon, status, watch, Trigger, Job, Output, event, Definition, Schedule, or config command.",
@@ -949,6 +950,11 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
       `Automatic Retry: failedAttemptId=${retry.failedAttemptId} failedAttemptNumber=${retry.failedAttemptNumber} nextAttemptNumber=${retry.nextAttemptNumber} eligibleAt=${retry.eligibleAt} delayMs=${retry.delayMs} claimedAt=${retry.claimedAt ?? "pending"}\n`,
     );
   }
+  for (const retry of inspection.manualRetries) {
+    io.stdout.write(
+      `Manual Retry: attemptId=${retry.attemptId} attemptNumber=${retry.attemptNumber} requestedAt=${retry.requestedAt} claimedAt=${retry.claimedAt ?? "pending"} duplicateEffectsAcknowledged=${retry.duplicateEffectsAcknowledged}\n`,
+    );
+  }
   if (inspection.cancellation !== null) {
     const cancellation = inspection.cancellation;
     io.stdout.write(
@@ -1033,6 +1039,60 @@ async function runJobCancel(
     );
     context.io.stdout.write(
       `Job ${result.job.jobId} ${result.job.state} from Definition ${result.job.definitionId} revision ${result.job.definitionRevision} createdAt=${result.job.createdAt} queuedAt=${result.job.queuedAt}.\n`,
+    );
+  }
+  return 0;
+}
+
+async function runJobRetry(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const jobId = positional[2];
+  if (
+    positional[0] !== "job" ||
+    positional[1] !== "retry" ||
+    jobId === undefined
+  ) {
+    throw usageDiagnostic();
+  }
+  let recoveryKey: string | undefined;
+  let acknowledgeDuplicateEffects = false;
+  for (let index = 3; index < positional.length; index += 1) {
+    const argument = positional[index];
+    if (argument === "--acknowledge-duplicate-effects") {
+      if (acknowledgeDuplicateEffects) throw usageDiagnostic();
+      acknowledgeDuplicateEffects = true;
+      continue;
+    }
+    if (argument === "--recovery-key") {
+      const value = positional[index + 1];
+      if (
+        recoveryKey !== undefined ||
+        value === undefined ||
+        value.length === 0
+      ) {
+        throw usageDiagnostic();
+      }
+      recoveryKey = value;
+      index += 1;
+      continue;
+    }
+    throw usageDiagnostic();
+  }
+  if (recoveryKey === undefined) throw usageDiagnostic();
+  const result = await requestQueueJobRetry(
+    context.env,
+    jobId,
+    recoveryKey,
+    acknowledgeDuplicateEffects,
+  );
+  if (json) {
+    renderJson(context.io, { ok: true, operation: "job retry", result });
+  } else {
+    context.io.stdout.write(
+      `Manual Retry: changed=${result.changed} jobId=${result.job.jobId} state=${result.job.state} attemptId=${result.manualRetry.attemptId} attemptNumber=${result.manualRetry.attemptNumber} requestedAt=${result.manualRetry.requestedAt} claimedAt=${result.manualRetry.claimedAt ?? "pending"} duplicateEffectsAcknowledged=${result.manualRetry.duplicateEffectsAcknowledged}.\n`,
     );
   }
   return 0;
@@ -1546,6 +1606,14 @@ export async function runCli(
       positional[1] === "cancel"
     ) {
       return await runJobCancel(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "job" &&
+      positional[1] === "retry"
+    ) {
+      return await runJobRetry(positional, context, json);
     }
 
     if (

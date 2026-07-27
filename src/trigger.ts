@@ -197,10 +197,25 @@ export interface AutomaticRetry {
   readonly claimedAt: string | null;
 }
 
+export interface ManualRetry {
+  readonly attemptId: string;
+  readonly attemptNumber: number;
+  readonly requestedAt: string;
+  readonly claimedAt: string | null;
+  readonly duplicateEffectsAcknowledged: boolean;
+}
+
+export interface ManualRetryResult {
+  readonly changed: boolean;
+  readonly job: DurableJob;
+  readonly manualRetry: ManualRetry;
+}
+
 export interface JobInspection {
   readonly job: DurableJob;
   readonly attempts: readonly DurableAttempt[];
   readonly automaticRetries: readonly AutomaticRetry[];
+  readonly manualRetries: readonly ManualRetry[];
   readonly deadLetter: boolean;
   readonly executionHold: ExecutionHold | null;
   readonly cancellation: CancellationRequest | null;
