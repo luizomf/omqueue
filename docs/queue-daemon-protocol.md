@@ -19,7 +19,8 @@ UTC start instant, operating-system process-start evidence, and the exact stop
 and retry action.
 
 The daemon loads the strict Host configuration once during startup. Disk changes
-are not live-reloaded; stop and rerun `daemon run` to load them.
+are not live-reloaded. Run `startup restart` for an installed Queue daemon, or
+stop and rerun `daemon run` for attached foreground operation.
 
 ## Startup database migration gate
 
@@ -158,7 +159,9 @@ newline, and invalid request shapes receive stable diagnostics before operation
 dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
-support `status`, manual `trigger`, `job inspect`, `job cancel`, `job retry`,
+support `status`, the internal paginated `startup removal preflight` and
+`startup removal cancel` used by `startup remove`, manual `trigger`, `job
+inspect`, `job cancel`, `job retry`,
 `job execution-hold release`,
 `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
@@ -169,6 +172,21 @@ enable`, `schedule disable`, `schedule archive`, `schedule restore`, `schedule
 inspect`, `schedule list`, `schedule revisions`, and `schedule export`. `watch`
 uses its own dedicated acknowledged stream on a
 separate connection.
+
+`startup removal preflight` is bound to the exact Queue daemon owner identity
+and PID observed with the platform service. It returns active Attempt and Job
+identities in deterministic pages defaulting to 50 and capped at 200; cursors
+are bound to the owner, effective limit, and complete active-Attempt
+fingerprint, so changed ownership fails as `STARTUP_DAEMON_CHANGED` and changed
+blockers make continuation stale. A non-empty page makes no change. An empty
+result synchronously pauses only new Attempt admission before replying, closing
+the check-versus-stop race while supervisor recovery and active control remain
+available. The platform adapter then stops the daemon. A failed control path
+uses `startup removal cancel` to resume admission, and an abandoned preparation
+resumes automatically after 30 seconds. Neither operation stops or cancels
+Attempts, writes SQLite, inspects platform services, or authorizes durable-state
+deletion. Both are rejected with `QUEUE_RECOVERING` until Startup recovery
+completes.
 
 `requestId` is optional; when present it is a non-empty string of at most 256
 UTF-8 bytes. Responses echo every available valid request identity, including on
@@ -1285,9 +1303,11 @@ a concrete next action. Examples include
 `SCHEDULER_HEARTBEAT_UNAVAILABLE`, `SCHEDULER_HEARTBEAT_STALE`,
 `QUEUE_STORAGE_STATUS_UNAVAILABLE`, `HOST_CONFIGURATION_DRIFT`, and
 `EXECUTION_HOLDS_UNRESOLVED`. Invalid or unreadable disk configuration does not
-replace the loaded configuration. For a foreground daemon, repair or intentional
-drift is applied only by stopping it and rerunning `omqueue daemon run`;
-Startup-adapter restart guidance is not part of this operation.
+replace the loaded configuration. For a foreground daemon, repair or intentional drift is applied only by
+stopping it and rerunning `omqueue daemon run`. A daemon launched by an
+OMQueue-owned startup adapter instead directs the operator to explicit
+`omqueue startup restart`. Status never performs the restart, rewrites Host
+configuration, or inspects platform manifests.
 
 Status performs only bounded filesystem metadata/configuration reads and
 read-only aggregate SQLite queries behind the Queue domain module. It does not

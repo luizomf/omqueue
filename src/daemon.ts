@@ -94,7 +94,18 @@ export interface ForegroundDaemonOptions {
   readonly statusStorageProbe?: (databasePath: string) => number;
   /** Narrow deterministic seam for a Scheduler heartbeat failure. */
   readonly schedulerTick?: (state: QueueState) => void;
+  /** Identifies an OMQueue-owned platform launch for restart guidance only. */
+  readonly startupAdapter?: "launchd" | "systemd";
+  /** Narrow deterministic seam; abandoned removal preparation resumes automatically. */
+  readonly startupRemovalPauseMs?: number;
   readonly stopSignal?: AbortSignal;
+}
+
+function configuredStartupAdapter(
+  options: ForegroundDaemonOptions,
+): "launchd" | "systemd" | undefined {
+  const adapter = options.startupAdapter ?? options.env.OMQUEUE_STARTUP_ADAPTER;
+  return adapter === "launchd" || adapter === "systemd" ? adapter : undefined;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -630,13 +641,19 @@ async function listenOnPrivateSocket(
   readStatus: () => QueueStatus,
   readQueueState: () => QueueStatus["queue"],
   definitionState: QueueState,
+  prepareStartupRemoval: () => void,
+  cancelStartupRemoval: () => void,
   clock?: QueueClock,
 ): Promise<PrivateSocketListener> {
   const server = createQueueProtocolServer(
     readStatus,
     readQueueState,
     definitionState,
-    clock === undefined ? {} : { clock },
+    {
+      ...(clock === undefined ? {} : { clock }),
+      prepareStartupRemoval,
+      cancelStartupRemoval,
+    },
   );
   const connections = new Set<Socket>();
   const listener = { server, connections };
@@ -714,6 +731,7 @@ function commandIdentity(env: NodeJS.ProcessEnv): AttemptCommandIdentity {
 const STATUS_FILE_BYTE_LIMIT = 2 * 1024 * 1024;
 const SCHEDULER_INTERVAL_MS = 1_000;
 const SCHEDULER_STALE_AFTER_MS = 5_000;
+const STARTUP_REMOVAL_ADMISSION_PAUSE_MS = 30_000;
 
 interface QueueStatusRuntime {
   readonly loaded: LoadedHostConfiguration;
@@ -724,6 +742,7 @@ interface QueueStatusRuntime {
   readonly scheduler: SchedulerStatusTracker;
   readonly clock?: QueueClock;
   readonly storageProbe: (databasePath: string) => number;
+  readonly startupAdapter?: "launchd" | "systemd";
   readonly queue: {
     state: "ready" | "recovering";
     retryAfterMs?: number;
@@ -872,7 +891,9 @@ function hostConfigurationDiskStatus(
           diskVersion: disk.configVersion,
         },
         [{ kind: "host_configuration", id: file }],
-        "Stop the foreground daemon and rerun 'omqueue daemon run' to load the disk Host configuration.",
+        runtime.startupAdapter === undefined
+          ? "Stop the foreground daemon and rerun 'omqueue daemon run' to load the disk Host configuration."
+          : "Run 'omqueue startup restart' to restart the installed Queue daemon and load the disk Host configuration.",
       ),
       matchesLoaded: false,
       version: disk.configVersion,
@@ -894,7 +915,9 @@ function hostConfigurationDiskStatus(
         { file, errorCode },
         [{ kind: "host_configuration", id: file }],
         invalid
-          ? "Correct the disk Host configuration, then stop the foreground daemon and rerun 'omqueue daemon run'."
+          ? runtime.startupAdapter === undefined
+            ? "Correct the disk Host configuration, then stop the foreground daemon and rerun 'omqueue daemon run'."
+            : "Correct the disk Host configuration, then run 'omqueue startup restart'."
           : `Make ${JSON.stringify(file)} readable as an owner-private regular file, then retry 'omqueue status'.`,
       ),
       matchesLoaded: null,
@@ -1266,6 +1289,26 @@ export async function runForegroundDaemon(
   let scheduler: SchedulerRunner | undefined;
   let artifactCollector: SchedulerRunner | undefined;
   let attemptRunner: AttemptRunner | undefined;
+  let startupRemovalPauseTimer: NodeJS.Timeout | undefined;
+
+  const cancelStartupRemoval = (): void => {
+    if (startupRemovalPauseTimer !== undefined) {
+      clearTimeout(startupRemovalPauseTimer);
+      startupRemovalPauseTimer = undefined;
+    }
+    attemptRunner?.resumeAdmission();
+  };
+  const prepareStartupRemoval = (): void => {
+    attemptRunner?.pauseAdmission();
+    if (startupRemovalPauseTimer !== undefined) {
+      clearTimeout(startupRemovalPauseTimer);
+    }
+    startupRemovalPauseTimer = setTimeout(
+      cancelStartupRemoval,
+      options.startupRemovalPauseMs ?? STARTUP_REMOVAL_ADMISSION_PAUSE_MS,
+    );
+    startupRemovalPauseTimer.unref();
+  };
 
   try {
     const loaded = await loadHostConfigurationFromRoots(roots);
@@ -1309,6 +1352,7 @@ export async function runForegroundDaemon(
       state: "recovering",
       retryAfterMs: loaded.configuration.supervision.reconciliationWindowMs,
     };
+    const startupAdapter = configuredStartupAdapter(options);
     const statusRuntime: QueueStatusRuntime = {
       loaded,
       identity,
@@ -1318,6 +1362,7 @@ export async function runForegroundDaemon(
       scheduler: schedulerStatusTracker,
       ...(options.clock === undefined ? {} : { clock: options.clock }),
       storageProbe: options.statusStorageProbe ?? statusDatabaseSize,
+      ...(startupAdapter === undefined ? {} : { startupAdapter }),
       queue: recoveryQueue,
     };
     const readStatus = (): QueueStatus => readQueueStatus(statusRuntime);
@@ -1326,6 +1371,8 @@ export async function runForegroundDaemon(
       readStatus,
       () => recoveryQueue,
       definitionState,
+      prepareStartupRemoval,
+      cancelStartupRemoval,
       options.clock,
     );
     const recoveryMonotonicNow = options.clock?.monotonicNow?.bind(
@@ -1368,6 +1415,9 @@ export async function runForegroundDaemon(
     options.onReady?.({ status: readStatus() });
     await waitForTermination(listener.server, options.stopSignal);
   } finally {
+    if (startupRemovalPauseTimer !== undefined) {
+      clearTimeout(startupRemovalPauseTimer);
+    }
     attemptRunner?.stop();
     artifactCollector?.stop();
     scheduler?.stop();

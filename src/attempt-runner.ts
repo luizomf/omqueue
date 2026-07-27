@@ -52,6 +52,8 @@ const SUPERVISOR_PATH = fileURLToPath(
 const POLL_INTERVAL_MS = 100;
 
 export interface AttemptRunner {
+  pauseAdmission(): void;
+  resumeAdmission(): void;
   stop(): void;
 }
 
@@ -453,6 +455,7 @@ export function startAttemptRunner(
   options: AttemptRunnerOptions = {},
 ): AttemptRunner {
   let stopped = false;
+  let admissionPaused = false;
   let ticking = false;
   const monotonicNow =
     clock?.monotonicNow?.bind(clock) ?? (() => performance.now());
@@ -629,7 +632,7 @@ export function startAttemptRunner(
       const records = await readSupervisorRecords(runtimeDirectory);
       await signalActiveCancellations(state, runtimeDirectory, records);
       await signalActiveExecutionTimeouts(state, runtimeDirectory, records);
-      await launchOne();
+      if (!stopped && !admissionPaused) await launchOne();
     } catch {
       // A claimed Job remains running and fenced. A later tick or daemon
       // restart retries evidence collection without launching it again.
@@ -643,6 +646,12 @@ export function startAttemptRunner(
   timer.unref();
 
   return {
+    pauseAdmission(): void {
+      admissionPaused = true;
+    },
+    resumeAdmission(): void {
+      admissionPaused = false;
+    },
     stop(): void {
       stopped = true;
       clearInterval(timer);
