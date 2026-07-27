@@ -57,6 +57,12 @@ node dist/src/bin.js event catch-up --limit 50 --json
 node dist/src/bin.js watch [--cursor <cursor>] --json
 ```
 
+For a real-world wrapper example, see
+[`bq`](https://github.com/luizomf/dotfiles/blob/main/scripts/bq). It turns direct
+executable-and-argument submissions into reusable Definitions, Triggers, and
+Schedules. This external personal script is illustrative and may evolve
+independently of OMQueue's supported interfaces.
+
 See [Host configuration](docs/host-configuration.md) for the strict versioned
 shape, defaults, XDG roots, and private-permission rules. See
 [Foreground Queue daemon and protocol](docs/queue-daemon-protocol.md) for
