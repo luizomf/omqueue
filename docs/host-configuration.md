@@ -114,7 +114,11 @@ current resolved target without changing the declared value.
 
 ## Private XDG roots
 
-OMQueue keeps these roots distinct:
+OMQueue keeps these roots distinct. On macOS, the optional OMQueue-owned
+launchd manifest is stored separately at
+`$HOME/Library/LaunchAgents/com.omqueue.daemon.plist`; it is platform adapter
+state and never a Host configuration field. See
+[launchd user startup adapter](startup-adapter.md).
 
 | Purpose                   | Root                                            |
 | ------------------------- | ----------------------------------------------- |
