@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
 
@@ -139,6 +139,37 @@ test("contextual help describes every command without contacting the Queue daemo
       command,
     );
   }
+});
+
+test("stdout failures other than EPIPE remain visible", async () => {
+  const result = await new Promise<CommandResult>((resolve, reject) => {
+    const script = `
+      await import(${JSON.stringify(pathToFileURL(cliPath).href)});
+      process.stdout.emit(
+        "error",
+        Object.assign(new Error("controlled stdout failure"), { code: "EIO" }),
+      );
+    `;
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "--eval", script],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => (stdout += chunk));
+    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, stdout, stderr }));
+  });
+
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /controlled stdout failure/u);
+  assert.match(result.stderr, /code: 'EIO'/u);
 });
 
 test("invalid commands direct humans to short contextual help", async () => {

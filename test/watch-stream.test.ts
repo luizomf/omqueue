@@ -334,6 +334,24 @@ interface RunningCli {
   stop(): Promise<CommandResult>;
 }
 
+async function runCliWithClosedStdout(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<Pick<CommandResult, "code" | "stderr">> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, stderr }));
+    child.stdout.destroy();
+  });
+}
+
 function startCli(args: readonly string[], env: NodeJS.ProcessEnv): RunningCli {
   const child = spawn(process.execPath, [cliPath, ...args], {
     env,
@@ -659,6 +677,28 @@ test("watch reports expired starting positions and invalid acknowledgements with
     reason: "missing NDJSON newline",
   });
   assert.match(partialAck.error.nextAction, /newline-terminated/u);
+});
+
+test("watch CLI exits quietly when its stdout consumer disconnects", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2026-05-05T00:00:00.000Z");
+  const stop = await startControlledDaemon(installation, clock);
+  t.after(async () => {
+    await stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("stdout-disconnect"),
+  );
+  const result = await withTimeout(
+    runCliWithClosedStdout(["watch", "--json"], installation.env),
+    2_000,
+    "watch CLI did not stop after its stdout consumer disconnected",
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "");
 });
 
 test("watch CLI exposes matching event evidence in JSON and human modes without a pager", async (t) => {

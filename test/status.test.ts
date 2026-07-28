@@ -98,6 +98,24 @@ async function runCommand(
   });
 }
 
+async function runCommandWithClosedStdout(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<Pick<CommandResult, "code" | "stderr">> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, stderr }));
+    child.stdout.destroy();
+  });
+}
+
 async function createInstallation(
   mutate?: (configuration: HostConfiguration) => void,
 ): Promise<Installation> {
@@ -598,6 +616,21 @@ test("complete fast status exposes healthy zero-valued dimensions through protoc
     definition(1, installation.root),
   );
   assert.equal(storageProbeCalls, probeCallsBeforeEffectfulRequest);
+});
+
+test("status exits quietly when its stdout consumer disconnects", async (t) => {
+  const installation = await createInstallation();
+  const daemon = await startDaemon(installation);
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  for (const args of [["status"], ["status", "--json"]]) {
+    const result = await runCommandWithClosedStdout(args, installation.env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+  }
 });
 
 test("status reports every Job state, Dead Letters, active Attempts, and Execution holds without mutating Queue state", async (t) => {
