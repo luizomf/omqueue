@@ -5462,7 +5462,6 @@ function isJobListResponse(value: unknown): value is JobListResponse {
     value.jobs.every(
       (job) =>
         isRecord(job) &&
-        Object.keys(job).length === 8 &&
         typeof job.jobId === "string" &&
         job.jobId.length > 0 &&
         isJobState(job.state) &&
@@ -5475,7 +5474,6 @@ function isJobListResponse(value: unknown): value is JobListResponse {
           (typeof job.concurrencyKey === "string" &&
             job.concurrencyKey.length > 0)) &&
         isRecord(job.origin) &&
-        Object.keys(job.origin).length === 1 &&
         (job.origin.kind === "manual" || job.origin.kind === "schedule"),
     ) &&
     hasValidContinuation(value)

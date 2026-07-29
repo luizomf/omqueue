@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { connect } from "node:net";
+import { connect, createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import {
   chmod,
@@ -1217,6 +1217,43 @@ test("Job list exposes compact current state through protocol and real CLI with 
   assert.match(human.stdout, /Inspect: omqueue job inspect [0-9a-f-]+/u);
   assert.match(human.stdout, /Has more: true/u);
   assert.match(human.stdout, /Next action:/u);
+
+  await stopDaemon(daemon);
+  const additiveResult = {
+    ...defaultPage,
+    futurePageField: "same-major-addition",
+    jobs: defaultPage.jobs.map((job) => ({
+      ...job,
+      futureJobField: true,
+      origin: { ...job.origin, futureOriginField: "preserved-compatible" },
+    })),
+  };
+  const server = createServer((socket) => {
+    socket.resume();
+    socket.once("end", () => {
+      socket.end(
+        `${JSON.stringify({
+          ok: true,
+          protocolVersion: 1,
+          result: additiveResult,
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(installation.socketPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  try {
+    const additivePage = await requestQueueJobList(installation.env);
+    assert.equal(additivePage.jobs.length, defaultPage.jobs.length);
+    assert.equal(additivePage.jobs[0]?.jobId, defaultPage.jobs[0]?.jobId);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("definition CLI supports apply, inspect, list, revisions, and export operations", async (t) => {
