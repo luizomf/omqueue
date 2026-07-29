@@ -56,7 +56,7 @@ node dist/src/bin.js schedule list --limit 25 --json
 node dist/src/bin.js schedule revisions <schedule-id> --json
 node dist/src/bin.js schedule export <schedule-id> [revision]
 node dist/src/bin.js trigger <definition-id> input.json --idempotency-key <key> --json
-node dist/src/bin.js job list --limit 50 --json
+node dist/src/bin.js job list --state queued,running --limit 50 --json
 node dist/src/bin.js job inspect <job-id>
 node dist/src/bin.js output read <artifact-id> --raw
 node dist/src/bin.js event catch-up --limit 50 --json

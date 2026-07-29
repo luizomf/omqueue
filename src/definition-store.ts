@@ -913,7 +913,11 @@ export interface QueueState {
     input: unknown,
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
-  listJobs(limit: number, cursor?: JobListCursor): JobListPage;
+  listJobs(
+    limit: number,
+    cursor?: JobListCursor,
+    states?: readonly JobState[],
+  ): JobListPage;
   inspectJob(jobId: string): JobInspection;
   retryJob(
     jobId: string,
@@ -3861,6 +3865,9 @@ export function openQueueState(
       definition_snapshot_json
     FROM jobs
     WHERE (
+      :state0 IS NULL OR
+      state IN (:state0, :state1, :state2, :state3, :state4, :state5, :state6, :state7)
+    ) AND (
       :createdAt IS NULL OR
       created_at < :createdAt OR
       (created_at = :createdAt AND job_id < :jobId)
@@ -6750,7 +6757,7 @@ export function openQueueState(
         );
       }
     },
-    listJobs(limit, cursor) {
+    listJobs(limit, cursor, states) {
       const safeLimit = Math.min(limit, 200);
       if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
         throw new QueueDiagnosticError({
@@ -6774,9 +6781,28 @@ export function openQueueState(
           nextAction: "Restart Job list without the invalid cursor.",
         });
       }
+      if (states !== undefined && states.length === 0) {
+        throw new QueueDiagnosticError({
+          code: "JOB_LIST_INVALID_FILTER",
+          message: "Invalid Job state filter.",
+          evidence: { stateCount: 0 },
+          nextAction: "Use at least one public Job state, or omit the filter.",
+        });
+      }
+      const normalizedStates = [
+        ...new Set(states?.map((state) => parseJobState(state)) ?? []),
+      ];
       const rows = listJobsSql.all({
         createdAt: cursor?.createdAt ?? null,
         jobId: cursor?.jobId ?? null,
+        state0: normalizedStates[0] ?? null,
+        state1: normalizedStates[1] ?? null,
+        state2: normalizedStates[2] ?? null,
+        state3: normalizedStates[3] ?? null,
+        state4: normalizedStates[4] ?? null,
+        state5: normalizedStates[5] ?? null,
+        state6: normalizedStates[6] ?? null,
+        state7: normalizedStates[7] ?? null,
         limit: safeLimit + 1,
       }) as unknown as JobListRow[];
       const hasMore = rows.length > safeLimit;

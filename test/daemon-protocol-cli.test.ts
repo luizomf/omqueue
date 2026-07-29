@@ -569,6 +569,31 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       code: "PROTOCOL_REQUEST_INVALID",
       requestId: "trigger-input",
     },
+    ...[
+      "",
+      " ",
+      "queued,",
+      ",queued",
+      "queued,,running",
+      "Queued",
+      "queued, running",
+      "not_a_state",
+    ].map((state) => ({
+      name: `invalid Job state filter ${JSON.stringify(state)}`,
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: `job-state-${Buffer.from(state).toString("hex")}`, operation: "job list", state })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: `job-state-${Buffer.from(state).toString("hex")}`,
+    })),
+    {
+      name: "non-string Job state filter",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "job-state-type", operation: "job list", state: ["queued"] })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: "job-state-type",
+    },
     {
       name: "missing newline",
       input: Buffer.from(
@@ -1159,6 +1184,45 @@ test("Job list exposes compact current state through protocol and real CLI with 
   assert.deepEqual(new Set(traversed), new Set(originalIds));
   assert.equal(traversed.includes(newer.jobId), false);
 
+  const normalizedFilter = await requestQueueJobList(
+    installation.env,
+    1,
+    undefined,
+    "running,queued,queued",
+  );
+  assert.ok(
+    normalizedFilter.jobs.every(
+      (job) => job.state === "queued" || job.state === "running",
+    ),
+  );
+  assert.ok(normalizedFilter.nextCursor !== undefined);
+  const equivalentContinuation = await requestQueueJobList(
+    installation.env,
+    1,
+    normalizedFilter.nextCursor,
+    "queued,running",
+  );
+  assert.equal(equivalentContinuation.jobs.length, 1);
+  await assert.rejects(
+    requestQueueJobList(
+      installation.env,
+      1,
+      normalizedFilter.nextCursor,
+      "failed",
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH",
+  );
+  const emptyFiltered = await requestQueueJobList(
+    installation.env,
+    50,
+    undefined,
+    "unknown",
+  );
+  assert.deepEqual(emptyFiltered.jobs, []);
+  assert.equal(emptyFiltered.hasMore, false);
+
   await assert.rejects(
     requestQueueJobList(installation.env, 1, first.nextCursor),
     (error: unknown) =>
@@ -1206,8 +1270,32 @@ test("Job list exposes compact current state through protocol and real CLI with 
   assert.equal(json.stdout.includes("attempts"), false);
   assert.equal(json.stdout.includes("output"), false);
 
+  const filteredJson = await runCommand(
+    [
+      "job",
+      "list",
+      "--state",
+      "running,queued,queued",
+      "--limit",
+      "2",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(filteredJson.code, 0, filteredJson.stderr);
+  const filteredJsonBody = JSON.parse(filteredJson.stdout) as {
+    readonly jobs: readonly { readonly state: string }[];
+    readonly nextAction: string;
+  };
+  assert.ok(
+    filteredJsonBody.jobs.every(
+      (job) => job.state === "queued" || job.state === "running",
+    ),
+  );
+  assert.match(filteredJsonBody.nextAction, /--state queued,running/u);
+
   const human = await runCommand(
-    ["job", "list", "--limit", "1"],
+    ["job", "list", "--state", "queued", "--limit", "1"],
     installation.env,
   );
   assert.equal(human.code, 0, human.stderr);
@@ -1217,6 +1305,18 @@ test("Job list exposes compact current state through protocol and real CLI with 
   assert.match(human.stdout, /Inspect: omqueue job inspect [0-9a-f-]+/u);
   assert.match(human.stdout, /Has more: true/u);
   assert.match(human.stdout, /Next action:/u);
+  for (const invalidState of ["", "queued,", "Queued", "queued, running"]) {
+    const invalid = await runCommand(
+      ["job", "list", "--state", invalidState, "--json"],
+      installation.env,
+    );
+    assert.equal(invalid.code, 2);
+    const invalidBody = JSON.parse(invalid.stderr) as {
+      readonly error: { readonly code: string; readonly nextAction: string };
+    };
+    assert.equal(invalidBody.error.code, "PROTOCOL_REQUEST_INVALID");
+    assert.match(invalidBody.error.nextAction, /exact tokens|exact lowercase/u);
+  }
 
   await stopDaemon(daemon);
   const additiveResult = {
