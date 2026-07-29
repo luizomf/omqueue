@@ -635,7 +635,7 @@ interface JobListCursorPayload {
   readonly operation: "job list";
   readonly limit: number;
   readonly states?: readonly JobState[];
-  readonly concurrencyKey?: string;
+  readonly concurrencyKeyHash?: string;
   readonly createdAt: string;
   readonly jobId: string;
 }
@@ -2296,26 +2296,26 @@ function assertJobListCursor(
     );
   }
   if (
-    cursor.concurrencyKey !== undefined &&
-    (typeof cursor.concurrencyKey !== "string" ||
-      cursor.concurrencyKey.length === 0 ||
-      cursor.concurrencyKey.includes("\0") ||
-      !isWellFormedUnicode(cursor.concurrencyKey))
+    cursor.concurrencyKeyHash !== undefined &&
+    (typeof cursor.concurrencyKeyHash !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(cursor.concurrencyKeyHash))
   ) {
     throw requestError(
       protocolError(
         "PROTOCOL_CURSOR_INVALID",
-        "Queue Job cursor contains an invalid Concurrency-key filter.",
+        "Queue Job cursor contains an invalid Concurrency-key filter binding.",
         { path: "/cursor" },
         "Restart Job list without this cursor.",
       ),
       undefined,
     );
   }
+  const concurrencyKeyHash =
+    concurrencyKey === undefined ? undefined : hashUtf8(concurrencyKey);
   if (
     cursor.limit !== limit ||
     !sameJobStates(cursor.states, states) ||
-    cursor.concurrencyKey !== concurrencyKey
+    cursor.concurrencyKeyHash !== concurrencyKeyHash
   ) {
     throw requestError(
       protocolError(
@@ -2328,7 +2328,8 @@ function assertJobListCursor(
           cursorStates:
             (cursor.states as readonly JobState[] | undefined)?.join(",") ?? "",
           requestedStates: states?.join(",") ?? "",
-          concurrencyKeyMatches: cursor.concurrencyKey === concurrencyKey,
+          concurrencyKeyMatches:
+            cursor.concurrencyKeyHash === concurrencyKeyHash,
         },
         "Repeat Job list with the same effective limit, complete state set, and exact Concurrency key used when the cursor was issued.",
       ),
@@ -2355,7 +2356,7 @@ function assertJobListCursor(
     operation: "job list",
     limit,
     ...(states === undefined ? {} : { states }),
-    ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
+    ...(concurrencyKeyHash === undefined ? {} : { concurrencyKeyHash }),
     createdAt: cursor.createdAt,
     jobId: cursor.jobId,
   };
@@ -3308,12 +3309,11 @@ function jobListContinuationAction(
   if (nextCursor === undefined) {
     return "No further 'job list' page is available; this result is complete.";
   }
+  if (concurrencyKey !== undefined) {
+    return `Repeat the same Job list query with unchanged filters and effective limit ${limit}, adding cursor ${JSON.stringify(nextCursor)}, to fetch the next older Job page.`;
+  }
   const state = states?.join(",");
-  const concurrencyKeyArgument =
-    concurrencyKey === undefined
-      ? ""
-      : ` --concurrency-key ${JSON.stringify(concurrencyKey)}`;
-  return `Run ${JSON.stringify(`omqueue job list --limit ${limit}${state === undefined ? "" : ` --state ${state}`}${concurrencyKeyArgument} --cursor ${nextCursor}`)} or send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "job list", limit, ...(state === undefined ? {} : { state }), ...(concurrencyKey === undefined ? {} : { concurrencyKey }), cursor: nextCursor })} on a new connection to fetch the next older Job page.`;
+  return `Run ${JSON.stringify(`omqueue job list --limit ${limit}${state === undefined ? "" : ` --state ${state}`} --cursor ${nextCursor}`)} or send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "job list", limit, ...(state === undefined ? {} : { state }), cursor: nextCursor })} on a new connection to fetch the next older Job page.`;
 }
 
 function triggerValidationContinuationAction(
@@ -4110,31 +4110,56 @@ async function dispatchOrdinaryRequest(
       request.states,
       request.concurrencyKey,
     );
-    const nextCursor =
-      page.hasMore && page.nextCursor !== undefined
-        ? encodeJobListCursor({
-            schema: 1,
-            operation: "job list",
-            limit,
-            ...(request.states === undefined ? {} : { states: request.states }),
-            ...(request.concurrencyKey === undefined
-              ? {}
-              : { concurrencyKey: request.concurrencyKey }),
-            createdAt: page.nextCursor.createdAt,
-            jobId: page.nextCursor.jobId,
-          })
-        : undefined;
-    result = {
-      jobs: page.jobs,
-      hasMore: page.hasMore,
-      ...(nextCursor === undefined ? {} : { nextCursor }),
-      nextAction: jobListContinuationAction(
-        limit,
-        nextCursor,
-        request.states,
-        request.concurrencyKey,
-      ),
-    };
+    const jobs = [...page.jobs];
+    for (;;) {
+      const last = jobs.at(-1);
+      const hasMore = page.hasMore || jobs.length < page.jobs.length;
+      const nextCursor =
+        hasMore && last !== undefined
+          ? encodeJobListCursor({
+              schema: 1,
+              operation: "job list",
+              limit,
+              ...(request.states === undefined
+                ? {}
+                : { states: request.states }),
+              ...(request.concurrencyKey === undefined
+                ? {}
+                : {
+                    concurrencyKeyHash: hashUtf8(request.concurrencyKey),
+                  }),
+              createdAt: last.createdAt,
+              jobId: last.jobId,
+            })
+          : undefined;
+      const candidate: JobListResponse = {
+        jobs,
+        hasMore,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+        nextAction: jobListContinuationAction(
+          limit,
+          nextCursor,
+          request.states,
+          request.concurrencyKey,
+        ),
+      };
+      const responseBytes = Buffer.byteLength(
+        responseLine({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          result: candidate,
+        }),
+        "utf8",
+      );
+      if (responseBytes <= PROTOCOL_FRAME_BYTES + 1 || jobs.length <= 1) {
+        result = candidate;
+        break;
+      }
+      jobs.pop();
+    }
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
   } else if (request.operation === "job cancel") {

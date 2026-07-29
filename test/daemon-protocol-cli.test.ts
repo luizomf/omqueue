@@ -1347,11 +1347,8 @@ test("Job list exposes compact current state through protocol and real CLI with 
         job.concurrencyKey === "list-resource",
     ),
   );
-  assert.match(filteredJsonBody.nextAction, /--state queued,running/u);
-  assert.match(
-    filteredJsonBody.nextAction,
-    /--concurrency-key \\"list-resource\\"/u,
-  );
+  assert.match(filteredJsonBody.nextAction, /unchanged filters/u);
+  assert.equal(filteredJsonBody.nextAction.includes("list-resource"), false);
 
   const human = await runCommand(
     ["job", "list", "--state", "queued", "--limit", "1"],
@@ -1463,6 +1460,218 @@ test("Job list exposes compact current state through protocol and real CLI with 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("Job list answers the 117-Job serialized playback benchmark through protocol and real CLI", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const executable = join(installation.root, "fixtures", "hold-playback");
+  await mkdir(dirname(executable), { recursive: true, mode: 0o700 });
+  await writeFile(
+    executable,
+    "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+    { mode: 0o755 },
+  );
+  await chmod(executable, 0o755);
+  const concurrencyKey = "omnews-tts-playback";
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable,
+        arguments: [],
+        workingDirectory: installation.root,
+      },
+      concurrencyKey,
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const first = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "playback-benchmark-0",
+    {},
+  );
+  let runningId: string | undefined;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const running = await requestQueueJobList(
+      installation.env,
+      2,
+      undefined,
+      "running",
+      concurrencyKey,
+    );
+    runningId = running.jobs[0]?.jobId;
+    if (runningId !== undefined) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(runningId, first.jobId);
+
+  const submitted = [first.jobId];
+  for (let index = 1; index < 117; index += 1) {
+    const job = await requestQueueTrigger(
+      installation.env,
+      definition.definitionId,
+      `playback-benchmark-${index}`,
+      {},
+    );
+    submitted.push(job.jobId);
+  }
+
+  const running = await requestQueueJobList(
+    installation.env,
+    200,
+    undefined,
+    "running",
+    concurrencyKey,
+  );
+  assert.deepEqual(
+    running.jobs.map((job) => job.jobId),
+    [first.jobId],
+  );
+  const active = await requestQueueJobList(
+    installation.env,
+    200,
+    undefined,
+    "queued,running",
+    concurrencyKey,
+  );
+  assert.equal(active.jobs.length, 117);
+  assert.equal(active.jobs.filter((job) => job.state === "running").length, 1);
+  assert.equal(active.jobs.filter((job) => job.state === "queued").length, 116);
+  assert.deepEqual(
+    new Set(active.jobs.map((job) => job.jobId)),
+    new Set(submitted),
+  );
+
+  const runningCli = await runCommand(
+    [
+      "job",
+      "list",
+      "--state",
+      "running",
+      "--concurrency-key",
+      concurrencyKey,
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(runningCli.code, 0, runningCli.stderr);
+  const runningCliBody = JSON.parse(runningCli.stdout) as {
+    readonly jobs: readonly {
+      readonly jobId: string;
+      readonly state: string;
+    }[];
+  };
+  assert.deepEqual(
+    runningCliBody.jobs.map((job) => ({ jobId: job.jobId, state: job.state })),
+    [{ jobId: first.jobId, state: "running" }],
+  );
+
+  const activeCli = await runCommand(
+    [
+      "job",
+      "list",
+      "--state",
+      "queued,running",
+      "--concurrency-key",
+      concurrencyKey,
+      "--limit",
+      "200",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(activeCli.code, 0, activeCli.stderr);
+  const activeCliBody = JSON.parse(activeCli.stdout) as {
+    readonly jobs: readonly {
+      readonly jobId: string;
+      readonly state: string;
+    }[];
+  };
+  assert.equal(activeCliBody.jobs.length, 117);
+  assert.equal(
+    activeCliBody.jobs.filter((job) => job.state === "running").length,
+    1,
+  );
+  assert.equal(
+    activeCliBody.jobs.filter((job) => job.state === "queued").length,
+    116,
+  );
+
+  for (const job of active.jobs) {
+    await requestQueueJobCancel(installation.env, job.jobId);
+  }
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const remaining = await requestQueueJobList(
+      installation.env,
+      200,
+      undefined,
+      "queued,running,cancel_requested",
+      concurrencyKey,
+    );
+    if (remaining.jobs.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail("playback benchmark Jobs did not finish Cancellation");
+});
+
+test("Job list keeps large captured Concurrency-key pages within the protocol frame", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const concurrencyKey = "k".repeat(300_000);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({ concurrencyKey, retryPolicy: { maxAttempts: 1 } }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const submitted: string[] = [];
+  for (let index = 0; index < 8; index += 1) {
+    const job = await requestQueueTrigger(
+      installation.env,
+      definition.definitionId,
+      `large-concurrency-key-${index}`,
+      {},
+    );
+    submitted.push(job.jobId);
+  }
+
+  const traversed: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await requestQueueJobList(
+      installation.env,
+      8,
+      cursor,
+      undefined,
+      concurrencyKey,
+    );
+    traversed.push(...page.jobs.map((job) => job.jobId));
+    if (page.hasMore) {
+      assert.ok(page.jobs.length > 0 && page.jobs.length < 8);
+      assert.ok(page.nextCursor !== undefined);
+      assert.ok(page.nextCursor.length < 1_000);
+      assert.equal(page.nextAction.includes(concurrencyKey), false);
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== undefined);
+
+  assert.equal(traversed.length, submitted.length);
+  assert.deepEqual(new Set(traversed), new Set(submitted));
 });
 
 test("definition CLI supports apply, inspect, list, revisions, and export operations", async (t) => {

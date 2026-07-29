@@ -678,7 +678,10 @@ returns `PROTOCOL_CURSOR_MISMATCH`. A
 different operation returns `PROTOCOL_CURSOR_INVALID`. Every response includes
 `hasMore` and `nextAction`;
 a partial response also includes `nextCursor`, while a complete response omits
-it and states that no further page is available.
+it and states that no further page is available. A page may contain fewer than
+the effective record limit when necessary to keep the complete response within
+the Queue protocol's frame bound; continuation still returns every older
+matching Job without gaps or duplicates.
 
 ```sh
 omqueue job list [--state <state[,state...]>] [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
