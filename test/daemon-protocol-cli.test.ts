@@ -34,6 +34,7 @@ import {
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
   requestQueueEventCatchUp,
+  requestQueueJobCancel,
   requestQueueJobInspect,
   requestQueueJobList,
   requestQueueScheduleApply,
@@ -593,6 +594,27 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       ),
       code: "PROTOCOL_REQUEST_INVALID",
       requestId: "job-state-type",
+    },
+    ...[
+      { name: "empty", value: "" },
+      { name: "null-byte", value: "invalid\0key" },
+      { name: "unpaired-surrogate", value: "invalid\ud800key" },
+      { name: "non-string", value: 7 },
+    ].map(({ name, value }) => ({
+      name: `invalid Job Concurrency-key filter ${name}`,
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: `job-concurrency-${name}`, operation: "job list", concurrencyKey: value })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: `job-concurrency-${name}`,
+    })),
+    {
+      name: "unknown Job list field",
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: "job-list-unknown", operation: "job list", concurrency_key: "key" })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: "job-list-unknown",
     },
     {
       name: "missing newline",
@@ -1189,10 +1211,13 @@ test("Job list exposes compact current state through protocol and real CLI with 
     1,
     undefined,
     "running,queued,queued",
+    "list-resource",
   );
   assert.ok(
     normalizedFilter.jobs.every(
-      (job) => job.state === "queued" || job.state === "running",
+      (job) =>
+        (job.state === "queued" || job.state === "running") &&
+        job.concurrencyKey === "list-resource",
     ),
   );
   assert.ok(normalizedFilter.nextCursor !== undefined);
@@ -1201,6 +1226,7 @@ test("Job list exposes compact current state through protocol and real CLI with 
     1,
     normalizedFilter.nextCursor,
     "queued,running",
+    "list-resource",
   );
   assert.equal(equivalentContinuation.jobs.length, 1);
   await assert.rejects(
@@ -1209,6 +1235,19 @@ test("Job list exposes compact current state through protocol and real CLI with 
       1,
       normalizedFilter.nextCursor,
       "failed",
+      "list-resource",
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH",
+  );
+  await assert.rejects(
+    requestQueueJobList(
+      installation.env,
+      1,
+      normalizedFilter.nextCursor,
+      "queued,running",
+      "different-resource",
     ),
     (error: unknown) =>
       isQueueDiagnosticError(error) &&
@@ -1222,6 +1261,15 @@ test("Job list exposes compact current state through protocol and real CLI with 
   );
   assert.deepEqual(emptyFiltered.jobs, []);
   assert.equal(emptyFiltered.hasMore, false);
+  const unmatchedKey = await requestQueueJobList(
+    installation.env,
+    50,
+    undefined,
+    undefined,
+    "unmatched-valid-key",
+  );
+  assert.deepEqual(unmatchedKey.jobs, []);
+  assert.equal(unmatchedKey.hasMore, false);
 
   await assert.rejects(
     requestQueueJobList(installation.env, 1, first.nextCursor),
@@ -1276,6 +1324,8 @@ test("Job list exposes compact current state through protocol and real CLI with 
       "list",
       "--state",
       "running,queued,queued",
+      "--concurrency-key",
+      "list-resource",
       "--limit",
       "2",
       "--json",
@@ -1284,15 +1334,21 @@ test("Job list exposes compact current state through protocol and real CLI with 
   );
   assert.equal(filteredJson.code, 0, filteredJson.stderr);
   const filteredJsonBody = JSON.parse(filteredJson.stdout) as {
-    readonly jobs: readonly { readonly state: string }[];
+    readonly jobs: readonly {
+      readonly state: string;
+      readonly concurrencyKey: string | null;
+    }[];
     readonly nextAction: string;
   };
   assert.ok(
     filteredJsonBody.jobs.every(
-      (job) => job.state === "queued" || job.state === "running",
+      (job) =>
+        (job.state === "queued" || job.state === "running") &&
+        job.concurrencyKey === "list-resource",
     ),
   );
-  assert.match(filteredJsonBody.nextAction, /--state queued,running/u);
+  assert.match(filteredJsonBody.nextAction, /unchanged filters/u);
+  assert.equal(filteredJsonBody.nextAction.includes("list-resource"), false);
 
   const human = await runCommand(
     ["job", "list", "--state", "queued", "--limit", "1"],
@@ -1305,6 +1361,18 @@ test("Job list exposes compact current state through protocol and real CLI with 
   assert.match(human.stdout, /Inspect: omqueue job inspect [0-9a-f-]+/u);
   assert.match(human.stdout, /Has more: true/u);
   assert.match(human.stdout, /Next action:/u);
+  const unmatchedCli = await runCommand(
+    ["job", "list", "--concurrency-key", "unmatched-valid-key", "--json"],
+    installation.env,
+  );
+  assert.equal(unmatchedCli.code, 0, unmatchedCli.stderr);
+  const unmatchedCliBody = JSON.parse(unmatchedCli.stdout) as {
+    readonly jobs: readonly unknown[];
+    readonly hasMore: boolean;
+  };
+  assert.deepEqual(unmatchedCliBody.jobs, []);
+  assert.equal(unmatchedCliBody.hasMore, false);
+
   for (const invalidState of ["", "queued,", "Queued", "queued, running"]) {
     const invalid = await runCommand(
       ["job", "list", "--state", invalidState, "--json"],
@@ -1317,7 +1385,45 @@ test("Job list exposes compact current state through protocol and real CLI with 
     assert.equal(invalidBody.error.code, "PROTOCOL_REQUEST_INVALID");
     assert.match(invalidBody.error.nextAction, /exact tokens|exact lowercase/u);
   }
+  for (const invalidKey of [""]) {
+    const invalid = await runCommand(
+      ["job", "list", "--concurrency-key", invalidKey, "--json"],
+      installation.env,
+    );
+    assert.equal(invalid.code, 2);
+    const invalidBody = JSON.parse(invalid.stderr) as {
+      readonly error: { readonly code: string };
+    };
+    assert.equal(invalidBody.error.code, "PROTOCOL_REQUEST_INVALID");
+  }
 
+  for (;;) {
+    const active = await requestQueueJobList(
+      installation.env,
+      200,
+      undefined,
+      "queued,running,cancel_requested",
+      "list-resource",
+    );
+    if (active.jobs.length === 0) break;
+    for (let index = 0; index < active.jobs.length; index += 10) {
+      await Promise.all(
+        active.jobs.slice(index, index + 10).map(async (job) => {
+          try {
+            await requestQueueJobCancel(installation.env, job.jobId);
+          } catch (error) {
+            if (
+              !isQueueDiagnosticError(error) ||
+              error.diagnostic.code !== "JOB_CANCELLATION_NOT_ACTIVE"
+            ) {
+              throw error;
+            }
+          }
+        }),
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
   await stopDaemon(daemon);
   const additiveResult = {
     ...defaultPage,
@@ -1354,6 +1460,218 @@ test("Job list exposes compact current state through protocol and real CLI with 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("Job list answers the 117-Job serialized playback benchmark through protocol and real CLI", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const executable = join(installation.root, "fixtures", "hold-playback");
+  await mkdir(dirname(executable), { recursive: true, mode: 0o700 });
+  await writeFile(
+    executable,
+    "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+    { mode: 0o755 },
+  );
+  await chmod(executable, 0o755);
+  const concurrencyKey = "omnews-tts-playback";
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable,
+        arguments: [],
+        workingDirectory: installation.root,
+      },
+      concurrencyKey,
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const first = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "playback-benchmark-0",
+    {},
+  );
+  let runningId: string | undefined;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const running = await requestQueueJobList(
+      installation.env,
+      2,
+      undefined,
+      "running",
+      concurrencyKey,
+    );
+    runningId = running.jobs[0]?.jobId;
+    if (runningId !== undefined) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(runningId, first.jobId);
+
+  const submitted = [first.jobId];
+  for (let index = 1; index < 117; index += 1) {
+    const job = await requestQueueTrigger(
+      installation.env,
+      definition.definitionId,
+      `playback-benchmark-${index}`,
+      {},
+    );
+    submitted.push(job.jobId);
+  }
+
+  const running = await requestQueueJobList(
+    installation.env,
+    200,
+    undefined,
+    "running",
+    concurrencyKey,
+  );
+  assert.deepEqual(
+    running.jobs.map((job) => job.jobId),
+    [first.jobId],
+  );
+  const active = await requestQueueJobList(
+    installation.env,
+    200,
+    undefined,
+    "queued,running",
+    concurrencyKey,
+  );
+  assert.equal(active.jobs.length, 117);
+  assert.equal(active.jobs.filter((job) => job.state === "running").length, 1);
+  assert.equal(active.jobs.filter((job) => job.state === "queued").length, 116);
+  assert.deepEqual(
+    new Set(active.jobs.map((job) => job.jobId)),
+    new Set(submitted),
+  );
+
+  const runningCli = await runCommand(
+    [
+      "job",
+      "list",
+      "--state",
+      "running",
+      "--concurrency-key",
+      concurrencyKey,
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(runningCli.code, 0, runningCli.stderr);
+  const runningCliBody = JSON.parse(runningCli.stdout) as {
+    readonly jobs: readonly {
+      readonly jobId: string;
+      readonly state: string;
+    }[];
+  };
+  assert.deepEqual(
+    runningCliBody.jobs.map((job) => ({ jobId: job.jobId, state: job.state })),
+    [{ jobId: first.jobId, state: "running" }],
+  );
+
+  const activeCli = await runCommand(
+    [
+      "job",
+      "list",
+      "--state",
+      "queued,running",
+      "--concurrency-key",
+      concurrencyKey,
+      "--limit",
+      "200",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(activeCli.code, 0, activeCli.stderr);
+  const activeCliBody = JSON.parse(activeCli.stdout) as {
+    readonly jobs: readonly {
+      readonly jobId: string;
+      readonly state: string;
+    }[];
+  };
+  assert.equal(activeCliBody.jobs.length, 117);
+  assert.equal(
+    activeCliBody.jobs.filter((job) => job.state === "running").length,
+    1,
+  );
+  assert.equal(
+    activeCliBody.jobs.filter((job) => job.state === "queued").length,
+    116,
+  );
+
+  for (const job of active.jobs) {
+    await requestQueueJobCancel(installation.env, job.jobId);
+  }
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const remaining = await requestQueueJobList(
+      installation.env,
+      200,
+      undefined,
+      "queued,running,cancel_requested",
+      concurrencyKey,
+    );
+    if (remaining.jobs.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail("playback benchmark Jobs did not finish Cancellation");
+});
+
+test("Job list keeps large captured Concurrency-key pages within the protocol frame", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const concurrencyKey = "k".repeat(300_000);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({ concurrencyKey, retryPolicy: { maxAttempts: 1 } }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const submitted: string[] = [];
+  for (let index = 0; index < 8; index += 1) {
+    const job = await requestQueueTrigger(
+      installation.env,
+      definition.definitionId,
+      `large-concurrency-key-${index}`,
+      {},
+    );
+    submitted.push(job.jobId);
+  }
+
+  const traversed: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await requestQueueJobList(
+      installation.env,
+      8,
+      cursor,
+      undefined,
+      concurrencyKey,
+    );
+    traversed.push(...page.jobs.map((job) => job.jobId));
+    if (page.hasMore) {
+      assert.ok(page.jobs.length > 0 && page.jobs.length < 8);
+      assert.ok(page.nextCursor !== undefined);
+      assert.ok(page.nextCursor.length < 1_000);
+      assert.equal(page.nextAction.includes(concurrencyKey), false);
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== undefined);
+
+  assert.equal(traversed.length, submitted.length);
+  assert.deepEqual(new Set(traversed), new Set(submitted));
 });
 
 test("definition CLI supports apply, inspect, list, revisions, and export operations", async (t) => {

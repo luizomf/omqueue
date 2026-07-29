@@ -372,6 +372,7 @@ interface ProtocolJobListRequest {
   readonly limit?: number;
   readonly cursor?: string;
   readonly states?: readonly JobState[];
+  readonly concurrencyKey?: string;
 }
 
 interface ProtocolJobInspectRequest {
@@ -634,6 +635,7 @@ interface JobListCursorPayload {
   readonly operation: "job list";
   readonly limit: number;
   readonly states?: readonly JobState[];
+  readonly concurrencyKeyHash?: string;
   readonly createdAt: string;
   readonly jobId: string;
 }
@@ -2209,6 +2211,30 @@ export function normalizeJobStateFilter(value: unknown): readonly JobState[] {
   return PUBLIC_JOB_STATES.filter((state) => stateSet.has(state));
 }
 
+export function normalizeConcurrencyKeyFilter(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.includes("\0") ||
+    !isWellFormedUnicode(value)
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Concurrency-key filter is invalid.",
+        {
+          path: "/concurrencyKey",
+          reason:
+            "expected a non-empty, well-formed Unicode string without null bytes",
+        },
+        "Set '/concurrencyKey' to the exact literal Concurrency key captured by a Job Definition revision.",
+      ),
+      undefined,
+    );
+  }
+  return value;
+}
+
 function sameJobStates(
   first: readonly JobState[] | undefined,
   second: readonly JobState[] | undefined,
@@ -2229,6 +2255,7 @@ function assertJobListCursor(
   cursorText: string,
   limit: number,
   states: readonly JobState[] | undefined,
+  concurrencyKey: string | undefined,
 ): JobListCursorPayload {
   const cursor = decodeCursor(cursorText);
   if (
@@ -2268,7 +2295,28 @@ function assertJobListCursor(
       undefined,
     );
   }
-  if (cursor.limit !== limit || !sameJobStates(cursor.states, states)) {
+  if (
+    cursor.concurrencyKeyHash !== undefined &&
+    (typeof cursor.concurrencyKeyHash !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(cursor.concurrencyKeyHash))
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Job cursor contains an invalid Concurrency-key filter binding.",
+        { path: "/cursor" },
+        "Restart Job list without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  const concurrencyKeyHash =
+    concurrencyKey === undefined ? undefined : hashUtf8(concurrencyKey);
+  if (
+    cursor.limit !== limit ||
+    !sameJobStates(cursor.states, states) ||
+    cursor.concurrencyKeyHash !== concurrencyKeyHash
+  ) {
     throw requestError(
       protocolError(
         "PROTOCOL_CURSOR_MISMATCH",
@@ -2280,8 +2328,10 @@ function assertJobListCursor(
           cursorStates:
             (cursor.states as readonly JobState[] | undefined)?.join(",") ?? "",
           requestedStates: states?.join(",") ?? "",
+          concurrencyKeyMatches:
+            cursor.concurrencyKeyHash === concurrencyKeyHash,
         },
-        "Repeat Job list with the same effective limit and complete state set used when the cursor was issued.",
+        "Repeat Job list with the same effective limit, complete state set, and exact Concurrency key used when the cursor was issued.",
       ),
       undefined,
     );
@@ -2306,6 +2356,7 @@ function assertJobListCursor(
     operation: "job list",
     limit,
     ...(states === undefined ? {} : { states }),
+    ...(concurrencyKeyHash === undefined ? {} : { concurrencyKeyHash }),
     createdAt: cursor.createdAt,
     jobId: cursor.jobId,
   };
@@ -2317,12 +2368,23 @@ function parseJobListRequest(
 ): ProtocolJobListRequest {
   strictUnknownRootFields(
     parsed,
-    ["protocolVersion", "requestId", "operation", "limit", "cursor", "state"],
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "limit",
+      "cursor",
+      "state",
+      "concurrencyKey",
+    ],
     requestId,
   );
   const limit = parseLimit(parsed.limit, "/limit");
   const states = Object.hasOwn(parsed, "state")
     ? normalizeJobStateFilter(parsed.state)
+    : undefined;
+  const concurrencyKey = Object.hasOwn(parsed, "concurrencyKey")
+    ? normalizeConcurrencyKeyFilter(parsed.concurrencyKey)
     : undefined;
   let cursor: string | undefined;
   if (Object.hasOwn(parsed, "cursor")) {
@@ -2338,7 +2400,7 @@ function parseJobListRequest(
       );
     }
     cursor = encodeJobListCursor(
-      assertJobListCursor(parsed.cursor, limit, states),
+      assertJobListCursor(parsed.cursor, limit, states, concurrencyKey),
     );
   }
   return {
@@ -2347,6 +2409,7 @@ function parseJobListRequest(
     limit,
     ...(cursor === undefined ? {} : { cursor }),
     ...(states === undefined ? {} : { states }),
+    ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
     ...(requestId === undefined ? {} : { requestId }),
   };
 }
@@ -3241,9 +3304,13 @@ function jobListContinuationAction(
   limit: number,
   nextCursor: string | undefined,
   states: readonly JobState[] | undefined,
+  concurrencyKey: string | undefined,
 ): string {
   if (nextCursor === undefined) {
     return "No further 'job list' page is available; this result is complete.";
+  }
+  if (concurrencyKey !== undefined) {
+    return `Repeat the same Job list query with unchanged filters and effective limit ${limit}, adding cursor ${JSON.stringify(nextCursor)}, to fetch the next older Job page.`;
   }
   const state = states?.join(",");
   return `Run ${JSON.stringify(`omqueue job list --limit ${limit}${state === undefined ? "" : ` --state ${state}`} --cursor ${nextCursor}`)} or send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "job list", limit, ...(state === undefined ? {} : { state }), cursor: nextCursor })} on a new connection to fetch the next older Job page.`;
@@ -4041,24 +4108,58 @@ async function dispatchOrdinaryRequest(
         ? undefined
         : { createdAt: cursor.createdAt, jobId: cursor.jobId },
       request.states,
+      request.concurrencyKey,
     );
-    const nextCursor =
-      page.hasMore && page.nextCursor !== undefined
-        ? encodeJobListCursor({
-            schema: 1,
-            operation: "job list",
-            limit,
-            ...(request.states === undefined ? {} : { states: request.states }),
-            createdAt: page.nextCursor.createdAt,
-            jobId: page.nextCursor.jobId,
-          })
-        : undefined;
-    result = {
-      jobs: page.jobs,
-      hasMore: page.hasMore,
-      ...(nextCursor === undefined ? {} : { nextCursor }),
-      nextAction: jobListContinuationAction(limit, nextCursor, request.states),
-    };
+    const jobs = [...page.jobs];
+    for (;;) {
+      const last = jobs.at(-1);
+      const hasMore = page.hasMore || jobs.length < page.jobs.length;
+      const nextCursor =
+        hasMore && last !== undefined
+          ? encodeJobListCursor({
+              schema: 1,
+              operation: "job list",
+              limit,
+              ...(request.states === undefined
+                ? {}
+                : { states: request.states }),
+              ...(request.concurrencyKey === undefined
+                ? {}
+                : {
+                    concurrencyKeyHash: hashUtf8(request.concurrencyKey),
+                  }),
+              createdAt: last.createdAt,
+              jobId: last.jobId,
+            })
+          : undefined;
+      const candidate: JobListResponse = {
+        jobs,
+        hasMore,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+        nextAction: jobListContinuationAction(
+          limit,
+          nextCursor,
+          request.states,
+          request.concurrencyKey,
+        ),
+      };
+      const responseBytes = Buffer.byteLength(
+        responseLine({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          result: candidate,
+        }),
+        "utf8",
+      );
+      if (responseBytes <= PROTOCOL_FRAME_BYTES + 1 || jobs.length <= 1) {
+        result = candidate;
+        break;
+      }
+      jobs.pop();
+    }
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
   } else if (request.operation === "job cancel") {
@@ -6763,6 +6864,7 @@ export async function requestQueueJobList(
   limit?: number,
   cursor?: string,
   state?: string,
+  concurrencyKey?: string,
 ): Promise<JobListResponse> {
   return requestWithShape<JobListResponse>(
     env,
@@ -6772,6 +6874,7 @@ export async function requestQueueJobList(
       ...(limit === undefined ? {} : { limit }),
       ...(cursor === undefined ? {} : { cursor }),
       ...(state === undefined ? {} : { state }),
+      ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
     },
     isJobListResponse,
   );
