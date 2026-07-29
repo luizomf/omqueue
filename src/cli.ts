@@ -40,6 +40,7 @@ import {
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
   openQueueEventWatch,
+  normalizeConcurrencyKeyFilter,
   normalizeJobStateFilter,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
@@ -341,11 +342,12 @@ Commands:
   "job list": `Discover recent Jobs newest first without replaying Queue events.
 
 Usage:
-  omqueue job list [--state <state[,state...]>] [--limit <count>]
-      [--cursor <cursor>] [--json]
+  omqueue job list [--state <state[,state...]>]
+      [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
 
 States: queued, running, retry_wait, succeeded, failed, cancel_requested,
   cancelled, unknown.
+Filters combine with AND semantics; multiple states use OR semantics.
 Use 'omqueue job inspect <job-id>' for Attempt, Output, and Result details.
 `,
   "job inspect": `Show structured Job history and artifact references.
@@ -1585,6 +1587,7 @@ async function runJobList(
   let limit = 50;
   let cursor: string | undefined;
   let state: string | undefined;
+  let concurrencyKey: string | undefined;
   for (let index = 2; index < positional.length; index += 1) {
     const argument = positional[index];
     const value = positional[index + 1];
@@ -1599,12 +1602,23 @@ async function runJobList(
       cursor = value;
     } else if (argument === "--state" && state === undefined) {
       state = normalizeJobStateFilter(value).join(",");
+    } else if (
+      argument === "--concurrency-key" &&
+      concurrencyKey === undefined
+    ) {
+      concurrencyKey = normalizeConcurrencyKeyFilter(value);
     } else {
       throw usageDiagnostic("job list");
     }
     index += 1;
   }
-  const response = await requestQueueJobList(context.env, limit, cursor, state);
+  const response = await requestQueueJobList(
+    context.env,
+    limit,
+    cursor,
+    state,
+    concurrencyKey,
+  );
   if (json) {
     renderJson(context.io, {
       ok: true,

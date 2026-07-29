@@ -917,6 +917,7 @@ export interface QueueState {
     limit: number,
     cursor?: JobListCursor,
     states?: readonly JobState[],
+    concurrencyKey?: string,
   ): JobListPage;
   inspectJob(jobId: string): JobInspection;
   retryJob(
@@ -3868,6 +3869,9 @@ export function openQueueState(
       :state0 IS NULL OR
       state IN (:state0, :state1, :state2, :state3, :state4, :state5, :state6, :state7)
     ) AND (
+      :concurrencyKey IS NULL OR
+      json_extract(definition_snapshot_json, '$.concurrencyKey') = :concurrencyKey
+    ) AND (
       :createdAt IS NULL OR
       created_at < :createdAt OR
       (created_at = :createdAt AND job_id < :jobId)
@@ -6757,7 +6761,7 @@ export function openQueueState(
         );
       }
     },
-    listJobs(limit, cursor, states) {
+    listJobs(limit, cursor, states, concurrencyKey) {
       const safeLimit = Math.min(limit, 200);
       if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
         throw new QueueDiagnosticError({
@@ -6792,9 +6796,24 @@ export function openQueueState(
       const normalizedStates = [
         ...new Set(states?.map((state) => parseJobState(state)) ?? []),
       ];
+      if (
+        concurrencyKey !== undefined &&
+        (concurrencyKey.length === 0 ||
+          concurrencyKey.includes("\0") ||
+          !isWellFormedUnicode(concurrencyKey))
+      ) {
+        throw new QueueDiagnosticError({
+          code: "JOB_LIST_INVALID_FILTER",
+          message: "Invalid Concurrency-key filter.",
+          evidence: { concurrencyKeyValid: false },
+          nextAction:
+            "Use a non-empty, well-formed Unicode Concurrency key without null bytes, or omit the filter.",
+        });
+      }
       const rows = listJobsSql.all({
         createdAt: cursor?.createdAt ?? null,
         jobId: cursor?.jobId ?? null,
+        concurrencyKey: concurrencyKey ?? null,
         state0: normalizedStates[0] ?? null,
         state1: normalizedStates[1] ?? null,
         state2: normalizedStates[2] ?? null,

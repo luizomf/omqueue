@@ -640,6 +640,7 @@ event catch-up remains ascending lifecycle replay.
   "requestId": "job-list-1",
   "operation": "job list",
   "state": "queued,running",
+  "concurrencyKey": "omnews-tts-playback",
   "limit": 50,
   "cursor": "server-issued-opaque-cursor"
 }
@@ -651,8 +652,13 @@ canonical order, are `queued`, `running`, `retry_wait`, `succeeded`, `failed`,
 `cancel_requested`, `cancelled`, and `unknown`. Multiple states use OR
 semantics; duplicate and reordered tokens normalize to that canonical order.
 Whitespace, empty input or segments, separators at either end, case variants,
-unknown tokens, and non-string values fail strictly. An empty matching result is
-a successful complete page. The limit defaults to 50 and is capped at 200. Each compact row contains exactly `jobId`, current public `state`, immutable
+unknown tokens, and non-string values fail strictly. Optional `concurrencyKey`
+performs exact literal matching against the key captured in each Job's immutable
+Definition snapshot. It must be a non-empty, well-formed Unicode string without
+null bytes. A valid key with no matches succeeds with an empty complete page.
+Concurrency-key and state filters use AND semantics; multiple states retain OR
+semantics. An empty matching result is a successful complete page. The limit
+defaults to 50 and is capped at 200. Each compact row contains exactly `jobId`, current public `state`, immutable
 `createdAt`, `queuedAt`, captured `definitionId`, captured
 `definitionRevision`, captured `concurrencyKey` (including explicit `null`), and
 `origin: { "kind": "manual" | "schedule" }`. Trigger input, command
@@ -665,22 +671,25 @@ Each page reevaluates the requested current states at request time; filtered
 membership is not frozen or persisted. A Job may therefore enter or leave the
 matching set between pages. The immutable creation-time and identity anchor
 still prevents newer Jobs from shifting older traversal. Cursors are bound to
-`job list`, the normalized complete state set, and the effective limit.
-Equivalent reordered or duplicated sets may continue the same cursor; a
-genuinely changed state set or limit returns `PROTOCOL_CURSOR_MISMATCH`. A
+`job list`, the exact Concurrency key when present, the normalized complete
+state set, and the effective limit. Equivalent reordered or duplicated state
+sets may continue the same cursor; a genuinely changed key, state set, or limit
+returns `PROTOCOL_CURSOR_MISMATCH`. A
 different operation returns `PROTOCOL_CURSOR_INVALID`. Every response includes
 `hasMore` and `nextAction`;
 a partial response also includes `nextCursor`, while a complete response omits
 it and states that no further page is available.
 
 ```sh
-omqueue job list [--state <state[,state...]>] [--limit <count>] [--cursor <cursor>] [--json]
+omqueue job list [--state <state[,state...]>] [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
 ```
 
 Human output gives `omqueue job inspect <job-id>` for every row. Explicit
 `--json` emits the stable compact fields and continuation metadata. Neither form
-uses TTY-dependent presentation or opens a pager. Concurrency-key filtering is
-intentionally deferred to its separate delivery slice.
+uses TTY-dependent presentation or opens a pager. For example,
+`omqueue job list --state running --concurrency-key omnews-tts-playback --json`
+identifies the current playback Job without Queue-event replay or per-candidate
+inspection.
 
 ## Automatic Retry and Dead Letters
 

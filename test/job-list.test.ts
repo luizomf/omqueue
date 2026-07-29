@@ -153,6 +153,110 @@ test("SQLite Job list filters current state with OR semantics", async (t) => {
   );
 });
 
+test("SQLite Job list filters the exact captured Concurrency key with state AND semantics", async (t) => {
+  const clock = new ControlledClock(new Date("2026-07-29T11:30:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const playback = domain.state.applyDefinition(
+    definitionDocument("omnews-tts-playback"),
+  );
+  const similar = domain.state.applyDefinition(
+    definitionDocument("omnews-tts-playback-other"),
+  );
+  domain.state.enableDefinition(playback.definitionId);
+  domain.state.enableDefinition(similar.definitionId);
+
+  const playbackIds: string[] = [];
+  for (let index = 0; index < 117; index += 1) {
+    playbackIds.push(
+      acceptedJobId(
+        domain.state.triggerJob(
+          playback.definitionId,
+          `playback-${index}`,
+          null,
+        ),
+      ),
+    );
+  }
+  const running = domain.state.claimNextQueuedJob();
+  assert.ok(running !== undefined);
+
+  assert.deepEqual(
+    domain.state
+      .listJobs(200, undefined, ["running"], "omnews-tts-playback")
+      .jobs.map((job) => job.jobId),
+    [running.jobId],
+  );
+  const active = domain.state.listJobs(
+    200,
+    undefined,
+    ["queued", "running"],
+    "omnews-tts-playback",
+  );
+  assert.equal(active.jobs.length, 117);
+  assert.deepEqual(
+    new Set(active.jobs.map((job) => job.jobId)),
+    new Set(playbackIds),
+  );
+  const similarId = acceptedJobId(
+    domain.state.triggerJob(similar.definitionId, "similar-key", null),
+  );
+  assert.ok(domain.state.claimNextQueuedJob() !== undefined);
+  assert.equal(
+    domain.state
+      .listJobs(200, undefined, undefined, "omnews-tts-playback")
+      .jobs.some((job) => job.jobId === similarId),
+    false,
+  );
+  assert.deepEqual(
+    domain.state.listJobs(50, undefined, undefined, "unmatched-valid-key"),
+    { jobs: [], hasMore: false, nextCursor: undefined },
+  );
+  for (const invalidKey of ["", "invalid\0key", "invalid\ud800key"]) {
+    assert.throws(
+      () => domain.state.listJobs(50, undefined, undefined, invalidKey),
+      (error: unknown) =>
+        error instanceof Error &&
+        "diagnostic" in error &&
+        (error as { readonly diagnostic: { readonly code: string } }).diagnostic
+          .code === "JOB_LIST_INVALID_FILTER",
+    );
+  }
+
+  domain.state.disableDefinition(playback.definitionId);
+  const revised = domain.state.applyDefinition({
+    ...definitionDocument("revised-key"),
+    definitionId: playback.definitionId,
+    baseRevision: 1,
+  });
+  assert.equal(revised.revision, 2);
+  domain.state.enableDefinition(playback.definitionId);
+  const revisedJob = acceptedJobId(
+    domain.state.triggerJob(playback.definitionId, "revised-job", null),
+  );
+  assert.equal(
+    domain.state
+      .listJobs(200, undefined, undefined, "omnews-tts-playback")
+      .jobs.some((job) => job.jobId === revisedJob),
+    false,
+  );
+  assert.equal(
+    domain.state.listJobs(200, undefined, undefined, "omnews-tts-playback").jobs
+      .length,
+    117,
+  );
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, undefined, "revised-key")
+      .jobs.map((job) => job.jobId),
+    [revisedJob],
+  );
+});
+
 test("SQLite Job list covers every public state and reevaluates membership between pages", async (t) => {
   const clock = new ControlledClock(new Date("2026-07-29T12:00:00.000Z"));
   const domain = await createDomain(clock);
