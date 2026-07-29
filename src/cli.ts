@@ -34,6 +34,7 @@ import {
   requestQueueExecutionHoldRelease,
   requestQueueJobCancel,
   requestQueueJobInspect,
+  requestQueueJobList,
   requestQueueJobRetry,
   requestQueueOutputRead,
   requestQueueDefinitionList,
@@ -330,10 +331,18 @@ Usage:
   omqueue job <command> [options]
 
 Commands:
+  list             Discover recent Jobs
   inspect          Show Job, Attempt, Output, and Result evidence
   cancel           Request durable Cancellation
   retry            Add one Manual Retry Attempt
   execution-hold   Manage an uncertainty fence
+`,
+  "job list": `Discover recent Jobs newest first without replaying Queue events.
+
+Usage:
+  omqueue job list [--limit <count>] [--cursor <cursor>] [--json]
+
+Use 'omqueue job inspect <job-id>' for Attempt, Output, and Result details.
 `,
   "job inspect": `Show structured Job history and artifact references.
 
@@ -1564,6 +1573,39 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   }
 }
 
+async function runJobList(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const page = parseSchedulePageArguments(positional, 2);
+  const response = await requestQueueJobList(
+    context.env,
+    page.limit,
+    page.cursor,
+  );
+  if (json) {
+    renderJson(context.io, {
+      ok: true,
+      operation: "job list",
+      ...response,
+    });
+    return 0;
+  }
+  for (const job of response.jobs) {
+    context.io.stdout.write(
+      `Job ${job.jobId}: state=${job.state} createdAt=${job.createdAt} queuedAt=${job.queuedAt} definition=${job.definitionId}@${job.definitionRevision} concurrencyKey=${job.concurrencyKey === null ? "null" : JSON.stringify(job.concurrencyKey)} origin=${job.origin.kind}\n`,
+    );
+    context.io.stdout.write(`  Inspect: omqueue job inspect ${job.jobId}\n`);
+  }
+  context.io.stdout.write(`Has more: ${response.hasMore}\n`);
+  if (response.nextCursor !== undefined) {
+    context.io.stdout.write(`Next cursor: ${response.nextCursor}\n`);
+  }
+  context.io.stdout.write(`Next action: ${response.nextAction}\n`);
+  return 0;
+}
+
 async function runJobInspect(
   positional: readonly string[],
   context: CliContext,
@@ -2333,6 +2375,14 @@ export async function runCli(
 
     if (positional.length >= 1 && positional[0] === "watch") {
       return await runWatch(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "job" &&
+      positional[1] === "list"
+    ) {
+      return await runJobList(positional, context, json);
     }
 
     if (

@@ -174,6 +174,28 @@ export interface DefinitionListCursor {
   readonly lastDefinitionId: string;
 }
 
+export interface JobListItem {
+  readonly jobId: string;
+  readonly state: JobState;
+  readonly createdAt: string;
+  readonly queuedAt: string;
+  readonly definitionId: string;
+  readonly definitionRevision: number;
+  readonly concurrencyKey: string | null;
+  readonly origin: { readonly kind: "manual" | "schedule" };
+}
+
+export interface JobListCursor {
+  readonly createdAt: string;
+  readonly jobId: string;
+}
+
+export interface JobListPage {
+  readonly jobs: readonly JobListItem[];
+  readonly hasMore: boolean;
+  readonly nextCursor: JobListCursor | undefined;
+}
+
 export interface DefinitionRevisionsCursor {
   readonly lastRevision: number;
 }
@@ -491,6 +513,17 @@ interface JobRow {
   readonly created_at: string;
   readonly queued_at: string;
   readonly trigger_input_json: string;
+  readonly definition_snapshot_json: string;
+}
+
+interface JobListRow {
+  readonly job_id: string;
+  readonly definition_id: string;
+  readonly definition_revision: number;
+  readonly schedule_id: string | null;
+  readonly state: string;
+  readonly created_at: string;
+  readonly queued_at: string;
   readonly definition_snapshot_json: string;
 }
 
@@ -880,6 +913,7 @@ export interface QueueState {
     input: unknown,
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
+  listJobs(limit: number, cursor?: JobListCursor): JobListPage;
   inspectJob(jobId: string): JobInspection;
   retryJob(
     jobId: string,
@@ -3815,6 +3849,26 @@ export function openQueueState(
     )
   `);
 
+  const listJobsSql = database.prepare(`
+    SELECT
+      job_id,
+      definition_id,
+      definition_revision,
+      schedule_id,
+      state,
+      created_at,
+      queued_at,
+      definition_snapshot_json
+    FROM jobs
+    WHERE (
+      :createdAt IS NULL OR
+      created_at < :createdAt OR
+      (created_at = :createdAt AND job_id < :jobId)
+    )
+    ORDER BY created_at DESC, job_id DESC
+    LIMIT :limit
+  `);
+
   const inspectJobSql = database.prepare(`
     SELECT
       j.job_id,
@@ -6695,6 +6749,62 @@ export function openQueueState(
           "Stop external SQLite writers, verify Queue storage health, then retry the same Trigger with the same Idempotency key.",
         );
       }
+    },
+    listJobs(limit, cursor) {
+      const safeLimit = Math.min(limit, 200);
+      if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
+        throw new QueueDiagnosticError({
+          code: "JOB_LIST_INVALID_CURSOR",
+          message: "Invalid Job list limit or cursor.",
+          evidence: { limit },
+          nextAction: "Use a positive integer limit between 1 and 200.",
+        });
+      }
+      if (
+        cursor !== undefined &&
+        (typeof cursor.jobId !== "string" ||
+          cursor.jobId.length === 0 ||
+          parseExactUtcInstant(cursor.createdAt, "jobList/cursor/createdAt") !==
+            cursor.createdAt)
+      ) {
+        throw new QueueDiagnosticError({
+          code: "JOB_LIST_INVALID_CURSOR",
+          message: "Invalid Job list cursor anchor.",
+          evidence: { limit },
+          nextAction: "Restart Job list without the invalid cursor.",
+        });
+      }
+      const rows = listJobsSql.all({
+        createdAt: cursor?.createdAt ?? null,
+        jobId: cursor?.jobId ?? null,
+        limit: safeLimit + 1,
+      }) as unknown as JobListRow[];
+      const hasMore = rows.length > safeLimit;
+      if (hasMore) rows.pop();
+      const jobs = rows.map((row): JobListItem => {
+        const snapshot = parseDefinitionApplyPayload(
+          parseJsonText(row.definition_snapshot_json, "job/definitionSnapshot"),
+        );
+        return {
+          jobId: row.job_id,
+          state: parseJobState(row.state),
+          createdAt: parseExactUtcInstant(row.created_at, "job/createdAt"),
+          queuedAt: parseExactUtcInstant(row.queued_at, "job/queuedAt"),
+          definitionId: row.definition_id,
+          definitionRevision: row.definition_revision,
+          concurrencyKey: snapshot.concurrencyKey ?? null,
+          origin: { kind: row.schedule_id === null ? "manual" : "schedule" },
+        };
+      });
+      const last = jobs.at(-1);
+      return {
+        jobs,
+        hasMore,
+        nextCursor:
+          hasMore && last !== undefined
+            ? { createdAt: last.createdAt, jobId: last.jobId }
+            : undefined,
+      };
     },
     inspectJob(jobId) {
       if (typeof jobId !== "string" || jobId.length === 0) {
