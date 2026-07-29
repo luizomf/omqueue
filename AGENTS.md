@@ -73,17 +73,19 @@ Workflow and business meaning opaque.
 
 ### Sources of truth
 
-- GitHub Issues hold the frozen parent contract and executable delivery units.
-- `docs/spec.md` defines the observable product contract when present.
+- `docs/spec.md` is the living, versioned observable product contract.
+- GitHub Issues preserve approved baselines, amendments, discussion, and
+  executable delivery units.
 - `CONTEXT.md` defines canonical domain language and boundaries.
 - `docs/adr/` contains accepted architecture decisions.
 - `docs/agents/` configures tracker, labels, and domain-document discovery.
 - Current source, migrations, and tests establish integrated behavior already
   delivered under the approved contract.
 
-When sources conflict, the approved specification or issue controls until an
-explicit product decision revises it. Surface the conflict rather than silently
-choosing implementation behavior.
+When sources conflict, the newest accepted specification or issue controls.
+Updating `docs/spec.md` is part of delivering any amendment to its observable
+contract. Surface conflicts rather than silently choosing implementation
+behavior.
 
 ### Stable paths
 
@@ -129,10 +131,12 @@ choosing implementation behavior.
 
 ## Workflow
 
-OMQueue is spec-driven. Freeze observable product behavior in an approved
-specification or parent contract before breaking it into executable issues.
-Implementation issues may clarify delivery but must not silently add acceptance
-criteria or revise the frozen contract.
+OMQueue uses spec-anchored development. Freeze observable product behavior in
+an approved specification or parent contract, commit the accepted contract to
+`docs/spec.md`, and then break it into executable issues. Keep the document
+synchronized when accepted learning changes observable behavior. Implementation
+issues may clarify delivery but must not silently add acceptance criteria or
+revise the contract.
 
 Default flow: **accepted spec -> executable issue -> short-lived branch -> PR ->
 squash merge**.
@@ -149,8 +153,9 @@ also stay on the current branch when explicitly authorized.
 4. Work in small conventional commits: `feat`, `fix`, `refactor`, `test`,
    `docs`, or `chore`.
 5. Open a PR that references the issue and includes verification evidence.
-6. Squash merge, delete the branch, and leave the issue and repository state
-   accurate.
+6. Update `docs/spec.md` in the same delivery when observable behavior changed.
+7. Squash merge, delete the branch, close completed parent specifications, and
+   leave the issue and repository state accurate.
 
 Release versions, tags, and publication require explicit owner authorization.
 Never force-push `main`.

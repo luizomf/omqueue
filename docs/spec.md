@@ -1,0 +1,241 @@
+# OMQueue Product Specification
+
+> Status: Delivered, living spec-anchored contract.
+>
+> Approved baseline: [GitHub issue #1](https://github.com/luizomf/omqueue/issues/1).
+> Observable changes require an accepted issue or specification and must update
+> this document when they amend this contract.
+
+## Delivered amendments
+
+The following accepted contracts extend or clarify the original delivery:
+
+- [#60](https://github.com/luizomf/omqueue/issues/60) clarifies concise,
+  discoverable human CLI help and Output artifact navigation.
+- [#65](https://github.com/luizomf/omqueue/issues/65) adds bounded,
+  current-state Job discovery through the Queue protocol and CLI.
+- [#66](https://github.com/luizomf/omqueue/issues/66) adds filtering of current
+  Job discovery by public Job state.
+- [#67](https://github.com/luizomf/omqueue/issues/67) adds exact filtering by
+  captured Concurrency key.
+
+## Problem Statement
+
+Local automation currently depends on ad hoc scripts, platform schedulers, tool-specific automation, and process-name cleanup. Those mechanisms can launch work, but they do not provide one durable account of what was accepted, which execution is active, what happened across daemon restarts, whether Cancellation was confirmed, or whether a repeated submission created duplicate effects. They also make humans and models reconstruct state from logs and host files.
+
+OMQueue needs to provide a durable, per-user, per-host Job queue and Scheduler for macOS and Linux. It must reliably manage registered executable work without interpreting the Workflow, credentials, application behavior, remote resources, or business result inside that work.
+
+## Solution
+
+Deliver the first OMQueue runtime as a TypeScript/Node.js 24 Queue core, Queue daemon, OMQueue CLI, Scheduler, Dispatcher, and Command Runner. Clients use a versioned local Queue protocol over an owner-only Unix socket. The Queue persists Jobs, Attempts, immutable configuration revisions, Schedule Occurrences, Queue events, idempotency bindings, outcomes, and recovery evidence in SQLite-backed durable state.
+
+A Job Definition fixes a structured executable, argument vector, working directory, validation schema, limits, Retry policy, and optional Concurrency key. A Trigger supplies strictly validated JSON input and creates an immutable Job snapshot. An independent Attempt supervisor owns each local process group, Output capture, Cancellation, and terminal evidence so work can survive daemon restarts without allowing supervisors to write SQLite.
+
+The Queue owns durable admission, scheduling, dispatch, lifecycle, capacity, Output, mechanical outcomes, and actionable diagnostics. The invoked command remains free to orchestrate agents, network access, filesystem changes, PTYs, sockets, subprocesses, SSH, and external services; OMQueue neither interprets nor secures that internal behavior.
+
+The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue`, the bootstrap configuration is `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, and ephemeral sockets and locks use `${XDG_RUNTIME_DIR}/omqueue` when available or the private state-root fallback.
+
+## User Stories
+
+1. As a local operator, I want one independent Queue installation for my operating-system user on one host, so that unrelated users and hosts do not share runtime state.
+2. As a macOS or Linux operator, I want the same portable Queue core with user-level launchd or systemd startup integration, so that platform startup details do not enter Job Definitions.
+3. As an operator, I want to run the daemon attached in the foreground, so that development and manual diagnosis do not require a background service.
+4. As an operator, I want background startup delegated to the installed platform adapter, so that OMQueue never self-daemonizes or creates duplicate daemons.
+5. As an operator, I want startup installation to converge and verify the Queue protocol before succeeding, so that a written manifest is not mistaken for a working Queue.
+6. As an operator, I want startup-adapter removal to refuse while Attempts are active and preserve durable Queue data, so that uninstalling startup integration does not terminate work or erase history.
+7. As an operator, I want one strict versioned JSON Host configuration loaded only at daemon startup, so that runtime behavior is deterministic and not partially live-reloaded.
+8. As an operator, I want configuration writes to be atomic and restarts explicit, so that I can see disk-versus-loaded drift before applying it.
+9. As an operator, I want portable Path roots with declared and resolved diagnostics, so that Definitions can move between hosts without pretending paths are a sandbox.
+10. As an operator, I want a registered Job Definition to remain inert until Triggered, so that configuration changes never execute work by themselves.
+11. As an operator, I want every accepted Job Definition edit to create an immutable numbered revision, so that existing Jobs retain the executable contract they accepted.
+12. As an operator, I want an identical apply document to converge without creating another revision, so that repeated administration is safe.
+13. As an operator, I want a stale, different apply document to fail with a revision conflict, so that concurrent edits never overwrite each other silently.
+14. As an operator, I want new or disabled Definitions to retain structurally valid host-unready revisions, so that portable configuration can be staged before host dependencies exist.
+15. As an operator, I want updates to enabled Definitions to require atomic readiness and compatibility checks, so that an edit cannot replace working configuration with a broken revision.
+16. As an operator, I want readiness failures to report every missing executable and Path root through bounded Diagnostic pages, so that I can fix all known blockers without a fail-one-at-a-time loop.
+17. As an operator, I want disabling a Definition to prevent future Jobs without changing existing Jobs, so that admission control has no hidden Cancellation side effects.
+18. As a Scheduler operator, I want Occurrences due while their Definition is disabled recorded as missed with reason `definition_disabled`, so that a scheduling gap remains visible.
+19. As an operator, I want archiving to preserve Definition identity, revisions, and history, so that normal discovery can stay clean without destructive deletion.
+20. As an operator, I want restoring an archived Definition to return it disabled, so that restoration cannot execute work before readiness and explicit enablement.
+21. As a caller, I want Trigger input strictly validated by the Definition's self-contained JSON Schema Draft 2020-12 document, so that invalid work is rejected before Job creation.
+22. As a caller, I want schema validation to avoid coercion, default insertion, field removal, filesystem references, and network references, so that the accepted input is exactly the value I sent.
+23. As a caller, I want Trigger input retained unchanged in the immutable Job snapshot, so that inspection and recovery use the original request.
+24. As a wrapper author, I want the complete canonical JSON Trigger input written once to standard input and then closed, so that input transformation remains in my program rather than a Queue mapping language.
+25. As a caller, I want Job submission to return the durable Job identity and initial state without waiting for execution, so that submission remains asynchronous.
+26. As a caller, I want every external Trigger to carry a Queue-installation-wide Idempotency key, so that an ambiguous response cannot create duplicate Jobs.
+27. As a caller, I want reuse of an Idempotency key with the same Definition and input to return the original Job, even after Definition edits, so that retries remain stable.
+28. As a caller, I want reuse of an Idempotency key with a different request to fail with `IDEMPOTENCY_CONFLICT`, so that accidental key reuse never executes different work.
+29. As an operator, I want the public Job states to be `queued`, `running`, `retry_wait`, `succeeded`, `failed`, `cancel_requested`, `cancelled`, or `unknown`, so that lifecycle observations are stable and provider-neutral.
+30. As an operator, I want each Job to retain all Attempt identities and immutable outcomes, so that Retry never rewrites execution history.
+31. As an operator, I want a failed Job with no automatic progress remaining to remain inspectable as a Dead Letter, so that recovery is an explicit decision rather than deletion.
+32. As an operator, I want deterministic FIFO dispatch among eligible Jobs, so that submission order remains understandable without priorities or preemption.
+33. As an operator, I want host capacity to default to two active Attempts or Execution holds, so that local work is bounded without serializing the entire Queue.
+34. As an operator, I want changing host capacity not to terminate active work, so that configuration changes affect admission rather than preempting Jobs.
+35. As a Definition author, I want one optional fixed literal Concurrency key, so that Jobs sharing an external resource cannot have overlapping Attempts.
+36. As an operator, I want a Job blocked by a Concurrency key not to block unrelated eligible Jobs, so that one serialized resource does not cause global head-of-line blocking.
+37. As an operator, I want one independent supervisor per Attempt, so that daemon restart does not lose process ownership, Output, terminal status, or Cancellation control.
+38. As an operator, I want only the Queue daemon to write SQLite, so that supervisors cannot become competing durable-state authorities.
+39. As an operator, I want each Attempt to own one exclusive OS process group, so that signaling and cleanup target its descendants rather than process names or reusable PIDs.
+40. As an operator, I want an Attempt to remain active until its entire process group terminates, even if the initial executable exits first, so that background descendants remain managed.
+41. As a wrapper author, I want deliberately escaped processes and remote resources to remain my responsibility, so that the Queue does not claim control it cannot prove.
+42. As an operator, I want a supervisor to publish one atomic fenced terminal packet only after the owned process group terminates, so that finalization can be replayed safely after daemon downtime.
+43. As an operator, I want terminal packets converted idempotently into one SQLite transition and one Queue event, so that recovery cannot duplicate terminal history.
+44. As an operator, I want Attempt leases heartbeated every five seconds, stale after twenty seconds, and reconciled for thirty seconds by default, so that a temporary daemon/supervisor disconnect does not authorize duplicate execution.
+45. As an operator, I want an Attempt with insufficient terminal evidence to become `unknown` rather than guessed success or failure, so that durable history remains honest.
+46. As an operator, I want a terminal `unknown` with possibly live execution to retain an Execution hold, so that capacity, Concurrency keys, Schedule overlap, and artifacts remain fenced against automatic duplication.
+47. As an operator, I want an Execution hold released only by confirmed late evidence or explicit duplicate-effect acknowledgement, so that time alone never authorizes another execution.
+48. As an operator, I want late evidence attached to an `unknown` without relabeling its outcome, so that the original uncertainty remains auditable.
+49. As an operator, I want startup recovery to finalize packets and reconnect or reconcile prior Attempts before Schedule catch-up or Dispatch, so that restart ordering cannot change overlap behavior.
+50. As a client during startup recovery, I want read-only status to report `recovering` and effectful requests to fail with `QUEUE_RECOVERING` plus retry timing, so that partial readiness is explicit.
+51. As a wrapper author, I want a deterministic mechanical Command environment with identity variables, a conventional fixed PATH, protected `OMQUEUE_*` values, and an isolated Attempt temporary directory, so that execution does not depend on the submitting client's environment.
+52. As a wrapper author, I want no Queue-managed custom environment, Secret injection, `.env` loading, or Output redaction, so that credentials and application security remain entirely under my program's control.
+53. As a wrapper author, I want the Queue to execute my fixed structured command without a shell evaluator, PTY, interactive session, or socket proxy, so that the execution boundary remains small and deterministic.
+54. As a wrapper author, I want my command to remain free to create its own subprocesses, PTYs, sockets, network access, and filesystem effects, so that complex internal orchestration remains opaque to the Queue.
+55. As an operator, I want stdout and stderr streamed as raw bytes outside memory, so that long-running work does not depend on buffering process Output in RAM.
+56. As an operator, I want Job summaries to include the first 2 KiB and last 6 KiB of each Output stream with total and omitted byte counts, so that common diagnostics are visible without downloading whole artifacts.
+57. As a protocol client, I want Output chunks capped at 64 KiB and represented as UTF-8 when valid or Base64 otherwise, so that arbitrary process bytes survive JSON transport.
+58. As a CLI user, I want exact binary Output written to stdout only under explicit `output read --raw`, so that normal terminal output cannot accidentally emit binary data.
+59. As an operator, I want a valid optional Result artifact attached without interpreting its contents, so that wrappers can publish an opaque service result independently of diagnostic Output.
+60. As an operator, I want absence of a Result artifact to remain valid, so that Command success does not depend on a Queue-specific business-result format.
+61. As an operator, I want Trigger input, combined Output, and Result limits to default to 1 MiB, 64 MiB, and 16 MiB respectively, so that one Job cannot exhaust Queue resources silently.
+62. As an operator, I want a Definition to lower but never raise host resource ceilings, so that local policy remains authoritative.
+63. As an operator, I want an Output limit breach to preserve every captured byte and valid Result reference, then terminate the process group gracefully and forcibly if necessary, so that evidence survives without allowing unbounded storage.
+64. As an operator, I want post-limit bytes drained without persistence and the outcome fixed as `OUTPUT_LIMIT_EXCEEDED`, so that process pipes cannot deadlock or report silently truncated success.
+65. As an operator, I want Output and Result bytes retained for seven days after terminal completion or later Execution-hold release by default, so that recent evidence remains inspectable.
+66. As an operator, I want artifact garbage collection hourly and at startup while excluding active Attempts and Execution holds, so that cleanup is automatic without deleting live evidence.
+67. As an operator, I want structured Job, Attempt, revision, outcome, Trigger input, and Idempotency-key history to remain without automatic expiry in the first delivery, so that pruning policy can follow measured use.
+68. As a Definition author, I want automatic Retry disabled by default with `maxAttempts: 1`, so that repeated external effects require an explicit policy.
+69. As a Definition author, I want enabled Retry to use exponential backoff beginning at five seconds and capped at five minutes without jitter by default, so that repeated process failures do not spin.
+70. As an operator, I want Retry eligibility persisted as a UTC instant plus monotonic duration, so that daemon restart preserves the remaining wait and elapsed retries become immediately eligible.
+71. As an operator, I want ordinary process failures and Execution timeouts retryable when policy permits, while Cancellation, `unknown`, validation failures, and resource-limit failures never retry automatically, so that the Queue uses mechanical classifications only.
+72. As an operator, I want a Manual Retry to create exactly one Attempt from the immutable snapshot beyond the automatic budget, so that explicit recovery cannot reset hidden automatic work.
+73. As an operator, I want every Manual Retry to carry a separate Recovery idempotency key, so that a lost response cannot create duplicate recovery Attempts.
+74. As an operator, I want Retry of an `unknown` to require duplicate-effect acknowledgement and atomically release its Execution hold, so that uncertainty cannot be bypassed accidentally.
+75. As an operator, I want Retry of a Schedule-originated Job rejected while another Job from that Schedule is nonterminal or holds unresolved execution, so that recovery preserves Schedule overlap.
+76. As an operator, I want succeeded and cancelled Jobs to direct me to a new Trigger rather than Manual Retry, so that a new intended execution receives a new Job identity.
+77. As a Definition author, I want Execution timeout optional with no inferred default, so that valid long-running work is not killed by a guessed duration.
+78. As an operator, I want Cancellation of `queued` or `retry_wait` Jobs to transition directly and idempotently to `cancelled`, so that waiting Jobs cannot remain stuck in `cancel_requested`.
+79. As an operator, I want Cancellation of active work to persist intent, signal gracefully, wait ten seconds by default, and force termination when necessary, so that cleanup is attempted without losing control.
+80. As an operator, I want natural completion observed before any Cancellation signal to preserve the actual outcome and record Cancellation as late, so that intent does not overwrite evidence.
+81. As an operator, I want a delivered Cancellation signal to produce `cancelled` only after confirmed process-tree termination, so that Cancellation is not claimed while work may remain active.
+82. As an operator, I want impossible Cancellation confirmation to produce `unknown`, so that external effects and escaped resources are never presented as rolled back.
+83. As a Scheduler user, I want one-time Schedules defined by explicit ISO 8601 instants and recurring Schedules defined by five-field cron in an explicit IANA time zone, so that due times are portable and unambiguous.
+84. As a Scheduler user, I want cron to support numeric wildcards, lists, ranges, and steps with Sunday normalized from `0` or `7`, so that standard minute-resolution recurrence is available.
+85. As a Scheduler user, I want traditional OR semantics between restricted day-of-month and day-of-week, so that expressions match familiar crontab behavior.
+86. As a Scheduler user, I want Schedule edits to create immutable numbered revisions used only by future Occurrences, so that recorded Occurrences retain the rule that planned them.
+87. As a Scheduler user, I want each firing to resolve the current enabled Definition revision and snapshot it into the resulting Job, so that Schedule identity remains stable while future work can adopt Definition edits.
+88. As a Scheduler user, I want at most one nonterminal Job or Execution hold from the same Schedule, so that recurring work cannot overlap silently.
+89. As a Scheduler user, I want overlap-skipped Occurrences retained as evidence rather than queued for later, so that skipped calendar work is visible without creating a backlog.
+90. As a Scheduler user, I want a nonexistent DST local minute to create no Occurrence and a repeated local minute to create at most one, so that clock changes cannot duplicate calendar work.
+91. As a Scheduler user, I want late work skipped by default with a recorded missed Occurrence, so that daemon downtime never causes an implicit catch-up burst.
+92. As a Scheduler user, I want optional `fire_once` to coalesce all missed instants into one late Job for the newest Occurrence, so that selected work can catch up once without replaying every minute.
+93. As a Scheduler user, I want one-time Schedules to become `completed` after their due instant is recorded as fired or missed, so that one-time history is visible and final.
+94. As a Scheduler user, I want recurring Schedules to preserve their calendar cadence after Job failure, lateness, or terminal completion, so that execution duration and outcomes do not shift recurrence.
+95. As a Scheduler user, I want disabling or archiving to affect only future Occurrences, so that existing Jobs remain governed by explicit Cancellation.
+96. As a Scheduler user, I want restoring an archived Schedule to return it disabled, so that restoration cannot fire work automatically.
+97. As a client, I want all Queue management and observation to use one local versioned protocol rather than SQLite, artifacts, logs, or process discovery, so that durable invariants stay behind one interface.
+98. As a local client, I want owner-only Unix-socket permissions to provide local admission without another same-user token, so that local authentication does not add a fictitious boundary.
+99. As an SSH gateway author, I want to invoke a narrow local client operation without exposing OMQueue over TCP, so that gateway authentication and authorization remain external.
+100. As a protocol client, I want every request to carry an integer protocol major and unsupported majors rejected before effects, so that compatibility failures are explicit.
+101. As a protocol client, I want additive compatibility within one protocol major without fields changing meaning, so that old clients remain valid.
+102. As a protocol client, I want UTF-8 NDJSON frames bounded to 2 MiB, with one ordinary request and response per connection, so that the local protocol stays inspectable and bounded.
+103. As an event consumer, I want a dedicated acknowledged `watch` stream with heartbeat frames, so that live observation does not require multiplexing ordinary requests.
+104. As a client, I want list pagination to default to 50 and cap at 200 records with deterministic opaque cursors, so that concurrent inserts do not shift offset pages.
+105. As a client, I want partial list and diagnostic responses to expose `hasMore`, `nextCursor`, and an exact next action, so that neither humans nor models miss hidden truncation.
+106. As a client, I want Diagnostic pages summarized by stable code and severity, defaulting to 50 findings or 64 KiB and capped at 200 or 1 MiB, so that large failures remain navigable within protocol limits.
+107. As a client, I want a changed diagnostic source to make its cursor stale, so that pages never mix different evaluations.
+108. As an operator, I want concise human-readable CLI output by default and stable structured output under explicit `--json`, so that humans and models receive the same evidence without TTY-dependent behavior.
+109. As an automation author, I want the CLI never to open a pager automatically, so that scripts and agents cannot become trapped in an interactive program.
+110. As an operator, I want a fast `status` summary of versions, Scheduler heartbeat, storage, migration, Queue depth, Execution holds, and capacity, so that routine checks remain cheap.
+111. As an operator, I want a comprehensive read-only `check` that evaluates configuration, startup integration, socket permissions, storage, Path roots, and Definition readiness, so that host problems appear together without automatic repair.
+112. As a human or model operator, I want stable Queue error codes, exact timestamps, identities, evidence, references, and next actions, so that diagnosis does not require log correlation.
+113. As an event consumer, I want append-only sequenced Queue events available for catch-up and live subscription, so that external clients can resume observation.
+114. As an event consumer, I want Queue events retained for thirty days or 250,000 events, whichever limit is reached first, so that event storage remains bounded independently of Job history.
+115. As an event consumer, I want an expired cursor rejected with available bounds, lost interval, and resynchronization action, so that lost events are never hidden by an automatic reset.
+116. As an operator upgrading OMQueue, I want supported older SQLite schemas migrated automatically under the installation lock before the protocol opens, so that user services recover without manual migration steps.
+117. As an operator upgrading OMQueue, I want one consistent private pre-migration backup retained and migrations committed transactionally, so that interrupted or logically incorrect upgrades remain recoverable.
+118. As an operator using an older binary, I want a newer database schema rejected without automatic downgrade, so that incompatible code cannot rewrite newer durable state.
+
+## Implementation Decisions
+
+- Target one TypeScript package on Node.js 24, with modules separated by Queue responsibility rather than speculative backend abstractions.
+- Keep all durable transition invariants in one deep SQLite-backed domain module. It atomically owns Jobs, Attempts, Definition and Schedule revisions, Queue events, leases, idempotency, Occurrence uniqueness, Retry, Execution holds, and Dead Letters.
+- Do not add a generic storage adapter until a second durable backend creates observable variation.
+- Run every Attempt under an independent supervisor process. The supervisor owns exactly one process group, Output capture, control channel, Result path, lease heartbeat, and atomic terminal packet; only the Queue daemon writes SQLite.
+- Fence Attempt ownership and terminal packets so stale or duplicate supervisors cannot finalize newer work.
+- Use monotonic time for durations, leases, backoff, and grace periods; persist UTC instants for audit and restart recovery.
+- Separate durable XDG state from ephemeral XDG runtime entries, with a private runtime fallback when the platform runtime directory is unavailable.
+- Use `0700` for private directories and `0600` for sensitive files and sockets. Remove a stale-looking socket only after installation ownership is locked and the previous daemon identity is confirmed dead.
+- Store bootstrap configuration in the accepted XDG configuration location as strict versioned JSON; validate and replace it atomically, never live-watch it, and require explicit daemon restart for changes.
+- Generate and own launchd/systemd user manifests as platform adapters. Keep platform manifests out of public configuration and leave the core platform-neutral.
+- Use startup modes `startup start` for installed background operation and `daemon run` for attached foreground operation; never self-daemonize.
+- Perform startup in this order: installation lock and configuration, forward-only Database migration, terminal-packet finalization, supervisor reconnect/reconciliation, Schedule catch-up, then Dispatch.
+- Use transactional forward-only migrations, create one consistent pre-migration backup, retain only the newest such backup, refuse newer schemas, and never auto-downgrade.
+- Model Job Definitions and Schedules as stable identities with immutable revisions and explicit `enabled`, `disabled`, and `archived` administration. Include `completed` for one-time Schedule completion.
+- Make apply documents convergent through stable identity and `baseRevision`; return the existing revision for identical content and reject stale different content.
+- Reject deterministic breaking administration before effects with complete paginated blockers and exact repair actions.
+- Validate Trigger input using self-contained JSON Schema Draft 2020-12 with internal `$ref` only and no mutation.
+- Measure Trigger input limits from canonical UTF-8 JSON bytes and retain the complete input in the immutable Job snapshot.
+- Require Queue-installation-wide Idempotency keys for external Triggers and a separate Recovery-idempotency namespace for Manual Retry.
+- Execute only a structured executable, argument vector, and working directory. Never construct or evaluate shell text or map Trigger fields into arguments.
+- Supply only the canonical Command environment: `HOME`, `USER`, `LOGNAME`, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, protected `OMQUEUE_*` values, and isolated Attempt temporary-directory variables.
+- Treat Path roots as deterministic portability aliases, not containment or authorization boundaries. Report declared and resolved paths.
+- Keep application configuration, Secrets, model/provider behavior, remote resources, and internal Workflow opaque to OMQueue.
+- Stream stdout and stderr as separate raw-byte artifacts outside process memory and enforce the host's combined Output ceiling.
+- Preserve captured evidence at an Output limit breach, terminate the process group through graceful/forced signaling, and keep draining discarded post-limit bytes to avoid pipe deadlock.
+- Treat Result as an optional opaque atomic artifact separate from diagnostic Output.
+- Default resource ceilings to 1 MiB Trigger input, 64 MiB combined Output per Attempt, and 16 MiB Result; Definitions may only lower them.
+- Default artifact retention to seven days after terminal completion or later Execution-hold release, with garbage collection hourly and at startup.
+- Keep structured history and Idempotency bindings without automatic expiry in the first delivery; report database size and counts for later policy decisions.
+- Default automatic Retry to one Attempt. When enabled, use deterministic exponential backoff from five seconds to five minutes without jitter unless configured otherwise.
+- Never automatically Retry Cancellation, `unknown`, validation failures, or resource-limit failures; do not inspect exit-code meaning or diagnostic text.
+- Let Manual Retry create one idempotent Attempt beyond the automatic budget from the immutable snapshot; use a new Trigger for execution from the current Definition.
+- Implement Cancellation as a durable race-safe transition: waiting Jobs cancel immediately, active Jobs require supervisor-confirmed graceful/forced termination, and uncertain termination becomes `unknown`.
+- Default host capacity to two active Attempts plus Execution holds. Dispatch eligible work FIFO, skip blocked Concurrency keys, and do not prioritize or preempt.
+- Support one fixed literal Concurrency key per Definition in the first delivery.
+- Implement one-time and five-field numeric cron Schedules at minute resolution with explicit IANA zones, standard day-field OR semantics, DST uniqueness, explicit Late policy, immutable revisions, and one nonterminal Job or Execution hold per Schedule.
+- Record every due Schedule decision as a fired, missed, or overlap-skipped Occurrence with its exact reason and revision.
+- Serve only an owner-private Unix-domain Queue protocol; do not embed TCP, SSH, or another remote gateway.
+- Use one UTF-8 NDJSON frame per ordinary request/response, cap frames at 2 MiB, and use a dedicated acknowledged stream for `watch` events and heartbeats.
+- Version the protocol with an integer major on every request; preserve field meaning and evolve additively within one major.
+- Provide deterministic opaque cursor pagination for lists and byte-bounded Diagnostic pages for validation, blockers, and checks.
+- Keep human CLI output concise and structured output stable under explicit `--json`, with no TTY-dependent format selection or automatic pager.
+- Separate fast `status` from comprehensive read-only `check`.
+- Retain Queue events for thirty days or 250,000 events, whichever bound is reached first, independently of structured Job history.
+- Follow accepted architecture decisions: SQLite-backed durable transitions, independent Attempt supervisors, and forward-only automatic SQLite migrations.
+
+## Testing Decisions
+
+- **Test rule:** assert behavior observable through the confirmed seam, not implementation details.
+- **Primary seam:** start the real foreground Queue daemon against temporary XDG configuration, state, and runtime directories; communicate through the production Unix-socket Queue protocol and invoke the real OMQueue CLI as a client.
+- **Modules:** exercise Host configuration, SQLite durable transitions, Queue protocol, CLI, Job Definition administration, Scheduler, Dispatcher, Attempt supervisor, Command Runner, Output/Result artifacts, Queue events, startup recovery, migrations, retention, and platform startup adapters.
+- **Controlled dependencies:** inject a controllable Clock for Schedule, Retry, lease, grace, and retention behavior; use deterministic fixture executables for exit codes, Output bytes, process descendants, signals, background children, Result publication, timeouts, and resource-limit breaches; use a controlled platform-service boundary for launchd/systemd manifests and command outcomes.
+- **Storage:** exercise domain behavior against real temporary SQLite databases, including upgrade fixtures for every supported schema version, failed migrations, newer-schema refusal, backup creation, crash recovery, and idempotent terminal-packet collection.
+- **Crash/recovery:** terminate and restart the daemon around claim, process start, terminal-packet publication, Retry wait, Schedule downtime, and SQLite finalization while independent supervisors continue.
+- **Concurrency:** verify global capacity, FIFO eligibility, Concurrency-key skipping, Schedule overlap, Execution holds, Cancellation-versus-claim races, and manual-recovery idempotency under concurrent requests.
+- **Protocol:** verify 2 MiB frame enforcement, protocol-major rejection before effects, NDJSON framing, dedicated watch streams, cursor stability/staleness, Diagnostic-page byte bounds, expired event cursors, human/JSON parity, and raw binary Output reads.
+- **Platform tests:** keep normal tests hermetic and verify generated launchd/systemd behavior through the controlled platform seam; reserve real launchd/systemd, SSH, model, TTS, and external-service checks for opt-in platform smoke tests.
+- **Prior art:** no OMQueue runtime tests exist yet. Historical `luizomf/ompi-old` tests may supply individual scenarios for atomic claim, fencing, Cancellation races, migrations, and daemon-finalization crashes only after each scenario is aligned with this spec.
+
+## Out of Scope
+
+- Workflow steps, dependency graphs, orchestration semantics, progress interpretation, or Queue-owned business-result validation.
+- Hooks, callback cascades, and terminal-event-triggered Jobs in the first delivery.
+- Native Pi, Codex, model, provider, harness, inbox, conversation, or notification adapters; these remain external commands or Queue-protocol clients.
+- Queue-managed Secrets, custom Definition/Host environment injection, `.env` loading, credential rotation, Output secret detection, or redaction guarantees.
+- An execution sandbox, command allowlist, filesystem containment, application security policy, or interpretation of what an authorized command does.
+- Queue-provided PTYs, interactive sessions, stdin after Trigger delivery, socket proxies, container adapters, or Docker orchestration. Commands may create or use these internally.
+- Embedded TCP listeners, SSH servers, remote gateways, multi-user services, clustering, state replication, or shared-network-filesystem Queues.
+- Dynamic Trigger-derived Concurrency keys, multiple resource locks per Job, priorities, preemption, or Queue partitions.
+- Cron seconds, named months/weekdays, natural-language dates, relative dates, `@daily`, `@reboot`, or other nonstandard aliases.
+- Automatic structured-history pruning in the first delivery.
+- Automatic daemon restart after Host configuration changes, live configuration watching, automatic repair, automatic database downgrade, or automatic release of uncertain execution.
+- Destructive deletion of Definitions, Schedules, Jobs, Attempts, or structured history in the first delivery.
+
+## Further Notes
+
+The spec preserves the Queue boundary: OMQueue knows the accepted input, immutable execution snapshot, lifecycle, Attempts, Output, optional Result reference, and mechanical outcome. It does not know whether a Daily Paper, agent orchestration, remote upload, Git publication, or another internal Workflow achieved its business goal.
+
+A future live-session Pi bridge is feasible as an external Pi extension plus injector command and requires no OMQueue-specific runtime behavior. It is not part of this delivery.
+
+The approved contract should be frozen before ticket breakdown. Ticketing should group related decisions into vertical tracer bullets with explicit blocking and conflict edges rather than creating one issue per glossary statement.
