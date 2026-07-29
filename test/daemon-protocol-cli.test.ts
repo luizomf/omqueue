@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { connect } from "node:net";
+import { connect, createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import {
   chmod,
@@ -35,6 +35,7 @@ import {
   requestQueueDefinitionRevisions,
   requestQueueEventCatchUp,
   requestQueueJobInspect,
+  requestQueueJobList,
   requestQueueScheduleApply,
   requestQueueScheduleDisable,
   requestQueueScheduleEnable,
@@ -1086,6 +1087,173 @@ test("definition list defaults to 50 records and caps pages at 200", async (t) =
   assert.equal(finalPage.definitions.length, 1);
   assert.equal(finalPage.hasMore, false);
   assert.equal(finalPage.nextCursor, undefined);
+});
+
+test("Job list exposes compact current state through protocol and real CLI with exact keyset continuation", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({ concurrencyKey: "list-resource" }),
+  );
+  await requestQueueDefinitionEnable(installation.env, created.definitionId);
+  const originalIds: string[] = [];
+  for (let index = 0; index < 201; index += 1) {
+    const job = await requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      `job-list-${index}`,
+      { privateTriggerInput: index },
+    );
+    originalIds.push(job.jobId);
+  }
+
+  const defaultPage = await requestQueueJobList(installation.env);
+  assert.equal(defaultPage.jobs.length, 50);
+  assert.equal(defaultPage.hasMore, true);
+
+  const cappedPage = await requestQueueJobList(installation.env, 999);
+  assert.equal(cappedPage.jobs.length, 200);
+  assert.equal(cappedPage.hasMore, true);
+  assert.match(cappedPage.nextAction, /omqueue job list --limit 200/u);
+  assert.match(cappedPage.nextAction, /"operation":"job list"/u);
+  assert.equal(cappedPage.nextCursor !== undefined, true);
+  const capEnd = await requestQueueJobList(
+    installation.env,
+    999,
+    cappedPage.nextCursor,
+  );
+  assert.equal(capEnd.jobs.length, 1);
+  assert.equal(capEnd.hasMore, false);
+  assert.equal(capEnd.nextCursor, undefined);
+  assert.equal(
+    capEnd.nextAction,
+    "No further 'job list' page is available; this result is complete.",
+  );
+
+  const first = await requestQueueJobList(installation.env, 2);
+  assert.equal(first.jobs.length, 2);
+  assert.ok(first.nextCursor !== undefined);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const newer = await requestQueueTrigger(
+    installation.env,
+    created.definitionId,
+    "job-list-newer",
+    { privateTriggerInput: "newer" },
+  );
+  const traversed = [...first.jobs.map((job) => job.jobId)];
+  let cursor: string | undefined = first.nextCursor;
+  while (cursor !== undefined) {
+    const page = await requestQueueJobList(installation.env, 2, cursor);
+    traversed.push(...page.jobs.map((job) => job.jobId));
+    cursor = page.nextCursor;
+  }
+  assert.equal(traversed.length, originalIds.length);
+  assert.equal(new Set(traversed).size, originalIds.length);
+  assert.deepEqual(new Set(traversed), new Set(originalIds));
+  assert.equal(traversed.includes(newer.jobId), false);
+
+  await assert.rejects(
+    requestQueueJobList(installation.env, 1, first.nextCursor),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH",
+  );
+  await assert.rejects(
+    requestQueueJobList(
+      installation.env,
+      50,
+      (await requestQueueEventCatchUp(installation.env, 50)).nextCursor,
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_INVALID",
+  );
+
+  const json = await runCommand(
+    ["job", "list", "--limit", "1", "--json"],
+    installation.env,
+  );
+  assert.equal(json.code, 0, json.stderr);
+  const jsonBody = JSON.parse(json.stdout) as {
+    readonly operation: string;
+    readonly jobs: readonly Record<string, unknown>[];
+    readonly hasMore: boolean;
+    readonly nextCursor: string;
+    readonly nextAction: string;
+  };
+  assert.equal(jsonBody.operation, "job list");
+  assert.equal(jsonBody.jobs.length, 1);
+  assert.deepEqual(Object.keys(jsonBody.jobs[0] ?? {}).sort(), [
+    "concurrencyKey",
+    "createdAt",
+    "definitionId",
+    "definitionRevision",
+    "jobId",
+    "origin",
+    "queuedAt",
+    "state",
+  ]);
+  assert.equal(jsonBody.jobs[0]?.concurrencyKey, "list-resource");
+  assert.deepEqual(jsonBody.jobs[0]?.origin, { kind: "manual" });
+  assert.equal(json.stdout.includes("privateTriggerInput"), false);
+  assert.equal(json.stdout.includes("attempts"), false);
+  assert.equal(json.stdout.includes("output"), false);
+
+  const human = await runCommand(
+    ["job", "list", "--limit", "1"],
+    installation.env,
+  );
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /state=/u);
+  assert.match(human.stdout, /concurrencyKey="list-resource"/u);
+  assert.match(human.stdout, /origin=manual/u);
+  assert.match(human.stdout, /Inspect: omqueue job inspect [0-9a-f-]+/u);
+  assert.match(human.stdout, /Has more: true/u);
+  assert.match(human.stdout, /Next action:/u);
+
+  await stopDaemon(daemon);
+  const additiveResult = {
+    ...defaultPage,
+    futurePageField: "same-major-addition",
+    jobs: defaultPage.jobs.map((job) => ({
+      ...job,
+      futureJobField: true,
+      origin: { ...job.origin, futureOriginField: "preserved-compatible" },
+    })),
+  };
+  const server = createServer((socket) => {
+    socket.resume();
+    socket.once("end", () => {
+      socket.end(
+        `${JSON.stringify({
+          ok: true,
+          protocolVersion: 1,
+          result: additiveResult,
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(installation.socketPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  try {
+    const additivePage = await requestQueueJobList(installation.env);
+    assert.equal(additivePage.jobs.length, defaultPage.jobs.length);
+    assert.equal(additivePage.jobs[0]?.jobId, defaultPage.jobs[0]?.jobId);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("definition CLI supports apply, inspect, list, revisions, and export operations", async (t) => {

@@ -46,6 +46,7 @@ import type {
   DefinitionListPage,
   DefinitionRevisionListPage,
   DefinitionListCursor,
+  JobListPage,
   DefinitionRevisionsCursor,
   DefinitionRestoreResult,
   ScheduleApplyExport,
@@ -363,6 +364,14 @@ interface ProtocolScheduleRevisionsRequest {
   readonly cursor?: string;
 }
 
+interface ProtocolJobListRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "job list";
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
 interface ProtocolJobInspectRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -456,6 +465,7 @@ type ProtocolRequest =
   | ProtocolScheduleInspectRequest
   | ProtocolScheduleListRequest
   | ProtocolScheduleRevisionsRequest
+  | ProtocolJobListRequest
   | ProtocolJobInspectRequest
   | ProtocolJobCancelRequest
   | ProtocolJobRetryRequest
@@ -490,6 +500,13 @@ interface ScheduleListResponse {
 interface ScheduleRevisionsResponse {
   readonly scheduleId: string;
   readonly revisions: ScheduleRevisionListPage["revisions"];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly nextAction: string;
+}
+
+export interface JobListResponse {
+  readonly jobs: JobListPage["jobs"];
   readonly hasMore: boolean;
   readonly nextCursor?: string;
   readonly nextAction: string;
@@ -552,6 +569,7 @@ type ProtocolSuccessResult =
   | ScheduleListResponse
   | ScheduleRevisionsResponse
   | ScheduleApplyExport
+  | JobListResponse
   | DurableJob
   | JobInspection
   | CancellationRequestResult
@@ -607,6 +625,14 @@ interface ScheduleRevisionsCursorPayload {
   readonly scheduleId: string;
   readonly limit: number;
   readonly afterRevision: number;
+}
+
+interface JobListCursorPayload {
+  readonly schema: 1;
+  readonly operation: "job list";
+  readonly limit: number;
+  readonly createdAt: string;
+  readonly jobId: string;
 }
 
 interface DefinitionProtectionCursorPayload {
@@ -1248,6 +1274,10 @@ function encodeScheduleListCursor(payload: ScheduleListCursorPayload): string {
 function encodeScheduleRevisionsCursor(
   payload: ScheduleRevisionsCursorPayload,
 ): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeJobListCursor(payload: JobListCursorPayload): string {
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
 
@@ -2130,6 +2160,110 @@ function assertTriggerValidationCursor(
   };
 }
 
+function assertJobListCursor(
+  cursorText: string,
+  limit: number,
+): JobListCursorPayload {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "job list"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "job list" },
+        "Use a cursor returned by Job list on the same query.",
+      ),
+      undefined,
+    );
+  }
+  if (!Number.isSafeInteger(cursor.limit)) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Job cursor contains an invalid page limit.",
+        { path: "/cursor" },
+        "Restart Job list without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.limit !== limit) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current Job list query.",
+        {
+          path: "/cursor",
+          cursorLimit: cursor.limit as number,
+          requestedLimit: limit,
+        },
+        `Repeat Job list with limit ${cursor.limit as number} and the unchanged cursor.`,
+      ),
+      undefined,
+    );
+  }
+  if (
+    !isExactUtcInstant(cursor.createdAt) ||
+    typeof cursor.jobId !== "string" ||
+    cursor.jobId.length === 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Job cursor is missing a valid ordering anchor.",
+        { path: "/cursor" },
+        "Restart Job list without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  return {
+    schema: 1,
+    operation: "job list",
+    limit,
+    createdAt: cursor.createdAt,
+    jobId: cursor.jobId,
+  };
+}
+
+function parseJobListRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolJobListRequest {
+  strictUnknownRootFields(
+    parsed,
+    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    requestId,
+  );
+  const limit = parseLimit(parsed.limit, "/limit");
+  let cursor: string | undefined;
+  if (Object.hasOwn(parsed, "cursor")) {
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Queue Job cursor is invalid.",
+          { path: "/cursor", reason: "must be a non-empty token" },
+          "Use a cursor previously returned by Job list.",
+        ),
+        requestId,
+      );
+    }
+    cursor = encodeJobListCursor(assertJobListCursor(parsed.cursor, limit));
+  }
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "job list",
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
 function parseJobInspectRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
@@ -2932,6 +3066,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
   if (parsed.operation === "schedule revisions") {
     return parseScheduleRevisionsRequest(parsed, requestId);
   }
+  if (parsed.operation === "job list") {
+    return parseJobListRequest(parsed, requestId);
+  }
   if (parsed.operation === "job inspect") {
     return parseJobInspectRequest(parsed, requestId);
   }
@@ -2964,7 +3101,7 @@ function parseRequest(frame: Buffer): ProtocolRequest {
       {
         operation: parsed.operation,
         supportedOperation:
-          "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
+          "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job list | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
       },
       "Set 'operation' to a supported status, check, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
     ),
@@ -3011,6 +3148,16 @@ function scheduleListContinuationAction(
     limit,
     cursor: nextCursor,
   })} on a new connection to fetch the next page.`;
+}
+
+function jobListContinuationAction(
+  limit: number,
+  nextCursor: string | undefined,
+): string {
+  if (nextCursor === undefined) {
+    return "No further 'job list' page is available; this result is complete.";
+  }
+  return `Run ${JSON.stringify(`omqueue job list --limit ${limit} --cursor ${nextCursor}`)} or send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "job list", limit, cursor: nextCursor })} on a new connection to fetch the next older Job page.`;
 }
 
 function triggerValidationContinuationAction(
@@ -3792,6 +3939,34 @@ async function dispatchOrdinaryRequest(
         nextCursor,
         request.scheduleId,
       ),
+    };
+  } else if (request.operation === "job list") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const cursor =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(request.cursor) as JobListCursorPayload);
+    const page = definitionState.listJobs(
+      limit,
+      cursor === undefined
+        ? undefined
+        : { createdAt: cursor.createdAt, jobId: cursor.jobId },
+    );
+    const nextCursor =
+      page.hasMore && page.nextCursor !== undefined
+        ? encodeJobListCursor({
+            schema: 1,
+            operation: "job list",
+            limit,
+            createdAt: page.nextCursor.createdAt,
+            jobId: page.nextCursor.jobId,
+          })
+        : undefined;
+    result = {
+      jobs: page.jobs,
+      hasMore: page.hasMore,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+      nextAction: jobListContinuationAction(limit, nextCursor),
     };
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
@@ -5280,6 +5455,31 @@ function isQueueEventWatchHeartbeatFrame(
   );
 }
 
+function isJobListResponse(value: unknown): value is JobListResponse {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.jobs) &&
+    value.jobs.every(
+      (job) =>
+        isRecord(job) &&
+        typeof job.jobId === "string" &&
+        job.jobId.length > 0 &&
+        isJobState(job.state) &&
+        isExactUtcInstant(job.createdAt) &&
+        isExactUtcInstant(job.queuedAt) &&
+        typeof job.definitionId === "string" &&
+        job.definitionId.length > 0 &&
+        isPositiveSafeInteger(job.definitionRevision) &&
+        (job.concurrencyKey === null ||
+          (typeof job.concurrencyKey === "string" &&
+            job.concurrencyKey.length > 0)) &&
+        isRecord(job.origin) &&
+        (job.origin.kind === "manual" || job.origin.kind === "schedule"),
+    ) &&
+    hasValidContinuation(value)
+  );
+}
+
 function isDurableJob(value: unknown): value is DurableJob {
   if (
     !isRecord(value) ||
@@ -6464,6 +6664,23 @@ export async function requestQueueScheduleExport(
       ...(revision === undefined ? {} : { revision }),
     },
     isScheduleApplyExport,
+  );
+}
+
+export async function requestQueueJobList(
+  env: NodeJS.ProcessEnv,
+  limit?: number,
+  cursor?: string,
+): Promise<JobListResponse> {
+  return requestWithShape<JobListResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "job list",
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isJobListResponse,
   );
 }
 

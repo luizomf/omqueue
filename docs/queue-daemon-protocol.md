@@ -162,7 +162,7 @@ Every request has an integer `protocolVersion`. Version 1 ordinary requests
 support `status`, comprehensive read-only `check`, the internal paginated
 `startup removal preflight` and
 `startup removal cancel` used by `startup remove`, manual `trigger`, `job
-inspect`, `job cancel`, `job retry`,
+list`, `job inspect`, `job cancel`, `job retry`,
 `job execution-hold release`,
 `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
@@ -626,6 +626,49 @@ Duplicate object fields in the input document fail as
 revision, state, and timestamp evidence; validation errors expose the same page
 and continuation cursor. The command never opens a pager and does not wait for
 execution.
+
+## Bounded current-state Job discovery
+
+`job list` is the authoritative current-state discovery operation. It returns
+all durable Jobs newest first by immutable `createdAt`, with descending `jobId`
+as the deterministic tie-breaker. It does not replay lifecycle history; Queue
+event catch-up remains ascending lifecycle replay.
+
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "job-list-1",
+  "operation": "job list",
+  "limit": 50,
+  "cursor": "server-issued-opaque-cursor"
+}
+```
+
+Omit `cursor` for the newest page. The limit defaults to 50 and is capped at 200. Each compact row contains exactly `jobId`, current public `state`, immutable
+`createdAt`, `queuedAt`, captured `definitionId`, captured
+`definitionRevision`, captured `concurrencyKey` (including explicit `null`), and
+`origin: { "kind": "manual" | "schedule" }`. Trigger input, command
+environment, private paths, Attempt history, artifacts, and Output are omitted.
+Use `job inspect` for those structured details and the direct stdout/stderr
+artifact read commands.
+
+Rows use keyset continuation after the last `(createdAt, jobId)` pair returned.
+Newer Jobs inserted between pages do not shift older traversal, so continuing
+the original cursor returns each older Job without gaps or duplicates. Cursors
+are bound to `job list` and the effective limit. A different operation returns
+`PROTOCOL_CURSOR_INVALID`; a changed limit returns
+`PROTOCOL_CURSOR_MISMATCH`. Every response includes `hasMore` and `nextAction`;
+a partial response also includes `nextCursor`, while a complete response omits
+it and states that no further page is available.
+
+```sh
+omqueue job list [--limit <count>] [--cursor <cursor>] [--json]
+```
+
+Human output gives `omqueue job inspect <job-id>` for every row. Explicit
+`--json` emits the stable compact fields and continuation metadata. Neither form
+uses TTY-dependent presentation or opens a pager. State and Concurrency-key
+filters are intentionally deferred to their separate delivery slices.
 
 ## Automatic Retry and Dead Letters
 
