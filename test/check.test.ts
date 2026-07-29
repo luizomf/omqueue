@@ -415,11 +415,13 @@ test("Queue check client does not create Queue roots when the daemon is unavaila
   await mkdir(home, { mode: 0o700 });
   const configHome = join(root, "absent-config");
   const stateHome = join(root, "absent-state");
+  const runtimeHome = join(root, "absent-runtime");
   const env = {
     ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: configHome,
     XDG_STATE_HOME: stateHome,
+    XDG_RUNTIME_DIR: runtimeHome,
   };
   t.after(async () => await rm(root, { recursive: true, force: true }));
 
@@ -432,6 +434,7 @@ test("Queue check client does not create Queue roots when the daemon is unavaila
   assert.ok(diagnostic.error.nextAction.includes("omqueue check"));
   await assert.rejects(readFile(configHome), { code: "ENOENT" });
   await assert.rejects(readFile(stateHome), { code: "ENOENT" });
+  await assert.rejects(readFile(runtimeHome), { code: "ENOENT" });
 });
 
 test("large multi-source findings continue deterministically and changed source state stales the cursor", async (t) => {
