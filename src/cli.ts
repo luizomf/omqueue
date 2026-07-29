@@ -40,6 +40,7 @@ import {
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
   openQueueEventWatch,
+  normalizeJobStateFilter,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
   requestQueueEventCatchUp,
@@ -340,8 +341,11 @@ Commands:
   "job list": `Discover recent Jobs newest first without replaying Queue events.
 
 Usage:
-  omqueue job list [--limit <count>] [--cursor <cursor>] [--json]
+  omqueue job list [--state <state[,state...]>] [--limit <count>]
+      [--cursor <cursor>] [--json]
 
+States: queued, running, retry_wait, succeeded, failed, cancel_requested,
+  cancelled, unknown.
 Use 'omqueue job inspect <job-id>' for Attempt, Output, and Result details.
 `,
   "job inspect": `Show structured Job history and artifact references.
@@ -1578,12 +1582,29 @@ async function runJobList(
   context: CliContext,
   json: boolean,
 ): Promise<number> {
-  const page = parseSchedulePageArguments(positional, 2);
-  const response = await requestQueueJobList(
-    context.env,
-    page.limit,
-    page.cursor,
-  );
+  let limit = 50;
+  let cursor: string | undefined;
+  let state: string | undefined;
+  for (let index = 2; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (value === undefined) throw usageDiagnostic("job list");
+    if (argument === "--limit") {
+      limit = parseIntArg(value, "/limit");
+    } else if (
+      argument === "--cursor" &&
+      cursor === undefined &&
+      value.length > 0
+    ) {
+      cursor = value;
+    } else if (argument === "--state" && state === undefined) {
+      state = normalizeJobStateFilter(value).join(",");
+    } else {
+      throw usageDiagnostic("job list");
+    }
+    index += 1;
+  }
+  const response = await requestQueueJobList(context.env, limit, cursor, state);
   if (json) {
     renderJson(context.io, {
       ok: true,

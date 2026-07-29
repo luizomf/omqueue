@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { TerminalAttemptPacket } from "../src/attempt-protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
-import { openQueueState, type QueueClock } from "../src/definition-store.js";
+import {
+  openQueueState,
+  type ClaimedAttempt,
+  type QueueClock,
+} from "../src/definition-store.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
+import {
+  ensureOutputArtifactDirectory,
+  outputArtifactPath,
+} from "../src/output.js";
 import { parseScheduleApplyPayload } from "../src/schedule.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 
@@ -21,7 +30,7 @@ class ControlledClock implements QueueClock {
   }
 }
 
-function definitionDocument(concurrencyKey?: string) {
+function definitionDocument(concurrencyKey?: string, maxAttempts = 1) {
   return parseDefinitionApplyPayload({
     command: {
       executable: process.execPath,
@@ -34,7 +43,7 @@ function definitionDocument(concurrencyKey?: string) {
       attemptOutputBytes: 4096,
       resultArtifactBytes: 4096,
     },
-    retryPolicy: { maxAttempts: 1 },
+    retryPolicy: { maxAttempts },
     ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
   });
 }
@@ -48,12 +57,15 @@ async function createDomain(clock: QueueClock) {
   const state = openQueueState(
     migration.databasePath,
     {
-      hostConfiguration: DEFAULT_HOST_CONFIGURATION,
+      hostConfiguration: {
+        ...DEFAULT_HOST_CONFIGURATION,
+        dispatcher: { capacity: 10 },
+      },
       hostConfigurationFile: join(root, "config.json"),
     },
     { clock },
   );
-  return { root, state };
+  return { root, stateRoot, state };
 }
 
 function acceptedJobId(
@@ -63,6 +75,229 @@ function acceptedJobId(
   if (result.kind !== "accepted") assert.fail("expected accepted Trigger");
   return result.job.jobId;
 }
+
+async function finalizeAttempt(
+  stateRoot: string,
+  state: ReturnType<typeof openQueueState>,
+  claimed: ClaimedAttempt,
+  finishedAt: string,
+  outcome: "success" | "failure",
+): Promise<void> {
+  await ensureOutputArtifactDirectory(stateRoot);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      Buffer.alloc(0),
+      { mode: 0o600 },
+    ),
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stderr),
+      Buffer.alloc(0),
+      { mode: 0o600 },
+    ),
+  ]);
+  const packet: TerminalAttemptPacket = {
+    formatVersion: 1,
+    attemptId: claimed.attemptId,
+    jobId: claimed.jobId,
+    ownershipFence: claimed.ownershipFence,
+    finishedAt,
+    outcomeCode:
+      outcome === "success" ? "COMMAND_SUCCEEDED" : "COMMAND_EXITED_NONZERO",
+    exitCode: outcome === "success" ? 0 : 7,
+    exitSignal: null,
+    diagnostic:
+      outcome === "success"
+        ? "Command exited successfully."
+        : "Command exited with status 7.",
+    output: {
+      stdout: { artifactId: claimed.outputArtifacts.stdout, totalBytes: 0 },
+      stderr: { artifactId: claimed.outputArtifacts.stderr, totalBytes: 0 },
+    },
+    result: null,
+  };
+  assert.equal(state.finalizeAttempt(packet), "finalized");
+}
+
+test("SQLite Job list filters current state with OR semantics", async (t) => {
+  const clock = new ControlledClock(new Date("2026-07-29T11:00:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const runningId = acceptedJobId(
+    domain.state.triggerJob(definition.definitionId, "running", null),
+  );
+  assert.ok(domain.state.claimNextQueuedJob() !== undefined);
+  const queuedId = acceptedJobId(
+    domain.state.triggerJob(definition.definitionId, "queued", null),
+  );
+
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, ["running"])
+      .jobs.map((job) => job.jobId),
+    [runningId],
+  );
+  assert.deepEqual(
+    new Set(
+      domain.state
+        .listJobs(20, undefined, ["queued", "running"])
+        .jobs.map((job) => job.jobId),
+    ),
+    new Set([queuedId, runningId]),
+  );
+});
+
+test("SQLite Job list covers every public state and reevaluates membership between pages", async (t) => {
+  const clock = new ControlledClock(new Date("2026-07-29T12:00:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const ordinary = domain.state.applyDefinition(definitionDocument());
+  const retrying = domain.state.applyDefinition(
+    definitionDocument(undefined, 2),
+  );
+  domain.state.enableDefinition(ordinary.definitionId);
+  domain.state.enableDefinition(retrying.definitionId);
+  assert.deepEqual(domain.state.listJobs(20, undefined, ["succeeded"]), {
+    jobs: [],
+    hasMore: false,
+    nextCursor: undefined,
+  });
+  const submit = (key: string, definitionId = ordinary.definitionId) =>
+    acceptedJobId(domain.state.triggerJob(definitionId, key, null));
+  const claim = () => {
+    const claimed = domain.state.claimNextQueuedJob();
+    assert.ok(claimed !== undefined);
+    return claimed;
+  };
+
+  const succeeded = submit("state-succeeded");
+  await finalizeAttempt(
+    domain.stateRoot,
+    domain.state,
+    claim(),
+    "2026-07-29T12:00:01.000Z",
+    "success",
+  );
+  const failed = submit("state-failed");
+  await finalizeAttempt(
+    domain.stateRoot,
+    domain.state,
+    claim(),
+    "2026-07-29T12:00:02.000Z",
+    "failure",
+  );
+  const retryWait = submit("state-retry-wait", retrying.definitionId);
+  await finalizeAttempt(
+    domain.stateRoot,
+    domain.state,
+    claim(),
+    "2026-07-29T12:00:03.000Z",
+    "failure",
+  );
+  const unknown = submit("state-unknown");
+  const unknownAttempt = claim();
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      unknownAttempt.attemptId,
+      unknownAttempt.ownershipFence,
+    ),
+    true,
+  );
+  const cancelRequested = submit("state-cancel-requested");
+  claim();
+  assert.equal(domain.state.requestCancellation(cancelRequested).changed, true);
+  const running = submit("state-running");
+  claim();
+  const cancelled = submit("state-cancelled");
+  assert.equal(domain.state.requestCancellation(cancelled).changed, true);
+  const queued = submit("state-queued");
+
+  const expected = {
+    queued,
+    running,
+    retry_wait: retryWait,
+    succeeded,
+    failed,
+    cancel_requested: cancelRequested,
+    cancelled,
+    unknown,
+  } as const;
+  for (const [state, jobId] of Object.entries(expected)) {
+    const page = domain.state.listJobs(20, undefined, [
+      state as keyof typeof expected,
+    ]);
+    assert.deepEqual(
+      page.jobs.map((job) => job.jobId),
+      [jobId],
+      state,
+    );
+    assert.equal(page.hasMore, false);
+  }
+  assert.deepEqual(
+    new Set(
+      domain.state
+        .listJobs(20, undefined, ["queued", "running", "failed"])
+        .jobs.map((job) => job.jobId),
+    ),
+    new Set([queued, running, failed]),
+  );
+  clock.set("2026-07-29T13:00:00.000Z");
+  const enteringOlder = submit("state-enters-between-pages");
+  clock.set("2026-07-29T14:00:00.000Z");
+  const newerCancelled = submit("state-newer-cancelled");
+  domain.state.requestCancellation(newerCancelled);
+  const firstCancelled = domain.state.listJobs(1, undefined, ["cancelled"]);
+  assert.deepEqual(
+    firstCancelled.jobs.map((job) => job.jobId),
+    [newerCancelled],
+  );
+  assert.ok(firstCancelled.nextCursor !== undefined);
+  domain.state.requestCancellation(enteringOlder);
+  const secondCancelled = domain.state.listJobs(1, firstCancelled.nextCursor, [
+    "cancelled",
+  ]);
+  assert.deepEqual(
+    secondCancelled.jobs.map((job) => job.jobId),
+    [enteringOlder],
+  );
+
+  clock.set("2026-07-29T15:00:00.000Z");
+  const leavingIds = [
+    submit("state-leaves-1"),
+    submit("state-leaves-2"),
+    submit("state-leaves-3"),
+  ]
+    .sort()
+    .reverse();
+  const firstQueued = domain.state.listJobs(1, undefined, ["queued"]);
+  assert.deepEqual(
+    firstQueued.jobs.map((job) => job.jobId),
+    leavingIds.slice(0, 1),
+  );
+  assert.ok(firstQueued.nextCursor !== undefined);
+  domain.state.requestCancellation(leavingIds[1] as string);
+  const secondQueued = domain.state.listJobs(2, firstQueued.nextCursor, [
+    "queued",
+  ]);
+  assert.equal(
+    secondQueued.jobs.some((job) => job.jobId === leavingIds[1]),
+    false,
+  );
+  assert.equal(
+    secondQueued.jobs.some((job) => job.jobId === leavingIds[2]),
+    true,
+  );
+});
 
 test("SQLite Job list is compact, newest-first, capped, and keyset-stable across newer inserts", async (t) => {
   const clock = new ControlledClock(new Date("2026-07-29T12:00:00.000Z"));

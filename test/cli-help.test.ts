@@ -52,7 +52,7 @@ const contextualHelp: Record<string, string> = {
   trigger:
     "omqueue trigger <definition-id> <input.json> --idempotency-key <key>",
   job: "omqueue job <command> [options]",
-  "job list": "omqueue job list [--limit <count>] [--cursor <cursor>] [--json]",
+  "job list": "omqueue job list [--state <state[,state...]>] [--limit <count>]",
   "job inspect": "omqueue job inspect <job-id> [--json]",
   "job cancel": "omqueue job cancel <job-id> [--json]",
   "job retry": "omqueue job retry <job-id> --recovery-key <key>",

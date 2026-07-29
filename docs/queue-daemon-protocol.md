@@ -639,12 +639,20 @@ event catch-up remains ascending lifecycle replay.
   "protocolVersion": 1,
   "requestId": "job-list-1",
   "operation": "job list",
+  "state": "queued,running",
   "limit": 50,
   "cursor": "server-issued-opaque-cursor"
 }
 ```
 
-Omit `cursor` for the newest page. The limit defaults to 50 and is capped at 200. Each compact row contains exactly `jobId`, current public `state`, immutable
+Omit `cursor` for the newest page. Optional `state` is one exact lowercase
+public Job-state token or a comma-separated set. The accepted tokens, in
+canonical order, are `queued`, `running`, `retry_wait`, `succeeded`, `failed`,
+`cancel_requested`, `cancelled`, and `unknown`. Multiple states use OR
+semantics; duplicate and reordered tokens normalize to that canonical order.
+Whitespace, empty input or segments, separators at either end, case variants,
+unknown tokens, and non-string values fail strictly. An empty matching result is
+a successful complete page. The limit defaults to 50 and is capped at 200. Each compact row contains exactly `jobId`, current public `state`, immutable
 `createdAt`, `queuedAt`, captured `definitionId`, captured
 `definitionRevision`, captured `concurrencyKey` (including explicit `null`), and
 `origin: { "kind": "manual" | "schedule" }`. Trigger input, command
@@ -653,22 +661,26 @@ Use `job inspect` for those structured details and the direct stdout/stderr
 artifact read commands.
 
 Rows use keyset continuation after the last `(createdAt, jobId)` pair returned.
-Newer Jobs inserted between pages do not shift older traversal, so continuing
-the original cursor returns each older Job without gaps or duplicates. Cursors
-are bound to `job list` and the effective limit. A different operation returns
-`PROTOCOL_CURSOR_INVALID`; a changed limit returns
-`PROTOCOL_CURSOR_MISMATCH`. Every response includes `hasMore` and `nextAction`;
+Each page reevaluates the requested current states at request time; filtered
+membership is not frozen or persisted. A Job may therefore enter or leave the
+matching set between pages. The immutable creation-time and identity anchor
+still prevents newer Jobs from shifting older traversal. Cursors are bound to
+`job list`, the normalized complete state set, and the effective limit.
+Equivalent reordered or duplicated sets may continue the same cursor; a
+genuinely changed state set or limit returns `PROTOCOL_CURSOR_MISMATCH`. A
+different operation returns `PROTOCOL_CURSOR_INVALID`. Every response includes
+`hasMore` and `nextAction`;
 a partial response also includes `nextCursor`, while a complete response omits
 it and states that no further page is available.
 
 ```sh
-omqueue job list [--limit <count>] [--cursor <cursor>] [--json]
+omqueue job list [--state <state[,state...]>] [--limit <count>] [--cursor <cursor>] [--json]
 ```
 
 Human output gives `omqueue job inspect <job-id>` for every row. Explicit
 `--json` emits the stable compact fields and continuation metadata. Neither form
-uses TTY-dependent presentation or opens a pager. State and Concurrency-key
-filters are intentionally deferred to their separate delivery slices.
+uses TTY-dependent presentation or opens a pager. Concurrency-key filtering is
+intentionally deferred to its separate delivery slice.
 
 ## Automatic Retry and Dead Letters
 

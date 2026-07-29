@@ -77,6 +77,7 @@ import {
   type ExecutionHoldReleaseResult,
   type ExecutionTimeout,
   type JobInspection,
+  type JobState,
   type ManualRetry,
   type ManualRetryResult,
   type TriggerValidationPage,
@@ -370,6 +371,7 @@ interface ProtocolJobListRequest {
   readonly operation: "job list";
   readonly limit?: number;
   readonly cursor?: string;
+  readonly states?: readonly JobState[];
 }
 
 interface ProtocolJobInspectRequest {
@@ -631,6 +633,7 @@ interface JobListCursorPayload {
   readonly schema: 1;
   readonly operation: "job list";
   readonly limit: number;
+  readonly states?: readonly JobState[];
   readonly createdAt: string;
   readonly jobId: string;
 }
@@ -2160,9 +2163,72 @@ function assertTriggerValidationCursor(
   };
 }
 
+export const PUBLIC_JOB_STATES = [
+  "queued",
+  "running",
+  "retry_wait",
+  "succeeded",
+  "failed",
+  "cancel_requested",
+  "cancelled",
+  "unknown",
+] as const satisfies readonly JobState[];
+
+export function normalizeJobStateFilter(value: unknown): readonly JobState[] {
+  if (typeof value !== "string" || value.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Job state filter is invalid.",
+        { path: "/state", reason: "expected a non-empty state token set" },
+        `Set '/state' to one or more exact lowercase public Job states joined by commas: ${PUBLIC_JOB_STATES.join(",")}.`,
+      ),
+      undefined,
+    );
+  }
+  const requested = value.split(",");
+  if (
+    requested.some(
+      (state) => !(PUBLIC_JOB_STATES as readonly string[]).includes(state),
+    )
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Job state filter is invalid.",
+        {
+          path: "/state",
+          reason: "expected exact lowercase comma-separated public Job states",
+        },
+        `Use only these exact tokens without whitespace or empty segments: ${PUBLIC_JOB_STATES.join(",")}.`,
+      ),
+      undefined,
+    );
+  }
+  const stateSet = new Set(requested);
+  return PUBLIC_JOB_STATES.filter((state) => stateSet.has(state));
+}
+
+function sameJobStates(
+  first: readonly JobState[] | undefined,
+  second: readonly JobState[] | undefined,
+): boolean {
+  return JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
+}
+
+function isCanonicalJobStates(value: unknown): value is readonly JobState[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    JSON.stringify(value) ===
+      JSON.stringify(PUBLIC_JOB_STATES.filter((state) => value.includes(state)))
+  );
+}
+
 function assertJobListCursor(
   cursorText: string,
   limit: number,
+  states: readonly JobState[] | undefined,
 ): JobListCursorPayload {
   const cursor = decodeCursor(cursorText);
   if (
@@ -2191,7 +2257,18 @@ function assertJobListCursor(
       undefined,
     );
   }
-  if (cursor.limit !== limit) {
+  if (cursor.states !== undefined && !isCanonicalJobStates(cursor.states)) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Job cursor contains an invalid state filter.",
+        { path: "/cursor" },
+        "Restart Job list without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  if (cursor.limit !== limit || !sameJobStates(cursor.states, states)) {
     throw requestError(
       protocolError(
         "PROTOCOL_CURSOR_MISMATCH",
@@ -2200,8 +2277,11 @@ function assertJobListCursor(
           path: "/cursor",
           cursorLimit: cursor.limit as number,
           requestedLimit: limit,
+          cursorStates:
+            (cursor.states as readonly JobState[] | undefined)?.join(",") ?? "",
+          requestedStates: states?.join(",") ?? "",
         },
-        `Repeat Job list with limit ${cursor.limit as number} and the unchanged cursor.`,
+        "Repeat Job list with the same effective limit and complete state set used when the cursor was issued.",
       ),
       undefined,
     );
@@ -2225,6 +2305,7 @@ function assertJobListCursor(
     schema: 1,
     operation: "job list",
     limit,
+    ...(states === undefined ? {} : { states }),
     createdAt: cursor.createdAt,
     jobId: cursor.jobId,
   };
@@ -2236,10 +2317,13 @@ function parseJobListRequest(
 ): ProtocolJobListRequest {
   strictUnknownRootFields(
     parsed,
-    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    ["protocolVersion", "requestId", "operation", "limit", "cursor", "state"],
     requestId,
   );
   const limit = parseLimit(parsed.limit, "/limit");
+  const states = Object.hasOwn(parsed, "state")
+    ? normalizeJobStateFilter(parsed.state)
+    : undefined;
   let cursor: string | undefined;
   if (Object.hasOwn(parsed, "cursor")) {
     if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
@@ -2253,13 +2337,16 @@ function parseJobListRequest(
         requestId,
       );
     }
-    cursor = encodeJobListCursor(assertJobListCursor(parsed.cursor, limit));
+    cursor = encodeJobListCursor(
+      assertJobListCursor(parsed.cursor, limit, states),
+    );
   }
   return {
     protocolVersion: PROTOCOL_MAJOR,
     operation: "job list",
     limit,
     ...(cursor === undefined ? {} : { cursor }),
+    ...(states === undefined ? {} : { states }),
     ...(requestId === undefined ? {} : { requestId }),
   };
 }
@@ -3153,11 +3240,13 @@ function scheduleListContinuationAction(
 function jobListContinuationAction(
   limit: number,
   nextCursor: string | undefined,
+  states: readonly JobState[] | undefined,
 ): string {
   if (nextCursor === undefined) {
     return "No further 'job list' page is available; this result is complete.";
   }
-  return `Run ${JSON.stringify(`omqueue job list --limit ${limit} --cursor ${nextCursor}`)} or send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "job list", limit, cursor: nextCursor })} on a new connection to fetch the next older Job page.`;
+  const state = states?.join(",");
+  return `Run ${JSON.stringify(`omqueue job list --limit ${limit}${state === undefined ? "" : ` --state ${state}`} --cursor ${nextCursor}`)} or send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "job list", limit, ...(state === undefined ? {} : { state }), cursor: nextCursor })} on a new connection to fetch the next older Job page.`;
 }
 
 function triggerValidationContinuationAction(
@@ -3951,6 +4040,7 @@ async function dispatchOrdinaryRequest(
       cursor === undefined
         ? undefined
         : { createdAt: cursor.createdAt, jobId: cursor.jobId },
+      request.states,
     );
     const nextCursor =
       page.hasMore && page.nextCursor !== undefined
@@ -3958,6 +4048,7 @@ async function dispatchOrdinaryRequest(
             schema: 1,
             operation: "job list",
             limit,
+            ...(request.states === undefined ? {} : { states: request.states }),
             createdAt: page.nextCursor.createdAt,
             jobId: page.nextCursor.jobId,
           })
@@ -3966,7 +4057,7 @@ async function dispatchOrdinaryRequest(
       jobs: page.jobs,
       hasMore: page.hasMore,
       ...(nextCursor === undefined ? {} : { nextCursor }),
-      nextAction: jobListContinuationAction(limit, nextCursor),
+      nextAction: jobListContinuationAction(limit, nextCursor, request.states),
     };
   } else if (request.operation === "job inspect") {
     result = definitionState.inspectJob(request.jobId);
@@ -6671,6 +6762,7 @@ export async function requestQueueJobList(
   env: NodeJS.ProcessEnv,
   limit?: number,
   cursor?: string,
+  state?: string,
 ): Promise<JobListResponse> {
   return requestWithShape<JobListResponse>(
     env,
@@ -6679,6 +6771,7 @@ export async function requestQueueJobList(
       operation: "job list",
       ...(limit === undefined ? {} : { limit }),
       ...(cursor === undefined ? {} : { cursor }),
+      ...(state === undefined ? {} : { state }),
     },
     isJobListResponse,
   );
