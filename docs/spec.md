@@ -6,6 +6,13 @@
 > Observable changes require an accepted issue or specification and must update
 > this document when they amend this contract.
 
+## Accepted amendments in delivery
+
+- [#73](https://github.com/luizomf/omqueue/issues/73) makes contextual CLI
+  help self-explanatory, adds static offline Bash and Zsh completion, and
+  requires a concise task-oriented CLI guide without changing Queue behavior or
+  existing operational interfaces.
+
 ## Delivered amendments
 
 The following accepted contracts extend or clarify the original delivery:
