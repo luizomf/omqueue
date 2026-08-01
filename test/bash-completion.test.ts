@@ -188,6 +188,7 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     const topLevel = await complete(["omqueue", ""], 1);
     assert.ok(topLevel.includes("definition"));
     assert.ok(topLevel.includes("completion"));
+    assert.ok(topLevel.includes("--json"));
 
     const definitionOperations = await complete(
       ["omqueue", "definition", ""],
@@ -195,6 +196,13 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     );
     assert.ok(definitionOperations.includes("readiness"));
     assert.equal(definitionOperations.includes("catch-up"), false);
+
+    const prefixedDefinitionOperations = await complete(
+      ["omqueue", "--json", "definition", ""],
+      3,
+    );
+    assert.ok(prefixedDefinitionOperations.includes("readiness"));
+    assert.equal(prefixedDefinitionOperations.includes("--json"), false);
 
     const holdOperations = await complete(
       ["omqueue", "job", "execution-hold", ""],
@@ -214,6 +222,13 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     );
     assert.ok(outputOptions.includes("--raw"));
     assert.equal(outputOptions.includes("--state"), false);
+
+    const triggerOptions = await complete(
+      ["omqueue", "trigger", "definition-id", "trigger.json", "--"],
+      4,
+    );
+    assert.ok(triggerOptions.includes("--idempotency-key"));
+    assert.equal(triggerOptions.includes("--recovery-key"), false);
 
     const states = await complete(["omqueue", "job", "list", "--state", ""], 4);
     assert.deepEqual(states, [
