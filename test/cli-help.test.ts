@@ -550,6 +550,8 @@ test("Startup adapter help explains verified control and safe removal", async ()
     ],
     "startup start": [
       /No positional inputs/u,
+      /Only macOS and Linux support this operation/u,
+      /other platforms use attached 'omqueue daemon run'/u,
       /installs or converges/u,
       /never self-daemonizes/u,
       /current user's launchd or systemd service/u,
@@ -562,6 +564,8 @@ test("Startup adapter help explains verified control and safe removal", async ()
     "startup restart": [
       /No positional inputs/u,
       /installed adapter-owned Queue daemon/u,
+      /Only macOS and Linux support this operation/u,
+      /other platforms use attached 'omqueue daemon run'/u,
       /preserves durable Queue state/u,
       /does not cancel active Attempts/u,
       /does not rewrite the manifest or Host configuration/u,
@@ -570,6 +574,8 @@ test("Startup adapter help explains verified control and safe removal", async ()
     ],
     "startup remove": [
       /No positional inputs/u,
+      /Only macOS and Linux support this operation/u,
+      /other platforms use attached 'omqueue daemon run'/u,
       /active Attempt blockers on this Diagnostic page/u,
       /Default 50 blockers; capped at 200/u,
       /cursor is bound to the Queue owner, effective limit, and blocker set/u,

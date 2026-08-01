@@ -963,7 +963,8 @@ Inputs:
 Options:
   --json   Operational output is stable JSON; help stays human text.
 
-On macOS or Linux, this installs or converges the current user's launchd or
+Only macOS and Linux support this operation; on other platforms use attached
+'omqueue daemon run'. It installs or converges the current user's launchd or
 systemd service and delegates background operation; OMQueue never self-daemonizes.
 A matching running service is not restarted. Changed adapter content is converged
 before service control without cancelling active Attempts or deleting durable
@@ -985,9 +986,11 @@ Inputs:
 Options:
   --json   Operational output is stable JSON; help stays human text.
 
-Restart preserves durable Queue state and does not cancel active Attempts; their
-independent supervisors reconnect. It verifies the replacement for up to 60
-seconds by matching the service PID to the ready Queue protocol.
+Only macOS and Linux support this operation; on other platforms use attached
+'omqueue daemon run'. Restart preserves durable Queue state and does not cancel
+active Attempts; their independent supervisors reconnect. It verifies the
+replacement for up to 60 seconds by matching the service PID to the ready Queue
+protocol.
 
 Missing integration or manifest drift is rejected before service control. Restart
 does not rewrite the manifest or Host configuration. A foreground daemon is not
@@ -1007,9 +1010,11 @@ Options:
   --cursor <cursor>  Opaque continuation for those active Attempt blockers.
   --json             Operational output is stable JSON; help stays human text.
 
-The cursor is bound to the Queue owner, effective limit, and blocker set. Removal
-refuses before effects while any Attempt is active; an unavailable Queue fails
-closed. It does not cancel Attempts. After an empty preflight pauses new Attempt
+Only macOS and Linux support this operation; on other platforms use attached
+'omqueue daemon run'. The cursor is bound to the Queue owner, effective limit,
+and blocker set. Removal refuses before effects while any Attempt is active; an
+unavailable Queue fails closed. It does not cancel Attempts. After an empty
+preflight pauses new Attempt
 admission, removal stops the adapter-owned daemon and removes only the launchd
 plist or systemd user unit.
 
