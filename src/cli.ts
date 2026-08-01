@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { BASH_COMPLETION } from "./bash-completion.js";
 import type { QueueCheckPage } from "./check.js";
 import type { DefinitionProtectionPage } from "./definition-protection.js";
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
@@ -151,6 +152,9 @@ Operate:
   startup      Manage the user startup adapter
   config       Validate or apply Host configuration
 
+Shell integration:
+  completion   Print a static offline shell-completion script
+
 Global option:
   --json       Emit stable structured operational output
 
@@ -159,6 +163,25 @@ Run 'omqueue <command> --help' for contextual help.
 }
 
 const CONTEXTUAL_HELP: Readonly<Record<string, string>> = {
+  completion: `Print a static offline shell-completion script.
+
+Usage:
+  omqueue completion <shell>
+
+Inputs:
+  Exactly one required shell selector. Supported value: bash.
+
+Options:
+  No options. Explicit --json and unrelated extra arguments are invalid.
+
+The command writes only the sourceable Bash script bytes to plain stdout. It
+works without Host configuration or a running Queue. Generation and loaded
+completion never invoke OMQueue dynamically, locate or contact the Queue, start
+a daemon, inspect Queue-owned state, or discover Queue-owned identities.
+
+Example:
+  source <(omqueue completion bash)
+`,
   status: `Show a fast, bounded Queue health summary.
 
 Usage:
@@ -2775,6 +2798,18 @@ export async function runCli(
       return 0;
     }
 
+    if (positional[0] === "completion") {
+      if (
+        argv.length === 2 &&
+        positional.length === 2 &&
+        positional[1] === "bash"
+      ) {
+        context.io.stdout.write(BASH_COMPLETION);
+        return 0;
+      }
+      throw usageDiagnostic("completion");
+    }
+
     if (positional.length === 1 && positional[0] === "status") {
       const status = await (context.status ?? requestQueueStatus)(context.env);
       if (json) {
@@ -3177,7 +3212,11 @@ export async function runCli(
           evidence: {},
           nextAction: "Inspect the command invocation and retry.",
         };
-    renderDiagnostic(context.io, diagnostic, json);
+    renderDiagnostic(
+      context.io,
+      diagnostic,
+      positional[0] === "completion" ? false : json,
+    );
     return isQueueDiagnosticError(error) ? 2 : 1;
   }
 }

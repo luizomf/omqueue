@@ -48,6 +48,7 @@ async function runCommand(
 }
 
 const contextualHelp: Record<string, string> = {
+  completion: "omqueue completion <shell>",
   status: "omqueue status [--json]",
   check: "omqueue check [--limit <count>] [--cursor <cursor>] [--json]",
   watch: "omqueue watch [--cursor <cursor>] [--json]",
@@ -715,6 +716,7 @@ test("event catch-up help explains retained finite page and cursor semantics", a
 });
 
 const offlineHelpCommands = [
+  ["completion"],
   ["status"],
   ["check"],
   ["watch"],
