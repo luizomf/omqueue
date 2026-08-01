@@ -427,6 +427,89 @@ test("trigger help explains asynchronous acceptance and safe Idempotency", async
   assert.equal(result.stdout.startsWith("{"), false);
 });
 
+test("Job recovery and Output help explains observation and safety scope", async () => {
+  const expectations: Readonly<Record<string, readonly RegExp[]>> = {
+    job: [
+      /Observe current state and immutable execution evidence/u,
+      /All observation and control use the owner-private Queue protocol/u,
+    ],
+    "job list": [
+      /newest first/u,
+      /queued, running, retry_wait, succeeded, failed, cancel_requested/u,
+      /Multiple states use OR; state and Concurrency-key filters use AND/u,
+      /Default 50 records; capped at 200/u,
+      /reevaluates current-state membership/u,
+      /job inspect <job-id>/u,
+    ],
+    "job inspect": [
+      /Stable Job identity/u,
+      /compact Job summary, captured Definition revision and snapshot hashes/u,
+      /immutable Attempt outcomes/u,
+      /first 2 KiB and last 6 KiB/u,
+      /does not read SQLite, artifact files, or process state/u,
+    ],
+    "job cancel": [
+      /Waiting queued or retry_wait work becomes terminal cancelled directly/u,
+      /active work, the Queue first records a durable request/u,
+      /does not wait synchronously for process termination/u,
+      /cancelled only after confirmed process-group termination/u,
+      /does not roll back completed or external effects/u,
+    ],
+    "job retry": [
+      /Required Recovery idempotency key/u,
+      /terminal failed Job with no automatic progress, or a terminal unknown Job/u,
+      /possible duplicate external effects/u,
+      /immutable snapshot/u,
+      /Schedule overlap, capacity, and Concurrency-key safety/u,
+      /succeeded or cancelled work, or to intentionally use the current Definition/u,
+    ],
+    "job execution-hold": [
+      /non-expiring uncertainty fence/u,
+      /capacity, Concurrency key, Schedule overlap/u,
+      /Release requires duplicate-effects acknowledgement, not a Recovery key/u,
+      /leaves every prior unknown outcome immutable/u,
+    ],
+    "job execution-hold release": [
+      /Required literal acknowledgement/u,
+      /starts no Attempt/u,
+      /possible duplicate external effects/u,
+      /removes its capacity, Concurrency-key, and Schedule-overlap reservations/u,
+      /artifact-retention clock, which defaults to seven days/u,
+      /execution from the current Definition, create a new Trigger/u,
+    ],
+    output: [
+      /Find artifact identities with 'omqueue job inspect <job-id>'/u,
+      /safe structured UTF-8 or Base64 chunk/u,
+      /exact bytes only with explicit --raw/u,
+    ],
+    "output read": [
+      /Non-negative safe-integer byte offset; default 0/u,
+      /at most 65,536 bytes/u,
+      /--raw.*incompatible with --json/u,
+      /first response's currently available endpoint/u,
+      /no label or added newline/u,
+      /does not imply Output completion/u,
+    ],
+  };
+
+  for (const [command, patterns] of Object.entries(expectations)) {
+    const result = await runCommand([
+      ...command.split(" "),
+      "--json",
+      "--help",
+    ]);
+
+    assert.equal(result.code, 0, `${command}: ${result.stderr}`);
+    assert.equal(result.stderr, "", command);
+    const normalized = result.stdout.replace(/\s+/gu, " ");
+    for (const pattern of patterns) assert.match(normalized, pattern);
+    assert.match(result.stdout, /Inputs:/u);
+    assert.match(result.stdout, /Options:/u);
+    assert.match(normalized, /help stays human text/iu);
+    assert.equal(result.stdout.startsWith("{"), false);
+  }
+});
+
 test("watch help explains acknowledged replay and live stream semantics", async () => {
   const result = await runCommand(["watch", "--help", "--json"]);
 
@@ -516,6 +599,15 @@ const offlineHelpCommands = [
   ["schedule", "revisions"],
   ["schedule", "export"],
   ["trigger"],
+  ["job"],
+  ["job", "list"],
+  ["job", "inspect"],
+  ["job", "cancel"],
+  ["job", "retry"],
+  ["job", "execution-hold"],
+  ["job", "execution-hold", "release"],
+  ["output"],
+  ["output", "read"],
 ] as const;
 
 test("covered help does not create unavailable Queue roots", async () => {

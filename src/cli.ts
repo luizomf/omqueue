@@ -706,74 +706,201 @@ findings, and has an absolute bound of 1 MiB. Continue with the exact rejected
 Trigger and effective limit. A changed request is a cursor mismatch; a changed
 selected Definition revision or validation source makes it stale.
 `,
-  job: `Inspect Job history or request explicit recovery.
+  job: `Observe current state and immutable execution evidence, cancel work, or recover.
 
 Usage:
   omqueue job <command> [options]
 
-Commands:
-  list             Discover recent Jobs
+Inputs:
+  Required command:
+  list             Discover current Jobs newest first
   inspect          Show Job, Attempt, Output, and Result evidence
   cancel           Request durable Cancellation
   retry            Add one Manual Retry Attempt
   execution-hold   Manage an uncertainty fence
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+All observation and control use the owner-private Queue protocol. These commands
+never expose direct SQLite, artifact-file, log, or process-discovery access.
+Run 'omqueue job <command> --help' for operation details and safety scope.
 `,
-  "job list": `Discover recent Jobs newest first without replaying Queue events.
+  "job list": `Discover current Jobs newest first without replaying Queue events.
 
 Usage:
   omqueue job list [--state <state[,state...]>]
       [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
 
-States: queued, running, retry_wait, succeeded, failed, cancel_requested,
-  cancelled, unknown.
-Filters combine with AND semantics; multiple states use OR semantics.
-Use 'omqueue job inspect <job-id>' for Attempt, Output, and Result details.
+Inputs:
+  No positional inputs.
+
+Options:
+  --state <state[,state...]>  Exact public states: queued, running, retry_wait,
+                              succeeded, failed, cancel_requested, cancelled,
+                              or unknown.
+  --concurrency-key <key>     Exact captured Concurrency-key filter.
+  --limit <count>             Maximum records. Default 50 records; capped at 200.
+  --cursor <cursor>           Server-issued opaque continuation for this query.
+  --json                      Operational output is stable JSON; help stays
+                              human text.
+
+Multiple states use OR; state and Concurrency-key filters use AND. Ordering is by
+immutable creation time and identity, newest first. The cursor is bound to this
+operation, normalized filters, and effective limit. Each page reevaluates
+current-state membership, so a Job may enter or leave the filter between pages.
+Use 'omqueue job inspect <job-id>' for full Attempt, Output, and Result details.
 `,
   "job inspect": `Show structured Job history and artifact references.
 
 Usage:
   omqueue job inspect <job-id> [--json]
+
+Inputs:
+  <job-id>  Stable Job identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Inspect returns the compact Job summary, captured Definition revision and
+snapshot hashes, current state, immutable Attempt outcomes, Retry, Cancellation,
+Schedule origin, Execution-hold evidence, and bounded Output and Result
+references. Available Output views retain at most the first 2 KiB and last 6 KiB
+of each stream. It is read-only and uses the Queue protocol; it does not read
+SQLite, artifact files, or process state. Use each Output artifact identity with
+'omqueue output read'.
 `,
-  "job cancel": `Request durable Job Cancellation.
+  "job cancel": `Request durable, race-safe Job Cancellation.
 
 Usage:
   omqueue job cancel <job-id> [--json]
+
+Inputs:
+  <job-id>  Stable Job identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Waiting queued or retry_wait work becomes terminal cancelled directly. For
+active work, the Queue first records a durable request and control intent; the
+command does not wait synchronously for process termination. Control sends a
+graceful signal, waits the loaded grace interval (default 10 seconds), then forces
+remaining owned process-group members. Repeated or racing requests are
+idempotent. Natural completion before signal delivery keeps its actual outcome.
+Active work becomes cancelled only after confirmed process-group termination;
+unconfirmed termination becomes unknown with an Execution hold.
+Cancellation does not roll back completed or external effects, escaped
+processes, remote resources, filesystem changes, or network activity.
 `,
-  "job retry": `Add one idempotent Manual Retry Attempt.
+  "job retry": `Add one idempotent Manual Retry Attempt to an existing Job.
 
 Usage:
   omqueue job retry <job-id> --recovery-key <key>
       [--acknowledge-duplicate-effects] [--json]
+
+Inputs:
+  <job-id>  Stable identity of the Job to recover.
+
+Options:
+  --recovery-key <key>              Required Recovery idempotency key, separate
+                                    from Trigger Idempotency keys.
+  --acknowledge-duplicate-effects   Sets the required literal acknowledgement for
+                                    an unknown Job; accepts possible repeated
+                                    external effects.
+  --json                            Operational output is stable JSON; help stays
+                                    human text.
+
+A new Retry is eligible only for a terminal failed Job with no automatic
+progress, or a terminal unknown Job. It adds one Attempt from the same immutable
+snapshot beyond the automatic budget; all prior outcomes remain immutable.
+Acknowledged unknown recovery may cause possible duplicate external effects and
+atomically releases its Execution hold. Dispatch still enforces Schedule overlap,
+capacity, and Concurrency-key safety. Recovery-key replay returns the same
+Attempt. For succeeded or cancelled work, or to intentionally use the current
+Definition, create a new Trigger with a new Trigger Idempotency key instead.
 `,
-  "job execution-hold": `Manage an Execution hold attached to an unknown Job.
+  "job execution-hold": `Manage the non-expiring uncertainty fence on an unknown Job.
 
 Usage:
   omqueue job execution-hold <command> [options]
 
-Commands:
-  release   Release a hold after acknowledging possible duplicate effects
+Inputs:
+  Required command:
+  release   Remove the fence after acknowledging possible duplicate effects
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+An active hold reserves capacity, Concurrency key, Schedule overlap, and
+artifacts because termination is unconfirmed. Release requires duplicate-effects
+acknowledgement, not a Recovery key, starts no Attempt, and leaves every prior
+unknown outcome immutable. Manual Retry instead requires a Recovery key, is
+eligible only for terminal failed work with no automatic progress or terminal
+unknown work, and requires the same acknowledgement for unknown work. Use a new
+Trigger for succeeded or cancelled work, or to run the current Definition as a
+new intended execution.
 `,
-  "job execution-hold release": `Release an Execution hold without changing the Job outcome.
+  "job execution-hold release": `Release one unknown Job's Execution hold without starting work.
 
 Usage:
   omqueue job execution-hold release <job-id>
       --acknowledge-duplicate-effects [--json]
+
+Inputs:
+  <job-id>  Stable identity of an unknown Job with an Execution hold.
+
+Options:
+  --acknowledge-duplicate-effects   Required literal acknowledgement that
+                                    effects may be repeated.
+  --json                            Operational output is stable JSON; help stays
+                                    human text.
+
+Release starts no Attempt and needs no Recovery key. It accepts possible
+duplicate external effects and removes its capacity, Concurrency-key, and
+Schedule-overlap reservations. It also starts the artifact-retention clock,
+which defaults to seven days. The unknown state and every prior outcome remain
+immutable; repeating release is a no-op. For a terminal failed Job with no
+automatic progress or a terminal unknown Job, use Manual Retry with a Recovery
+key to add one Attempt. For succeeded or cancelled work, or execution from the
+current Definition, create a new Trigger.
 `,
-  output: `Read captured stdout or stderr by artifact identity.
+  output: `Read captured stdout or stderr through bounded Queue-protocol reads.
 
 Usage:
   omqueue output <command> [options]
 
-Commands:
+Inputs:
+  Required command:
   read   Read one safe chunk or explicitly stream exact raw bytes
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Find artifact identities with 'omqueue job inspect <job-id>'. Read returns a safe
+structured UTF-8 or Base64 chunk by default. Emit exact bytes only with explicit
+--raw; Output may still be active. Run 'omqueue output read --help' for cursor,
+chunk-bound, raw-endpoint, and option-incompatibility details.
 `,
-  "output read": `Read captured stdout or stderr bytes.
+  "output read": `Read captured stdout or stderr bytes by opaque artifact identity.
 
 Usage:
   omqueue output read <artifact-id> [--cursor <byte-offset>] [--json]
   omqueue output read <artifact-id> [--cursor <byte-offset>] --raw
 
-Use 'omqueue job inspect <job-id>' to find Output artifact identities.
+Inputs:
+  <artifact-id>  Opaque Output identity found with Job inspection.
+
+Options:
+  --cursor <byte-offset>  Non-negative safe-integer byte offset; default 0.
+  --json                  Emit one structured UTF-8 or Base64 chunk; incompatible
+                          with --raw. Help stays human text.
+  --raw                   Emit exact bytes; incompatible with --json.
+
+Each protocol response contains at most 65,536 bytes. Structured human and JSON
+reads preserve arbitrary bytes with tagged UTF-8 or Base64. Raw mode follows the
+first response's currently available endpoint and writes only exact bytes, with
+no label or added newline. Output may still be active; reaching that endpoint
+does not imply Output completion.
 `,
   daemon: `Run the portable Queue daemon in the foreground.
 
