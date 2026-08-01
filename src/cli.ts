@@ -248,10 +248,11 @@ Options:
   --json             Operational output is stable JSON; help stays human text.
 
 Without a cursor, reading starts at the oldest retained event. Events are returned
-in ascending durable sequence order. A cursor is bound to this operation and
-effective limit; changing either is rejected. The first page freezes the catch-up
-window. Keep every returned cursor: after the finite window is complete, it resumes
-at later events without extending the completed page.
+in ascending durable sequence order. For another catch-up page, a cursor is bound
+to the effective limit; changing that limit is rejected. The same returned cursor
+may start top-level 'watch'; other operations reject it. The first page freezes the
+catch-up window. Keep every returned cursor: after the finite window is complete,
+it resumes at later events without extending the completed page.
 
 Retention is configurable and defaults to 30 days or 250,000 events, whichever
 removes an event first. An expired cursor is never reset silently: resynchronize
