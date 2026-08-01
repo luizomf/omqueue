@@ -902,62 +902,181 @@ first response's currently available endpoint and writes only exact bytes, with
 no label or added newline. Output may still be active; reaching that endpoint
 does not imply Output completion.
 `,
-  daemon: `Run the portable Queue daemon in the foreground.
+  daemon: `Run the attached foreground Queue daemon.
 
 Usage:
   omqueue daemon <command> [options]
 
-Commands:
-  run   Run attached until interrupted
+Inputs:
+  Required command:
+  run   Run attached until interrupted.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+The daemon never self-daemonizes. This namespace does not install the Startup adapter.
+Use 'omqueue startup start' for optional background operation through a user-level
+platform adapter.
 `,
   "daemon run": `Run the Queue daemon attached in the foreground.
 
 Usage:
   omqueue daemon run [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --json   Operational startup output is stable JSON; help stays human text.
+
+The process stays attached until SIGINT or SIGTERM and never self-daemonizes. It
+does not install or use the Startup adapter. It loads Host configuration once at
+startup; disk changes require stopping and rerunning this command. A second
+daemon for the same Queue installation fails without replacing its owner.
 `,
-  startup: `Manage the user-level platform startup adapter.
+  startup: `Manage the optional user-level Startup adapter.
 
 Usage:
   omqueue startup <command> [options]
 
-Commands:
-  start     Install or converge the adapter and start the Queue
-  restart   Restart the installed Queue explicitly
-  remove    Remove the adapter while preserving durable Queue state
+Inputs:
+  Required command:
+  start     Install or converge the adapter and start the Queue.
+  restart   Explicitly restart the installed Queue daemon.
+  remove    Safely remove only the adapter.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+On macOS launchd or Linux systemd owns background operation. Other platforms use
+'daemon run'. Start, restart, and remove preserve durable Queue state; run each
+operation's help for safety details.
 `,
-  "startup start": `Install or converge the startup adapter and start the Queue.
+  "startup start": `Install or converge the Startup adapter and start the Queue.
 
 Usage:
   omqueue startup start [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Only macOS and Linux support this operation; on other platforms use attached
+'omqueue daemon run'. It installs or converges the current user's launchd or
+systemd service and delegates background operation; OMQueue never self-daemonizes.
+A matching running service is not restarted. Changed adapter content is converged
+before service control without cancelling active Attempts or deleting durable
+Queue state.
+
+Success waits up to 60 seconds and requires the platform service PID and ready
+Queue protocol to agree. If a foreground daemon owns the Queue installation,
+start refuses without adapter mutation. The adapter directly runs 'daemon run
+--json' with fixed arguments and a bounded service environment.
 `,
-  "startup restart": `Restart the Queue through its installed startup adapter.
+  "startup restart": `Explicitly restart the installed adapter-owned Queue daemon.
 
 Usage:
   omqueue startup restart [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Only macOS and Linux support this operation; on other platforms use attached
+'omqueue daemon run'. Restart preserves durable Queue state and does not cancel
+active Attempts; their independent supervisors reconnect. It verifies the
+replacement for up to 60 seconds by matching the service PID to the ready Queue
+protocol.
+
+Missing integration or manifest drift is rejected before service control. Restart
+does not rewrite the manifest or Host configuration. A foreground daemon is not
+restarted; stop and rerun 'omqueue daemon run' instead.
 `,
-  "startup remove": `Remove the startup adapter without deleting durable Queue state.
+  "startup remove": `Safely remove the Startup adapter without deleting Queue state.
 
 Usage:
   omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --limit <count>    Maximum active Attempt blockers on this Diagnostic page.
+                     Default 50 blockers; capped at 200.
+  --cursor <cursor>  Opaque continuation for those active Attempt blockers.
+  --json             Operational output is stable JSON; help stays human text.
+
+Only macOS and Linux support this operation; on other platforms use attached
+'omqueue daemon run'. The cursor is bound to the Queue owner, effective limit,
+and blocker set. Removal refuses before effects while any Attempt is active; an
+unavailable Queue fails closed. It does not cancel Attempts. After an empty
+preflight pauses new Attempt
+admission, removal stops the adapter-owned daemon and removes only the launchd
+plist or systemd user unit.
+
+Host configuration, SQLite, Jobs, Attempts, artifacts, structured history, Queue
+events, and other durable Queue state remain intact. A later 'startup start'
+reinstalls the adapter against that state.
 `,
   config: `Validate or atomically apply Host configuration.
 
 Usage:
   omqueue config <command> [options]
 
-Commands:
-  validate   Validate a document without writing it
-  apply      Atomically replace the Host configuration
+Inputs:
+  Required command:
+  validate   Validate a document without writing it.
+  apply      Atomically replace disk Host configuration.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Host configuration is strict version 1 JSON at
+'\${XDG_CONFIG_HOME:-$HOME/.config}/omqueue/config.json'. Validation never writes;
+application atomically replaces disk configuration. Neither command contacts or
+starts the Queue. Application does not live-reload or implicitly restart a daemon.
 `,
-  "config validate": `Validate a Host configuration document.
+  "config validate": `Validate one Host configuration document without writing it.
 
 Usage:
   omqueue config validate <document.json> [--json]
+
+Inputs:
+  Exactly one positional input:
+  <document.json>  Host configuration document to read and validate.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+The document must be strict UTF-8 JSON: configVersion must be 1, all version 1
+fields are required, unknown and duplicate fields are rejected, and numeric
+settings are positive safe integers. Validation does not write Host configuration,
+create Queue roots, or contact or start the Queue.
 `,
-  "config apply": `Validate and atomically apply a Host configuration document.
+  "config apply": `Validate and atomically apply one Host configuration document.
 
 Usage:
   omqueue config apply <document.json> [--json]
+
+Inputs:
+  Exactly one positional input:
+  <document.json>  Host configuration document to validate and apply.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Apply writes '\${XDG_CONFIG_HOME:-$HOME/.config}/omqueue/config.json' through a
+private temporary file and atomic replacement. Byte-identical canonical content
+leaves the file unchanged; failure preserves the prior file.
+
+Applying configuration neither live-reloads nor implicitly restarts a daemon.
+For an installed Queue, run 'omqueue startup restart'. For attached foreground
+operation, stop and rerun 'omqueue daemon run'. Apply does not contact or start
+the Queue.
 `,
 };
 
