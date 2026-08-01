@@ -302,10 +302,11 @@ Options:
   --json             Operational output is stable JSON; help stays human text.
 
 Apply stores configuration only; new Definitions start disabled. Identical
-content converges without a revision, stale different content is rejected, and
-other accepted updates append an immutable revision. New or disabled Definitions
-may stage host-unready content; updating an enabled Definition requires readiness
-and enabled-Schedule compatibility atomically.
+content converges without appending a revision, stale different content is
+rejected, and other accepted updates append an immutable revision. New or
+currently disabled Definitions may stage host-unready content, but every requested
+Resource limit must remain at or below its loaded Host ceiling. Updating an enabled
+Definition requires readiness and enabled-Schedule compatibility atomically.
 
 A Diagnostic page stops at the first of 50 findings or 64 KiB; the count cap is
 200 findings and the absolute bound is 1 MiB. Continue with the same rejected
@@ -559,7 +560,9 @@ Options:
 
 A valid request durably accepts one queued Job and returns immediately, without
 waiting for Dispatch, Attempt start, or completion. Input is strictly validated
-without coercion or defaults and is captured unchanged in the Job snapshot.
+without coercion or defaults and is captured unchanged in the Job snapshot. Its
+canonical UTF-8 bytes must fit the lower of the loaded Host ceiling, which defaults
+to 1 MiB, and the selected Definition revision's limit.
 
 Reusing a key with the same Definition and canonical input returns the original
 Job, even after Definition edits. Reuse for a different request conflicts and

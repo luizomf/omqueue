@@ -198,6 +198,7 @@ test("Definition operation help explains inputs, effects, and pagination", async
       /Portable Job Definition apply document/u,
       /new Definitions start disabled/u,
       /Identical content converges/u,
+      /every requested Resource limit must remain at or below its loaded Host ceiling/u,
       /enabled Definition requires readiness/u,
       /Schedule-compatibility findings/u,
       /50 findings or 64 KiB/u,
@@ -302,6 +303,12 @@ test("trigger help explains asynchronous acceptance and safe Idempotency", async
     normalized,
     /without waiting for Dispatch, Attempt start, or completion/u,
   );
+  assert.match(
+    normalized,
+    /canonical UTF-8 bytes must fit the lower of the loaded Host ceiling/u,
+  );
+  assert.match(normalized, /defaults to 1 MiB/u);
+  assert.match(normalized, /selected Definition revision's limit/u);
   assert.match(
     normalized,
     /same Definition and canonical input returns the original/u,
