@@ -510,6 +510,143 @@ test("Job recovery and Output help explains observation and safety scope", async
   }
 });
 
+test("daemon help explains attached foreground operation", async () => {
+  const namespace = await runCommand(["daemon", "--json", "--help"]);
+
+  assert.equal(namespace.code, 0, namespace.stderr);
+  assert.equal(namespace.stderr, "");
+  assert.match(namespace.stdout, /attached foreground Queue daemon/u);
+  assert.match(namespace.stdout, /never self-daemonizes/u);
+  assert.match(namespace.stdout, /does not install the Startup adapter/u);
+  assert.match(namespace.stdout, /Operational output is stable JSON/u);
+  assert.equal(namespace.stdout.startsWith("{"), false);
+
+  const run = await runCommand(["daemon", "run", "--help", "--json"]);
+  const normalized = run.stdout.replace(/\s+/gu, " ");
+
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stderr, "");
+  assert.match(normalized, /No positional inputs/u);
+  assert.match(normalized, /stays attached until SIGINT or SIGTERM/u);
+  assert.match(normalized, /never self-daemonizes/u);
+  assert.match(normalized, /does not install or use the Startup adapter/u);
+  assert.match(normalized, /loads Host configuration once at startup/u);
+  assert.match(
+    normalized,
+    /second daemon for the same Queue installation fails/u,
+  );
+  assert.match(run.stdout, /help stays human text/u);
+  assert.equal(run.stdout.startsWith("{"), false);
+});
+
+test("Startup adapter help explains verified control and safe removal", async () => {
+  const expectations: Readonly<Record<string, readonly RegExp[]>> = {
+    startup: [
+      /optional user-level Startup adapter/u,
+      /macOS launchd or Linux systemd/u,
+      /Other platforms use 'daemon run'/u,
+      /durable Queue state/u,
+      /Operational output is stable JSON/u,
+    ],
+    "startup start": [
+      /No positional inputs/u,
+      /installs or converges/u,
+      /never self-daemonizes/u,
+      /current user's launchd or systemd service/u,
+      /ready Queue protocol to agree/u,
+      /up to 60 seconds/u,
+      /matching running service is not restarted/u,
+      /without cancelling active Attempts or deleting durable Queue state/u,
+      /foreground daemon owns the Queue installation/u,
+    ],
+    "startup restart": [
+      /No positional inputs/u,
+      /installed adapter-owned Queue daemon/u,
+      /preserves durable Queue state/u,
+      /does not cancel active Attempts/u,
+      /does not rewrite the manifest or Host configuration/u,
+      /missing integration or manifest drift is rejected/iu,
+      /foreground daemon is not restarted/u,
+    ],
+    "startup remove": [
+      /No positional inputs/u,
+      /active Attempt blockers on this Diagnostic page/u,
+      /Default 50 blockers; capped at 200/u,
+      /cursor is bound to the Queue owner, effective limit, and blocker set/u,
+      /refuses before effects while any Attempt is active/u,
+      /unavailable Queue fails closed/u,
+      /does not cancel Attempts/u,
+      /Host configuration, SQLite, Jobs, Attempts, artifacts/u,
+    ],
+  };
+
+  for (const [command, patterns] of Object.entries(expectations)) {
+    const result = await runCommand([
+      ...command.split(" "),
+      "--json",
+      "--help",
+    ]);
+
+    assert.equal(result.code, 0, `${command}: ${result.stderr}`);
+    assert.equal(result.stderr, "", command);
+    const normalized = result.stdout.replace(/\s+/gu, " ");
+    for (const pattern of patterns) assert.match(normalized, pattern);
+    assert.match(result.stdout, /Inputs:/u);
+    assert.match(result.stdout, /Options:/u);
+    assert.match(result.stdout, /help stays human text/u);
+    assert.equal(result.stdout.startsWith("{"), false);
+  }
+});
+
+test("Host configuration help distinguishes validation and atomic application", async () => {
+  const expectations: Readonly<Record<string, readonly RegExp[]>> = {
+    config: [
+      /strict version 1 JSON/u,
+      /config\.json/u,
+      /validation never writes/iu,
+      /application atomically replaces/iu,
+      /does not live-reload or implicitly restart/u,
+    ],
+    "config validate": [
+      /Exactly one positional input/u,
+      /Host configuration document to read/u,
+      /strict UTF-8 JSON/u,
+      /configVersion must be 1/u,
+      /all version 1 fields are required/u,
+      /positive safe integers/u,
+      /does not write Host configuration/u,
+      /does not .*contact or start the Queue/u,
+    ],
+    "config apply": [
+      /Exactly one positional input/u,
+      /Host configuration document to validate and apply/u,
+      /config\.json/u,
+      /private temporary file and atomic replacement/u,
+      /byte-identical canonical content leaves the file unchanged/iu,
+      /neither live-reloads nor implicitly restarts/u,
+      /startup restart/u,
+      /stop and rerun 'omqueue daemon run'/u,
+    ],
+  };
+
+  for (const [command, patterns] of Object.entries(expectations)) {
+    const result = await runCommand([
+      ...command.split(" "),
+      "--help",
+      "--json",
+    ]);
+
+    assert.equal(result.code, 0, `${command}: ${result.stderr}`);
+    assert.equal(result.stderr, "", command);
+    const normalized = result.stdout.replace(/\s+/gu, " ");
+    for (const pattern of patterns) assert.match(normalized, pattern);
+    assert.match(result.stdout, /Inputs:/u);
+    assert.match(result.stdout, /Options:/u);
+    assert.match(result.stdout, /help stays human text/u);
+    assert.equal(result.stdout.startsWith("{"), false);
+  }
+});
+
 test("watch help explains acknowledged replay and live stream semantics", async () => {
   const result = await runCommand(["watch", "--help", "--json"]);
 
@@ -608,6 +745,15 @@ const offlineHelpCommands = [
   ["job", "execution-hold", "release"],
   ["output"],
   ["output", "read"],
+  ["daemon"],
+  ["daemon", "run"],
+  ["startup"],
+  ["startup", "start"],
+  ["startup", "restart"],
+  ["startup", "remove"],
+  ["config"],
+  ["config", "validate"],
+  ["config", "apply"],
 ] as const;
 
 test("covered help does not create unavailable Queue roots", async () => {
