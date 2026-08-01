@@ -1,0 +1,191 @@
+# OMQueue CLI guide
+
+This guide covers routine operator tasks with the delivered CLI. Use contextual
+help for the exact invocation available in the installed version:
+
+```sh
+omqueue --help
+omqueue definition --help
+omqueue job retry --help
+```
+
+Help is offline and can be combined with `--json` without changing it from human
+text. Operational commands use concise human output by default; add `--json` for
+stable structured output.
+
+For exact lifecycle, validation, pagination, Scheduler, Output, and recovery
+contracts and edge cases, use the
+[Queue protocol reference](queue-daemon-protocol.md).
+
+## Load shell completion
+
+Load the static completion script for the current Bash or Zsh session:
+
+```sh
+source <(omqueue completion bash)
+source <(omqueue completion zsh)
+```
+
+Choose the command matching the current shell. Add that line to `~/.bashrc` or
+`~/.zshrc` to load it in future sessions. The loaded completion is offline and
+does not discover Queue-owned identities; supply Definition, Schedule, Job, and
+artifact identities from CLI results.
+
+## Configure and start the Queue
+
+Create a strict version 1 Host configuration as described in
+[Host configuration](host-configuration.md), then validate and apply it:
+
+```sh
+omqueue config validate ./host.json
+omqueue config apply ./host.json
+```
+
+For attached operation, run the daemon in the foreground:
+
+```sh
+omqueue daemon run
+```
+
+On macOS or Linux, optional installed background operation uses the user startup
+adapter instead:
+
+```sh
+omqueue startup start
+```
+
+Configuration changes are not live-reloaded. Restart an installed daemon with
+`omqueue startup restart`; stop and rerun `omqueue daemon run` for foreground
+operation. See [user startup adapters](startup-adapter.md) for installation and
+safe removal details.
+
+## Administer Job Definitions
+
+Apply a portable Definition document, check its host readiness, and enable it
+before submitting work:
+
+```sh
+omqueue definition apply ./definition.json
+omqueue definition readiness <definition-id>
+omqueue definition enable <definition-id>
+```
+
+Discover and inspect stored Definitions and their immutable revisions:
+
+```sh
+omqueue definition list --limit 25
+omqueue definition inspect <definition-id>
+omqueue definition revisions <definition-id> --limit 25
+omqueue definition export <definition-id> > definition-export.json
+```
+
+Use `definition disable` to prevent future Triggers, `definition archive` to
+remove a Definition from normal discovery while preserving history, and
+`definition restore` to restore it as disabled. Run each operation with
+`--help` before an administrative transition.
+
+## Submit and find Jobs
+
+Submit a manual Trigger with a caller-chosen Idempotency key:
+
+```sh
+omqueue trigger <definition-id> ./input.json \
+  --idempotency-key <caller-key>
+```
+
+Successful submission returns after durable Job acceptance; it does not wait for
+execution. Preserve the key when retrying the same submission, and use a new key
+for an intentional new execution.
+
+List a bounded page of current Jobs, optionally filtering by public state or the
+captured Concurrency key, then inspect one Job's structured evidence:
+
+```sh
+omqueue job list --state queued,running --limit 25
+omqueue job list --concurrency-key <key> --limit 25
+omqueue job inspect <job-id>
+```
+
+Follow the returned continuation action when a page has more results. Inspection
+provides Attempt history and Output artifact identities without requiring access
+to Queue files or SQLite.
+
+## Read Output
+
+Read one safe structured chunk from an artifact identity found through Job
+inspection:
+
+```sh
+omqueue output read <artifact-id>
+omqueue output read <artifact-id> --cursor <byte-offset> --json
+```
+
+Only request raw mode when exact arbitrary bytes are appropriate for the
+receiver:
+
+```sh
+omqueue output read <artifact-id> --raw > output.bin
+```
+
+Raw mode and `--json` are incompatible. Output reads are bounded snapshots, not
+a live-follow interface.
+
+## Administer Schedules
+
+Apply a portable Schedule document and explicitly enable future Occurrences:
+
+```sh
+omqueue schedule apply ./schedule.json
+omqueue schedule enable <schedule-id>
+```
+
+Use bounded discovery and direct inspection for routine administration:
+
+```sh
+omqueue schedule list --limit 25
+omqueue schedule inspect <schedule-id>
+omqueue schedule revisions <schedule-id> --limit 25
+omqueue schedule export <schedule-id> > schedule-export.json
+```
+
+`schedule disable` prevents future Occurrences, `schedule archive` removes the
+Schedule from normal discovery while preserving history, and `schedule restore`
+restores it as disabled. These operations do not cancel existing Jobs; use
+explicit Job Cancellation when needed.
+
+## Cancel and recover Jobs
+
+Request durable Cancellation by Job identity:
+
+```sh
+omqueue job cancel <job-id>
+```
+
+Cancellation does not roll back completed or external effects. Inspect the Job
+to observe its resulting evidence.
+
+For an eligible failed Job, add one Manual Retry Attempt from its immutable
+snapshot with a caller-chosen Recovery idempotency key:
+
+```sh
+omqueue job retry <job-id> --recovery-key <recovery-key>
+```
+
+An unknown Job requires explicit acceptance of possible duplicate effects:
+
+```sh
+omqueue job retry <job-id> --recovery-key <recovery-key> \
+  --acknowledge-duplicate-effects
+```
+
+To release an unknown Job's Execution hold without starting another Attempt,
+use the separate acknowledgement-only operation:
+
+```sh
+omqueue job execution-hold release <job-id> \
+  --acknowledge-duplicate-effects
+```
+
+Release preserves the unknown outcome. Inspect the Job and read
+`omqueue job retry --help` and `omqueue job execution-hold release --help`
+before choosing between another Attempt and hold release.
