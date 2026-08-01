@@ -1,0 +1,215 @@
+export const BASH_COMPLETION = `# OMQueue Bash completion
+# Generated for the fixed command grammar shipped with this OMQueue version.
+
+_omqueue_words() {
+  COMPREPLY=( $(compgen -W "$1" -- "$cur") )
+}
+
+_omqueue_files() {
+  local candidate
+  COMPREPLY=()
+  while IFS= read -r candidate; do
+    COMPREPLY[\${#COMPREPLY[@]}]="$candidate"
+  done < <(compgen -f -- "$cur")
+}
+
+_omqueue_options() {
+  local option index used available=""
+  for option in $1; do
+    used=false
+    index=1
+    while (( index < COMP_CWORD )); do
+      if [[ "\${COMP_WORDS[index]}" == "$option" ]]; then
+        used=true
+        break
+      fi
+      (( index += 1 ))
+    done
+    if [[ "$used" == true ]]; then
+      continue
+    fi
+    if [[ "$option" == "--json" && " \${COMP_WORDS[*]} " == *" --raw "* ]]; then
+      continue
+    fi
+    if [[ "$option" == "--raw" && " \${COMP_WORDS[*]} " == *" --json "* ]]; then
+      continue
+    fi
+    available="$available $option"
+  done
+  _omqueue_words "$available"
+}
+
+_omqueue_job_states() {
+  local states="queued running retry_wait succeeded failed cancel_requested cancelled unknown"
+  local prefix="" value="$cur" state matches=""
+  if [[ "$cur" == *,* ]]; then
+    prefix="\${cur%,*},"
+    value="\${cur##*,}"
+  fi
+  for state in $states; do
+    if [[ "$state" == "$value"* ]]; then
+      matches="$matches $prefix$state"
+    fi
+  done
+  _omqueue_words "$matches"
+}
+
+_omqueue() {
+  local cur prev command operation
+  COMPREPLY=()
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev=""
+  if (( COMP_CWORD > 0 )); then
+    prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  fi
+  command="\${COMP_WORDS[1]}"
+  operation="\${COMP_WORDS[2]}"
+
+  if (( COMP_CWORD == 1 )); then
+    _omqueue_words "status check watch event definition schedule trigger job output daemon startup config completion --help"
+    return
+  fi
+
+  case "$command" in
+    event)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "catch-up --help"
+        return
+      fi
+      ;;
+    definition)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "apply enable disable archive restore inspect list revisions readiness export --help"
+        return
+      fi
+      ;;
+    schedule)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "apply enable disable archive restore inspect list revisions export --help"
+        return
+      fi
+      ;;
+    job)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "list inspect cancel retry execution-hold --help"
+        return
+      fi
+      if [[ "$operation" == "execution-hold" && COMP_CWORD -eq 3 ]]; then
+        _omqueue_words "release --help"
+        return
+      fi
+      ;;
+    output)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "read --help"
+        return
+      fi
+      ;;
+    daemon)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "run --help"
+        return
+      fi
+      ;;
+    startup)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "start restart remove --help"
+        return
+      fi
+      ;;
+    config)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "validate apply --help"
+        return
+      fi
+      ;;
+    completion)
+      if (( COMP_CWORD == 2 )); then
+        _omqueue_words "bash --help"
+        return
+      fi
+      if [[ "$operation" == "bash" ]]; then
+        _omqueue_options "--help"
+      fi
+      return
+      ;;
+  esac
+
+  if [[ "$prev" == "--state" ]]; then
+    _omqueue_job_states
+    return
+  fi
+  case "$prev" in
+    --limit|--cursor|--concurrency-key|--idempotency-key|--recovery-key)
+      return
+      ;;
+  esac
+
+  if [[ "$cur" != --* ]]; then
+    if [[ "$command" == "definition" && "$operation" == "apply" && COMP_CWORD -eq 3 ]]; then
+      _omqueue_files
+      return
+    fi
+    if [[ "$command" == "schedule" && "$operation" == "apply" && COMP_CWORD -eq 3 ]]; then
+      _omqueue_files
+      return
+    fi
+    if [[ "$command" == "config" && ( "$operation" == "validate" || "$operation" == "apply" ) && COMP_CWORD -eq 3 ]]; then
+      _omqueue_files
+      return
+    fi
+    if [[ "$command" == "trigger" && COMP_CWORD -eq 3 ]]; then
+      _omqueue_files
+      return
+    fi
+  fi
+
+  case "$command $operation" in
+    "status "|"daemon run"|"startup start"|"startup restart")
+      _omqueue_options "--json --help"
+      ;;
+    "check "|"event catch-up"|"definition list"|"schedule list"|"startup remove")
+      _omqueue_options "--limit --cursor --json --help"
+      ;;
+    "watch ")
+      _omqueue_options "--cursor --json --help"
+      ;;
+    "definition apply"|"definition archive")
+      _omqueue_options "--limit --cursor --json --help"
+      ;;
+    "definition enable"|"definition disable"|"definition restore"|"definition inspect"|"definition export")
+      _omqueue_options "--json --help"
+      ;;
+    "definition revisions"|"definition readiness"|"schedule revisions")
+      _omqueue_options "--limit --cursor --json --help"
+      ;;
+    "schedule apply"|"schedule enable"|"schedule disable"|"schedule archive"|"schedule restore"|"schedule inspect"|"schedule export")
+      _omqueue_options "--json --help"
+      ;;
+    "trigger ")
+      _omqueue_options "--idempotency-key --limit --cursor --json --help"
+      ;;
+    "job list")
+      _omqueue_options "--state --concurrency-key --limit --cursor --json --help"
+      ;;
+    "job inspect"|"job cancel")
+      _omqueue_options "--json --help"
+      ;;
+    "job retry")
+      _omqueue_options "--recovery-key --acknowledge-duplicate-effects --json --help"
+      ;;
+    "output read")
+      _omqueue_options "--cursor --raw --json --help"
+      ;;
+    "config validate"|"config apply")
+      _omqueue_options "--json --help"
+      ;;
+  esac
+
+  if [[ "$command" == "job" && "$operation" == "execution-hold" && "\${COMP_WORDS[3]}" == "release" ]]; then
+    _omqueue_options "--acknowledge-duplicate-effects --json --help"
+  fi
+}
+
+complete -F _omqueue omqueue
+`;
