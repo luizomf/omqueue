@@ -474,68 +474,200 @@ Export emits the selected portable apply document and omits installation-local
 apply identity fields. Human output can be applied to another Queue installation.
 Export does not change or execute the Definition.
 `,
-  schedule: `Manage durable Schedules.
+  schedule: `Administer inert Schedules and their immutable revisions.
 
 Usage:
   omqueue schedule <command> [options]
 
-Commands:
-  apply       Create or revise a Schedule from a JSON document
+Inputs:
+  Required command:
+  apply       Create or converge a Schedule from a JSON document
   enable      Enable future Occurrences
   disable     Prevent future Occurrences
   archive     Hide a Schedule while preserving history
   restore     Restore an archived Schedule as disabled
-  inspect     Show one Schedule revision and occurrence summary
-  list        List active Schedules
+  inspect     Show one Schedule revision and completion summary
+  list        List non-archived Schedules
   revisions   List immutable revisions
   export      Write a portable apply document
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Each Schedule has a stable identity and immutable numbered revisions. An edit
+appends a revision used only by future Occurrences; administration creates no
+revision. Status is enabled, disabled, completed, or archived. Configuration and
+lifecycle operations affect future Occurrences only and never cancel or mutate
+existing Jobs. There is no deletion. Run
+'omqueue schedule <command> --help' for operation details and exact options.
 `,
-  "schedule apply": `Create or converge a Schedule.
+  "schedule apply": `Create or converge an inert Schedule revision.
 
 Usage:
   omqueue schedule apply <document.json> [--json]
+
+Inputs:
+  <document.json>  One strict UTF-8 JSON portable Schedule apply document;
+                   duplicate or unknown fields are rejected. For creation omit
+                   scheduleId and baseRevision; updates include both.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Apply stores future scheduling configuration only; a new Schedule starts
+disabled and creates no Trigger, Job, Attempt, or Occurrence. Identical canonical
+content converges without a new revision. Stale different content is rejected;
+an accepted change appends an immutable revision. A completed one-time Schedule
+cannot be changed; create a new Schedule for another intended instant.
+
+Exactly one of at or cron is required, with an explicit IANA timeZone. latePolicy
+accepts only skip or fire_once and defaults to skip. A new, disabled, or archived
+Schedule only requires its referenced Definition to exist. An enabled Schedule
+update atomically requires that Definition to be enabled and the stored Trigger
+input to satisfy its schema and lower effective byte ceiling. See
+'docs/queue-daemon-protocol.md' for exact cron, time-zone, DST, Late-policy, and
+overlap semantics.
 `,
   "schedule enable": `Enable future Schedule Occurrences.
 
 Usage:
   omqueue schedule enable <schedule-id> [--json]
+
+Inputs:
+  <schedule-id>  Stable Schedule identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+The current referenced Definition must be enabled. Stored Trigger input must
+satisfy its current schema and the lower of its and the loaded Host Trigger-input
+byte ceilings. Enable affects future Occurrences only and creates no revision,
+Job, or Occurrence itself. An already enabled Schedule is a no-op. An archived
+Schedule must be restored first; a completed one-time Schedule cannot be enabled.
 `,
   "schedule disable": `Prevent future Schedule Occurrences.
 
 Usage:
   omqueue schedule disable <schedule-id> [--json]
+
+Inputs:
+  <schedule-id>  Stable Schedule identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Disable affects future Occurrences only. It does not cancel or mutate existing
+Jobs; use explicit Job Cancellation where needed. No revision is created, and an
+already disabled Schedule is a no-op.
 `,
-  "schedule archive": `Archive a Schedule while preserving history.
+  "schedule archive": `Archive a Schedule without deleting history.
 
 Usage:
   omqueue schedule archive <schedule-id> [--json]
+
+Inputs:
+  <schedule-id>  Stable Schedule identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Archive affects future Occurrences only and removes the identity from normal list
+discovery. It preserves direct access and history and does not cancel or mutate
+existing Jobs. No revision is created, and an already archived Schedule is a
+no-op. A completed one-time Schedule cannot be archived.
 `,
   "schedule restore": `Restore an archived Schedule as disabled.
 
 Usage:
   omqueue schedule restore <schedule-id> [--json]
+
+Inputs:
+  <schedule-id>  Stable archived or already restored disabled Schedule identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Restore preserves identity, immutable revisions, Occurrences, Jobs, and history,
+and returns it as disabled, so it cannot fire work automatically. Enable
+separately to perform current Definition and Trigger-input compatibility checks.
+No revision is created; no Job or Occurrence is created, and no Cancellation is
+performed. Restoring an already restored disabled Schedule is a no-op.
 `,
-  "schedule inspect": `Inspect the current or a numbered Schedule revision.
+  "schedule inspect": `Inspect one immutable Schedule revision.
 
 Usage:
-  omqueue schedule inspect <schedule-id> [revision] [--limit <count>]
-      [--cursor <cursor>] [--json]
+  omqueue schedule inspect <schedule-id> [revision] [--json]
+
+Inputs:
+  <schedule-id>  Stable Schedule identity, including an archived one.
+  [revision]     Optional positive immutable revision; default is the current
+                 revision.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Inspect returns the selected snapshot plus current status and current-revision
+identity without mutation. For a completed one-time Schedule it also exposes its
+single completion Occurrence summary and direct Job link when one exists. No
+pagination options are accepted.
 `,
-  "schedule list": `List active Schedules.
+  "schedule list": `List non-archived stable Schedule identity records.
 
 Usage:
   omqueue schedule list [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --limit <count>    Maximum identity records on this page. Default 50 records;
+                     capped at 200.
+  --cursor <cursor>  Server-issued opaque continuation for those identity
+                     records.
+  --json             Operational output is stable JSON; help stays human text.
+
+Records are ordered in ascending scheduleId order and include current
+revision, status, and any one-time completion summary. The cursor is bound to
+this operation and effective limit. Archived identities are excluded; direct
+operations remain available by stable identity.
 `,
-  "schedule revisions": `List immutable revisions for a Schedule.
+  "schedule revisions": `List one Schedule's immutable revision-history records.
 
 Usage:
   omqueue schedule revisions <schedule-id> [--limit <count>]
       [--cursor <cursor>] [--json]
+
+Inputs:
+  <schedule-id>  Stable Schedule identity, including an archived one.
+
+Options:
+  --limit <count>    Maximum revision records on this page. Default 50 records;
+                     capped at 200.
+  --cursor <cursor>  Server-issued opaque continuation for that revision
+                     history.
+  --json             Operational output is stable JSON; help stays human text.
+
+Records are ordered in ascending numeric order. The cursor is bound to this
+operation, Schedule identity, and effective limit; it never paginates
+Occurrences or Jobs.
 `,
-  "schedule export": `Export a portable Schedule document.
+  "schedule export": `Export one immutable Schedule revision as a portable document.
 
 Usage:
   omqueue schedule export <schedule-id> [revision] [--json]
+
+Inputs:
+  <schedule-id>  Stable Schedule identity, including an archived one.
+  [revision]     Optional positive immutable revision; default is the current
+                 revision.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Export emits the selected canonical portable apply document and omits
+installation-local apply identity fields. It does not mutate the Schedule or
+create a Trigger, Job, or Occurrence. See 'docs/queue-daemon-protocol.md' for
+exact scheduler semantics.
 `,
   trigger: `Durably create one Job from an enabled Job Definition.
 

@@ -281,6 +281,115 @@ test("Definition operation help explains inputs, effects, and pagination", async
   }
 });
 
+test("Schedule help explains inert revision and lifecycle administration", async () => {
+  const result = await runCommand(["schedule", "--json", "--help"]);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const normalized = result.stdout.replace(/\s+/gu, " ");
+  assert.match(normalized, /stable identity and immutable numbered revisions/u);
+  assert.match(normalized, /enabled, disabled, completed, or archived/u);
+  assert.match(
+    normalized,
+    /Configuration and lifecycle operations affect future Occurrences only/u,
+  );
+  assert.match(normalized, /never cancel or mutate existing Jobs/u);
+  assert.match(normalized, /Inputs:/u);
+  assert.match(normalized, /Options:/u);
+  assert.match(normalized, /Operational output is stable JSON/u);
+  assert.equal(result.stdout.startsWith("{"), false);
+});
+
+test("Schedule operation help explains safe inputs and effects", async () => {
+  const expectations: Readonly<Record<string, readonly RegExp[]>> = {
+    apply: [
+      /One strict UTF-8 JSON portable Schedule apply document/u,
+      /creation omit scheduleId and baseRevision/u,
+      /updates include both/u,
+      /new Schedule starts disabled/u,
+      /Identical canonical content converges/u,
+      /accepted change appends an immutable revision/u,
+      /Exactly one of at or cron is required/u,
+      /latePolicy accepts only skip or fire_once and defaults to skip/u,
+      /enabled Schedule update atomically requires that Definition to be enabled/u,
+      /stored Trigger input to satisfy its schema and lower effective byte ceiling/u,
+      /queue-daemon-protocol\.md/u,
+    ],
+    enable: [
+      /Stable Schedule identity/u,
+      /current referenced Definition must be enabled/u,
+      /lower of its and the loaded Host Trigger-input byte ceilings/u,
+      /future Occurrences only/u,
+      /creates no revision, Job, or Occurrence itself/u,
+      /already enabled Schedule is a no-op/u,
+    ],
+    disable: [
+      /future Occurrences only/u,
+      /does not cancel or mutate existing Jobs/u,
+      /No revision is created/u,
+      /already disabled Schedule is a no-op/u,
+    ],
+    archive: [
+      /future Occurrences only/u,
+      /removes the identity from normal list discovery/u,
+      /preserves direct access and history/u,
+      /does not cancel or mutate existing Jobs/u,
+      /No revision is created/u,
+      /already archived Schedule is a no-op/u,
+    ],
+    restore: [
+      /returns it as disabled/u,
+      /cannot fire work automatically/u,
+      /No revision is created/u,
+      /already restored disabled Schedule is a no-op/u,
+    ],
+    inspect: [
+      /positive immutable revision; default is the current revision/u,
+      /selected snapshot plus current status and current-revision identity/u,
+      /single completion Occurrence summary/u,
+      /No pagination options/u,
+    ],
+    list: [
+      /non-archived stable Schedule identity records/u,
+      /ascending scheduleId order/u,
+      /Default 50 records; capped at 200/u,
+      /opaque continuation for those identity records/u,
+      /direct operations remain available/u,
+    ],
+    revisions: [
+      /one Schedule's immutable revision-history records/u,
+      /ascending numeric order/u,
+      /Default 50 records; capped at 200/u,
+      /opaque continuation for that revision history/u,
+    ],
+    export: [
+      /positive immutable revision; default is the current revision/u,
+      /canonical portable apply document/u,
+      /omits installation-local apply identity fields/u,
+      /does not mutate the Schedule/u,
+      /queue-daemon-protocol\.md/u,
+    ],
+  };
+
+  for (const [operation, patterns] of Object.entries(expectations)) {
+    const result = await runCommand([
+      "schedule",
+      operation,
+      "--help",
+      "--json",
+    ]);
+
+    assert.equal(result.code, 0, `${operation}: ${result.stderr}`);
+    assert.equal(result.stderr, "", operation);
+    const normalized = result.stdout.replace(/\s+/gu, " ");
+    for (const pattern of patterns) assert.match(normalized, pattern);
+    assert.match(result.stdout, /Inputs:/u);
+    assert.match(result.stdout, /Options:/u);
+    assert.match(result.stdout, /help stays human text/u);
+    assert.equal(result.stdout.startsWith("{"), false);
+  }
+});
+
 test("trigger help explains asynchronous acceptance and safe Idempotency", async () => {
   const result = await runCommand(["trigger", "--json", "--help"]);
 
@@ -396,6 +505,16 @@ const offlineHelpCommands = [
   ["definition", "revisions"],
   ["definition", "readiness"],
   ["definition", "export"],
+  ["schedule"],
+  ["schedule", "apply"],
+  ["schedule", "enable"],
+  ["schedule", "disable"],
+  ["schedule", "archive"],
+  ["schedule", "restore"],
+  ["schedule", "inspect"],
+  ["schedule", "list"],
+  ["schedule", "revisions"],
+  ["schedule", "export"],
   ["trigger"],
 ] as const;
 
