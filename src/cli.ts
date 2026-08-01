@@ -159,33 +159,104 @@ Run 'omqueue <command> --help' for contextual help.
 }
 
 const CONTEXTUAL_HELP: Readonly<Record<string, string>> = {
-  status: `Show fast Queue health without exhaustive host probes.
+  status: `Show a fast, bounded Queue health summary.
 
 Usage:
   omqueue status [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Reports recovery, daemon and protocol versions, Scheduler heartbeat, socket and
+Host-configuration drift, storage and migration health, durable counts, Queue
+depth, Dead Letters, active Attempts, Execution holds, and capacity. It does not
+run comprehensive host probes, inspect application files, repair or mutate state,
+reload configuration, or restart the Queue. Use 'omqueue check' for comprehensive
+read-only host diagnostics.
 `,
-  check: `Run comprehensive read-only Queue diagnostics.
+  check: `Run comprehensive read-only host diagnostics without repair.
 
 Usage:
   omqueue check [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --limit <count>    Maximum findings on this Diagnostic page. Default 50;
+                     explicit counts are capped at 200.
+  --cursor <cursor>  Server-issued opaque continuation cursor for findings.
+  --json             Operational output is stable JSON; help stays human text.
+
+Checks Host configuration, the optional Startup adapter, socket permissions,
+storage, Path roots, and the current revision of every Definition, including
+archived Definitions. It does not repair state or inspect application-owned
+configuration or file contents.
+
+The default page stops at the first of 50 findings or 64 KiB. Every page obeys
+an absolute 1 MiB response bound. The opaque cursor is bound to the same
+evaluation and effective limit. A changed limit is rejected; if source state changes,
+the cursor is stale, so restart without it. Use 'omqueue status' for a fast,
+bounded health summary instead.
 `,
-  watch: `Stream Queue events and heartbeat frames.
+  watch: `Open the dedicated acknowledged live Queue-event stream.
 
 Usage:
   omqueue watch [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --cursor <cursor>  Resume from an opaque cursor returned by event catch-up or
+                     a prior watch event or heartbeat frame.
+  --json             Emit stable NDJSON frames; help stays human text.
+
+The stream replays retained events in ascending order, then live events without
+a gap or duplicate. The CLI acknowledges each event after writing it; there is no
+acknowledgement option. On disconnect, reconnect with the last confirmed cursor.
+When idle, the Queue sends a heartbeat every five seconds with that cursor.
+
+An expired cursor is rejected instead of reset: resynchronize current Queue state,
+then reconnect without it. Use 'omqueue event catch-up' for finite retained pages.
 `,
-  event: `Read retained Queue events.
+  event: `Navigate retained Queue-event history.
 
 Usage:
   omqueue event <command> [options]
 
-Commands:
-  catch-up   Read one retained event page
+Required command:
+  catch-up   Read finite pages of retained Queue events in ascending order.
+
+Run 'omqueue event catch-up --help' for its pagination and retention options.
+Live observation is the top-level 'watch' command; run 'omqueue watch --help'.
 `,
-  "event catch-up": `Read one page of retained Queue events.
+  "event catch-up": `Read a finite page of retained Queue events.
 
 Usage:
   omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --limit <count>    Maximum events on this page. Default 50; capped at 200.
+  --cursor <cursor>  Opaque retained-event continuation or resume position.
+  --json             Operational output is stable JSON; help stays human text.
+
+Without a cursor, reading starts at the oldest retained event. Events are returned
+in ascending durable sequence order. A cursor is bound to this operation and
+effective limit; changing either is rejected. The first page freezes the catch-up
+window. Keep every returned cursor: after the finite window is complete, it resumes
+at later events without extending the completed page.
+
+Retention is configurable and defaults to 30 days or 250,000 events, whichever
+removes an event first. An expired cursor is never reset silently: resynchronize
+current Queue state, then restart catch-up without it. Use 'omqueue watch' for a
+continuing live stream with retained replay and heartbeats.
 `,
   definition: `Manage immutable Job Definitions.
 
