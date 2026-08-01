@@ -495,10 +495,10 @@ Options:
   --json   Operational output is stable JSON; help stays human text.
 
 Each Schedule has a stable identity and immutable numbered revisions. An edit
-appends a revision used only by future Occurrences; administration creates no
-revision. Status is enabled, disabled, completed, or archived. Configuration and
-lifecycle operations affect future Occurrences only and never cancel or mutate
-existing Jobs. There is no deletion. Run
+appends a revision used only by future Occurrences; lifecycle administration
+creates no revision. Status is enabled, disabled, completed, or archived.
+Configuration and lifecycle operations affect future Occurrences only and never
+cancel or mutate existing Jobs. There is no deletion. Run
 'omqueue schedule <command> --help' for operation details and exact options.
 `,
   "schedule apply": `Create or converge an inert Schedule revision.
