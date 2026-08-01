@@ -53,6 +53,8 @@ async function completeInBash(
 ): Promise<readonly string[]> {
   const bash = `
 source "$1" || exit
+registration="$(complete -p omqueue)"
+[[ "$registration" == *"-o filenames"* ]] || exit 98
 shift
 COMP_CWORD="$1"
 shift
@@ -100,7 +102,7 @@ test("completion bash emits only a sourceable offline Bash script", async () => 
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stderr, "");
   assert.match(result.stdout, /^# OMQueue Bash completion/u);
-  assert.match(result.stdout, /complete -F _omqueue omqueue\n$/u);
+  assert.match(result.stdout, /complete -o filenames -F _omqueue omqueue\n$/u);
   assert.doesNotMatch(result.stdout, /Host configuration|Queue daemon/u);
 });
 
@@ -149,6 +151,7 @@ test("loaded Bash completion stays static while completing grammar, values, and 
   const sentinelRecord = join(parent, "omqueue-invoked");
   const scriptPath = join(parent, "omqueue-completion.bash");
   const definitionDocument = "definition.json";
+  const definitionDirectory = "definition-directory";
   const scheduleDocument = "schedule.json";
   const configDocument = "host-config.json";
   const triggerDocument = "trigger-input.json";
@@ -160,6 +163,7 @@ test("loaded Bash completion stays static while completing grammar, values, and 
       "#!/bin/sh\nprintf 'invoked\\n' >> \"$OMQUEUE_SENTINEL\"\nexit 99\n",
     );
     await chmod(sentinelPath, 0o755);
+    await mkdir(join(parent, definitionDirectory));
     for (const document of [
       definitionDocument,
       scheduleDocument,
@@ -198,11 +202,15 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     assert.equal(definitionOperations.includes("catch-up"), false);
 
     const prefixedDefinitionOperations = await complete(
-      ["omqueue", "--json", "definition", ""],
+      ["omqueue", "definition", "--json", ""],
       3,
     );
     assert.ok(prefixedDefinitionOperations.includes("readiness"));
     assert.equal(prefixedDefinitionOperations.includes("--json"), false);
+
+    const jsonTopLevel = await complete(["omqueue", "--json", ""], 2);
+    assert.ok(jsonTopLevel.includes("definition"));
+    assert.equal(jsonTopLevel.includes("completion"), false);
 
     const holdOperations = await complete(
       ["omqueue", "job", "execution-hold", ""],
@@ -248,7 +256,11 @@ test("loaded Bash completion stays static while completing grammar, values, and 
 
     assert.deepEqual(
       await complete(["omqueue", "definition", "apply", "def"], 3),
-      [definitionDocument],
+      [definitionDirectory, definitionDocument],
+    );
+    assert.deepEqual(
+      await complete(["omqueue", "definition", "--json", "apply", "def"], 4),
+      [definitionDirectory, definitionDocument],
     );
     assert.deepEqual(
       await complete(["omqueue", "schedule", "apply", "sch"], 3),

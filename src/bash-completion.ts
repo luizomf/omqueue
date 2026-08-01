@@ -55,24 +55,32 @@ _omqueue_job_states() {
 }
 
 _omqueue() {
-  local cur prev command operation command_index=1 position top_level
+  local cur prev command operation position top_level has_json=false index
+  local -a logical_words
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
+  logical_words=()
+  index=1
+  while (( index <= COMP_CWORD )); do
+    if [[ "\${COMP_WORDS[index]}" == "--json" ]]; then
+      has_json=true
+    else
+      logical_words[\${#logical_words[@]}]="\${COMP_WORDS[index]}"
+    fi
+    (( index += 1 ))
+  done
+  command="\${logical_words[0]}"
+  operation="\${logical_words[1]}"
+  position=$(( \${#logical_words[@]} - 1 ))
   prev=""
-  if (( COMP_CWORD > 0 )); then
-    prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  if (( position > 0 )); then
+    prev="\${logical_words[position-1]}"
   fi
-  if [[ "\${COMP_WORDS[1]}" == "--json" ]]; then
-    command_index=2
-  fi
-  command="\${COMP_WORDS[command_index]}"
-  operation="\${COMP_WORDS[command_index+1]}"
-  position=$(( COMP_CWORD - command_index ))
 
   if (( position == 0 )); then
-    top_level="status check watch event definition schedule trigger job output daemon startup config completion"
-    if [[ " \${COMP_WORDS[*]} " != *" --json "* ]]; then
-      top_level="$top_level --json"
+    top_level="status check watch event definition schedule trigger job output daemon startup config"
+    if [[ "$has_json" == false ]]; then
+      top_level="$top_level completion --json"
     fi
     _omqueue_words "$top_level --help"
     return
@@ -132,6 +140,9 @@ _omqueue() {
       fi
       ;;
     completion)
+      if [[ "$has_json" == true ]]; then
+        return
+      fi
       if (( position == 1 )); then
         _omqueue_words "bash --help"
         return
@@ -214,10 +225,10 @@ _omqueue() {
       ;;
   esac
 
-  if [[ "$command" == "job" && "$operation" == "execution-hold" && "\${COMP_WORDS[command_index+2]}" == "release" ]]; then
+  if [[ "$command" == "job" && "$operation" == "execution-hold" && "\${logical_words[2]}" == "release" ]]; then
     _omqueue_options "--acknowledge-duplicate-effects --json --help"
   fi
 }
 
-complete -F _omqueue omqueue
+complete -o filenames -F _omqueue omqueue
 `;
