@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { BASH_COMPLETION } from "./bash-completion.js";
+import { ZSH_COMPLETION } from "./zsh-completion.js";
 import type { QueueCheckPage } from "./check.js";
 import type { DefinitionProtectionPage } from "./definition-protection.js";
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
@@ -169,18 +170,19 @@ Usage:
   omqueue completion <shell>
 
 Inputs:
-  Exactly one required shell selector. Supported value: bash.
+  Exactly one required shell selector. Supported values: bash or zsh.
 
 Options:
   No options. Explicit --json and unrelated extra arguments are invalid.
 
-The command writes only the sourceable Bash script bytes to plain stdout. It
-works without Host configuration or a running Queue. Generation and loaded
-completion never invoke OMQueue dynamically, locate or contact the Queue, start
-a daemon, inspect Queue-owned state, or discover Queue-owned identities.
+The command writes only the selected sourceable shell script bytes to plain
+stdout. It works without Host configuration or a running Queue. Generation and
+loaded completion never invoke OMQueue dynamically, locate or contact the Queue,
+start a daemon, inspect Queue-owned state, or discover Queue-owned identities.
 
-Example:
+Examples:
   source <(omqueue completion bash)
+  source <(omqueue completion zsh)
 `,
   status: `Show a fast, bounded Queue health summary.
 
@@ -2799,13 +2801,15 @@ export async function runCli(
     }
 
     if (positional[0] === "completion") {
-      if (
-        argv.length === 2 &&
-        positional.length === 2 &&
-        positional[1] === "bash"
-      ) {
-        context.io.stdout.write(BASH_COMPLETION);
-        return 0;
+      if (argv.length === 2 && positional.length === 2) {
+        if (positional[1] === "bash") {
+          context.io.stdout.write(BASH_COMPLETION);
+          return 0;
+        }
+        if (positional[1] === "zsh") {
+          context.io.stdout.write(ZSH_COMPLETION);
+          return 0;
+        }
       }
       throw usageDiagnostic("completion");
     }

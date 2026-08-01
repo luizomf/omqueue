@@ -106,7 +106,7 @@ test("completion bash emits only a sourceable offline Bash script", async () => 
   assert.doesNotMatch(result.stdout, /Host configuration|Queue daemon/u);
 });
 
-test("completion help explains its plain offline Bash contract", async () => {
+test("completion help explains its shared plain offline shell contract", async () => {
   const topLevel = await runCompletionCommand(["--help"]);
   const contextual = await runCompletionCommand(["completion", "--help"]);
 
@@ -115,8 +115,8 @@ test("completion help explains its plain offline Bash contract", async () => {
   assert.equal(contextual.code, 0, contextual.stderr);
   assert.equal(contextual.stderr, "");
   assert.match(contextual.stdout, /omqueue completion <shell>/u);
-  assert.match(contextual.stdout, /Supported value: bash/u);
-  assert.match(contextual.stdout, /only the sourceable Bash script bytes/u);
+  assert.match(contextual.stdout, /Supported values: bash or zsh/u);
+  assert.match(contextual.stdout, /selected sourceable shell script bytes/u);
   assert.match(
     contextual.stdout,
     /without Host configuration or a running Queue/u,
@@ -127,7 +127,7 @@ test("completion help explains its plain offline Bash contract", async () => {
 test("invalid completion invocations emit ordinary usage diagnostics and no script", async () => {
   for (const args of [
     ["completion"],
-    ["completion", "zsh"],
+    ["completion", "fish"],
     ["completion", "bash", "extra"],
     ["completion", "bash", "--json"],
   ]) {
@@ -211,6 +211,10 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     const jsonTopLevel = await complete(["omqueue", "--json", ""], 2);
     assert.ok(jsonTopLevel.includes("definition"));
     assert.equal(jsonTopLevel.includes("completion"), false);
+
+    const shells = await complete(["omqueue", "completion", ""], 2);
+    assert.ok(shells.includes("bash"));
+    assert.ok(shells.includes("zsh"));
 
     const holdOperations = await complete(
       ["omqueue", "job", "execution-hold", ""],

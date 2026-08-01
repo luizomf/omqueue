@@ -1,0 +1,229 @@
+export const ZSH_COMPLETION = `# OMQueue Zsh completion
+# Generated for the fixed command grammar shipped with this OMQueue version.
+
+_omqueue_zsh_words() {
+  compadd -- \${=1}
+}
+
+_omqueue_zsh_options() {
+  local option
+  local -i used_index
+  local -a available
+  for option in \${=1}; do
+    used_index=\${words[(I)$option]}
+    if (( used_index > 0 && used_index < CURRENT )); then
+      continue
+    fi
+    if [[ "$option" == "--json" && " \${words[*]} " == *" --raw "* ]]; then
+      continue
+    fi
+    if [[ "$option" == "--raw" && " \${words[*]} " == *" --json "* ]]; then
+      continue
+    fi
+    available+=("$option")
+  done
+  compadd -- "\${available[@]}"
+}
+
+_omqueue_zsh_job_states() {
+  local prefix="" value="$words[CURRENT]" state
+  local -a states matches
+  states=(queued running retry_wait succeeded failed cancel_requested cancelled unknown)
+  if [[ "$value" == *,* ]]; then
+    prefix="\${value%,*},"
+    value="\${value##*,}"
+  fi
+  for state in "\${states[@]}"; do
+    if [[ "$state" == "$value"* ]]; then
+      matches+=("$prefix$state")
+    fi
+  done
+  compadd -- "\${matches[@]}"
+}
+
+_omqueue_zsh() {
+  local cur prev command operation top_level word
+  local -i index position
+  local has_json=false
+  local -a logical_words
+
+  cur="\${words[CURRENT]}"
+  for word in "\${words[@]}"; do
+    if [[ "$word" == "--json" ]]; then
+      has_json=true
+    fi
+  done
+  for (( index = 2; index <= CURRENT; index++ )); do
+    word="\${words[index]}"
+    if [[ "$word" != "--json" ]]; then
+      logical_words+=("$word")
+    fi
+  done
+
+  command="\${logical_words[1]}"
+  operation="\${logical_words[2]}"
+  position=$(( \${#logical_words[@]} - 1 ))
+  prev=""
+  if (( position > 0 )); then
+    prev="\${logical_words[position]}"
+  fi
+
+  if (( position == 0 )); then
+    top_level="status check watch event definition schedule trigger job output daemon startup config"
+    if [[ "$has_json" == false ]]; then
+      top_level="$top_level completion --json"
+    fi
+    _omqueue_zsh_words "$top_level --help"
+    return
+  fi
+
+  case "$command" in
+    event)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "catch-up --help"
+        return
+      fi
+      ;;
+    definition)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "apply enable disable archive restore inspect list revisions readiness export --help"
+        return
+      fi
+      ;;
+    schedule)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "apply enable disable archive restore inspect list revisions export --help"
+        return
+      fi
+      ;;
+    job)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "list inspect cancel retry execution-hold --help"
+        return
+      fi
+      if [[ "$operation" == "execution-hold" && position -eq 2 ]]; then
+        _omqueue_zsh_words "release --help"
+        return
+      fi
+      ;;
+    output)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "read --help"
+        return
+      fi
+      ;;
+    daemon)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "run --help"
+        return
+      fi
+      ;;
+    startup)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "start restart remove --help"
+        return
+      fi
+      ;;
+    config)
+      if (( position == 1 )); then
+        _omqueue_zsh_words "validate apply --help"
+        return
+      fi
+      ;;
+    completion)
+      if [[ "$has_json" == true ]]; then
+        return
+      fi
+      if (( position == 1 )); then
+        _omqueue_zsh_words "bash zsh --help"
+        return
+      fi
+      if [[ "$operation" == "bash" || "$operation" == "zsh" ]]; then
+        _omqueue_zsh_options "--help"
+      fi
+      return
+      ;;
+  esac
+
+  if [[ "$prev" == "--state" ]]; then
+    _omqueue_zsh_job_states
+    return
+  fi
+  case "$prev" in
+    --limit|--cursor|--concurrency-key|--idempotency-key|--recovery-key)
+      return
+      ;;
+  esac
+
+  if [[ "$cur" != --* ]]; then
+    if [[ "$command" == "definition" && "$operation" == "apply" && position -eq 2 ]]; then
+      _files
+      return
+    fi
+    if [[ "$command" == "schedule" && "$operation" == "apply" && position -eq 2 ]]; then
+      _files
+      return
+    fi
+    if [[ "$command" == "config" && ( "$operation" == "validate" || "$operation" == "apply" ) && position -eq 2 ]]; then
+      _files
+      return
+    fi
+    if [[ "$command" == "trigger" && position -eq 2 ]]; then
+      _files
+      return
+    fi
+  fi
+
+  case "$command $operation" in
+    "status "|"daemon run"|"startup start"|"startup restart")
+      _omqueue_zsh_options "--json --help"
+      ;;
+    "check "|"event catch-up"|"definition list"|"schedule list"|"startup remove")
+      _omqueue_zsh_options "--limit --cursor --json --help"
+      ;;
+    "watch ")
+      _omqueue_zsh_options "--cursor --json --help"
+      ;;
+    "definition apply"|"definition archive")
+      _omqueue_zsh_options "--limit --cursor --json --help"
+      ;;
+    "definition enable"|"definition disable"|"definition restore"|"definition inspect"|"definition export")
+      _omqueue_zsh_options "--json --help"
+      ;;
+    "definition revisions"|"definition readiness"|"schedule revisions")
+      _omqueue_zsh_options "--limit --cursor --json --help"
+      ;;
+    "schedule apply"|"schedule enable"|"schedule disable"|"schedule archive"|"schedule restore"|"schedule inspect"|"schedule export")
+      _omqueue_zsh_options "--json --help"
+      ;;
+    "trigger "*)
+      _omqueue_zsh_options "--idempotency-key --limit --cursor --json --help"
+      ;;
+    "job list")
+      _omqueue_zsh_options "--state --concurrency-key --limit --cursor --json --help"
+      ;;
+    "job inspect"|"job cancel")
+      _omqueue_zsh_options "--json --help"
+      ;;
+    "job retry")
+      _omqueue_zsh_options "--recovery-key --acknowledge-duplicate-effects --json --help"
+      ;;
+    "output read")
+      _omqueue_zsh_options "--cursor --raw --json --help"
+      ;;
+    "config validate"|"config apply")
+      _omqueue_zsh_options "--json --help"
+      ;;
+  esac
+
+  if [[ "$command" == "job" && "$operation" == "execution-hold" && "\${logical_words[3]}" == "release" ]]; then
+    _omqueue_zsh_options "--acknowledge-duplicate-effects --json --help"
+  fi
+}
+
+if (( ! $+functions[compdef] )); then
+  autoload -Uz compinit
+  compinit -d /dev/null
+fi
+compdef _omqueue_zsh omqueue
+`;
