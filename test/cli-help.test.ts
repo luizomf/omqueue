@@ -444,6 +444,7 @@ test("Job recovery and Output help explains observation and safety scope", async
     "job inspect": [
       /Stable Job identity/u,
       /immutable snapshot and Attempt outcomes/u,
+      /first 2 KiB and last 6 KiB/u,
       /does not read SQLite, artifact files, or process state/u,
     ],
     "job cancel": [
@@ -472,6 +473,7 @@ test("Job recovery and Output help explains observation and safety scope", async
       /starts no Attempt/u,
       /possible duplicate external effects/u,
       /removes its capacity, Concurrency-key, and Schedule-overlap reservations/u,
+      /artifact-retention clock, which defaults to seven days/u,
       /execution from the current Definition, create a new Trigger/u,
     ],
     output: [

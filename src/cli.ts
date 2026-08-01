@@ -764,9 +764,10 @@ Options:
 
 Inspect returns the immutable snapshot and Attempt outcomes, current state,
 Retry, Cancellation, Schedule origin, Execution-hold evidence, and bounded
-Output and Result references. It is read-only and uses the Queue protocol; it
-does not read SQLite, artifact files, or process state. Use each Output artifact
-identity with 'omqueue output read'.
+Output and Result references. Available Output views retain at most the first
+2 KiB and last 6 KiB of each stream. It is read-only and uses the Queue protocol;
+it does not read SQLite, artifact files, or process state. Use each Output
+artifact identity with 'omqueue output read'.
 `,
   "job cancel": `Request durable, race-safe Job Cancellation.
 
@@ -855,7 +856,8 @@ Options:
 
 Release starts no Attempt and needs no Recovery key. It accepts possible
 duplicate external effects and removes its capacity, Concurrency-key, and
-Schedule-overlap reservations. The unknown state and every prior outcome remain
+Schedule-overlap reservations. It also starts the artifact-retention clock,
+which defaults to seven days. The unknown state and every prior outcome remain
 immutable; repeating release is a no-op. For a terminal failed Job with no
 automatic progress or a terminal unknown Job, use Manual Retry with a Recovery
 key to add one Attempt. For succeeded or cancelled work, or execution from the
