@@ -144,10 +144,10 @@ _omqueue() {
         return
       fi
       if (( position == 1 )); then
-        _omqueue_words "bash --help"
+        _omqueue_words "bash zsh --help"
         return
       fi
-      if [[ "$operation" == "bash" ]]; then
+      if [[ "$operation" == "bash" || "$operation" == "zsh" ]]; then
         _omqueue_options "--help"
       fi
       return
