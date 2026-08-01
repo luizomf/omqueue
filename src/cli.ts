@@ -259,76 +259,220 @@ removes an event first. An expired cursor is never reset silently: resynchronize
 current Queue state, then restart catch-up without it. Use 'omqueue watch' for a
 continuing live stream with retained replay and heartbeats.
 `,
-  definition: `Manage immutable Job Definitions.
+  definition: `Administer inert Job Definitions and their immutable revisions.
 
 Usage:
   omqueue definition <command> [options]
 
-Commands:
-  apply       Create or revise a Definition from a JSON document
+Required command:
+  apply       Create or converge a Definition from a JSON document
   enable      Enable a ready Definition
   disable     Prevent future Triggers
   archive     Hide a Definition while preserving history
   restore     Restore an archived Definition as disabled
   inspect     Show one Definition revision
-  list        List active Definitions
+  list        List non-archived Definitions
   revisions   List immutable revisions
   readiness   Check host readiness
   export      Write a portable apply document
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+These commands store configuration without creating Jobs or executing commands.
+Each accepted edit appends an immutable numbered revision; future Triggers use
+only the current revision, while existing Jobs keep their captured revision.
+Administrative status is enabled, disabled, or archived; there is no deletion.
+Run 'omqueue definition <command> --help' for operation details.
 `,
-  "definition apply": `Create or converge a Job Definition.
+  "definition apply": `Create or converge an inert Job Definition revision.
 
 Usage:
   omqueue definition apply <document.json> [--limit <count>]
       [--cursor <cursor>] [--json]
+
+Inputs:
+  <document.json>  Portable Job Definition apply document. Creation omits the
+                   identity and base revision; updates include both.
+
+Options:
+  --limit <count>    Maximum Schedule-compatibility findings on this Diagnostic
+                     page. Default 50; the cap is 200 findings.
+  --cursor <cursor>  Opaque continuation for those validation findings.
+  --json             Operational output is stable JSON; help stays human text.
+
+Apply stores configuration only; new Definitions start disabled. Identical
+content converges without appending a revision, stale different content is
+rejected, and other accepted updates append an immutable revision. New or
+currently disabled Definitions may stage host-unready content, but every requested
+Resource limit must remain at or below its loaded Host ceiling. Updating an enabled
+Definition requires readiness and enabled-Schedule compatibility atomically.
+
+A Diagnostic page stops at the first of 50 findings or 64 KiB; the count cap is
+200 findings and the absolute bound is 1 MiB. Continue with the same rejected
+request and effective limit. A changed query is a cursor mismatch; changed source
+state makes it stale. Rejection creates no revision or other durable effect.
 `,
-  "definition enable": `Enable a ready Job Definition.
+  "definition enable": `Enable the current ready Job Definition revision.
 
 Usage:
   omqueue definition enable <definition-id> [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Enable succeeds only when the current revision is ready on this host. It changes
+administrative status without creating a revision or a Job. Repeating it is a
+no-op. Later host drift does not disable or rewrite the Definition; use readiness
+to observe drift.
 `,
   "definition disable": `Prevent future Triggers for a Job Definition.
 
 Usage:
   omqueue definition disable <definition-id> [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Disable blocks future manual Triggers and Schedule firings only. It does not
+cancel or change existing Jobs in any state, or edit Schedules. No revision is
+created, and repeating the operation is a no-op.
 `,
-  "definition archive": `Archive a Job Definition while preserving history.
+  "definition archive": `Archive a Job Definition without deleting history.
 
 Usage:
   omqueue definition archive <definition-id> [--limit <count>]
       [--cursor <cursor>] [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity.
+
+Options:
+  --limit <count>    Maximum enabled Schedule blocker findings on this
+                     Diagnostic page. Default 50; the cap is 200 findings.
+  --cursor <cursor>  Opaque continuation for those blocker findings.
+  --json             Operational output is stable JSON; help stays human text.
+
+Archive removes the Definition from list but preserves its identity, immutable
+revisions, Jobs, and Queue history. Direct operations remain available. Enabled
+Schedule references block it atomically; disabled or archived Schedules do not.
+
+A Diagnostic page stops at the first of 50 findings or 64 KiB; the count cap is
+200 findings and the absolute bound is 1 MiB. Continue with the same rejected
+archive request and effective limit. A changed query is a cursor mismatch;
+changed Definition or enabled-Schedule state makes it stale. No revision is made.
 `,
   "definition restore": `Restore an archived Job Definition as disabled.
 
 Usage:
   omqueue definition restore <definition-id> [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Restore preserves identity and revision history and returns it as disabled. It
+does not check readiness or enable future Triggers; run enable separately. No
+revision is created, and repeating the operation is a no-op.
 `,
-  "definition inspect": `Inspect the current or a numbered Job Definition revision.
+  "definition inspect": `Inspect one immutable Job Definition snapshot.
 
 Usage:
   omqueue definition inspect <definition-id> [revision] [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity, including an archived one.
+  [revision]       Optional positive immutable revision; default is the current
+                   revision.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Inspect returns the selected snapshot plus current status and current-revision
+identity. It does not change the Definition and never executes it.
 `,
-  "definition list": `List active Job Definitions.
+  "definition list": `List non-archived Job Definition records.
 
 Usage:
   omqueue definition list [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --limit <count>    Maximum records on this page. Default 50 records; capped at
+                     200.
+  --cursor <cursor>  Opaque continuation for stable Definition records.
+  --json             Operational output is stable JSON; help stays human text.
+
+The cursor traverses stable Definition records in ascending identity order, not
+Diagnostic findings, and is bound to the effective limit. Archived Definitions
+are excluded. Direct operations remain available for their stable identities.
 `,
-  "definition revisions": `List immutable revisions for a Job Definition.
+  "definition revisions": `List one Job Definition's immutable revision history.
 
 Usage:
   omqueue definition revisions <definition-id> [--limit <count>]
       [--cursor <cursor>] [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity, including an archived one.
+
+Options:
+  --limit <count>    Maximum revision records on this page. Default 50 records;
+                     capped at 200.
+  --cursor <cursor>  Opaque continuation for this revision history.
+  --json             Operational output is stable JSON; help stays human text.
+
+The cursor traverses revision-history records in ascending numeric order, not
+Diagnostic findings, and is bound to the Definition and effective limit.
 `,
-  "definition readiness": `Check host readiness for a Job Definition revision.
+  "definition readiness": `Evaluate host readiness for one Definition revision.
 
 Usage:
   omqueue definition readiness <definition-id> [revision] [--limit <count>]
       [--cursor <cursor>] [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity, including an archived one.
+  [revision]       Optional positive immutable revision; default is the current
+                   revision.
+
+Options:
+  --limit <count>    Maximum host-specific readiness findings on this Diagnostic
+                     page. Default 50; capped at 200 findings.
+  --cursor <cursor>  Opaque continuation for readiness findings.
+  --json             Operational output is stable JSON; help stays human text.
+
+The default Diagnostic page stops at the first of 50 findings or 64 KiB; its
+absolute bound is 1 MiB. The cursor is bound to the selected Definition revision,
+effective limit, and evaluated host state. Query mismatch is rejected; Definition
+or host source changes make it stale. Readiness is computed and changes no state.
 `,
-  "definition export": `Export a portable Job Definition document.
+  "definition export": `Export one immutable Job Definition as a portable document.
 
 Usage:
   omqueue definition export <definition-id> [revision] [--json]
+
+Inputs:
+  <definition-id>  Stable Definition identity, including an archived one.
+  [revision]       Optional positive immutable revision; default is the current
+                   revision.
+
+Options:
+  --json   Wrap operational output in stable JSON; help stays human text.
+
+Export emits the selected portable apply document and omits installation-local
+apply identity fields. Human output can be applied to another Queue installation.
+Export does not change or execute the Definition.
 `,
   schedule: `Manage durable Schedules.
 
@@ -393,11 +537,42 @@ Usage:
 Usage:
   omqueue schedule export <schedule-id> [revision] [--json]
 `,
-  trigger: `Create a Job from a Job Definition and JSON Trigger input.
+  trigger: `Durably create one Job from an enabled Job Definition.
 
 Usage:
   omqueue trigger <definition-id> <input.json> --idempotency-key <key>
       [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  Exactly two positional inputs:
+  <definition-id>  Stable Definition identity; its current revision is captured.
+  <input.json>     One strict UTF-8 JSON Trigger-input document, containing any
+                   JSON value. Duplicate object fields are rejected.
+
+Options:
+  --idempotency-key <key>  Required caller-chosen Idempotency key for this
+                           installation-wide manual-Trigger namespace.
+  --limit <count>          Maximum Trigger-input validation findings on this
+                           Diagnostic page. Default 50; capped at 200 findings.
+  --cursor <cursor>        Opaque continuation for validation findings, not Jobs.
+  --json                   Operational output is stable JSON; help stays human
+                           text.
+
+A valid request durably accepts one queued Job and returns immediately, without
+waiting for Dispatch, Attempt start, or completion. Input is strictly validated
+without coercion or defaults and is captured unchanged in the Job snapshot. Its
+canonical UTF-8 bytes must fit the lower of the loaded Host ceiling, which defaults
+to 1 MiB, and the selected Definition revision's limit.
+
+Reusing a key with the same Definition and canonical input returns the original
+Job, even after Definition edits. Reuse for a different request conflicts and
+creates nothing. Use a new key for each intentional new execution; rejected
+Triggers do not consume the key.
+
+A validation page stops at the first of 50 findings or 64 KiB, is capped at 200
+findings, and has an absolute bound of 1 MiB. Continue with the exact rejected
+Trigger and effective limit. A changed request is a cursor mismatch; a changed
+selected Definition revision or validation source makes it stale.
 `,
   job: `Inspect Job history or request explicit recovery.
 

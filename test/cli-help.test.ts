@@ -179,6 +179,145 @@ test("check help explains comprehensive Diagnostic-page pagination", async () =>
   assert.equal(result.stdout.startsWith("{"), false);
 });
 
+test("definition help explains the inert immutable administration namespace", async () => {
+  const result = await runCommand(["definition", "--json", "--help"]);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /store configuration without creating Jobs/u);
+  assert.match(result.stdout, /immutable numbered revision/u);
+  assert.match(result.stdout, /enabled, disabled, or archived/u);
+  assert.match(result.stdout, /existing Jobs keep their captured revision/u);
+  assert.match(result.stdout, /--json\s+Operational output is stable JSON/u);
+  assert.equal(result.stdout.startsWith("{"), false);
+});
+
+test("Definition operation help explains inputs, effects, and pagination", async () => {
+  const expectations: Readonly<Record<string, readonly RegExp[]>> = {
+    apply: [
+      /Portable Job Definition apply document/u,
+      /new Definitions start disabled/u,
+      /Identical content converges/u,
+      /every requested Resource limit must remain at or below its loaded Host ceiling/u,
+      /enabled Definition requires readiness/u,
+      /Schedule-compatibility findings/u,
+      /50 findings or 64 KiB/u,
+      /cap is 200 findings and the absolute bound is 1 MiB/u,
+      /same rejected request and effective limit/u,
+      /mismatch; changed source state makes it stale/u,
+    ],
+    enable: [
+      /Stable Definition identity/u,
+      /current revision is ready/u,
+      /without creating a revision or a Job/u,
+      /Later host drift does not disable/u,
+    ],
+    disable: [
+      /future manual Triggers and Schedule firings/u,
+      /does not cancel or change existing Jobs/u,
+      /No revision is created/u,
+    ],
+    archive: [
+      /enabled Schedule blocker findings/u,
+      /50 findings or 64 KiB/u,
+      /cap is 200 findings and the absolute bound is 1 MiB/u,
+      /same rejected archive request and effective limit/u,
+      /preserves its identity, immutable revisions, Jobs, and Queue history/u,
+    ],
+    restore: [
+      /returns it as disabled/u,
+      /does not check readiness or enable/u,
+      /No revision is created/u,
+    ],
+    inspect: [
+      /positive immutable revision; default is the current revision/u,
+      /selected snapshot plus current status and current-revision identity/u,
+      /never executes it/u,
+    ],
+    list: [
+      /non-archived Job Definition records/u,
+      /Default 50 records; capped at 200/u,
+      /cursor traverses stable Definition records/u,
+      /Direct operations remain available/u,
+    ],
+    revisions: [
+      /revision-history records in ascending numeric order/u,
+      /Default 50 records; capped at 200/u,
+      /cursor traverses revision-history records/u,
+    ],
+    readiness: [
+      /host-specific readiness findings/u,
+      /positive immutable revision; default is the current revision/u,
+      /50 findings or 64 KiB/u,
+      /capped at 200 findings/u,
+      /absolute bound is 1 MiB/u,
+      /Definition revision, effective limit, and evaluated host state/u,
+      /source changes make it stale/u,
+    ],
+    export: [
+      /positive immutable revision; default is the current revision/u,
+      /portable apply document/u,
+      /omits installation-local apply identity fields/u,
+      /does not change or execute/u,
+    ],
+  };
+
+  for (const [operation, patterns] of Object.entries(expectations)) {
+    const result = await runCommand([
+      "definition",
+      operation,
+      "--help",
+      "--json",
+    ]);
+
+    assert.equal(result.code, 0, `${operation}: ${result.stderr}`);
+    assert.equal(result.stderr, "", operation);
+    const normalized = result.stdout.replace(/\s+/gu, " ");
+    for (const pattern of patterns) assert.match(normalized, pattern);
+    assert.match(result.stdout, /Inputs:/u);
+    assert.match(result.stdout, /Options:/u);
+    assert.match(result.stdout, /help stays human text/u);
+    assert.equal(result.stdout.startsWith("{"), false);
+  }
+});
+
+test("trigger help explains asynchronous acceptance and safe Idempotency", async () => {
+  const result = await runCommand(["trigger", "--json", "--help"]);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const normalized = result.stdout.replace(/\s+/gu, " ");
+  assert.match(normalized, /Exactly two positional inputs/u);
+  assert.match(normalized, /Stable Definition identity/u);
+  assert.match(normalized, /One strict UTF-8 JSON Trigger-input document/u);
+  assert.match(normalized, /Required caller-chosen Idempotency key/u);
+  assert.match(normalized, /validation findings, not Jobs/u);
+  assert.match(normalized, /50 findings or 64 KiB/u);
+  assert.match(normalized, /capped at 200 findings/u);
+  assert.match(normalized, /absolute bound of 1 MiB/u);
+  assert.match(
+    normalized,
+    /durably accepts one queued Job and returns immediately/u,
+  );
+  assert.match(
+    normalized,
+    /without waiting for Dispatch, Attempt start, or completion/u,
+  );
+  assert.match(
+    normalized,
+    /canonical UTF-8 bytes must fit the lower of the loaded Host ceiling/u,
+  );
+  assert.match(normalized, /defaults to 1 MiB/u);
+  assert.match(normalized, /selected Definition revision's limit/u);
+  assert.match(
+    normalized,
+    /same Definition and canonical input returns the original/u,
+  );
+  assert.match(normalized, /different request conflicts/u);
+  assert.match(normalized, /new key for each intentional new execution/u);
+  assert.equal(result.stdout.startsWith("{"), false);
+});
+
 test("watch help explains acknowledged replay and live stream semantics", async () => {
   const result = await runCommand(["watch", "--help", "--json"]);
 
@@ -240,15 +379,27 @@ test("event catch-up help explains retained finite page and cursor semantics", a
   assert.equal(result.stdout.startsWith("{"), false);
 });
 
-const observationHelpCommands = [
+const offlineHelpCommands = [
   ["status"],
   ["check"],
   ["watch"],
   ["event"],
   ["event", "catch-up"],
+  ["definition"],
+  ["definition", "apply"],
+  ["definition", "enable"],
+  ["definition", "disable"],
+  ["definition", "archive"],
+  ["definition", "restore"],
+  ["definition", "inspect"],
+  ["definition", "list"],
+  ["definition", "revisions"],
+  ["definition", "readiness"],
+  ["definition", "export"],
+  ["trigger"],
 ] as const;
 
-test("observation help does not create unavailable Queue roots", async () => {
+test("covered help does not create unavailable Queue roots", async () => {
   const parent = await mkdtemp(join(tmpdir(), "omqueue-help-offline-"));
   const roots = {
     HOME: join(parent, "unavailable-home"),
@@ -258,7 +409,7 @@ test("observation help does not create unavailable Queue roots", async () => {
   };
 
   try {
-    for (const command of observationHelpCommands) {
+    for (const command of offlineHelpCommands) {
       const result = await runCommand([...command, "--help", "--json"], roots);
 
       assert.equal(result.code, 0, `${command.join(" ")}: ${result.stderr}`);
@@ -275,7 +426,7 @@ test("observation help does not create unavailable Queue roots", async () => {
   }
 });
 
-test("observation help does not contact an available Queue socket", async () => {
+test("covered help does not contact an available Queue socket", async () => {
   const parent = await mkdtemp(join(tmpdir(), "omqueue-help-socket-"));
   const runtimeHome = join(parent, "runtime");
   const runtimeRoot = join(runtimeHome, "omqueue");
@@ -302,7 +453,7 @@ test("observation help does not contact an available Queue socket", async () => 
     XDG_RUNTIME_DIR: runtimeHome,
   };
   try {
-    for (const command of observationHelpCommands) {
+    for (const command of offlineHelpCommands) {
       const result = await runCommand([...command, "--help", "--json"], roots);
 
       assert.equal(result.code, 0, `${command.join(" ")}: ${result.stderr}`);
