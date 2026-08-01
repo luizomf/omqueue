@@ -762,12 +762,13 @@ Inputs:
 Options:
   --json   Operational output is stable JSON; help stays human text.
 
-Inspect returns the immutable snapshot and Attempt outcomes, current state,
-Retry, Cancellation, Schedule origin, Execution-hold evidence, and bounded
-Output and Result references. Available Output views retain at most the first
-2 KiB and last 6 KiB of each stream. It is read-only and uses the Queue protocol;
-it does not read SQLite, artifact files, or process state. Use each Output
-artifact identity with 'omqueue output read'.
+Inspect returns the compact Job summary, captured Definition revision and
+snapshot hashes, current state, immutable Attempt outcomes, Retry, Cancellation,
+Schedule origin, Execution-hold evidence, and bounded Output and Result
+references. Available Output views retain at most the first 2 KiB and last 6 KiB
+of each stream. It is read-only and uses the Queue protocol; it does not read
+SQLite, artifact files, or process state. Use each Output artifact identity with
+'omqueue output read'.
 `,
   "job cancel": `Request durable, race-safe Job Cancellation.
 

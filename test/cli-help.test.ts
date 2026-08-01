@@ -443,7 +443,8 @@ test("Job recovery and Output help explains observation and safety scope", async
     ],
     "job inspect": [
       /Stable Job identity/u,
-      /immutable snapshot and Attempt outcomes/u,
+      /compact Job summary, captured Definition revision and snapshot hashes/u,
+      /immutable Attempt outcomes/u,
       /first 2 KiB and last 6 KiB/u,
       /does not read SQLite, artifact files, or process state/u,
     ],
