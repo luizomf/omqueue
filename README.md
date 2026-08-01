@@ -33,35 +33,10 @@ command or operation for deterministic contextual help; help never contacts the
 daemon. Human output is the default, while explicit `--json` provides stable
 structured output for automation and models.
 
-```sh
-node dist/src/bin.js status
-node dist/src/bin.js status --json
-node dist/src/bin.js definition apply definition.json --limit 50 --json
-node dist/src/bin.js definition enable <definition-id> --json
-node dist/src/bin.js definition disable <definition-id> --json
-node dist/src/bin.js definition archive <definition-id> --limit 50 --json
-node dist/src/bin.js definition restore <definition-id> --json
-node dist/src/bin.js definition inspect <definition-id> --json
-node dist/src/bin.js definition list --limit 25 --json
-node dist/src/bin.js definition revisions <definition-id> --json
-node dist/src/bin.js definition readiness <definition-id> --json
-node dist/src/bin.js definition export <definition-id> [revision]
-node dist/src/bin.js schedule apply schedule.json --json
-node dist/src/bin.js schedule enable <schedule-id> --json
-node dist/src/bin.js schedule disable <schedule-id> --json
-node dist/src/bin.js schedule archive <schedule-id> --json
-node dist/src/bin.js schedule restore <schedule-id> --json
-node dist/src/bin.js schedule inspect <schedule-id> [revision] --json
-node dist/src/bin.js schedule list --limit 25 --json
-node dist/src/bin.js schedule revisions <schedule-id> --json
-node dist/src/bin.js schedule export <schedule-id> [revision]
-node dist/src/bin.js trigger <definition-id> input.json --idempotency-key <key> --json
-node dist/src/bin.js job list --state running --concurrency-key omnews-tts-playback --json
-node dist/src/bin.js job inspect <job-id>
-node dist/src/bin.js output read <artifact-id> --raw
-node dist/src/bin.js event catch-up --limit 50 --json
-node dist/src/bin.js watch [--cursor <cursor>] --json
-```
+See the [task-oriented CLI guide](docs/cli-guide.md) for routine setup, Job
+Definition and Schedule administration, Job submission and discovery, Output,
+Cancellation, and recovery journeys. When running from this checkout, substitute
+`node dist/src/bin.js` for the guide's installed `omqueue` executable.
 
 For a real-world wrapper example, see
 [`bq`](https://github.com/luizomf/dotfiles/blob/main/scripts/bq). It turns direct
@@ -70,9 +45,9 @@ Schedules. This external personal script is illustrative and may evolve
 independently of OMQueue's supported interfaces.
 
 See [Host configuration](docs/host-configuration.md) for the strict versioned
-shape, defaults, XDG roots, and private-permission rules. See
-[Foreground Queue daemon and protocol](docs/queue-daemon-protocol.md) for
-ownership, startup migrations, socket privacy, framing, and current status
-evidence. See [user startup adapters](docs/startup-adapter.md) for background
-installation, convergence, ownership verification, readiness, and failure
-behavior.
+shape, defaults, XDG roots, and private-permission rules. The
+[Queue protocol reference](docs/queue-daemon-protocol.md) is the detailed
+authority for ownership, lifecycle, scheduling, pagination, Output, recovery,
+and edge contracts. See [user startup adapters](docs/startup-adapter.md) for
+background installation, convergence, ownership verification, readiness, and
+failure behavior.

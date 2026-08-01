@@ -8,15 +8,16 @@
 
 ## Accepted amendments in delivery
 
-- [#73](https://github.com/luizomf/omqueue/issues/73) makes contextual CLI
-  help self-explanatory, adds static offline Bash and Zsh completion, and
-  requires a concise task-oriented CLI guide without changing Queue behavior or
-  existing operational interfaces.
+None.
 
 ## Delivered amendments
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#73](https://github.com/luizomf/omqueue/issues/73) makes contextual CLI
+  help self-explanatory, adds static offline Bash and Zsh completion, and adds a
+  concise task-oriented CLI guide without changing Queue behavior or existing
+  operational interfaces.
 - [#60](https://github.com/luizomf/omqueue/issues/60) clarifies concise,
   discoverable human CLI help and Output artifact navigation.
 - [#65](https://github.com/luizomf/omqueue/issues/65) adds bounded,

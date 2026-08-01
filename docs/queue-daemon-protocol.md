@@ -1,5 +1,9 @@
 # Foreground Queue daemon and protocol
 
+For routine operator journeys, start with the concise
+[OMQueue CLI guide](cli-guide.md). This document remains the detailed authority
+for exact Queue protocol contracts and edge cases.
+
 Apply a valid Host configuration before starting the Queue:
 
 ```sh
