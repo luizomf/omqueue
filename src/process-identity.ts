@@ -1,8 +1,13 @@
 import { spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { readFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
 const PROCESS_GROUP_POLL_INTERVAL_MS = 50;
+const PROCESS_GROUP_AUTHORITATIVE_INSPECTION_INTERVAL_MS = 1_000;
+const processGroupInspectionChannel = channel(
+  "omqueue.process-group.authoritative-inspection",
+);
 
 export interface ProcessIdentity {
   readonly pid: number;
@@ -177,6 +182,7 @@ export async function inspectProcessIdentity(
 async function listProcessGroupCandidates(
   processGroupId: number,
 ): Promise<readonly number[]> {
+  processGroupInspectionChannel.publish({ processGroupId });
   const output = await runPs(["-axo", "pid=,pgid=,state="]);
   const candidates: number[] = [];
   for (const line of output.split("\n")) {
@@ -245,20 +251,92 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+type CheapProcessGroupObservation = "present" | "absent" | "unverified";
+
+function observeProcessGroupCheaply(
+  group: ExclusiveProcessGroup,
+): CheapProcessGroupObservation {
+  try {
+    process.kill(-group.processGroupId, 0);
+    return "present";
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ESRCH") return "absent";
+    return "unverified";
+  }
+}
+
+interface AuthoritativeProcessGroupEmptyWait {
+  readonly requiredEmptyObservations: 1 | 2;
+  readonly deadline?: number;
+  readonly authoritativeLiveObservedAt?: number;
+}
+
+async function waitForAuthoritativeProcessGroupEmpty(
+  group: ExclusiveProcessGroup,
+  options: AuthoritativeProcessGroupEmptyWait,
+): Promise<boolean> {
+  const { requiredEmptyObservations, deadline, authoritativeLiveObservedAt } =
+    options;
+  let emptyObservations = 0;
+  let inspectionAllowedAt = authoritativeLiveObservedAt ?? performance.now();
+  let periodicInspectionAt =
+    authoritativeLiveObservedAt === undefined
+      ? inspectionAllowedAt
+      : authoritativeLiveObservedAt +
+        PROCESS_GROUP_AUTHORITATIVE_INSPECTION_INTERVAL_MS;
+
+  for (;;) {
+    const now = performance.now();
+    if (deadline !== undefined && now >= deadline) return false;
+
+    const cheapObservation = observeProcessGroupCheaply(group);
+    const inspectionDue =
+      now >= periodicInspectionAt ||
+      (cheapObservation === "absent" && now >= inspectionAllowedAt);
+    if (inspectionDue) {
+      if (await hasVerifiedLiveGroupMember(group)) {
+        emptyObservations = 0;
+        const inspectedAt = performance.now();
+        inspectionAllowedAt = inspectedAt + PROCESS_GROUP_POLL_INTERVAL_MS;
+        periodicInspectionAt =
+          inspectedAt + PROCESS_GROUP_AUTHORITATIVE_INSPECTION_INTERVAL_MS;
+      } else {
+        emptyObservations += 1;
+        if (emptyObservations >= requiredEmptyObservations) return true;
+        const inspectedAt = performance.now();
+        inspectionAllowedAt = inspectedAt + PROCESS_GROUP_POLL_INTERVAL_MS;
+        periodicInspectionAt = inspectionAllowedAt;
+      }
+      continue;
+    }
+
+    const remaining =
+      deadline === undefined
+        ? PROCESS_GROUP_POLL_INTERVAL_MS
+        : Math.min(PROCESS_GROUP_POLL_INTERVAL_MS, deadline - now);
+    await delay(Math.max(0, remaining));
+  }
+}
+
+type VerifiedProcessGroupSignal =
+  "delivered" | "authoritatively-empty" | "disappeared-before-signal";
+
 async function signalVerifiedProcessGroup(
   group: ExclusiveProcessGroup,
   signal: "SIGTERM" | "SIGKILL",
-): Promise<boolean> {
-  if (!(await hasVerifiedLiveGroupMember(group))) return false;
+): Promise<VerifiedProcessGroupSignal> {
+  if (!(await hasVerifiedLiveGroupMember(group))) {
+    return "authoritatively-empty";
+  }
   try {
     // The command is the leader of a detached Runner-only process group, so
     // one group-scoped signal reaches every current non-escaped member without
     // a verify-then-signal operation on individually reusable PIDs.
     process.kill(-group.processGroupId, signal);
-    return true;
+    return "delivered";
   } catch (error) {
     if (!isNodeError(error) || error.code !== "ESRCH") throw error;
-    return false;
+    return "disappeared-before-signal";
   }
 }
 
@@ -286,24 +364,33 @@ export async function cancelExclusiveProcessGroup(
   }
   let signalDelivered = false;
   try {
-    signalDelivered = await signalVerifiedProcessGroup(group, "SIGTERM");
-    if (!signalDelivered) {
+    const gracefulSignal = await signalVerifiedProcessGroup(group, "SIGTERM");
+    if (gracefulSignal !== "delivered") {
       return { status: "late" };
     }
+    signalDelivered = true;
     onGracefulSignalDelivered?.();
-    const forceAt = performance.now() + graceMilliseconds;
-    for (;;) {
-      if (!(await hasVerifiedLiveGroupMember(group))) {
-        return { status: "terminated" };
-      }
-      const remaining = forceAt - performance.now();
-      if (remaining <= 0) break;
-      await delay(Math.min(PROCESS_GROUP_POLL_INTERVAL_MS, remaining));
+    const gracefulSignalAt = performance.now();
+    const forceAt = gracefulSignalAt + graceMilliseconds;
+    if (
+      await waitForAuthoritativeProcessGroupEmpty(group, {
+        requiredEmptyObservations: 1,
+        deadline: forceAt,
+        authoritativeLiveObservedAt: gracefulSignalAt,
+      })
+    ) {
+      return { status: "terminated" };
     }
-    while (await hasVerifiedLiveGroupMember(group)) {
-      await signalVerifiedProcessGroup(group, "SIGKILL");
-      await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
+
+    const forcedSignal = await signalVerifiedProcessGroup(group, "SIGKILL");
+    if (forcedSignal === "authoritatively-empty") {
+      return { status: "terminated" };
     }
+    const forcedSignalAt = performance.now();
+    await waitForAuthoritativeProcessGroupEmpty(group, {
+      requiredEmptyObservations: 1,
+      authoritativeLiveObservedAt: forcedSignalAt,
+    });
     return { status: "terminated" };
   } catch (error) {
     throw new ProcessGroupTerminationUnconfirmedError(signalDelivered, {
@@ -322,12 +409,11 @@ export async function terminateExclusiveProcessGroup(
 export async function waitForExclusiveProcessGroupCompletion(
   group: ExclusiveProcessGroup,
 ): Promise<void> {
-  for (;;) {
-    if (await hasVerifiedLiveGroupMember(group)) {
-      await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
-      continue;
-    }
-    await delay(PROCESS_GROUP_POLL_INTERVAL_MS);
-    if (!(await hasVerifiedLiveGroupMember(group))) return;
-  }
+  // Cheap positive liveness can only defer another authoritative inspection.
+  // Completion still requires the same two later authoritative empty
+  // observations, so a candidate that forks immediately before exit cannot
+  // authorize completion by disappearing from one process-table snapshot.
+  await waitForAuthoritativeProcessGroupEmpty(group, {
+    requiredEmptyObservations: 2,
+  });
 }
