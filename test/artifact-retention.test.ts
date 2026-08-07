@@ -521,6 +521,7 @@ test("active Attempts and unresolved holds are excluded, and hold release starts
   );
   const uncertainResult = await validateResultPublication(
     uncertainResultPublication,
+    claimed.resultArtifactByteLimit,
   );
   assert.ok(uncertainResult.valid && uncertainResult.result !== null);
 
@@ -715,7 +716,10 @@ test("schema v16 late evidence gains readable retained metadata and later collec
     Buffer.from("migrated result"),
   );
   await rename(resultPublication.stagingPath, resultPublication.path);
-  const published = await validateResultPublication(resultPublication);
+  const published = await validateResultPublication(
+    resultPublication,
+    claimed.resultArtifactByteLimit,
+  );
   assert.ok(published.valid && published.result !== null);
   assert.equal(
     domain.state.reconcileAttemptUnknown(
@@ -889,7 +893,10 @@ test("partial cleanup failures preserve retryable metadata and do not block inde
   );
   await writeFile(resultPublication.stagingPath, Buffer.from("result bytes"));
   await rename(resultPublication.stagingPath, resultPublication.path);
-  const published = await validateResultPublication(resultPublication);
+  const published = await validateResultPublication(
+    resultPublication,
+    claimed.resultArtifactByteLimit,
+  );
   assert.ok(published.valid && published.result !== null);
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,

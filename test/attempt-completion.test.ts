@@ -800,7 +800,10 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
     mode: 0o600,
   });
   await rename(resultTemporaryPath, resultPublication.path);
-  const publishedResult = await validateResultPublication(resultPublication);
+  const publishedResult = await validateResultPublication(
+    resultPublication,
+    claimed.resultArtifactByteLimit,
+  );
   assert.equal(publishedResult.valid, true);
   assert.ok(publishedResult.valid);
   assert.ok(publishedResult.result !== null);
