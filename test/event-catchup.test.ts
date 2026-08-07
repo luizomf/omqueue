@@ -575,11 +575,18 @@ test("count retention deletes only the oldest excess after age retention creates
     installation.env,
     definitionDocument("internal-gap-trigger"),
   );
+  const withInternalGap = await requestQueueEventCatchUp(installation.env);
+  assert.deepEqual(
+    withInternalGap.events.map((event) => event.sequence),
+    [1, 3, 4],
+  );
+  assert.equal(withInternalGap.availableFromSequence, 1);
+  assert.equal(withInternalGap.availableThroughSequence, 4);
+
   await requestQueueDefinitionApply(
     installation.env,
     definitionDocument("count-pruning-trigger"),
   );
-
   const retained = await requestQueueEventCatchUp(installation.env);
   assert.deepEqual(
     retained.events.map((event) => event.sequence),
