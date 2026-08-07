@@ -498,3 +498,99 @@ test("age retention rejects a cursor when a backward clock correction creates an
     },
   );
 });
+
+test("first catch-up applies a lower loaded event-count bound after restart", async (t) => {
+  const installation = await createInstallation(30 * 24 * 60 * 60 * 1_000, 5);
+  const clock = new ControlledClock("2026-05-01T00:00:00.000Z");
+  let stop: (() => Promise<void>) | undefined = await startControlledDaemon(
+    installation,
+    clock,
+  );
+  t.after(async () => {
+    await stop?.();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  for (let index = 1; index <= 5; index += 1) {
+    await requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument(`definition-${index}`),
+    );
+  }
+  await stop();
+  stop = undefined;
+
+  const loweredConfiguration = cloneConfiguration();
+  Object.assign(loweredConfiguration.retention as Record<string, number>, {
+    eventCount: 3,
+  });
+  const document = join(installation.root, "lowered-host.json");
+  await writeFile(document, JSON.stringify(loweredConfiguration), "utf8");
+  const applied = await runCommand(
+    ["config", "apply", document, "--json"],
+    installation.env,
+  );
+  assert.equal(applied.code, 0, applied.stderr);
+
+  stop = await startControlledDaemon(installation, clock);
+  const retained = await requestQueueEventCatchUp(installation.env);
+  assert.deepEqual(
+    retained.events.map((event) => event.sequence),
+    [3, 4, 5],
+  );
+  assert.deepEqual(durableCounts(installation.databasePath), {
+    definitions: 5,
+    jobs: 0,
+    bindings: 0,
+    events: 3,
+  });
+});
+
+test("count retention deletes only the oldest excess after age retention creates an internal gap", async (t) => {
+  const installation = await createInstallation(1_000, 3);
+  const clock = new ControlledClock("2026-05-01T00:00:00.250Z");
+  const stop = await startControlledDaemon(installation, clock);
+  t.after(async () => {
+    await stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("first"),
+  );
+  clock.set("2026-05-01T00:00:00.000Z");
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("clock-regressed"),
+  );
+  clock.set("2026-05-01T00:00:00.500Z");
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("third"),
+  );
+
+  clock.set("2026-05-01T00:00:01.000Z");
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("internal-gap-trigger"),
+  );
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("count-pruning-trigger"),
+  );
+
+  const retained = await requestQueueEventCatchUp(installation.env);
+  assert.deepEqual(
+    retained.events.map((event) => event.sequence),
+    [3, 4, 5],
+  );
+  assert.equal(retained.availableFromSequence, 3);
+  assert.equal(retained.availableThroughSequence, 5);
+  assert.deepEqual(durableCounts(installation.databasePath), {
+    definitions: 5,
+    jobs: 0,
+    bindings: 0,
+    events: 3,
+  });
+});
