@@ -4667,13 +4667,18 @@ export function openQueueState(
      WHERE created_at <= ?
   `);
 
-  const deleteEventsByCountSql = database.prepare(`
+  const retainedEventCountSql = database.prepare(`
+    SELECT count(*) AS count
+      FROM queue_events
+  `);
+
+  const deleteOldestEventsSql = database.prepare(`
     DELETE FROM queue_events
      WHERE event_id IN (
        SELECT event_id
          FROM queue_events
-        ORDER BY event_id DESC
-        LIMIT -1 OFFSET ?
+        ORDER BY event_id ASC
+        LIMIT ?
      )
   `);
 
@@ -4726,7 +4731,25 @@ export function openQueueState(
      LIMIT ?
   `);
 
-  const pruneQueueEvents = (now: string): void => {
+  const eventCountLimit =
+    readinessContext.hostConfiguration.retention.eventCount;
+  const initialRetainedEventCount = (
+    retainedEventCountSql.get() as { readonly count: number }
+  ).count;
+  // Only the Queue daemon writes SQLite. Consume known headroom after appends,
+  // but never restore it from transactional deletes because a later rollback
+  // could make that optimistic cache incorrect. Reaching zero merely falls
+  // back to an exact count, so rollback can only cause extra work.
+  let appendEventCountHeadroom = Math.max(
+    0,
+    eventCountLimit - initialRetainedEventCount,
+  );
+  let catchUpCountRetentionRequired =
+    initialRetainedEventCount > eventCountLimit;
+  const pruneQueueEvents = (
+    now: string,
+    enforceCountRetention: boolean,
+  ): void => {
     const eventRetention = readinessContext.hostConfiguration.retention;
     const cutoffMilliseconds = Math.max(
       Date.parse(now) - eventRetention.eventMs,
@@ -4734,7 +4757,12 @@ export function openQueueState(
     );
     const cutoff = new Date(cutoffMilliseconds).toISOString();
     deleteEventsByAgeSql.run(cutoff);
-    deleteEventsByCountSql.run(eventRetention.eventCount);
+    if (!enforceCountRetention) return;
+    const retainedEventCount = (
+      retainedEventCountSql.get() as { readonly count: number }
+    ).count;
+    const excessEventCount = retainedEventCount - eventCountLimit;
+    if (excessEventCount > 0) deleteOldestEventsSql.run(excessEventCount);
   };
 
   const appendEvent = (event: {
@@ -4759,7 +4787,10 @@ export function openQueueState(
       detailsJson: canonicalJson(event.details),
       jobId: event.jobId ?? null,
     });
-    pruneQueueEvents(event.createdAt);
+    const enforceCountRetention =
+      catchUpCountRetentionRequired || appendEventCountHeadroom === 0;
+    if (appendEventCountHeadroom > 0) appendEventCountHeadroom -= 1;
+    pruneQueueEvents(event.createdAt, enforceCountRetention);
   };
 
   const enabledScheduleReferences = (
@@ -8651,7 +8682,7 @@ export function openQueueState(
       const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
-        pruneQueueEvents(now);
+        pruneQueueEvents(now, catchUpCountRetentionRequired);
 
         const sequenceRow = latestEventSequenceSql.get() as
           { readonly seq: unknown } | undefined;
@@ -8737,6 +8768,7 @@ export function openQueueState(
           lastEvent?.createdAt ?? cursor?.positionAt ?? now;
 
         database.exec("COMMIT");
+        catchUpCountRetentionRequired = false;
         return {
           events,
           availableFromSequence,
