@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   execFileSync,
   spawn,
+  type ChildProcess,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 import {
@@ -18,6 +19,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import {
+  attemptRuntimeDirectory,
+  attemptSupervisorPath,
+  readAttemptSupervisorRecord,
+  readTerminalAttemptPacket,
+  writeAttemptLaunch,
+} from "../src/attempt-protocol.js";
+import { recoverAttemptSupervisors } from "../src/attempt-runner.js";
+import { openQueueState } from "../src/definition-store.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
@@ -26,20 +36,27 @@ import {
   type LosslessOutputPayload,
 } from "../src/output.js";
 import {
+  captureProcessIdentity,
+  inspectProcessIdentity,
+  type ProcessIdentity,
+} from "../src/process-identity.js";
+import {
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
   requestQueueJobInspect,
   requestQueueOutputRead,
   requestQueueTrigger,
 } from "../src/protocol.js";
+import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { JobInspection } from "../src/trigger.js";
 
-const cliPath = join(
+const compiledSourceDirectory = join(
   dirname(fileURLToPath(import.meta.url)),
   "..",
   "src",
-  "bin.js",
 );
+const cliPath = join(compiledSourceDirectory, "bin.js");
+const supervisorPath = join(compiledSourceDirectory, "attempt-supervisor.js");
 const WAIT_TIMEOUT_MS = 20_000;
 
 interface Installation {
@@ -825,4 +842,238 @@ test("production supervisor streams a large fixture with bounded resident-memory
     maximumKilobytes - baselineKilobytes < 32 * 1024,
     `supervisor RSS grew by ${maximumKilobytes - baselineKilobytes} KiB while streaming ${totalBytes} bytes`,
   );
+});
+
+async function writeOutputFailureFixture(path: string): Promise<void> {
+  await writeFile(
+    path,
+    `
+      import { spawn } from "node:child_process";
+      import { access, writeFile } from "node:fs/promises";
+      const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+      const [mode, recordPath, releasePath] = process.argv.slice(2);
+      process.on("SIGTERM", () => undefined);
+      process.stdout.on("error", () => undefined);
+      process.stderr.on("error", () => undefined);
+      if (mode === "member") {
+        setInterval(() => undefined, 1000);
+      } else {
+        const member = spawn(
+          process.execPath,
+          [process.argv[1], "member", recordPath, releasePath],
+          { env: process.env, stdio: ["ignore", "inherit", "inherit"] },
+        );
+        member.unref();
+        await writeFile(
+          recordPath,
+          JSON.stringify({ runnerPid: process.pid, memberPid: member.pid }),
+          "utf8",
+        );
+        for (;;) {
+          try { await access(releasePath); break; } catch { await delay(10); }
+        }
+        process.stdout.write(Buffer.alloc(64 * 1024, 0x78));
+        setInterval(() => undefined, 1000);
+      }
+    `,
+    { mode: 0o755 },
+  );
+  await chmod(path, 0o755);
+}
+
+async function waitForDeadWithin(
+  identities: readonly ProcessIdentity[],
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const states = await Promise.all(
+      identities.map(
+        async (identity) => (await inspectProcessIdentity(identity)).state,
+      ),
+    );
+    if (states.every((state) => state === "dead")) return;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for processes ${identities.map(({ pid }) => pid).join(", ")} to terminate; states: ${states.join(", ")}`,
+      );
+    }
+    await delay(20);
+  }
+}
+
+function killProcessGroup(processGroupId: number | undefined): void {
+  if (processGroupId === undefined) return;
+  try {
+    process.kill(-processGroupId, "SIGKILL");
+  } catch {
+    // The fixture group may already be gone.
+  }
+}
+
+function killProcess(child: ChildProcess | undefined): void {
+  if (
+    child === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  )
+    return;
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // The production supervisor may already be gone.
+  }
+}
+
+test("production supervisor terminates its Runner group after a post-spawn Output write failure", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-output-failure-"));
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  const hostConfiguration = cloneConfiguration();
+  Object.assign(
+    hostConfiguration.supervision as {
+      cancellationGraceMs: number;
+      leaseHeartbeatMs: number;
+      leaseStaleAfterMs: number;
+      reconciliationWindowMs: number;
+    },
+    {
+      cancellationGraceMs: 100,
+      leaseHeartbeatMs: 50,
+      leaseStaleAfterMs: 100,
+      reconciliationWindowMs: 100,
+    },
+  );
+  const migration = await runQueueMigrationGate(stateRoot);
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration,
+    hostConfigurationFile: join(root, "host.json"),
+  });
+  let supervisor: ChildProcess | undefined;
+  let runnerProcessGroupId: number | undefined;
+  t.after(async () => {
+    killProcessGroup(runnerProcessGroupId);
+    killProcess(supervisor);
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fixturePath = join(root, "output-failure-fixture.mjs");
+  const recordPath = join(root, "output-failure-processes.json");
+  const releasePath = join(root, "release-output");
+  await writeOutputFailureFixture(fixturePath);
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: [fixturePath, "runner", recordPath, releasePath],
+        workingDirectory: root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 128 * 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const admission = state.triggerJob(
+    definition.definitionId,
+    "post-spawn-output-write-failure",
+    null,
+  );
+  assert.equal(admission.kind, "accepted");
+  assert.ok(admission.kind === "accepted");
+  const claimed = state.claimNextQueuedJob();
+  assert.ok(claimed !== undefined);
+  const { launchPath, terminalPath } = await writeAttemptLaunch(
+    stateRoot,
+    { ...claimed, startFailureDiagnostic: null },
+    { home: root, user: "output-failure-user", logname: "output-failure" },
+  );
+  const launcherPath = join(root, "limit-output-file-size.sh");
+  await writeFile(
+    launcherPath,
+    `#!/bin/sh\ntrap '' XFSZ\nulimit -f 2\nexec "$@"\n`,
+    { mode: 0o700 },
+  );
+  await chmod(launcherPath, 0o700);
+  supervisor = spawn(
+    "/bin/sh",
+    [launcherPath, process.execPath, supervisorPath, launchPath],
+    { detached: true, stdio: "ignore" },
+  );
+
+  let runnerPid = 0;
+  let memberPid = 0;
+  await waitUntil("Output-failure fixture identities", async () => {
+    try {
+      const record = JSON.parse(await readFile(recordPath, "utf8")) as {
+        readonly runnerPid?: number;
+        readonly memberPid?: number;
+      };
+      runnerPid = record.runnerPid ?? 0;
+      memberPid = record.memberPid ?? 0;
+      return runnerPid > 0 && memberPid > 0;
+    } catch {
+      return false;
+    }
+  });
+  const runnerIdentity = await captureProcessIdentity(runnerPid);
+  const memberIdentity = await captureProcessIdentity(memberPid);
+  const runnerInspection = await inspectProcessIdentity(runnerIdentity);
+  assert.equal(runnerInspection.state, "alive");
+  assert.ok(runnerInspection.state === "alive");
+  runnerProcessGroupId = runnerInspection.snapshot.processGroupId;
+
+  const runtimeDirectory = attemptRuntimeDirectory(stateRoot);
+  let supervisorIdentity: ProcessIdentity | undefined;
+  await waitUntil("Output-failure supervisor identity", async () => {
+    const record = await readAttemptSupervisorRecord(
+      attemptSupervisorPath(runtimeDirectory, claimed.attemptId),
+    );
+    if (record === undefined) return false;
+    supervisorIdentity = {
+      pid: record.supervisorPid,
+      startEvidence: record.supervisorStartEvidence,
+    };
+    return true;
+  });
+  assert.ok(supervisorIdentity !== undefined);
+
+  const failureStartedAt = Date.now();
+  await writeFile(releasePath, "release", "utf8");
+  const terminationBoundMs = claimed.cancellationGraceMs + 2_000;
+  await waitForDeadWithin(
+    [supervisorIdentity, runnerIdentity, memberIdentity],
+    terminationBoundMs,
+  );
+  assert.ok(Date.now() - failureStartedAt >= claimed.cancellationGraceMs - 25);
+  await waitUntil(
+    "Output-failure supervisor exit status",
+    () => supervisor?.exitCode !== null && supervisor?.exitCode !== undefined,
+  );
+  assert.ok(supervisor !== undefined);
+  assert.equal(supervisor.exitCode, 70);
+  assert.equal(await readTerminalAttemptPacket(terminalPath), undefined);
+
+  let monotonicNow = 0;
+  await recoverAttemptSupervisors(
+    state,
+    stateRoot,
+    hostConfiguration.supervision,
+    {
+      monotonicNow: () => monotonicNow,
+      wait: async (milliseconds) => {
+        monotonicNow += milliseconds;
+      },
+    },
+  );
+  const unknown = state.inspectJob(claimed.jobId);
+  assert.equal(unknown.job.state, "unknown");
+  assert.equal(unknown.attempts[0]?.state, "unknown");
+  assert.equal(unknown.attempts[0]?.outcome?.code, "EXECUTION_OUTCOME_UNKNOWN");
+  assert.equal(unknown.executionHold?.status, "active");
 });

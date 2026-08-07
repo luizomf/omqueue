@@ -269,21 +269,11 @@ async function execute(
       };
     }
   });
-  let outputError: unknown;
+  let outputFailed = false;
   let rejectOutput: (error: unknown) => void = () => undefined;
   const outputFailure = new Promise<never>((_resolve, reject) => {
     rejectOutput = reject;
   });
-  const captureCompletion = (capture: typeof stdoutCapture): Promise<void> =>
-    finished(capture).catch((error: unknown) => {
-      outputError ??= error;
-      rejectOutput(error);
-    });
-  const stdoutCompletion = captureCompletion(stdoutCapture);
-  const stderrCompletion = captureCompletion(stderrCapture);
-  child.stdout.once("error", rejectOutput);
-  child.stderr.once("error", rejectOutput);
-
   const outputLimit: CombinedOutputLimit = {
     remainingBytes: launch.attemptOutputByteLimit,
     exceeded: false,
@@ -308,6 +298,50 @@ async function execute(
     outputLimit,
     onOutputLimitExceeded,
   );
+  const closeOutputPipelines = (): void => {
+    child.stdout.unpipe(stdoutLimitStream);
+    child.stderr.unpipe(stderrLimitStream);
+    stdoutLimitStream.unpipe(stdoutCapture);
+    stderrLimitStream.unpipe(stderrCapture);
+    child.stdout.destroy();
+    child.stderr.destroy();
+    stdoutLimitStream.destroy();
+    stderrLimitStream.destroy();
+    stdoutCapture.destroy();
+    stderrCapture.destroy();
+  };
+  let stdoutCompletion!: Promise<void>;
+  let stderrCompletion!: Promise<void>;
+  const failOutput = (error: unknown): void => {
+    if (outputFailed) return;
+    outputFailed = true;
+    closeOutputPipelines();
+    if (processGroup !== undefined) {
+      termination ??= terminateExclusiveProcessGroup(
+        processGroup,
+        launch.cancellationGraceMs,
+      );
+    }
+    void (async () => {
+      await Promise.allSettled([stdoutCompletion, stderrCompletion]);
+      if (termination !== undefined) await termination;
+    })().then(
+      () => rejectOutput(error),
+      (terminationError: unknown) =>
+        rejectOutput(
+          new AggregateError(
+            [error, terminationError],
+            "Output capture failed and Attempt process-group termination could not be confirmed",
+          ),
+        ),
+    );
+  };
+  const captureCompletion = (capture: typeof stdoutCapture): Promise<void> =>
+    finished(capture).catch(failOutput);
+  stdoutCompletion = captureCompletion(stdoutCapture);
+  stderrCompletion = captureCompletion(stderrCapture);
+  child.stdout.once("error", failOutput);
+  child.stderr.once("error", failOutput);
   child.stdout.pipe(stdoutLimitStream).pipe(stdoutCapture);
   child.stderr.pipe(stderrLimitStream).pipe(stderrCapture);
 
@@ -333,21 +367,27 @@ async function execute(
   child.stdin.once("error", () => undefined);
   child.stdin.end(launch.canonicalTriggerInput, "utf8");
 
-  const result = await Promise.race([
-    completion,
-    outputFailure,
-    cancellation.unconfirmed.then(() => undefined),
-    executionTimeout.unconfirmed.then(() => undefined),
-  ]);
-  if (result !== undefined && processGroup !== undefined) {
-    await Promise.race([
-      waitForExclusiveProcessGroupCompletion(processGroup),
+  let result: CommandExit | undefined;
+  try {
+    result = await Promise.race([
+      completion,
       outputFailure,
-      cancellation.unconfirmed,
-      executionTimeout.unconfirmed,
+      cancellation.unconfirmed.then(() => undefined),
+      executionTimeout.unconfirmed.then(() => undefined),
     ]);
+    if (result !== undefined && processGroup !== undefined) {
+      await Promise.race([
+        waitForExclusiveProcessGroupCompletion(processGroup),
+        outputFailure,
+        cancellation.unconfirmed,
+        executionTimeout.unconfirmed,
+      ]);
+    }
+    if (result !== undefined && termination !== undefined) await termination;
+  } catch (error) {
+    if (outputFailed) await outputFailure;
+    throw error;
   }
-  if (result !== undefined && termination !== undefined) await termination;
 
   // Process-table completion can precede delivery of bytes already buffered in
   // the pipes. Keep normal pipelines attached through EOF and durable flush. If
@@ -393,6 +433,7 @@ async function execute(
     if (!stdoutLimitStream.writableEnded) stdoutLimitStream.end();
     if (!stderrLimitStream.writableEnded) stderrLimitStream.end();
     await Promise.allSettled([stdoutCompletion, stderrCompletion]);
+    if (outputFailed) await outputFailure;
     return {
       commandExit: {
         outcomeCode: "COMMAND_START_FAILED",
@@ -407,7 +448,7 @@ async function execute(
   }
   await Promise.race([outputCompletion, closeAfterBufferedOutput()]);
   await Promise.race([outputCompletion, outputFailure]);
-  if (outputError !== undefined) throw outputError;
+  if (outputFailed) await outputFailure;
   return {
     commandExit: result,
     outputLimitExceeded: outputLimit.exceeded,
