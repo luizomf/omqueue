@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   spawn,
@@ -50,8 +51,10 @@ import {
   validateResultPublication,
 } from "../src/result.js";
 import {
+  captureExclusiveProcessGroup,
   captureProcessIdentity,
   inspectProcessIdentity,
+  waitForExclusiveProcessGroupCompletion,
   type ProcessIdentity,
 } from "../src/process-identity.js";
 import {
@@ -495,6 +498,90 @@ test("process identity verification rejects stale start evidence for a live PID"
   await writeFile(releasePath, "release", "utf8");
   await new Promise<void>((resolve) => child.once("close", () => resolve()));
   assert.deepEqual(await inspectProcessIdentity(identity), { state: "dead" });
+});
+
+test("Attempt process-group waiting bounds process-table probes while an in-group descendant remains live", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-process-group-inspection-"));
+  const fixturePath = join(root, "process-fixture.mjs");
+  const recordPath = join(root, "group-record.json");
+  const initialReleasePath = join(root, "initial-release");
+  const memberReleasePath = join(root, "member-release");
+  await writeProcessFixture(fixturePath);
+  const child = spawn(
+    process.execPath,
+    [
+      fixturePath,
+      "group",
+      recordPath,
+      initialReleasePath,
+      memberReleasePath,
+      "0",
+    ],
+    { detached: true, stdio: "ignore" },
+  );
+  assert.ok(child.pid !== undefined);
+  const processGroup = captureExclusiveProcessGroup(child.pid);
+  t.after(async () => {
+    await Promise.all([
+      writeFile(initialReleasePath, "release", "utf8").catch(() => undefined),
+      writeFile(memberReleasePath, "release", "utf8").catch(() => undefined),
+    ]);
+    try {
+      process.kill(-processGroup.processGroupId, "SIGKILL");
+    } catch {
+      // The fixture group may already be gone.
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const processes = await readFixtureProcesses(recordPath);
+  const memberIdentity = await captureProcessIdentity(processes.memberPid);
+  const memberInspection = await inspectProcessIdentity(memberIdentity);
+  assert.equal(memberInspection.state, "alive");
+  assert.equal(
+    memberInspection.state === "alive"
+      ? memberInspection.snapshot.processGroupId
+      : undefined,
+    processGroup.processGroupId,
+  );
+  await writeFile(initialReleasePath, "release", "utf8");
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", () => resolve());
+    });
+  }
+  assert.equal((await inspectProcessIdentity(memberIdentity)).state, "alive");
+
+  // Every fixture process is already running. The production wait's only
+  // child-process boundary is the `/bin/ps` process-table probe.
+  let processTableProbeSpawns = 0;
+  const processSpawnObserver = createHook({
+    init(_asyncId, type): void {
+      if (type === "PROCESSWRAP") processTableProbeSpawns += 1;
+    },
+  });
+  processSpawnObserver.enable();
+  t.after(() => processSpawnObserver.disable());
+
+  let completionObserved = false;
+  const completion = waitForExclusiveProcessGroupCompletion(processGroup).then(
+    () => (completionObserved = true),
+  );
+  await delay(1_500);
+  assert.equal(completionObserved, false);
+  assert.ok(processTableProbeSpawns >= 1);
+  assert.ok(
+    processTableProbeSpawns <= 8,
+    `observed ${processTableProbeSpawns} process-table probes while the descendant remained live`,
+  );
+
+  await writeFile(memberReleasePath, "release", "utf8");
+  await completion;
+  assert.ok(
+    processTableProbeSpawns <= 10,
+    `observed ${processTableProbeSpawns} total process-table probes`,
+  );
 });
 
 test("Attempt completion waits for verified in-group descendants but leaves escaped processes wrapper-owned", async (t) => {
