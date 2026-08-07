@@ -1,13 +1,9 @@
 import { spawn } from "node:child_process";
-import { channel } from "node:diagnostics_channel";
 import { readFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
 const PROCESS_GROUP_POLL_INTERVAL_MS = 50;
 const PROCESS_GROUP_AUTHORITATIVE_INSPECTION_INTERVAL_MS = 1_000;
-const processGroupInspectionChannel = channel(
-  "omqueue.process-group.authoritative-inspection",
-);
 
 export interface ProcessIdentity {
   readonly pid: number;
@@ -182,7 +178,6 @@ export async function inspectProcessIdentity(
 async function listProcessGroupCandidates(
   processGroupId: number,
 ): Promise<readonly number[]> {
-  processGroupInspectionChannel.publish({ processGroupId });
   const output = await runPs(["-axo", "pid=,pgid=,state="]);
   const candidates: number[] = [];
   for (const line of output.split("\n")) {

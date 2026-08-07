@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   spawn,
   type ChildProcess,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
-import { channel } from "node:diagnostics_channel";
 import {
   chmod,
   lstat,
@@ -500,7 +500,7 @@ test("process identity verification rejects stale start evidence for a live PID"
   assert.deepEqual(await inspectProcessIdentity(identity), { state: "dead" });
 });
 
-test("Attempt process-group waiting bounds authoritative inspections while an in-group descendant remains live", async (t) => {
+test("Attempt process-group waiting bounds process-table probes while an in-group descendant remains live", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "omq-process-group-inspection-"));
   const fixturePath = join(root, "process-fixture.mjs");
   const recordPath = join(root, "group-record.json");
@@ -553,15 +553,16 @@ test("Attempt process-group waiting bounds authoritative inspections while an in
   }
   assert.equal((await inspectProcessIdentity(memberIdentity)).state, "alive");
 
-  const inspectionChannel = channel(
-    "omqueue.process-group.authoritative-inspection",
-  );
-  let authoritativeInspections = 0;
-  const observeInspection = (): void => {
-    authoritativeInspections += 1;
-  };
-  inspectionChannel.subscribe(observeInspection);
-  t.after(() => inspectionChannel.unsubscribe(observeInspection));
+  // Every fixture process is already running. The production wait's only
+  // child-process boundary is the `/bin/ps` process-table probe.
+  let processTableProbeSpawns = 0;
+  const processSpawnObserver = createHook({
+    init(_asyncId, type): void {
+      if (type === "PROCESSWRAP") processTableProbeSpawns += 1;
+    },
+  });
+  processSpawnObserver.enable();
+  t.after(() => processSpawnObserver.disable());
 
   let completionObserved = false;
   const completion = waitForExclusiveProcessGroupCompletion(processGroup).then(
@@ -569,17 +570,17 @@ test("Attempt process-group waiting bounds authoritative inspections while an in
   );
   await delay(1_500);
   assert.equal(completionObserved, false);
-  assert.ok(authoritativeInspections >= 1);
+  assert.ok(processTableProbeSpawns >= 1);
   assert.ok(
-    authoritativeInspections <= 3,
-    `observed ${authoritativeInspections} authoritative inspections while the descendant remained live`,
+    processTableProbeSpawns <= 8,
+    `observed ${processTableProbeSpawns} process-table probes while the descendant remained live`,
   );
 
   await writeFile(memberReleasePath, "release", "utf8");
   await completion;
   assert.ok(
-    authoritativeInspections <= 5,
-    `observed ${authoritativeInspections} total authoritative inspections`,
+    processTableProbeSpawns <= 10,
+    `observed ${processTableProbeSpawns} total process-table probes`,
   );
 });
 
