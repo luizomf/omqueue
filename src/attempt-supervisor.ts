@@ -717,16 +717,14 @@ async function main(): Promise<void> {
       ]);
       return;
     }
-    const publication = await validateResultPublication(launch.result);
+    const publication = await validateResultPublication(
+      launch.result,
+      launch.resultArtifactByteLimit,
+    );
     if (publication.valid && publication.result === null) {
       await removeAbsentResultPublication(launch.result).catch(() => undefined);
     }
-    const oversizedResult =
-      publication.valid &&
-      publication.result !== null &&
-      publication.result.totalBytes > launch.resultArtifactByteLimit;
-    const retainedResult =
-      publication.valid && !oversizedResult ? publication.result : null;
+    const retainedResult = publication.valid ? publication.result : null;
 
     let outcome: CommandExit;
     if (execution.outputLimitExceeded) {
@@ -736,17 +734,18 @@ async function main(): Promise<void> {
         diagnostic: `Combined stdout and stderr exceeded the ${launch.attemptOutputByteLimit}-byte Output limit.`,
       };
     } else if (!publication.valid) {
-      outcome = {
-        ...execution.commandExit,
-        outcomeCode: "RESULT_PUBLICATION_INVALID",
-        diagnostic: publication.diagnostic,
-      };
-    } else if (oversizedResult) {
-      outcome = {
-        ...execution.commandExit,
-        outcomeCode: "RESULT_LIMIT_EXCEEDED",
-        diagnostic: `Result artifact exceeds the ${launch.resultArtifactByteLimit}-byte Result limit.`,
-      };
+      outcome =
+        publication.reason === "limit_exceeded"
+          ? {
+              ...execution.commandExit,
+              outcomeCode: "RESULT_LIMIT_EXCEEDED",
+              diagnostic: `Result artifact exceeds the ${launch.resultArtifactByteLimit}-byte Result limit.`,
+            }
+          : {
+              ...execution.commandExit,
+              outcomeCode: "RESULT_PUBLICATION_INVALID",
+              diagnostic: publication.diagnostic,
+            };
     } else {
       outcome = execution.commandExit;
     }

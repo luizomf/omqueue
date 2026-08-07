@@ -229,7 +229,7 @@ async function writeResourceFixture(path: string): Promise<void> {
     `
       import { spawn } from "node:child_process";
       import { once } from "node:events";
-      import { rename, writeFile } from "node:fs/promises";
+      import { open, rename, writeFile } from "node:fs/promises";
 
       const [mode, recordPath, stdoutBase64, stderrBase64, resultBase64] = process.argv.slice(2);
       const stdout = Buffer.from(stdoutBase64, "base64");
@@ -242,7 +242,16 @@ async function writeResourceFixture(path: string): Promise<void> {
       const publishResult = async () => {
         if (result.length === 0) return;
         const path = process.env.OMQUEUE_RESULT_PATH;
-        await writeFile(path + ".atomic", result, { mode: 0o600 });
+        if (mode === "sparse-result") {
+          const handle = await open(path + ".atomic", "r+");
+          try {
+            await handle.truncate(Number(result.toString("utf8")));
+          } finally {
+            await handle.close();
+          }
+        } else {
+          await writeFile(path + ".atomic", result, { mode: 0o600 });
+        }
         await rename(path + ".atomic", path);
       };
 
@@ -798,6 +807,68 @@ test("Result exact-boundary publication succeeds while overflow fails mechanical
   await delay(200);
   assert.equal(
     (await requestQueueJobInspect(installation.env, overflow.job.jobId))
+      .attempts.length,
+    1,
+  );
+});
+
+test("large sparse Result under a small effective limit fails without body-sized validation work", async (t) => {
+  const configuration = cloneConfiguration();
+  configureResources(configuration, {
+    triggerInputBytes: 1024,
+    attemptOutputBytes: 64,
+    resultArtifactBytes: 16,
+  });
+  const installation = await createInstallation(configuration);
+  const fixturePath = join(installation.root, "resource-fixture.mjs");
+  await writeResourceFixture(fixturePath);
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation, daemon);
+  const output = Buffer.from("sparse-output");
+  const sparseBytes = 8 * 1024 * 1024 * 1024;
+  const definitionId = await createEnabledDefinition(
+    installation,
+    fixturePath,
+    "sparse-result",
+    join(installation.root, "sparse-result.json"),
+    output,
+    Buffer.alloc(0),
+    Buffer.from(String(sparseBytes)),
+    { output: 32, result: 8 },
+  );
+
+  const startedAt = Date.now();
+  const inspection = await submitFixture(
+    installation,
+    definitionId,
+    "sparse-result",
+  );
+  const elapsedMilliseconds = Date.now() - startedAt;
+  const attempt = inspection.attempts[0];
+  assert.ok(attempt !== undefined);
+  assert.equal(inspection.job.state, "failed");
+  assert.deepEqual(attempt.outcome, {
+    code: "RESULT_LIMIT_EXCEEDED",
+    diagnostic: "Result artifact exceeds the 8-byte Result limit.",
+    exitCode: 0,
+    exitSignal: null,
+  });
+  assert.equal(attempt.result, null);
+  assert.deepEqual(
+    await readAllOutput(installation.env, attempt.output.stdout.artifactId),
+    output,
+  );
+  assert.ok(
+    elapsedMilliseconds < 3_000,
+    `sparse Result validation took ${elapsedMilliseconds}ms`,
+  );
+  await delay(200);
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, inspection.job.jobId))
       .attempts.length,
     1,
   );

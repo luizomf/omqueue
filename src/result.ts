@@ -16,7 +16,7 @@ import {
   lstat,
   mkdir,
   open,
-  readdir,
+  opendir,
   rmdir,
   unlink,
 } from "node:fs/promises";
@@ -25,6 +25,7 @@ import { outputArtifactDirectory } from "./output.js";
 
 const RESULT_FILE_NAME = "result";
 const RESULT_STAGING_FILE_NAME = `${RESULT_FILE_NAME}.atomic`;
+const MAX_VALID_RESULT_PUBLICATION_ENTRIES = 2;
 
 export interface ResultArtifactReference {
   readonly artifactId: string;
@@ -56,7 +57,19 @@ export interface AttemptResultArtifactPath {
 
 export type ResultPublicationValidation =
   | { readonly valid: true; readonly result: ResultArtifactReference | null }
-  | { readonly valid: false; readonly diagnostic: string };
+  | { readonly valid: false; readonly reason: "limit_exceeded" }
+  | {
+      readonly valid: false;
+      readonly reason: "invalid";
+      readonly diagnostic: string;
+    };
+
+type PrivateResultValidation =
+  | { readonly status: "valid"; readonly result: ResultArtifactReference }
+  | { readonly status: "limit_exceeded" }
+  | { readonly status: "invalid" };
+
+type ResultPublicationDirectoryState = "absent" | "published" | "invalid";
 
 function resultArtifactDirectoryName(artifactId: string): string {
   return `${createHash("sha256").update(artifactId, "utf8").digest("hex")}.result`;
@@ -137,25 +150,73 @@ function unchangedPlaceholder(
   );
 }
 
+async function inspectResultPublicationDirectory(
+  publicationDirectory: string,
+): Promise<ResultPublicationDirectoryState> {
+  const directory = await opendir(publicationDirectory, {
+    bufferSize: MAX_VALID_RESULT_PUBLICATION_ENTRIES + 1,
+  });
+  let hasResult = false;
+  let hasStaging = false;
+  let entryCount = 0;
+  try {
+    for (;;) {
+      const entry = await directory.read();
+      if (entry === null) break;
+      entryCount += 1;
+      if (entryCount > MAX_VALID_RESULT_PUBLICATION_ENTRIES) return "invalid";
+      if (entry.name === RESULT_FILE_NAME && !hasResult) {
+        hasResult = true;
+      } else if (entry.name === RESULT_STAGING_FILE_NAME && !hasStaging) {
+        hasStaging = true;
+      } else {
+        return "invalid";
+      }
+    }
+  } finally {
+    await directory.close();
+  }
+  if (hasResult && hasStaging) return "absent";
+  if (hasResult) return "published";
+  return "invalid";
+}
+
 async function readPrivateResult(
   publicationDirectory: string,
   path: string,
   artifactId: string,
-): Promise<ResultArtifactReference | undefined> {
+  resultArtifactByteLimit: number,
+): Promise<PrivateResultValidation> {
   const directoryMetadata = await lstat(publicationDirectory);
-  if (!isPrivateDirectory(directoryMetadata)) return undefined;
+  if (!isPrivateDirectory(directoryMetadata)) return { status: "invalid" };
 
   let handle;
   try {
     handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   } catch {
-    return undefined;
+    return { status: "invalid" };
   }
   try {
     const before = await handle.stat({ bigint: true });
-    if (!isPrivateRegularFile(before)) return undefined;
+    if (!isPrivateRegularFile(before)) return { status: "invalid" };
     const pathBefore = await lstat(path, { bigint: true });
-    if (!sameFile(before, pathBefore)) return undefined;
+    if (!sameFile(before, pathBefore)) return { status: "invalid" };
+
+    if (before.size > BigInt(resultArtifactByteLimit)) {
+      const after = await handle.stat({ bigint: true });
+      const pathAfter = await lstat(path, { bigint: true });
+      if (
+        !sameFile(before, after) ||
+        !sameFile(after, pathAfter) ||
+        before.size !== after.size ||
+        before.ctimeNs !== after.ctimeNs ||
+        before.mtimeNs !== after.mtimeNs ||
+        after.size > BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
+        return { status: "invalid" };
+      }
+      return { status: "limit_exceeded" };
+    }
 
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -183,12 +244,15 @@ async function readPrivateResult(
       BigInt(position) !== after.size ||
       after.size > BigInt(Number.MAX_SAFE_INTEGER)
     ) {
-      return undefined;
+      return { status: "invalid" };
     }
     return {
-      artifactId,
-      totalBytes: Number(after.size),
-      sha256: hash.digest("hex"),
+      status: "valid",
+      result: {
+        artifactId,
+        totalBytes: Number(after.size),
+        sha256: hash.digest("hex"),
+      },
     };
   } finally {
     await handle.close();
@@ -234,21 +298,21 @@ export async function prepareResultArtifactPath(
 
 export async function validateResultPublication(
   publication: AttemptResultArtifactPath,
+  resultArtifactByteLimit: number,
 ): Promise<ResultPublicationValidation> {
   try {
     const directoryMetadata = await lstat(publication.publicationDirectory);
     if (!isPrivateDirectory(directoryMetadata)) {
       return {
         valid: false,
+        reason: "invalid",
         diagnostic: "Result publication directory is not owner-private.",
       };
     }
-    const entries = (await readdir(publication.publicationDirectory)).sort();
-    if (
-      entries.length === 2 &&
-      entries[0] === RESULT_FILE_NAME &&
-      entries[1] === RESULT_STAGING_FILE_NAME
-    ) {
+    const directoryState = await inspectResultPublicationDirectory(
+      publication.publicationDirectory,
+    );
+    if (directoryState === "absent") {
       const [placeholder, staging] = await Promise.all([
         lstat(publication.path, { bigint: true }),
         lstat(publication.stagingPath, { bigint: true }),
@@ -261,13 +325,15 @@ export async function validateResultPublication(
       }
       return {
         valid: false,
+        reason: "invalid",
         diagnostic:
           "Result publication left a partial or non-atomic artifact entry.",
       };
     }
-    if (entries.length !== 1 || entries[0] !== RESULT_FILE_NAME) {
+    if (directoryState !== "published") {
       return {
         valid: false,
+        reason: "invalid",
         diagnostic:
           "Result publication left a partial or misplaced artifact entry.",
       };
@@ -279,26 +345,33 @@ export async function validateResultPublication(
     ) {
       return {
         valid: false,
+        reason: "invalid",
         diagnostic:
           "Result artifact did not atomically replace the publication path from its supervisor-owned staging file.",
       };
     }
-    const result = await readPrivateResult(
+    const validation = await readPrivateResult(
       publication.publicationDirectory,
       publication.path,
       publication.artifactId,
+      resultArtifactByteLimit,
     );
-    if (result === undefined) {
+    if (validation.status === "invalid") {
       return {
         valid: false,
+        reason: "invalid",
         diagnostic:
           "Result artifact is not a stable owner-private regular file.",
       };
     }
-    return { valid: true, result };
+    if (validation.status === "limit_exceeded") {
+      return { valid: false, reason: "limit_exceeded" };
+    }
+    return { valid: true, result: validation.result };
   } catch {
     return {
       valid: false,
+      reason: "invalid",
       diagnostic: "Result publication path is missing or mechanically unsafe.",
     };
   }
@@ -307,11 +380,10 @@ export async function validateResultPublication(
 export async function removeAbsentResultPublication(
   publication: AttemptResultArtifactPath,
 ): Promise<void> {
-  const entries = (await readdir(publication.publicationDirectory)).sort();
   if (
-    entries.length !== 2 ||
-    entries[0] !== RESULT_FILE_NAME ||
-    entries[1] !== RESULT_STAGING_FILE_NAME
+    (await inspectResultPublicationDirectory(
+      publication.publicationDirectory,
+    )) !== "absent"
   ) {
     return;
   }
