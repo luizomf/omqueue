@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#111](https://github.com/luizomf/omqueue/issues/111) enriches bounded
+  current-state Schedule discovery with each current immutable revision's
+  optional Label, Definition identity, exact `at` or `cron` timing and time zone,
+  and Late policy, without per-row inspection or Trigger-input interpretation.
 - [#112](https://github.com/luizomf/omqueue/issues/112) enriches bounded
   current-state Job discovery with optional immutable Labels and each Job's
   highest persisted Attempt plus direct stdout, stderr, and optional Result

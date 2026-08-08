@@ -172,6 +172,16 @@ future Occurrences; accepted Jobs keep their Label through Retry, Cancellation,
 recovery, and daemon restart. Stable Schedule identities, not Labels, remain
 authoritative for every operation.
 
+Each `schedule list` row already contains its current safely presented Label or
+`(unnamed)`, Definition identity, status, exact `at` or `cron` timing, time zone,
+Late policy, identity timestamps, and any one-time completion Occurrence and Job
+links. Structured `--json` output preserves a present Label and omits absence.
+The bounded page excludes Trigger input, wrapper-specific command rendering, and
+computed next-fire predictions, so routine discovery does not require a separate
+`schedule inspect` request for every row. Follow the exact returned continuation
+action; a rich page may stop before its requested record limit to stay within the
+Queue protocol frame bound.
+
 `schedule disable` prevents future Occurrences, `schedule archive` removes the
 Schedule from normal discovery while preserving history, and `schedule restore`
 restores it as disabled. These operations do not cancel existing Jobs; use

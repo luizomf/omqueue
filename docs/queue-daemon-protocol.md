@@ -472,11 +472,24 @@ absence as `(unnamed)` and JSON-quotes and terminal-escapes supplied text, so a
 literal Label cannot be confused with the fallback or inject terminal layout.
 Export returns the canonical portable Schedule document without
 installation-local apply identity fields. `schedule list` orders non-archived
-stable identities by `scheduleId`; `schedule
-revisions` orders one identity's revisions numerically. Both use the same
-server-issued cursor, effective-limit binding, default 50, cap 200,
-`hasMore`, `nextCursor`, and exact continuation-action conventions as Definition
-lists.
+stable identities by `scheduleId`. Every compact row retains `scheduleId`,
+`currentRevision`, current `status`, `createdAt`, `updatedAt`, and the nullable
+one-time `completion` links, and additively carries the current immutable
+revision's present `label`, `definitionId`, `latePolicy`, `timeZone`, and exactly
+one canonical timing field, `at` or `cron`. An absent Label is omitted. The row
+excludes Trigger input, wrapper-specific command meaning, computed next-fire
+predictions, and private state, so one list request provides routine generic
+Schedule evidence without per-row inspection. Human list output renders absence
+as `(unnamed)` and JSON-quotes and terminal-escapes a supplied Label; structured
+output preserves a supplied Label and omits absence.
+
+`schedule revisions` orders one identity's revisions numerically. Both list
+operations use a server-issued cursor bound to the effective limit, default 50,
+cap 200, `hasMore`, `nextCursor`, and exact continuation-action conventions as
+Definition lists. Schedule-list membership and current revision evidence are
+reevaluated for each page. A rich Schedule page may return fewer rows than its
+effective limit to remain inside the 2 MiB protocol frame; its cursor anchors the
+exact last returned `scheduleId`, so continuation has no gap or duplicate.
 
 ```sh
 omqueue schedule apply schedule.json [--json]

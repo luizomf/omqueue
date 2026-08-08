@@ -49,6 +49,7 @@ import {
   type QueueStatus,
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
+import { hashScheduleApplyPayload } from "../src/schedule.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -4028,6 +4029,34 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
     listed.schedules.map(({ scheduleId: id }) => id),
     [scheduleId],
   );
+  const listedSchedule = listed.schedules[0];
+  assert.ok(listedSchedule !== undefined);
+  assert.deepEqual(Object.keys(listedSchedule).sort(), [
+    "completion",
+    "createdAt",
+    "cron",
+    "currentRevision",
+    "definitionId",
+    "latePolicy",
+    "scheduleId",
+    "status",
+    "timeZone",
+    "updatedAt",
+  ]);
+  assert.equal(listedSchedule.currentRevision, 2);
+  assert.equal(listedSchedule.status, "enabled");
+  assert.equal(listedSchedule.createdAt, inspected.createdAt);
+  assert.ok(
+    Date.parse(listedSchedule.updatedAt) >= Date.parse(inspected.createdAt),
+  );
+  assert.equal(listedSchedule.completion, null);
+  assert.equal(listedSchedule.definitionId, definition.definitionId);
+  assert.equal(listedSchedule.timeZone, "UTC");
+  assert.equal(listedSchedule.latePolicy, "fire_once");
+  assert.equal(listedSchedule.cron, "0,30 * * * 0");
+  assert.equal(Object.hasOwn(listedSchedule, "label"), false);
+  assert.equal(Object.hasOwn(listedSchedule, "triggerInput"), false);
+  assert.equal(Object.hasOwn(listedSchedule, "at"), false);
   const listedCli = await runCommand(
     ["schedule", "list", "--limit", "50"],
     installation.env,
@@ -4036,6 +4065,26 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
   assert.match(
     listedCli.stdout,
     new RegExp(`Schedule ${scheduleId} @ revision 2`),
+  );
+  assert.match(listedCli.stdout, /label=\(unnamed\)/u);
+  assert.match(
+    listedCli.stdout,
+    new RegExp(`definition=${definition.definitionId}`),
+  );
+  assert.match(listedCli.stdout, /cron="0,30 \* \* \* 0"/u);
+  assert.match(listedCli.stdout, /timeZone=UTC latePolicy=fire_once/u);
+  const listedJson = await runCommand(
+    ["schedule", "list", "--limit", "50", "--json"],
+    installation.env,
+  );
+  assert.equal(listedJson.code, 0, listedJson.stderr);
+  assert.deepEqual(
+    (
+      JSON.parse(listedJson.stdout) as {
+        readonly schedules: readonly unknown[];
+      }
+    ).schedules,
+    listed.schedules,
   );
 
   const disabled = await runCommand(
@@ -4116,6 +4165,223 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
   } finally {
     database.close();
   }
+});
+
+test("Schedule list CLI uses one aggregate request per page and accepts additive same-major fields", async (t) => {
+  const installation = await createInstallation();
+  await mkdir(dirname(installation.socketPath), {
+    recursive: true,
+    mode: 0o700,
+  });
+  let requestCount = 0;
+  const schedules = [
+    {
+      scheduleId: "aggregate-schedule-1",
+      currentRevision: 2,
+      status: "enabled",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-02T00:00:00.000Z",
+      completion: null,
+      label: "Aggregate one",
+      definitionId: "aggregate-definition-1",
+      timeZone: "UTC",
+      cron: "0 9 * * *",
+      latePolicy: "skip",
+      futureScheduleField: true,
+    },
+    {
+      scheduleId: "aggregate-schedule-2",
+      currentRevision: 1,
+      status: "disabled",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-01T00:00:00.000Z",
+      completion: null,
+      definitionId: "aggregate-definition-2",
+      timeZone: "America/Sao_Paulo",
+      at: "2026-08-03T12:00:00.000Z",
+      latePolicy: "fire_once",
+    },
+  ] as const;
+  const server = createServer((socket) => {
+    requestCount += 1;
+    socket.resume();
+    socket.once("end", () => {
+      socket.end(
+        `${JSON.stringify({
+          ok: true,
+          protocolVersion: 1,
+          result: {
+            schedules,
+            hasMore: false,
+            nextAction:
+              "No further 'schedule list' page is available; this result is complete.",
+            futurePageField: "same-major-addition",
+          },
+        })}\n`,
+      );
+    });
+  });
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(installation.socketPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const page = await requestQueueScheduleList(installation.env);
+  assert.equal(page.schedules.length, 2);
+  assert.equal(requestCount, 1);
+  const beforeHuman = requestCount;
+  const human = await runCommand(["schedule", "list"], installation.env);
+  assert.equal(human.code, 0, human.stderr);
+  assert.equal(
+    requestCount,
+    beforeHuman + 1,
+    "Schedule list CLI must not issue per-row Schedule inspection requests",
+  );
+  assert.match(human.stdout, /definition=aggregate-definition-1/u);
+  assert.match(human.stdout, /definition=aggregate-definition-2/u);
+  const beforeJson = requestCount;
+  const json = await runCommand(
+    ["schedule", "list", "--json"],
+    installation.env,
+  );
+  assert.equal(json.code, 0, json.stderr);
+  assert.equal(requestCount, beforeJson + 1);
+  assert.equal(
+    (JSON.parse(json.stdout) as { readonly schedules: readonly unknown[] })
+      .schedules.length,
+    2,
+  );
+});
+
+test("Schedule list shortens rich pages at the protocol frame and continues from the exact last row", async (t) => {
+  const installation = await createInstallation();
+  let daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+  await stopDaemon(daemon);
+
+  const definitionId = `frame-definition-${"d".repeat(290_000)}`;
+  const scheduleIds = Array.from(
+    { length: 8 },
+    (_, index) => `frame-schedule-${String(index).padStart(2, "0")}`,
+  );
+  const schedulePayload = {
+    definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "0 9 * * *",
+    latePolicy: "skip" as const,
+  };
+  const database = new DatabaseSync(installation.databasePath);
+  try {
+    database.exec("PRAGMA foreign_keys = ON");
+    database
+      .prepare(
+        `INSERT INTO definitions (
+           definition_id, current_revision, status, created_at, updated_at,
+           archived_at
+         ) VALUES (?, 1, 'disabled', '2026-08-01T00:00:00.000Z',
+                   '2026-08-01T00:00:00.000Z', NULL)`,
+      )
+      .run(definitionId);
+    database
+      .prepare(
+        `INSERT INTO definition_revisions (
+           definition_id, revision, created_at, command_executable,
+           command_arguments_json, command_working_directory,
+           trigger_input_schema_json, trigger_input_byte_limit,
+           attempt_output_byte_limit, result_artifact_byte_limit,
+           retry_policy_json, execution_timeout_ms, concurrency_key,
+           definition_snapshot_hash
+         ) VALUES (?, 1, '2026-08-01T00:00:00.000Z', '/bin/sh', '[]', '/tmp',
+                   'true', 1024, 1024, 1024, '{"maxAttempts":1}', NULL, NULL,
+                   'frame-definition-snapshot')`,
+      )
+      .run(definitionId);
+    const insertSchedule = database.prepare(
+      `INSERT INTO schedules (
+         schedule_id, current_revision, status, created_at, updated_at,
+         archived_at, completed_at, completion_occurrence_id,
+         accounting_frontier_at
+       ) VALUES (?, 1, 'disabled', '2026-08-01T00:00:00.000Z',
+                 '2026-08-01T00:00:00.000Z', NULL, NULL, NULL, NULL)`,
+    );
+    const insertRevision = database.prepare(
+      `INSERT INTO schedule_revisions (
+         schedule_id, revision, created_at, label, definition_id,
+         trigger_input_json, time_zone, schedule_kind, at_utc, cron,
+         late_policy, schedule_snapshot_hash
+       ) VALUES (?, 1, '2026-08-01T00:00:00.000Z', NULL, ?, 'null', 'UTC',
+                 'cron', NULL, '0 9 * * *', 'skip', ?)`,
+    );
+    const scheduleHash = hashScheduleApplyPayload(schedulePayload);
+    for (const scheduleId of scheduleIds) {
+      insertSchedule.run(scheduleId);
+      insertRevision.run(scheduleId, definitionId, scheduleHash);
+    }
+  } finally {
+    database.close();
+  }
+
+  daemon = startDaemon(installation);
+  await waitForSocket(installation.socketPath, daemon);
+  const traversed: string[] = [];
+  let cursor: string | undefined;
+  let pageCount = 0;
+  do {
+    const raw = await exchangeProtocolFrame(
+      installation.socketPath,
+      Buffer.from(
+        `${JSON.stringify({
+          protocolVersion: 1,
+          operation: "schedule list",
+          limit: 8,
+          ...(cursor === undefined ? {} : { cursor }),
+        })}\n`,
+      ),
+    );
+    assert.ok(raw.byteLength <= PROTOCOL_FRAME_BYTES + 1);
+    const response = JSON.parse(raw.toString("utf8")) as {
+      readonly ok: boolean;
+      readonly result: {
+        readonly schedules: readonly { readonly scheduleId: string }[];
+        readonly hasMore: boolean;
+        readonly nextCursor?: string;
+        readonly nextAction: string;
+      };
+    };
+    assert.equal(response.ok, true);
+    assert.ok(response.result.schedules.length > 0);
+    if (pageCount === 0) {
+      assert.ok(response.result.schedules.length < scheduleIds.length);
+      assert.equal(response.result.hasMore, true);
+    }
+    traversed.push(
+      ...response.result.schedules.map(({ scheduleId }) => scheduleId),
+    );
+    cursor = response.result.nextCursor;
+    if (response.result.hasMore) {
+      assert.ok(cursor !== undefined);
+      assert.equal(response.result.nextAction.includes(cursor), true);
+    } else {
+      assert.equal(cursor, undefined);
+    }
+    pageCount += 1;
+  } while (cursor !== undefined);
+
+  assert.ok(pageCount > 1);
+  assert.deepEqual(traversed, scheduleIds);
+  assert.equal(new Set(traversed).size, scheduleIds.length);
 });
 
 test("Schedule Labels validate and round-trip through production protocol and real CLI", async (t) => {
@@ -4250,6 +4516,33 @@ test("Schedule Labels validate and round-trip through production protocol and re
     labeledHuman.stdout.includes('Label: "(unnamed)\\n\\"quoted\\"\\u202e"\n'),
     labeledHuman.stdout,
   );
+  const labeledList = await requestQueueScheduleList(installation.env, 50);
+  assert.equal(labeledList.schedules[0]?.label, label);
+  assert.equal(labeledList.schedules[0]?.definitionId, definition.definitionId);
+  assert.equal(labeledList.schedules[0]?.cron, "0 9 * * *");
+  assert.equal(Object.hasOwn(labeledList.schedules[0] ?? {}, "at"), false);
+  const labeledListHuman = await runCommand(
+    ["schedule", "list"],
+    installation.env,
+  );
+  assert.equal(labeledListHuman.code, 0, labeledListHuman.stderr);
+  assert.ok(
+    labeledListHuman.stdout.includes('label="(unnamed)\\n\\"quoted\\"\\u202e"'),
+    labeledListHuman.stdout,
+  );
+  const labeledListJson = await runCommand(
+    ["schedule", "list", "--json"],
+    installation.env,
+  );
+  assert.equal(labeledListJson.code, 0, labeledListJson.stderr);
+  assert.equal(
+    (
+      JSON.parse(labeledListJson.stdout) as {
+        readonly schedules: readonly { readonly label?: string }[];
+      }
+    ).schedules[0]?.label,
+    label,
+  );
 
   const converged = await requestQueueScheduleApply(installation.env, {
     scheduleId,
@@ -4287,6 +4580,13 @@ test("Schedule Labels validate and round-trip through production protocol and re
   assert.equal(
     Object.hasOwn(
       (await requestQueueScheduleExport(installation.env, scheduleId)).schedule,
+      "label",
+    ),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(
+      (await requestQueueScheduleList(installation.env, 50)).schedules[0] ?? {},
       "label",
     ),
     false,
@@ -4561,12 +4861,22 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   assert.doesNotMatch(missedInspectHuman.stdout, / job=/u);
 
   const listed = await requestQueueScheduleList(installation.env, 50);
-  assert.deepEqual(
-    listed.schedules.find(
-      ({ scheduleId }) => scheduleId === schedule.scheduleId,
-    )?.completion,
-    completed.completion,
+  const completedListRow = listed.schedules.find(
+    ({ scheduleId }) => scheduleId === schedule.scheduleId,
   );
+  assert.deepEqual(completedListRow?.completion, completed.completion);
+  assert.equal(completedListRow?.label, scheduleLabel);
+  assert.equal(completedListRow?.definitionId, definition.definitionId);
+  assert.equal(completedListRow?.at, "2026-08-01T12:30:00.000Z");
+  assert.equal(Object.hasOwn(completedListRow ?? {}, "cron"), false);
+  assert.equal(completedListRow?.timeZone, "UTC");
+  assert.equal(completedListRow?.latePolicy, "fire_once");
+  const missedListRow = listed.schedules.find(
+    ({ scheduleId }) => scheduleId === missedSchedule.scheduleId,
+  );
+  assert.equal(missedListRow?.status, "completed");
+  assert.equal(Object.hasOwn(missedListRow ?? {}, "label"), false);
+  assert.equal(missedListRow?.definitionId, missedDefinition.definitionId);
   const listJson = await runCommand(
     ["schedule", "list", "--json"],
     installation.env,
@@ -4591,6 +4901,10 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
     new RegExp(
       `status=completed occurrence=${completed.completion?.occurrence.occurrenceId} job=${jobId}`,
     ),
+  );
+  assert.match(
+    listHuman.stdout,
+    /label="  On-time \\"Schedule\\" é  ".*at=2026-08-01T12:30:00\.000Z timeZone=UTC latePolicy=fire_once/u,
   );
   const jobHuman = await runCommand(
     ["job", "inspect", jobId],

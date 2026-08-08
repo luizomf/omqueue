@@ -633,6 +633,153 @@ test("Schedule revisions converge, validate enabled candidates, remain inert, an
   }
 });
 
+test("Schedule list exposes bounded current revision evidence across live keyset pages", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const labeledAt = domain.state.applySchedule({
+    label: '(unnamed)\n"quoted"\u202e',
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "America/Sao_Paulo",
+    at: "2026-08-01T13:00:00.000Z",
+    latePolicy: "fire_once",
+  });
+  const recurring = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "Asia/Kathmandu",
+    cron: "15 9 * * *",
+    latePolicy: "skip",
+  });
+  domain.state.enableSchedule(recurring.scheduleId);
+  const oneTime = domain.state.applySchedule({
+    label: "Completing Schedule",
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    at: "2026-08-01T12:30:00.000Z",
+    latePolicy: "skip",
+  });
+  domain.state.enableSchedule(oneTime.scheduleId);
+  const archived = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "0 18 * * *",
+    latePolicy: "skip",
+  });
+  domain.state.archiveSchedule(archived.scheduleId);
+
+  clock.set("2026-08-01T12:30:30.000Z");
+  const completionDecision = domain.state
+    .accountDueSchedules()
+    .find(({ occurrence }) => occurrence.scheduleId === oneTime.scheduleId);
+  assert.ok(completionDecision !== undefined);
+
+  const pageBeforeRevisionChange = domain.state.listSchedules(1);
+  assert.equal(pageBeforeRevisionChange.schedules.length, 1);
+  assert.equal(pageBeforeRevisionChange.hasMore, true);
+  const firstId = pageBeforeRevisionChange.schedules[0]?.scheduleId;
+  assert.ok(firstId !== undefined);
+  const initialRows = domain.state.listSchedules(50).schedules;
+  assert.equal(initialRows.length, 3);
+  assert.deepEqual(
+    initialRows.map(({ scheduleId }) => scheduleId),
+    [...initialRows.map(({ scheduleId }) => scheduleId)].sort(),
+  );
+  assert.equal(
+    initialRows.some(({ scheduleId }) => scheduleId === archived.scheduleId),
+    false,
+  );
+  assert.deepEqual(
+    new Set(initialRows.map(({ status }) => status)),
+    new Set(["disabled", "enabled", "completed"]),
+  );
+
+  const atRow = initialRows.find(
+    ({ scheduleId }) => scheduleId === labeledAt.scheduleId,
+  );
+  assert.deepEqual(atRow, {
+    scheduleId: labeledAt.scheduleId,
+    currentRevision: 1,
+    status: "disabled",
+    createdAt: "2026-08-01T12:29:00.000Z",
+    updatedAt: "2026-08-01T12:29:00.000Z",
+    completion: null,
+    label: '(unnamed)\n"quoted"\u202e',
+    definitionId: definition.definitionId,
+    timeZone: "America/Sao_Paulo",
+    latePolicy: "fire_once",
+    at: "2026-08-01T13:00:00.000Z",
+  });
+  const cronRow = initialRows.find(
+    ({ scheduleId }) => scheduleId === recurring.scheduleId,
+  );
+  assert.ok(cronRow !== undefined);
+  assert.equal(Object.hasOwn(cronRow, "label"), false);
+  assert.equal(Object.hasOwn(cronRow, "at"), false);
+  assert.equal(cronRow.cron, "15 9 * * *");
+  assert.equal(cronRow.definitionId, definition.definitionId);
+  assert.equal(cronRow.timeZone, "Asia/Katmandu");
+  assert.equal(cronRow.latePolicy, "skip");
+  const completedRow = initialRows.find(
+    ({ scheduleId }) => scheduleId === oneTime.scheduleId,
+  );
+  assert.equal(completedRow?.status, "completed");
+  assert.equal(
+    completedRow?.completion?.occurrence.occurrenceId,
+    completionDecision.occurrence.occurrenceId,
+  );
+  assert.equal(
+    completedRow?.completion?.occurrence.jobId,
+    completionDecision.job?.jobId,
+  );
+  for (const row of initialRows) {
+    assert.equal(Object.hasOwn(row, "triggerInput"), false);
+    assert.equal(Object.hasOwn(row, "nextFire"), false);
+    assert.equal(Object.hasOwn(row, "scheduleKind"), false);
+    assert.notEqual(Object.hasOwn(row, "at"), Object.hasOwn(row, "cron"));
+  }
+
+  const target = initialRows.find(
+    ({ scheduleId, status }) => scheduleId > firstId && status !== "completed",
+  );
+  assert.ok(target !== undefined);
+  const revised = domain.state.applySchedule({
+    scheduleId: target.scheduleId,
+    baseRevision: target.currentRevision,
+    label: "Changed between pages",
+    definitionId: target.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: target.timeZone,
+    ...(target.at === undefined ? { cron: target.cron } : { at: target.at }),
+    latePolicy: target.latePolicy,
+  });
+  assert.equal(revised.revision, target.currentRevision + 1);
+
+  const traversed = [...pageBeforeRevisionChange.schedules];
+  let afterScheduleId = pageBeforeRevisionChange.nextAfterScheduleId;
+  while (afterScheduleId !== undefined) {
+    const page = domain.state.listSchedules(1, afterScheduleId);
+    traversed.push(...page.schedules);
+    afterScheduleId = page.hasMore ? page.nextAfterScheduleId : undefined;
+  }
+  assert.equal(traversed.length, 3);
+  assert.equal(new Set(traversed.map(({ scheduleId }) => scheduleId)).size, 3);
+  const revisedRow = traversed.find(
+    ({ scheduleId }) => scheduleId === target.scheduleId,
+  );
+  assert.equal(revisedRow?.currentRevision, revised.revision);
+  assert.equal(revisedRow?.label, "Changed between pages");
+});
+
 test("Schedule Labels use immutable revision semantics without entering Queue mechanics", async (t) => {
   const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
   const domain = await createDomain(clock);

@@ -3966,6 +3966,23 @@ test("schema version 24 retains legacy Schedule revision hashes and adds absent 
       ),
       false,
     );
+    const listed = state
+      .listSchedules(50)
+      .schedules.find(
+        ({ scheduleId }) => scheduleId === "label-migration-schedule",
+      );
+    assert.deepEqual(listed, {
+      scheduleId: "label-migration-schedule",
+      currentRevision: 1,
+      status: "disabled",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-01T00:00:00.000Z",
+      completion: null,
+      definitionId: legacyPayload.definitionId,
+      timeZone: "UTC",
+      latePolicy: "skip",
+      cron: "0 9 * * *",
+    });
   } finally {
     state.close();
   }
