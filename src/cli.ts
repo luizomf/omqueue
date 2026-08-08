@@ -522,9 +522,10 @@ Inputs:
 Options:
   --json   Operational output is stable JSON; help stays human text.
 
-Each Schedule has a stable identity and immutable numbered revisions. An edit
-appends a revision used only by future Occurrences; lifecycle administration
-creates no revision. Status is enabled, disabled, completed, or archived.
+Each Schedule has a stable identity and immutable numbered revisions. An edit,
+including a Label change or removal, appends a revision used only by future
+Occurrences; lifecycle administration creates no revision. Status is enabled,
+disabled, completed, or archived.
 Configuration and lifecycle operations affect future Occurrences only and never
 cancel or mutate existing Jobs. There is no deletion. Run
 'omqueue schedule <command> --help' for operation details and exact options.
@@ -549,9 +550,11 @@ an accepted change appends an immutable revision. A completed one-time Schedule
 cannot be changed; create a new Schedule for another intended instant.
 
 Exactly one of at or cron is required, with an explicit IANA timeZone. latePolicy
-accepts only skip or fire_once and defaults to skip. A new, disabled, or archived
-Schedule only requires its referenced Definition to exist. An enabled Schedule
-update atomically requires that Definition to be enabled and the stored Trigger
+accepts only skip or fire_once and defaults to skip. Optional top-level label is
+preserved exactly and must be nonblank well-formed Unicode without null bytes,
+at most 256 UTF-8 bytes. Omit it to remove a prior Label. A new, disabled, or
+archived Schedule only requires its referenced Definition to exist. An enabled
+Schedule update atomically requires that Definition to be enabled and the stored Trigger
 input to satisfy its schema and lower effective byte ceiling. See
 'docs/queue-daemon-protocol.md' for exact cron, time-zone, DST, Late-policy, and
 overlap semantics.
@@ -635,9 +638,11 @@ Options:
   --json   Operational output is stable JSON; help stays human text.
 
 Inspect returns the selected snapshot plus current status and current-revision
-identity without mutation. For a completed one-time Schedule it also exposes its
-single completion Occurrence summary and direct Job link when one exists. No
-pagination options are accepted.
+identity without mutation. Human output shows Label absence as (unnamed) and
+safely quotes supplied text; structured output omits absence and preserves text
+exactly. For a completed one-time Schedule it also exposes its single completion
+Occurrence summary and direct Job link when one exists. No pagination options are
+accepted.
 `,
   "schedule list": `List non-archived stable Schedule identity records.
 
@@ -693,9 +698,9 @@ Options:
   --json   Operational output is stable JSON; help stays human text.
 
 Export emits the selected canonical portable apply document and omits
-installation-local apply identity fields. It does not mutate the Schedule or
-create a Trigger, Job, or Occurrence. See 'docs/queue-daemon-protocol.md' for
-exact scheduler semantics.
+installation-local apply identity fields and an absent Label. A present Label is
+preserved exactly. Export does not mutate the Schedule or create a Trigger, Job,
+or Occurrence. See 'docs/queue-daemon-protocol.md' for exact scheduler semantics.
 `,
   trigger: `Durably create one Job from an enabled Job Definition.
 
@@ -1912,6 +1917,9 @@ async function runScheduleInspect(
   } else {
     context.io.stdout.write(
       `Schedule ${schedule.scheduleId}: revision ${schedule.revision} currentRevision=${schedule.currentRevision} status=${schedule.status}\n`,
+    );
+    context.io.stdout.write(
+      `Label: ${schedule.label === undefined ? "(unnamed)" : terminalSafeJson(schedule.label)}\n`,
     );
     context.io.stdout.write(
       `Definition: ${schedule.definitionId} Time zone: ${schedule.timeZone} Late policy: ${schedule.latePolicy}\n`,

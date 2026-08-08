@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 24;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 25;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1737,6 +1737,23 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (24, 23);
+      `);
+    },
+  },
+  {
+    fromVersion: 24,
+    toVersion: 25,
+    purpose: "retain optional Labels in immutable Schedule revisions",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE schedule_revisions ADD COLUMN label TEXT CHECK (
+          label IS NULL OR (
+            length(CAST(label AS BLOB)) BETWEEN 1 AND 256 AND
+            instr(label, char(0)) = 0
+          )
+        );
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (25, 24);
       `);
     },
   },

@@ -12,6 +12,7 @@ export type LatePolicy = "skip" | "fire_once";
 export interface ScheduleApplyDocument {
   readonly scheduleId?: string;
   readonly baseRevision?: number;
+  readonly label?: string;
   readonly definitionId: string;
   readonly triggerInput: unknown;
   readonly timeZone: string;
@@ -21,6 +22,7 @@ export interface ScheduleApplyDocument {
 }
 
 export interface ScheduleApplyPayload {
+  readonly label?: string;
   readonly definitionId: string;
   readonly triggerInput: unknown;
   readonly timeZone: string;
@@ -132,6 +134,46 @@ function nonEmptyString(value: unknown, path: string): string {
       path,
       "string contains a null byte",
       `Remove the null byte from '${path}'.`,
+    );
+  }
+  return value;
+}
+
+function scheduleLabel(value: unknown): string {
+  if (typeof value !== "string") {
+    throw invalid(
+      "/label",
+      "expected a string when present",
+      "Set '/label' to a nonblank Unicode string, or omit it.",
+    );
+  }
+  if (!value.isWellFormed()) {
+    throw invalid(
+      "/label",
+      "string contains an unpaired surrogate code unit",
+      "Replace malformed Unicode in '/label', then apply the document again.",
+    );
+  }
+  if (value.includes("\0")) {
+    throw invalid(
+      "/label",
+      "string contains a null byte",
+      "Remove the null byte from '/label', then apply the document again.",
+    );
+  }
+  if (value.trim().length === 0) {
+    throw invalid(
+      "/label",
+      "expected a nonblank string",
+      "Set '/label' to text containing a non-whitespace character, or omit it.",
+    );
+  }
+  const utf8Bytes = Buffer.byteLength(value, "utf8");
+  if (utf8Bytes > 256) {
+    throw invalid(
+      "/label",
+      `UTF-8 representation is ${utf8Bytes} bytes; maximum is 256`,
+      "Shorten '/label' to at most 256 UTF-8 bytes, then apply the document again.",
     );
   }
   return value;
@@ -783,6 +825,7 @@ export function parseScheduleApplyPayload(
   const allowed = [
     "scheduleId",
     "baseRevision",
+    "label",
     "definitionId",
     "triggerInput",
     "timeZone",
@@ -830,6 +873,9 @@ export function parseScheduleApplyPayload(
     );
   }
 
+  const label = Object.hasOwn(value, "label")
+    ? scheduleLabel(value.label)
+    : undefined;
   const definitionId = nonEmptyString(value.definitionId, "/definitionId");
   if (!Object.hasOwn(value, "triggerInput")) {
     throw invalid(
@@ -867,6 +913,7 @@ export function parseScheduleApplyPayload(
   }
 
   return {
+    ...(label === undefined ? {} : { label }),
     definitionId,
     triggerInput: value.triggerInput,
     timeZone,
@@ -882,6 +929,7 @@ export function extractSchedulePayload(
   document: ParsedScheduleApplyDocument,
 ): ScheduleApplyPayload {
   return {
+    ...(document.label === undefined ? {} : { label: document.label }),
     definitionId: document.definitionId,
     triggerInput: document.triggerInput,
     timeZone: document.timeZone,

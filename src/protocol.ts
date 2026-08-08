@@ -5511,6 +5511,7 @@ function isScheduleInspectResult(
     return false;
   }
   return isSchedulePayload({
+    ...(value.label === undefined ? {} : { label: value.label }),
     definitionId: value.definitionId,
     triggerInput: value.triggerInput,
     timeZone: value.timeZone,

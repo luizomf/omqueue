@@ -3769,6 +3769,282 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
   }
 });
 
+test("Schedule Labels validate and round-trip through production protocol and real CLI", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["--version"],
+        workingDirectory: tmpdir(),
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const schedulePath = join(installation.root, "labeled-schedule.json");
+  const content = {
+    definitionId: definition.definitionId,
+    triggerInput: { message: "scheduled" },
+    timeZone: "UTC",
+    cron: "0 9 * * *",
+  } as const;
+  await writeFile(schedulePath, JSON.stringify(content), "utf8");
+  const createdCli = await runCommand(
+    ["schedule", "apply", schedulePath, "--json"],
+    installation.env,
+  );
+  assert.equal(createdCli.code, 0, createdCli.stderr);
+  const scheduleId = (
+    JSON.parse(createdCli.stdout) as {
+      readonly result: { readonly scheduleId: string };
+    }
+  ).result.scheduleId;
+
+  const legacyInspect = await requestQueueScheduleInspect(
+    installation.env,
+    scheduleId,
+  );
+  assert.equal(Object.hasOwn(legacyInspect, "label"), false);
+  assert.equal(
+    Object.hasOwn(
+      (await requestQueueScheduleExport(installation.env, scheduleId)).schedule,
+      "label",
+    ),
+    false,
+  );
+  const unnamedHuman = await runCommand(
+    ["schedule", "inspect", scheduleId],
+    installation.env,
+  );
+  assert.equal(unnamedHuman.code, 0, unnamedHuman.stderr);
+  assert.match(unnamedHuman.stdout, /^Label: \(unnamed\)$/mu);
+  const unnamedJson = await runCommand(
+    ["schedule", "inspect", scheduleId, "--json"],
+    installation.env,
+  );
+  assert.equal(unnamedJson.code, 0, unnamedJson.stderr);
+  assert.equal(
+    Object.hasOwn(
+      (JSON.parse(unnamedJson.stdout) as { schedule: object }).schedule,
+      "label",
+    ),
+    false,
+  );
+
+  const label = '(unnamed)\n"quoted"\u202e';
+  await writeFile(
+    schedulePath,
+    JSON.stringify({
+      scheduleId,
+      baseRevision: 1,
+      label,
+      ...content,
+    }),
+    "utf8",
+  );
+  const labeledCli = await runCommand(
+    ["schedule", "apply", schedulePath, "--json"],
+    installation.env,
+  );
+  assert.equal(labeledCli.code, 0, labeledCli.stderr);
+  assert.equal(
+    (JSON.parse(labeledCli.stdout) as { result: { revision: number } }).result
+      .revision,
+    2,
+  );
+
+  const labeled = await requestQueueScheduleInspect(
+    installation.env,
+    scheduleId,
+    2,
+  );
+  assert.equal(labeled.label, label);
+  assert.equal(
+    (await requestQueueScheduleExport(installation.env, scheduleId, 2)).schedule
+      .label,
+    label,
+  );
+  const labeledExport = await runCommand(
+    ["schedule", "export", scheduleId, "2"],
+    installation.env,
+  );
+  assert.equal(labeledExport.code, 0, labeledExport.stderr);
+  assert.equal(
+    (JSON.parse(labeledExport.stdout) as { readonly label: string }).label,
+    label,
+  );
+  const labeledJson = await runCommand(
+    ["schedule", "inspect", scheduleId, "2", "--json"],
+    installation.env,
+  );
+  assert.equal(labeledJson.code, 0, labeledJson.stderr);
+  assert.equal(
+    (JSON.parse(labeledJson.stdout) as { schedule: { label: string } }).schedule
+      .label,
+    label,
+  );
+  const labeledHuman = await runCommand(
+    ["schedule", "inspect", scheduleId, "2"],
+    installation.env,
+  );
+  assert.equal(labeledHuman.code, 0, labeledHuman.stderr);
+  assert.ok(
+    labeledHuman.stdout.includes('Label: "(unnamed)\\n\\"quoted\\"\\u202e"\n'),
+    labeledHuman.stdout,
+  );
+
+  const converged = await requestQueueScheduleApply(installation.env, {
+    scheduleId,
+    baseRevision: 1,
+    label,
+    ...content,
+  });
+  assert.equal(converged.changed, false);
+  assert.equal(converged.revision, 2);
+  await assert.rejects(
+    requestQueueScheduleApply(installation.env, {
+      scheduleId,
+      baseRevision: 1,
+      label: "stale different label",
+      ...content,
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "SCHEDULE_UPDATE_REJECTED",
+  );
+
+  const removed = await requestQueueScheduleApply(installation.env, {
+    scheduleId,
+    baseRevision: 2,
+    ...content,
+  });
+  assert.equal(removed.revision, 3);
+  assert.equal(
+    Object.hasOwn(
+      await requestQueueScheduleInspect(installation.env, scheduleId),
+      "label",
+    ),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(
+      (await requestQueueScheduleExport(installation.env, scheduleId)).schedule,
+      "label",
+    ),
+    false,
+  );
+
+  const boundary = "é".repeat(128);
+  const boundaryApply = await requestQueueScheduleApply(installation.env, {
+    scheduleId,
+    baseRevision: 3,
+    label: boundary,
+    ...content,
+  });
+  assert.equal(boundaryApply.revision, 4);
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, scheduleId)).label,
+    boundary,
+  );
+
+  const invalidLabels: readonly unknown[] = [
+    "",
+    " \t\n\u3000",
+    "\ud800",
+    "contains\0null",
+    "é".repeat(129),
+    null,
+  ];
+  for (const [index, invalidLabel] of invalidLabels.entries()) {
+    const responseBytes = await exchangeProtocolFrame(
+      installation.socketPath,
+      Buffer.from(
+        `${JSON.stringify({
+          protocolVersion: 1,
+          requestId: `invalid-label-${index}`,
+          operation: "schedule apply",
+          schedule: {
+            scheduleId,
+            baseRevision: 4,
+            label: invalidLabel,
+            ...content,
+          },
+        })}\n`,
+        "utf8",
+      ),
+    );
+    const response = JSON.parse(responseBytes.toString("utf8")) as {
+      readonly ok: boolean;
+      readonly error: {
+        readonly code: string;
+        readonly evidence: { readonly path: string };
+        readonly nextAction: string;
+      };
+    };
+    assert.equal(response.ok, false);
+    assert.equal(response.error.code, "SCHEDULE_APPLY_INVALID");
+    assert.equal(response.error.evidence.path, "/label");
+    assert.ok(response.error.nextAction.length > 0);
+    assert.ok(responseBytes.byteLength < 2_048);
+  }
+
+  await writeFile(
+    schedulePath,
+    JSON.stringify({
+      scheduleId,
+      baseRevision: 4,
+      label: null,
+      ...content,
+    }),
+    "utf8",
+  );
+  const invalidCli = await runCommand(
+    ["schedule", "apply", schedulePath, "--json"],
+    installation.env,
+  );
+  assert.equal(invalidCli.code, 2);
+  const invalidCliError = JSON.parse(invalidCli.stderr) as {
+    readonly error: {
+      readonly code: string;
+      readonly evidence: { readonly path: string };
+      readonly nextAction: string;
+    };
+  };
+  assert.equal(invalidCliError.error.code, "SCHEDULE_APPLY_INVALID");
+  assert.equal(invalidCliError.error.evidence.path, "/label");
+  assert.ok(invalidCliError.error.nextAction.length > 0);
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, scheduleId))
+      .currentRevision,
+    4,
+  );
+
+  const scheduleEvents = (
+    await requestQueueEventCatchUp(installation.env, 50)
+  ).events.filter((event) => event.scheduleId === scheduleId);
+  assert.deepEqual(
+    scheduleEvents.map(({ eventCode }) => eventCode),
+    [
+      "SCHEDULE_APPLIED",
+      "SCHEDULE_APPLIED",
+      "SCHEDULE_APPLIED",
+      "SCHEDULE_APPLIED",
+    ],
+  );
+  assert.ok(
+    scheduleEvents.every((event) => !Object.hasOwn(event.details, "label")),
+  );
+});
+
 test("controlled daemon Scheduler completion is observable through protocol, CLI, events, and restart", async (t) => {
   const installation = await createInstallation();
   const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));

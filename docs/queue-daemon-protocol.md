@@ -36,13 +36,13 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 24 and the oldest supported existing baseline is
+The current schema version is 25 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
-16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, 22-to-23, and
-23-to-24 steps. Existing supported databases are upgraded to version 24 in one
-transaction and gain
+16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, 22-to-23,
+23-to-24, and 24-to-25 steps. Existing supported databases are upgraded to
+version 25 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -97,8 +97,12 @@ instants are not accounted and create no upgrade-time Job, while a matching
 current on-time minute remains eligible. The 23-to-24 step preserves populated
 Schedule, Occurrence, Job, Execution-hold, and Queue-event history while
 admitting immutable `overlap_skipped` Occurrences with direct blocking Job
-state and optional unresolved Execution-hold identity. A database already at
-version 24 is opened idempotently without another migration or backup.
+state and optional unresolved Execution-hold identity. The 24-to-25 step adds
+nullable Label storage to immutable Schedule revisions. Every existing revision
+remains unlabeled through SQL `NULL`; the migration rewrites neither its content
+hash nor its timing, lifecycle, Occurrence, Job, or Queue-event history. A
+database already at version 25 is opened idempotently without another migration
+or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -110,7 +114,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 24 fails before backup rotation, writable database
+A schema newer than version 25 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -391,6 +395,7 @@ and `baseRevision` and references an existing stable Definition identity:
   "requestId": "schedule-create-1",
   "operation": "schedule apply",
   "schedule": {
+    "label": "Weekday example",
     "definitionId": "stable-definition-id",
     "triggerInput": { "subject": "example" },
     "timeZone": "America/Sao_Paulo",
@@ -412,17 +417,29 @@ marker from a restricted field selecting the same numeric set. Seconds, names,
 aliases, natural language, and invalid descending ranges are rejected. The
 runtime recognizes and canonicalizes the explicit IANA time
 zone. `latePolicy` defaults canonically to `skip`; `fire_once` is the other
-accepted value. Unknown fields and unsupported forms fail as
-`SCHEDULE_APPLY_INVALID` with a path and correction action.
+accepted value.
+
+The optional top-level `label` records presentation text on that immutable
+Schedule revision. When present it must be a nonblank well-formed Unicode string
+without null bytes whose UTF-8 representation is at most 256 bytes. OMQueue
+preserves accepted text exactly without trimming or Unicode normalization.
+Explicit `null`, empty or whitespace-only text, malformed Unicode, null bytes,
+and oversized text fail at `/label` before mutation as
+`SCHEDULE_APPLY_INVALID`. Omit `label` to keep a Schedule unlabeled or to remove
+the Label in a later revision. Unknown fields and unsupported forms use the same
+bounded code with a path and correction action.
 
 Creation returns a stable `scheduleId` at immutable revision 1 with status
 `disabled`. An update carries both `scheduleId` and `baseRevision`. Content
 identical to the current canonical revision returns that current revision with
 `changed: false`, including from a stale base. Stale different content fails as
 `SCHEDULE_UPDATE_REJECTED` without mutation. Reverting content appends another
-numbered revision. Omitted `latePolicy` and explicit `skip`, equivalent time
-zone identities, offset-equivalent instants, and semantically equal canonical
-cron fields converge.
+numbered revision. Label absence and exact supplied text participate in the
+same canonical content and hash: changing or removing only the Label creates an
+ordinary revision, exact replay converges, and stale different Label content
+conflicts. Omitted `latePolicy` and explicit `skip`, equivalent time zone
+identities, offset-equivalent instants, and semantically equal canonical cron
+fields converge.
 
 A new, disabled, or archived Schedule requires its referenced Definition to
 exist but may stage Trigger input that the Definition does not currently accept,
@@ -446,9 +463,13 @@ transition appends exactly one Queue event in the same transaction. There is no
 destructive Schedule deletion operation.
 
 `schedule inspect` and `schedule export` select the current revision unless an
-optional positive revision is supplied. Export returns the canonical portable
-Schedule document without installation-local apply identity fields. `schedule
-list` orders non-archived stable identities by `scheduleId`; `schedule
+optional positive revision is supplied. Their structured forms preserve a
+present Label exactly and omit `label` when absent. Human inspection renders
+absence as `(unnamed)` and JSON-quotes and terminal-escapes supplied text, so a
+literal Label cannot be confused with the fallback or inject terminal layout.
+Export returns the canonical portable Schedule document without
+installation-local apply identity fields. `schedule list` orders non-archived
+stable identities by `scheduleId`; `schedule
 revisions` orders one identity's revisions numerically. Both use the same
 server-issued cursor, effective-limit binding, default 50, cap 200,
 `hasMore`, `nextCursor`, and exact continuation-action conventions as Definition
@@ -544,7 +565,10 @@ attempt to fire; the newest `fire_once` candidate undergoes firing-time Trigger
 input validation and may instead be missed with the corresponding validation
 reason. Every decision retains its Schedule revision, resolved UTC instant,
 local minute, time zone, accounting instant, exact lateness, result, reason,
-direct Job link when fired, and Queue-event evidence in one transaction. An
+direct Job link when fired, and Queue-event evidence in one transaction. Labels
+are not copied into Queue-event details and are not consulted for timing,
+readiness, Definition compatibility, Late policy, overlap, Trigger-input
+interpretation, lifecycle, or administrative decisions. An
 Occurrence that would otherwise fire first checks the same Schedule for a Job in
 `queued`, `running`, `retry_wait`, or `cancel_requested`, or an `unknown` Job
 with an unresolved Execution hold. A conflict records immutable status
