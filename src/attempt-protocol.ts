@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, open, readFile, rename } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { TextDecoder } from "node:util";
 import { canonicalJson } from "./canonical-json.js";
 import type { DefinitionCommand } from "./definition.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
@@ -28,6 +39,12 @@ const CANCELLATION_FILE_SUFFIX = ".cancel.json";
 const CANCELLATION_ACK_FILE_SUFFIX = ".cancel-ack.json";
 const EXECUTION_TIMEOUT_FILE_SUFFIX = ".timeout.json";
 const EXECUTION_TIMEOUT_ACK_FILE_SUFFIX = ".timeout-ack.json";
+const PRIVATE_ATTEMPT_RECORD_MAX_BYTES = 64 * 1024;
+const ATTEMPT_RECORD_OBSERVING_SUFFIX = ".observing";
+const ATTEMPT_RECORD_QUARANTINED_SUFFIX = ".quarantined";
+const observedAttemptRecordPattern =
+  /^\.([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:terminal|supervisor)\.json)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.observing$/u;
+const privateRecordDecoder = new TextDecoder("utf-8", { fatal: true });
 
 export type AttemptOutcomeCode =
   | "COMMAND_SUCCEEDED"
@@ -155,6 +172,11 @@ export interface TerminalAttemptPacket {
   /** Present when this packet resolves a durable elapsed Execution timeout. */
   readonly executionTimeout?: TerminalAttemptExecutionTimeout;
 }
+
+export type AttemptRuntimeRecordObservation<T> =
+  | { readonly status: "valid"; readonly record: T }
+  | { readonly status: "permanently-invalid" }
+  | { readonly status: "unavailable" };
 
 export interface ClaimedAttemptLaunchInput {
   readonly attemptId: string;
@@ -474,6 +496,163 @@ export async function ensureAttemptRuntimeDirectory(
   return path;
 }
 
+function errorCode(error: unknown): string | undefined {
+  return error instanceof Error && "code" in error
+    ? (error as NodeJS.ErrnoException).code
+    : undefined;
+}
+
+async function readBoundedPrivateRecord<T>(
+  path: string,
+  parse: (value: unknown) => T | undefined,
+): Promise<AttemptRuntimeRecordObservation<T>> {
+  let pathMetadata: Awaited<ReturnType<typeof lstat>>;
+  try {
+    pathMetadata = await lstat(path);
+  } catch {
+    return { status: "unavailable" };
+  }
+  const expectedOwner = process.getuid?.();
+  if (
+    pathMetadata.isSymbolicLink() ||
+    !pathMetadata.isFile() ||
+    (pathMetadata.mode & 0o7777) !== 0o600 ||
+    (expectedOwner !== undefined && pathMetadata.uid !== expectedOwner) ||
+    pathMetadata.nlink !== 1 ||
+    !Number.isSafeInteger(pathMetadata.size) ||
+    pathMetadata.size > PRIVATE_ATTEMPT_RECORD_MAX_BYTES
+  ) {
+    return { status: "permanently-invalid" };
+  }
+
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(
+      path,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+  } catch (error) {
+    return {
+      status:
+        errorCode(error) === "ELOOP" ? "permanently-invalid" : "unavailable",
+    };
+  }
+
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (
+      !before.isFile() ||
+      (before.mode & 0o7777n) !== 0o600n ||
+      (expectedOwner !== undefined && before.uid !== BigInt(expectedOwner)) ||
+      before.nlink !== 1n ||
+      before.size > BigInt(PRIVATE_ATTEMPT_RECORD_MAX_BYTES)
+    ) {
+      return { status: "permanently-invalid" };
+    }
+
+    const bytes = Buffer.alloc(PRIVATE_ATTEMPT_RECORD_MAX_BYTES + 1);
+    let offset = 0;
+    for (;;) {
+      if (offset === bytes.length) {
+        return { status: "permanently-invalid" };
+      }
+      const read = await handle.read(
+        bytes,
+        offset,
+        bytes.length - offset,
+        offset,
+      );
+      if (read.bytesRead === 0) break;
+      offset += read.bytesRead;
+    }
+    const after = await handle.stat({ bigint: true });
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== after.size ||
+      before.ctimeNs !== after.ctimeNs ||
+      before.mtimeNs !== after.mtimeNs ||
+      after.size !== BigInt(offset)
+    ) {
+      return { status: "permanently-invalid" };
+    }
+
+    let value: unknown;
+    try {
+      value = JSON.parse(
+        privateRecordDecoder.decode(bytes.subarray(0, offset)),
+      );
+    } catch {
+      return { status: "permanently-invalid" };
+    }
+    const record = parse(value);
+    return record === undefined
+      ? { status: "permanently-invalid" }
+      : { status: "valid", record };
+  } catch {
+    return { status: "unavailable" };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export function observedAttemptRuntimeEvidenceCanonicalName(
+  name: string,
+): string | undefined {
+  return observedAttemptRecordPattern.exec(name)?.[1];
+}
+
+export async function claimAttemptRuntimeEvidence(
+  path: string,
+): Promise<string | undefined> {
+  const observationPath = join(
+    dirname(path),
+    `.${basename(path)}.${randomUUID()}${ATTEMPT_RECORD_OBSERVING_SUFFIX}`,
+  );
+  try {
+    await rename(path, observationPath);
+    return observationPath;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+export async function quarantineClaimedAttemptRuntimeEvidence(
+  observationPath: string,
+): Promise<string | undefined> {
+  if (!observationPath.endsWith(ATTEMPT_RECORD_OBSERVING_SUFFIX)) {
+    throw new Error("Attempt runtime evidence was not claimed for observation");
+  }
+  const quarantinePath = `${observationPath.slice(
+    0,
+    -ATTEMPT_RECORD_OBSERVING_SUFFIX.length,
+  )}${ATTEMPT_RECORD_QUARANTINED_SUFFIX}`;
+  try {
+    await rename(observationPath, quarantinePath);
+    return quarantinePath;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+export async function restoreClaimedAttemptRuntimeEvidence(
+  observationPath: string,
+  canonicalPath: string,
+): Promise<boolean> {
+  try {
+    await copyFile(observationPath, canonicalPath, fsConstants.COPYFILE_EXCL);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST" || errorCode(error) === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+  await unlink(observationPath).catch(() => undefined);
+  return true;
+}
+
 async function writePrivateAtomic(
   path: string,
   contents: string,
@@ -491,7 +670,6 @@ async function writePrivateAtomic(
     await handle.close();
   }
   await rename(temporaryPath, path);
-  await chmod(path, 0o600);
 }
 
 export function commandEnvironment(
@@ -837,16 +1015,17 @@ export async function publishAttemptSupervisorRecord(
   await writePrivateAtomic(path, JSON.stringify(record));
 }
 
+export async function observeAttemptSupervisorRecord(
+  path: string,
+): Promise<AttemptRuntimeRecordObservation<AttemptSupervisorRecord>> {
+  return readBoundedPrivateRecord(path, parseAttemptSupervisorRecord);
+}
+
 export async function readAttemptSupervisorRecord(
   path: string,
 ): Promise<AttemptSupervisorRecord | undefined> {
-  try {
-    return parseAttemptSupervisorRecord(
-      JSON.parse(await readFile(path, "utf8")),
-    );
-  } catch {
-    return undefined;
-  }
+  const observation = await observeAttemptSupervisorRecord(path);
+  return observation.status === "valid" ? observation.record : undefined;
 }
 
 export function isSupervisorRecordFileName(name: string): boolean {
@@ -1110,14 +1289,17 @@ export async function publishTerminalAttemptPacket(
   await writePrivateAtomic(path, JSON.stringify(packet));
 }
 
+export async function observeTerminalAttemptPacket(
+  path: string,
+): Promise<AttemptRuntimeRecordObservation<TerminalAttemptPacket>> {
+  return readBoundedPrivateRecord(path, parseTerminalAttemptPacket);
+}
+
 export async function readTerminalAttemptPacket(
   path: string,
 ): Promise<TerminalAttemptPacket | undefined> {
-  try {
-    return parseTerminalAttemptPacket(JSON.parse(await readFile(path, "utf8")));
-  } catch {
-    return undefined;
-  }
+  const observation = await observeTerminalAttemptPacket(path);
+  return observation.status === "valid" ? observation.record : undefined;
 }
 
 export function isTerminalPacketFileName(name: string): boolean {

@@ -12,10 +12,14 @@ import {
   attemptExecutionTimeoutAcknowledgementPath,
   attemptExecutionTimeoutRequestPath,
   attemptSupervisorPath,
+  claimAttemptRuntimeEvidence,
   COMMAND_PATH,
   ensureAttemptRuntimeDirectory,
   isSupervisorRecordFileName,
   isTerminalPacketFileName,
+  observeAttemptSupervisorRecord,
+  observedAttemptRuntimeEvidenceCanonicalName,
+  observeTerminalAttemptPacket,
   publishAttemptCancellationControlRequest,
   publishAttemptControlRequest,
   publishAttemptExecutionTimeoutControlRequest,
@@ -24,8 +28,8 @@ import {
   readAttemptControlAcknowledgement,
   readAttemptExecutionTimeoutControlAcknowledgement,
   readAttemptExecutionTimeoutControlRequest,
-  readAttemptSupervisorRecord,
-  readTerminalAttemptPacket,
+  quarantineClaimedAttemptRuntimeEvidence,
+  restoreClaimedAttemptRuntimeEvidence,
   writeAttemptLaunch,
   type AttemptCommandIdentity,
   type AttemptSupervisorRecord,
@@ -60,6 +64,13 @@ export interface AttemptRunner {
 export interface AttemptRunnerOptions {
   /** Narrow deterministic seam for the atomic claim boundary. */
   readonly afterClaim?: (attempt: ClaimedAttempt) => Promise<void>;
+  /** Narrow observer for the one-read-per-tick supervisor-record invariant. */
+  readonly onSupervisorRecordRead?: (path: string) => void;
+  /** Narrow deterministic seam for replacement races after atomic evidence claim. */
+  readonly afterRuntimeEvidenceClaim?: (
+    canonicalPath: string,
+    observationPath: string,
+  ) => Promise<void>;
 }
 
 interface ObservedHeartbeat {
@@ -81,47 +92,80 @@ function terminalPacketPath(
 async function collectTerminalPackets(
   state: QueueState,
   runtimeDirectory: string,
+  names: readonly string[],
+  afterClaim?: (
+    canonicalPath: string,
+    observationPath: string,
+  ) => Promise<void>,
 ): Promise<void> {
-  for (const name of await readdir(runtimeDirectory)) {
-    if (!isTerminalPacketFileName(name)) continue;
-    const path = join(runtimeDirectory, name);
-    const packet = await readTerminalAttemptPacket(path);
-    if (packet === undefined) continue;
-    if (state.finalizeAttempt(packet) !== "ignored") {
-      await Promise.all([
-        unlink(path).catch(() => undefined),
-        unlink(attemptSupervisorPath(runtimeDirectory, packet.attemptId)).catch(
-          () => undefined,
-        ),
-        unlink(
-          attemptControlRequestPath(runtimeDirectory, packet.attemptId),
-        ).catch(() => undefined),
-        unlink(
-          attemptControlAcknowledgementPath(runtimeDirectory, packet.attemptId),
-        ).catch(() => undefined),
-        unlink(
-          attemptCancellationRequestPath(runtimeDirectory, packet.attemptId),
-        ).catch(() => undefined),
-        unlink(
-          attemptCancellationAcknowledgementPath(
-            runtimeDirectory,
-            packet.attemptId,
-          ),
-        ).catch(() => undefined),
-        unlink(
-          attemptExecutionTimeoutRequestPath(
-            runtimeDirectory,
-            packet.attemptId,
-          ),
-        ).catch(() => undefined),
-        unlink(
-          attemptExecutionTimeoutAcknowledgementPath(
-            runtimeDirectory,
-            packet.attemptId,
-          ),
-        ).catch(() => undefined),
-      ]);
+  for (const name of names) {
+    const observedCanonicalName =
+      observedAttemptRuntimeEvidenceCanonicalName(name);
+    const canonicalName = isTerminalPacketFileName(name)
+      ? name
+      : observedCanonicalName !== undefined &&
+          isTerminalPacketFileName(observedCanonicalName)
+        ? observedCanonicalName
+        : undefined;
+    if (canonicalName === undefined) continue;
+    const canonicalPath = join(runtimeDirectory, canonicalName);
+    const existingObservation = canonicalName !== name;
+    const observationPath = existingObservation
+      ? join(runtimeDirectory, name)
+      : await claimAttemptRuntimeEvidence(canonicalPath);
+    if (observationPath === undefined) continue;
+    if (!existingObservation)
+      await afterClaim?.(canonicalPath, observationPath);
+
+    const observation = await observeTerminalAttemptPacket(observationPath);
+    if (observation.status === "unavailable") continue;
+    if (observation.status === "permanently-invalid") {
+      await quarantineClaimedAttemptRuntimeEvidence(observationPath);
+      continue;
     }
+    const packet = observation.record;
+    const finalization = state.finalizeAttempt(packet);
+    if (finalization === "retryable") {
+      await restoreClaimedAttemptRuntimeEvidence(
+        observationPath,
+        canonicalPath,
+      );
+      continue;
+    }
+    if (finalization === "ignored") {
+      await quarantineClaimedAttemptRuntimeEvidence(observationPath);
+      continue;
+    }
+    await Promise.all([
+      unlink(observationPath).catch(() => undefined),
+      unlink(attemptSupervisorPath(runtimeDirectory, packet.attemptId)).catch(
+        () => undefined,
+      ),
+      unlink(
+        attemptControlRequestPath(runtimeDirectory, packet.attemptId),
+      ).catch(() => undefined),
+      unlink(
+        attemptControlAcknowledgementPath(runtimeDirectory, packet.attemptId),
+      ).catch(() => undefined),
+      unlink(
+        attemptCancellationRequestPath(runtimeDirectory, packet.attemptId),
+      ).catch(() => undefined),
+      unlink(
+        attemptCancellationAcknowledgementPath(
+          runtimeDirectory,
+          packet.attemptId,
+        ),
+      ).catch(() => undefined),
+      unlink(
+        attemptExecutionTimeoutRequestPath(runtimeDirectory, packet.attemptId),
+      ).catch(() => undefined),
+      unlink(
+        attemptExecutionTimeoutAcknowledgementPath(
+          runtimeDirectory,
+          packet.attemptId,
+        ),
+      ).catch(() => undefined),
+    ]);
   }
 }
 
@@ -251,21 +295,78 @@ async function signalActiveExecutionTimeouts(
 
 async function readSupervisorRecords(
   runtimeDirectory: string,
+  names: readonly string[],
+  activeAttempts: readonly ActiveAttemptLease[],
+  onRead?: (path: string) => void,
+  afterClaim?: (
+    canonicalPath: string,
+    observationPath: string,
+  ) => Promise<void>,
 ): Promise<ReadonlyMap<string, AttemptSupervisorRecord>> {
   const records = new Map<string, AttemptSupervisorRecord>();
-  for (const name of await readdir(runtimeDirectory)) {
-    if (!isSupervisorRecordFileName(name)) continue;
-    const record = await readAttemptSupervisorRecord(
-      join(runtimeDirectory, name),
-    );
-    if (
-      record !== undefined &&
-      name === `${record.attemptId}.supervisor.json` &&
-      record.terminalPacketPath ===
-        terminalPacketPath(runtimeDirectory, record.attemptId)
-    ) {
-      records.set(record.attemptId, record);
+  const recordPaths = new Map<string, string>();
+  const activeById = new Map(
+    activeAttempts.map((attempt) => [attempt.attemptId, attempt]),
+  );
+  for (const name of names) {
+    const observedCanonicalName =
+      observedAttemptRuntimeEvidenceCanonicalName(name);
+    const canonicalName = isSupervisorRecordFileName(name)
+      ? name
+      : observedCanonicalName !== undefined &&
+          isSupervisorRecordFileName(observedCanonicalName)
+        ? observedCanonicalName
+        : undefined;
+    if (canonicalName === undefined) continue;
+    const canonicalPath = join(runtimeDirectory, canonicalName);
+    const existingObservation = canonicalName !== name;
+    const observationPath = existingObservation
+      ? join(runtimeDirectory, name)
+      : await claimAttemptRuntimeEvidence(canonicalPath);
+    if (observationPath === undefined) continue;
+    if (!existingObservation)
+      await afterClaim?.(canonicalPath, observationPath);
+
+    onRead?.(canonicalPath);
+    const observation = await observeAttemptSupervisorRecord(observationPath);
+    if (observation.status === "unavailable") continue;
+    if (observation.status === "permanently-invalid") {
+      await quarantineClaimedAttemptRuntimeEvidence(observationPath);
+      continue;
     }
+    const record = observation.record;
+    const active = activeById.get(record.attemptId);
+    if (
+      active === undefined ||
+      canonicalName !== `${record.attemptId}.supervisor.json` ||
+      record.terminalPacketPath !==
+        terminalPacketPath(runtimeDirectory, record.attemptId) ||
+      !matchingSupervisor(active, record)
+    ) {
+      await quarantineClaimedAttemptRuntimeEvidence(observationPath);
+      continue;
+    }
+
+    const previous = records.get(record.attemptId);
+    if (
+      previous !== undefined &&
+      previous.heartbeatSequence >= record.heartbeatSequence
+    ) {
+      await unlink(observationPath).catch(() => undefined);
+      continue;
+    }
+    const previousPath = recordPaths.get(record.attemptId);
+    if (previousPath !== undefined) {
+      await unlink(previousPath).catch(() => undefined);
+    }
+    records.set(record.attemptId, record);
+    recordPaths.set(record.attemptId, observationPath);
+  }
+  for (const [attemptId, observationPath] of recordPaths) {
+    await restoreClaimedAttemptRuntimeEvidence(
+      observationPath,
+      attemptSupervisorPath(runtimeDirectory, attemptId),
+    );
   }
   return records;
 }
@@ -368,7 +469,8 @@ export async function recoverAttemptSupervisors(
   const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const wait = options.wait ?? delay;
-  await collectTerminalPackets(state, runtimeDirectory);
+  const initialNames = await readdir(runtimeDirectory);
+  await collectTerminalPackets(state, runtimeDirectory, initialNames);
   await collectCancellationAcknowledgements(state, runtimeDirectory);
   await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
   const deadline = monotonicNow() + supervision.reconciliationWindowMs;
@@ -376,7 +478,8 @@ export async function recoverAttemptSupervisors(
   const reconnected = new Set<string>();
 
   for (;;) {
-    await collectTerminalPackets(state, runtimeDirectory);
+    const names = await readdir(runtimeDirectory);
+    await collectTerminalPackets(state, runtimeDirectory, names);
     await collectCancellationAcknowledgements(state, runtimeDirectory);
     await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
     const active = state.listActiveAttemptLeases();
@@ -396,7 +499,11 @@ export async function recoverAttemptSupervisors(
         .filter((attemptId) => !reconnected.has(attemptId)),
     );
 
-    const records = await readSupervisorRecords(runtimeDirectory);
+    const records = await readSupervisorRecords(
+      runtimeDirectory,
+      names,
+      active,
+    );
     for (const attempt of active) {
       if (reconnected.has(attempt.attemptId)) continue;
       const existing = pending.get(attempt.attemptId);
@@ -428,7 +535,11 @@ export async function recoverAttemptSupervisors(
     const remaining = Math.max(0, Math.ceil(deadline - monotonicNow()));
     options.onProgress?.(remaining);
     if (remaining === 0) {
-      await collectTerminalPackets(state, runtimeDirectory);
+      await collectTerminalPackets(
+        state,
+        runtimeDirectory,
+        await readdir(runtimeDirectory),
+      );
       await collectCancellationAcknowledgements(state, runtimeDirectory);
       await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
       const unresolved = state.listActiveAttemptLeases();
@@ -497,9 +608,9 @@ export function startAttemptRunner(
 
   const reconcileSupervisors = async (
     runtimeDirectory: string,
+    records: ReadonlyMap<string, AttemptSupervisorRecord>,
+    active: readonly ActiveAttemptLease[],
   ): Promise<void> => {
-    const records = await readSupervisorRecords(runtimeDirectory);
-    const active = state.listActiveAttemptLeases();
     const activeIds = new Set(active.map((attempt) => attempt.attemptId));
     for (const attemptId of observedHeartbeats.keys()) {
       if (activeIds.has(attemptId)) continue;
@@ -624,12 +735,25 @@ export function startAttemptRunner(
     ticking = true;
     try {
       const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
-      await collectTerminalPackets(state, runtimeDirectory);
+      const names = await readdir(runtimeDirectory);
+      await collectTerminalPackets(
+        state,
+        runtimeDirectory,
+        names,
+        options.afterRuntimeEvidenceClaim,
+      );
       await collectCancellationAcknowledgements(state, runtimeDirectory);
       await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
-      await reconcileSupervisors(runtimeDirectory);
+      const active = state.listActiveAttemptLeases();
+      const records = await readSupervisorRecords(
+        runtimeDirectory,
+        names,
+        active,
+        options.onSupervisorRecordRead,
+        options.afterRuntimeEvidenceClaim,
+      );
+      await reconcileSupervisors(runtimeDirectory, records, active);
       requestElapsedExecutionTimeouts();
-      const records = await readSupervisorRecords(runtimeDirectory);
       await signalActiveCancellations(state, runtimeDirectory, records);
       await signalActiveExecutionTimeouts(state, runtimeDirectory, records);
       if (!stopped && !admissionPaused) await launchOne();

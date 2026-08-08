@@ -42,6 +42,7 @@ import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
 import {
   expiredOutputView,
   inspectOutputArtifact,
+  inspectTerminalOutputArtifact,
   readOutputChunk,
   readOutputView,
   removeOutputArtifactBytesSync,
@@ -50,8 +51,8 @@ import {
   type OutputView,
 } from "./output.js";
 import {
+  inspectDurableResultArtifact,
   removeResultArtifactBytesSync,
-  validateDurableResultArtifact,
   type ResultArtifactView,
 } from "./result.js";
 import {
@@ -945,7 +946,12 @@ export interface QueueState {
   ): boolean;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
-  ): "finalized" | "late-evidence" | "already-finalized" | "ignored";
+  ):
+    | "finalized"
+    | "late-evidence"
+    | "already-finalized"
+    | "retryable"
+    | "ignored";
   reconcileInterruptedArtifactCollection(): Promise<ArtifactCollectionResult>;
   collectExpiredArtifacts(): Promise<ArtifactCollectionResult>;
   catchUpEvents(
@@ -2386,58 +2392,72 @@ interface TerminalOutputMetadata {
   readonly stderrSha256: string;
 }
 
+type TerminalArtifactInspection<T> =
+  | { readonly status: "valid"; readonly value: T }
+  | { readonly status: "retryable" }
+  | { readonly status: "permanently-invalid" };
+
 function terminalPacketOutputMetadata(
   attempt: AttemptFinalizationRow,
   packet: TerminalAttemptPacket,
   stateRoot: string,
   retainedArtifacts: ReadonlyMap<string, ArtifactRow> = new Map(),
-): TerminalOutputMetadata | undefined {
+): TerminalArtifactInspection<TerminalOutputMetadata> {
   const capture = parseOutputCapture(attempt.output_capture);
   if (capture === 0) {
     const emptySha256 = hashUtf8("");
     return packet.output === undefined
       ? {
-          stdoutBytes: 0,
-          stdoutSha256: emptySha256,
-          stderrBytes: 0,
-          stderrSha256: emptySha256,
+          status: "valid",
+          value: {
+            stdoutBytes: 0,
+            stdoutSha256: emptySha256,
+            stderrBytes: 0,
+            stderrSha256: emptySha256,
+          },
         }
-      : undefined;
+      : { status: "permanently-invalid" };
   }
   if (
     packet.output === undefined ||
     packet.output.stdout.artifactId !== attempt.stdout_artifact_id ||
     packet.output.stderr.artifactId !== attempt.stderr_artifact_id
   ) {
-    return undefined;
+    return { status: "permanently-invalid" };
   }
   const metadata = (
     artifactId: string,
     totalBytes: number,
     packetSha256: string | undefined,
-  ): { readonly totalBytes: number; readonly sha256: string } | undefined => {
+  ): TerminalArtifactInspection<{
+    readonly totalBytes: number;
+    readonly sha256: string;
+  }> => {
     const retained = retainedArtifacts.get(artifactId);
     if (retained !== undefined) {
       if (
         retained.total_bytes !== totalBytes ||
         (packetSha256 !== undefined && packetSha256 !== retained.sha256)
       ) {
-        return undefined;
+        return { status: "permanently-invalid" };
       }
-      return { totalBytes: retained.total_bytes, sha256: retained.sha256 };
+      return {
+        status: "valid",
+        value: {
+          totalBytes: retained.total_bytes,
+          sha256: retained.sha256,
+        },
+      };
     }
-    try {
-      const inspected = inspectOutputArtifact(
-        stateRoot,
-        artifactId,
-        totalBytes,
-      );
-      return packetSha256 === undefined || packetSha256 === inspected.sha256
-        ? inspected
-        : undefined;
-    } catch {
-      return undefined;
-    }
+    const inspected = inspectTerminalOutputArtifact(
+      stateRoot,
+      artifactId,
+      totalBytes,
+      packetSha256,
+    );
+    return inspected.status === "valid"
+      ? { status: "valid", value: inspected.metadata }
+      : { status: inspected.status };
   };
   const stdout = metadata(
     attempt.stdout_artifact_id,
@@ -2449,12 +2469,23 @@ function terminalPacketOutputMetadata(
     packet.output.stderr.totalBytes,
     packet.output.stderr.sha256,
   );
-  if (stdout === undefined || stderr === undefined) return undefined;
+  if (
+    stdout.status === "permanently-invalid" ||
+    stderr.status === "permanently-invalid"
+  ) {
+    return { status: "permanently-invalid" };
+  }
+  if (stdout.status === "retryable" || stderr.status === "retryable") {
+    return { status: "retryable" };
+  }
   return {
-    stdoutBytes: stdout.totalBytes,
-    stdoutSha256: stdout.sha256,
-    stderrBytes: stderr.totalBytes,
-    stderrSha256: stderr.sha256,
+    status: "valid",
+    value: {
+      stdoutBytes: stdout.value.totalBytes,
+      stdoutSha256: stdout.value.sha256,
+      stderrBytes: stderr.value.totalBytes,
+      stderrSha256: stderr.value.sha256,
+    },
   };
 }
 
@@ -2469,13 +2500,13 @@ function terminalPacketResult(
   packet: TerminalAttemptPacket,
   stateRoot: string,
   retainedArtifact?: ArtifactRow,
-): TerminalResultMetadata | undefined {
+): TerminalArtifactInspection<TerminalResultMetadata> {
   if (
     (packet.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
       packet.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
     packet.result !== null
   ) {
-    return undefined;
+    return { status: "permanently-invalid" };
   }
   const capture = parseCaptureMarker(
     attempt.result_capture,
@@ -2483,12 +2514,20 @@ function terminalPacketResult(
   );
   if (capture === 0) {
     return packet.result === undefined
-      ? { present: 0, bytes: null, sha256: null }
-      : undefined;
+      ? {
+          status: "valid",
+          value: { present: 0, bytes: null, sha256: null },
+        }
+      : { status: "permanently-invalid" };
   }
-  if (packet.result === undefined) return undefined;
+  if (packet.result === undefined) {
+    return { status: "permanently-invalid" };
+  }
   if (packet.result === null) {
-    return { present: 0, bytes: null, sha256: null };
+    return {
+      status: "valid",
+      value: { present: 0, bytes: null, sha256: null },
+    };
   }
   const retainedMatches =
     retainedArtifact !== undefined &&
@@ -2498,17 +2537,122 @@ function terminalPacketResult(
     retainedArtifact.sha256 === packet.result.sha256;
   if (
     attempt.result_artifact_id === null ||
-    packet.result.artifactId !== attempt.result_artifact_id ||
-    (!retainedMatches &&
-      !validateDurableResultArtifact(stateRoot, packet.result))
+    packet.result.artifactId !== attempt.result_artifact_id
   ) {
-    return undefined;
+    return { status: "permanently-invalid" };
+  }
+  if (!retainedMatches) {
+    const inspected = inspectDurableResultArtifact(stateRoot, packet.result);
+    if (inspected.status !== "valid") return inspected;
   }
   return {
-    present: 1,
-    bytes: packet.result.totalBytes,
-    sha256: packet.result.sha256,
+    status: "valid",
+    value: {
+      present: 1,
+      bytes: packet.result.totalBytes,
+      sha256: packet.result.sha256,
+    },
   };
+}
+
+function terminalPacketArtifactClaimsArePossible(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+): boolean {
+  if (
+    (packet.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
+      packet.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
+    packet.result !== null
+  ) {
+    return false;
+  }
+  const outputCapture = parseOutputCapture(attempt.output_capture);
+  if (outputCapture === 0 && packet.output !== undefined) return false;
+  if (
+    outputCapture === 1 &&
+    (packet.output === undefined ||
+      packet.output.stdout.artifactId !== attempt.stdout_artifact_id ||
+      packet.output.stderr.artifactId !== attempt.stderr_artifact_id)
+  ) {
+    return false;
+  }
+
+  const resultCapture = parseCaptureMarker(
+    attempt.result_capture,
+    "attempt/result/capture",
+  );
+  if (resultCapture === 0 && packet.result !== undefined) return false;
+  if (
+    resultCapture === 1 &&
+    (packet.result === undefined ||
+      (packet.result !== null &&
+        packet.result.artifactId !== attempt.result_artifact_id))
+  ) {
+    return false;
+  }
+
+  if (
+    attempt.attempt_output_byte_limit === null ||
+    attempt.result_artifact_byte_limit === null
+  ) {
+    return (
+      attempt.attempt_output_byte_limit === null &&
+      attempt.result_artifact_byte_limit === null &&
+      packet.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+      packet.outcomeCode !== "RESULT_LIMIT_EXCEEDED"
+    );
+  }
+  const outputLimit = parsePositiveSafeInteger(
+    attempt.attempt_output_byte_limit,
+    "attempt/output/byteLimit",
+  );
+  const resultLimit = parsePositiveSafeInteger(
+    attempt.result_artifact_byte_limit,
+    "attempt/result/byteLimit",
+  );
+  if (packet.output !== undefined) {
+    const outputBytes =
+      packet.output.stdout.totalBytes + packet.output.stderr.totalBytes;
+    if (
+      outputBytes > outputLimit ||
+      (packet.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" &&
+        outputBytes !== outputLimit)
+    ) {
+      return false;
+    }
+  }
+  return packet.result === null || packet.result === undefined
+    ? true
+    : packet.result.totalBytes <= resultLimit;
+}
+
+function terminalPacketMatchesRetainedArtifacts(
+  packet: TerminalAttemptPacket,
+  retainedArtifacts: ReadonlyMap<string, ArtifactRow>,
+): boolean {
+  for (const reference of [packet.output?.stdout, packet.output?.stderr]) {
+    if (reference === undefined) continue;
+    const retained = retainedArtifacts.get(reference.artifactId);
+    if (
+      retained !== undefined &&
+      (retained.total_bytes !== reference.totalBytes ||
+        (reference.sha256 !== undefined &&
+          retained.sha256 !== reference.sha256))
+    ) {
+      return false;
+    }
+  }
+  if (packet.result !== undefined && packet.result !== null) {
+    const retained = retainedArtifacts.get(packet.result.artifactId);
+    if (
+      retained !== undefined &&
+      (retained.total_bytes !== packet.result.totalBytes ||
+        retained.sha256 !== packet.result.sha256)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function terminalPacketRespectsResourceLimits(
@@ -5072,13 +5216,13 @@ export function openQueueState(
             );
           }
         }
-        const output = terminalPacketOutputMetadata(
+        const outputInspection = terminalPacketOutputMetadata(
           attempt as AttemptFinalizationRow,
           packet,
           stateRoot,
           retainedArtifacts,
         );
-        const result = terminalPacketResult(
+        const resultInspection = terminalPacketResult(
           attempt as AttemptFinalizationRow,
           packet,
           stateRoot,
@@ -5086,12 +5230,16 @@ export function openQueueState(
             ? undefined
             : retainedArtifacts.get(packet.result.artifactId),
         );
-        if (output === undefined || result === undefined) {
+        if (
+          outputInspection.status !== "valid" ||
+          resultInspection.status !== "valid"
+        ) {
           throw malformedDefinitionState(
             "attempt/lateEvidence/artifact",
             "late evidence retention metadata is incomplete",
           );
         }
+        const output = outputInspection.value;
         insertArtifactSql.run({
           artifactId: attempt.stdout_artifact_id,
           attemptId: attempt.attempt_id,
@@ -8109,6 +8257,10 @@ export function openQueueState(
               ? "already-finalized"
               : "ignored";
           }
+          if (!terminalPacketArtifactClaimsArePossible(attempt, packet)) {
+            database.exec("COMMIT");
+            return "ignored";
+          }
           const retainedArtifacts = new Map<string, ArtifactRow>();
           for (const reference of [
             packet.output?.stdout,
@@ -8125,13 +8277,19 @@ export function openQueueState(
               );
             }
           }
-          const output = terminalPacketOutputMetadata(
+          if (
+            !terminalPacketMatchesRetainedArtifacts(packet, retainedArtifacts)
+          ) {
+            database.exec("COMMIT");
+            return "ignored";
+          }
+          const outputInspection = terminalPacketOutputMetadata(
             attempt,
             packet,
             stateRoot,
             retainedArtifacts,
           );
-          const result = terminalPacketResult(
+          const resultInspection = terminalPacketResult(
             attempt,
             packet,
             stateRoot,
@@ -8140,8 +8298,22 @@ export function openQueueState(
               : retainedArtifacts.get(packet.result.artifactId),
           );
           if (
-            output === undefined ||
-            result === undefined ||
+            outputInspection.status === "permanently-invalid" ||
+            resultInspection.status === "permanently-invalid"
+          ) {
+            database.exec("COMMIT");
+            return "ignored";
+          }
+          if (
+            outputInspection.status === "retryable" ||
+            resultInspection.status === "retryable"
+          ) {
+            database.exec("COMMIT");
+            return "retryable";
+          }
+          const output = outputInspection.value;
+          const result = resultInspection.value;
+          if (
             !terminalPacketRespectsResourceLimits(
               attempt,
               packet,
@@ -8269,11 +8441,37 @@ export function openQueueState(
           database.exec("COMMIT");
           return "ignored";
         }
-        const output = terminalPacketOutputMetadata(attempt, packet, stateRoot);
-        const result = terminalPacketResult(attempt, packet, stateRoot);
+        if (!terminalPacketArtifactClaimsArePossible(attempt, packet)) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
+        const outputInspection = terminalPacketOutputMetadata(
+          attempt,
+          packet,
+          stateRoot,
+        );
+        const resultInspection = terminalPacketResult(
+          attempt,
+          packet,
+          stateRoot,
+        );
         if (
-          output === undefined ||
-          result === undefined ||
+          outputInspection.status === "permanently-invalid" ||
+          resultInspection.status === "permanently-invalid"
+        ) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
+        if (
+          outputInspection.status === "retryable" ||
+          resultInspection.status === "retryable"
+        ) {
+          database.exec("COMMIT");
+          return "retryable";
+        }
+        const output = outputInspection.value;
+        const result = resultInspection.value;
+        if (
           !terminalPacketRespectsResourceLimits(attempt, packet, output, result)
         ) {
           database.exec("COMMIT");

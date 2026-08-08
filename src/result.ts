@@ -33,6 +33,11 @@ export interface ResultArtifactReference {
   readonly sha256: string;
 }
 
+export type DurableResultArtifactInspection =
+  | { readonly status: "valid" }
+  | { readonly status: "retryable" }
+  | { readonly status: "permanently-invalid" };
+
 export interface ResultArtifactView extends ResultArtifactReference {
   readonly availability: "available" | "expired";
   readonly expiresAt: string;
@@ -446,53 +451,109 @@ export function removeResultArtifactBytesSync(
   }
 }
 
-export function validateDurableResultArtifact(
+export function inspectDurableResultArtifact(
   stateRoot: string,
   expected: ResultArtifactReference,
-): boolean {
+): DurableResultArtifactInspection {
   const directory = resultArtifactDirectory(stateRoot, expected.artifactId);
   const path = resultArtifactPath(stateRoot, expected.artifactId);
   let descriptor: number | undefined;
   try {
-    if (!isPrivateDirectory(lstatSync(directory))) return false;
-    descriptor = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-    const before = fstatSync(descriptor, { bigint: true });
-    const pathBefore = lstatSync(path, { bigint: true });
-    if (
-      !isPrivateRegularFile(before) ||
-      !sameFile(before, pathBefore) ||
-      before.size !== BigInt(expected.totalBytes)
-    ) {
-      return false;
+    let directoryMetadata: Stats;
+    try {
+      directoryMetadata = lstatSync(directory);
+    } catch {
+      return { status: "retryable" };
     }
+    if (!isPrivateDirectory(directoryMetadata)) {
+      return { status: "permanently-invalid" };
+    }
+
+    let initialPath: BigIntStats;
+    try {
+      initialPath = lstatSync(path, { bigint: true });
+    } catch {
+      return { status: "retryable" };
+    }
+    if (!isPrivateRegularFile(initialPath)) {
+      return { status: "permanently-invalid" };
+    }
+    if (initialPath.size !== BigInt(expected.totalBytes)) {
+      return {
+        status:
+          initialPath.size < BigInt(expected.totalBytes)
+            ? "retryable"
+            : "permanently-invalid",
+      };
+    }
+
+    try {
+      descriptor = openSync(
+        path,
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+      );
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error
+          ? (error as NodeJS.ErrnoException).code
+          : undefined;
+      return {
+        status: code === "ELOOP" ? "permanently-invalid" : "retryable",
+      };
+    }
+
+    const before = fstatSync(descriptor, { bigint: true });
+    if (!isPrivateRegularFile(before)) {
+      return { status: "permanently-invalid" };
+    }
+    if (
+      !sameFile(before, initialPath) ||
+      before.size !== initialPath.size ||
+      before.ctimeNs !== initialPath.ctimeNs ||
+      before.mtimeNs !== initialPath.mtimeNs
+    ) {
+      return { status: "retryable" };
+    }
+
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(64 * 1024);
     let position = 0;
-    for (;;) {
+    while (position < expected.totalBytes) {
       const bytesRead = readSync(
         descriptor,
         buffer,
         0,
-        buffer.length,
+        Math.min(buffer.length, expected.totalBytes - position),
         position,
       );
-      if (bytesRead === 0) break;
+      if (bytesRead === 0) return { status: "retryable" };
       hash.update(buffer.subarray(0, bytesRead));
       position += bytesRead;
     }
+
     const after = fstatSync(descriptor, { bigint: true });
     const pathAfter = lstatSync(path, { bigint: true });
-    return (
-      sameFile(before, after) &&
-      sameFile(after, pathAfter) &&
-      before.size === after.size &&
-      before.ctimeNs === after.ctimeNs &&
-      before.mtimeNs === after.mtimeNs &&
-      position === expected.totalBytes &&
-      hash.digest("hex") === expected.sha256
-    );
+    if (!isPrivateRegularFile(after) || !isPrivateRegularFile(pathAfter)) {
+      return { status: "permanently-invalid" };
+    }
+    if (
+      !sameFile(before, after) ||
+      !sameFile(after, pathAfter) ||
+      before.size !== after.size ||
+      before.ctimeNs !== after.ctimeNs ||
+      before.mtimeNs !== after.mtimeNs ||
+      position !== expected.totalBytes
+    ) {
+      return { status: "retryable" };
+    }
+    return {
+      status:
+        hash.digest("hex") === expected.sha256
+          ? "valid"
+          : "permanently-invalid",
+    };
   } catch {
-    return false;
+    return { status: "retryable" };
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
