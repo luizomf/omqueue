@@ -526,12 +526,19 @@ Occurrence during the later duplicate or after daemon restart. Queue events and
 Schedule-originated Job views expose `localMinute`, `timeZone`, the resolved
 `scheduledAt`, and the Schedule revision.
 
-After downtime or a forward clock jump, catch-up examines every UTC minute after
-the durable frontier through the current minute. The default `skip` policy
-records every matching late instant as a missed Occurrence with reason
-`late_policy_skip`, exact lateness, and no late Job. `fire_once` records older
-matching instants as missed with reason `late_policy_coalesced` and selects
-only the newest matching instant for a late Job. A disabled Definition takes
+After downtime or a forward clock jump, catch-up discovers matching local
+calendar candidates from the canonical cron fields after the durable frontier
+through the current minute, resolves them exactly in the Schedule's IANA time
+zone, and accounts every resolved UTC candidate in global order. It neither
+scans nonmatching elapsed minutes nor caps the enabled window. For a UTC
+`0 0 1 1 *` Schedule from an exclusive 2026-01-02 frontier through
+2027-01-02, the prior search evaluated 525,600 elapsed minutes; candidate
+discovery probes 62 selected-month calendar dates and resolves the one due
+instant. The default `skip` policy records every matching late instant as a
+missed Occurrence with reason `late_policy_skip`, exact lateness, and no late
+Job. `fire_once` records older matching instants as missed with reason
+`late_policy_coalesced` and selects only the newest matching instant for a late
+Job. A disabled Definition takes
 precedence for every due instant. `skip` and older coalesced instants do not
 attempt to fire; the newest `fire_once` candidate undergoes firing-time Trigger
 input validation and may instead be missed with the corresponding validation

@@ -78,11 +78,10 @@ import {
 } from "./trigger.js";
 import {
   canonicalScheduleApplyPayload,
-  cronMatchesCalendarMinute,
+  enumerateRecurringScheduleCandidates,
   extractSchedulePayload,
   hashScheduleApplyPayload,
   parseScheduleApplyPayload,
-  resolveScheduleCalendarMinute,
   scheduleCalendarMinuteAt,
   type LatePolicy,
   type ScheduleApplyDocument,
@@ -6320,7 +6319,6 @@ export function openQueueState(
           }
         }
 
-        const resolvedCalendarMinutes = new Map<string, string | undefined>();
         for (const due of recurringSchedules) {
           const frontier =
             due.accounting_frontier_at === null
@@ -6332,29 +6330,18 @@ export function openQueueState(
                   ),
                 );
           const scheduleDecisions: DueScheduleDecisionRow[] = [];
-          for (
-            let instant = frontier + 60_000;
-            instant <= accountedMinuteInstant;
-            instant += 60_000
-          ) {
-            const calendar = scheduleCalendarMinuteAt(instant, due.time_zone);
-            if (!cronMatchesCalendarMinute(due.cron, calendar)) continue;
-            const cacheKey = `${due.time_zone}\0${calendar.localMinute}`;
-            let scheduledAt = resolvedCalendarMinutes.get(cacheKey);
-            if (!resolvedCalendarMinutes.has(cacheKey)) {
-              scheduledAt = resolveScheduleCalendarMinute(
-                calendar,
-                due.time_zone,
-              );
-              resolvedCalendarMinutes.set(cacheKey, scheduledAt);
-            }
+          const candidates = enumerateRecurringScheduleCandidates(
+            due.cron,
+            due.time_zone,
+            frontier,
+            accountedMinuteInstant,
+          );
+          for (const { scheduledAt, localMinute } of candidates) {
             if (
-              scheduledAt === undefined ||
-              Date.parse(scheduledAt) !== instant ||
               occurrenceExistsSql.get(
                 due.schedule_id,
                 scheduledAt,
-                calendar.localMinute,
+                localMinute,
                 due.time_zone,
               ) !== undefined
             ) {
@@ -6367,7 +6354,7 @@ export function openQueueState(
               triggerInputJson: due.trigger_input_json,
               timeZone: due.time_zone,
               scheduledAt,
-              localMinute: calendar.localMinute,
+              localMinute,
               latePolicy: due.late_policy,
               oneTime: false,
               coalescedByFireOnce: false,

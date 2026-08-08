@@ -552,6 +552,180 @@ export function cronMatchesCalendarMinute(
     : dayOfMonthMatches || dayOfWeekMatches;
 }
 
+export interface RecurringScheduleCandidate {
+  readonly scheduledAt: string;
+  readonly localMinute: string;
+}
+
+const CALENDAR_RESOLUTION_WINDOW_HOURS = 36;
+const CALENDAR_RESOLUTION_WINDOW_MS =
+  CALENDAR_RESOLUTION_WINDOW_HOURS * 60 * 60 * 1_000;
+
+function calendarMinuteAsUtc(
+  calendar: Pick<
+    ScheduleCalendarMinute,
+    "year" | "month" | "dayOfMonth" | "hour" | "minute"
+  >,
+): number {
+  return Date.UTC(
+    calendar.year,
+    calendar.month - 1,
+    calendar.dayOfMonth,
+    calendar.hour,
+    calendar.minute,
+  );
+}
+
+function candidateCalendarMinute(
+  year: number,
+  month: number,
+  dayOfMonth: number,
+  hour: number,
+  minute: number,
+): ScheduleCalendarMinute | undefined {
+  const instant = Date.UTC(year, month - 1, dayOfMonth, hour, minute);
+  const date = new Date(instant);
+  if (
+    !Number.isFinite(instant) ||
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== dayOfMonth
+  ) {
+    return undefined;
+  }
+  return {
+    localMinute: `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(dayOfMonth).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`,
+    year,
+    month,
+    dayOfMonth,
+    hour,
+    minute,
+    dayOfWeek: date.getUTCDay(),
+  };
+}
+
+function recurringCandidateLocalBounds(
+  timeZone: string,
+  firstEligibleInstant: number,
+  throughInstant: number,
+): readonly [number, number] {
+  if (timeZone === "UTC") return [firstEligibleInstant, throughInstant];
+
+  const elapsed = throughInstant - firstEligibleInstant;
+  if (elapsed >= CALENDAR_RESOLUTION_WINDOW_MS) {
+    return [
+      firstEligibleInstant - CALENDAR_RESOLUTION_WINDOW_MS,
+      throughInstant + CALENDAR_RESOLUTION_WINDOW_MS,
+    ];
+  }
+
+  const firstLocal = calendarMinuteAsUtc(
+    scheduleCalendarMinuteAt(firstEligibleInstant, timeZone),
+  );
+  const throughLocal = calendarMinuteAsUtc(
+    scheduleCalendarMinuteAt(throughInstant, timeZone),
+  );
+  const discontinuity = Math.abs(throughLocal - firstLocal - elapsed);
+  return [
+    Math.min(firstLocal, throughLocal) - discontinuity,
+    Math.max(firstLocal, throughLocal) + discontinuity,
+  ];
+}
+
+export function enumerateRecurringScheduleCandidates(
+  canonicalCron: string,
+  timeZone: string,
+  afterExclusiveInstant: number,
+  throughInclusiveInstant: number,
+): readonly RecurringScheduleCandidate[] {
+  const firstEligibleInstant = afterExclusiveInstant + 60_000;
+  if (firstEligibleInstant > throughInclusiveInstant) return [];
+
+  const fields = canonicalCron.split(" ");
+  if (fields.length !== CRON_FIELDS.length) {
+    throw new Error("Stored cron rule does not have five canonical fields");
+  }
+  const selected = fields.map((field, index) => {
+    const bounds = CRON_FIELDS[index] as CronField;
+    return selectedCronValues(
+      field as string,
+      bounds.minimum,
+      bounds.sunday ? 6 : bounds.maximum,
+    );
+  });
+  const [localLowerBound, localUpperBound] = recurringCandidateLocalBounds(
+    timeZone,
+    firstEligibleInstant,
+    throughInclusiveInstant,
+  );
+  const firstYear = new Date(localLowerBound).getUTCFullYear();
+  const lastYear = new Date(localUpperBound).getUTCFullYear();
+  const candidates: RecurringScheduleCandidate[] = [];
+
+  for (let year = firstYear; year <= lastYear; year += 1) {
+    for (const month of selected[3] as ReadonlySet<number>) {
+      for (let dayOfMonth = 1; dayOfMonth <= 31; dayOfMonth += 1) {
+        const day = candidateCalendarMinute(year, month, dayOfMonth, 0, 0);
+        if (day === undefined) continue;
+        const dayOfMonthMatches = (selected[2] as ReadonlySet<number>).has(
+          dayOfMonth,
+        );
+        const dayOfWeekMatches = (selected[4] as ReadonlySet<number>).has(
+          day.dayOfWeek,
+        );
+        const dayMatches =
+          (fields[2] as string).startsWith("*") ||
+          (fields[4] as string).startsWith("*")
+            ? dayOfMonthMatches && dayOfWeekMatches
+            : dayOfMonthMatches || dayOfWeekMatches;
+        if (!dayMatches) continue;
+
+        for (const hour of selected[1] as ReadonlySet<number>) {
+          for (const minute of selected[0] as ReadonlySet<number>) {
+            const calendar = candidateCalendarMinute(
+              year,
+              month,
+              dayOfMonth,
+              hour,
+              minute,
+            );
+            if (calendar === undefined) continue;
+            const localInstant = calendarMinuteAsUtc(calendar);
+            if (
+              localInstant < localLowerBound ||
+              localInstant > localUpperBound
+            ) {
+              continue;
+            }
+            const scheduledAt =
+              timeZone === "UTC"
+                ? new Date(localInstant).toISOString()
+                : resolveScheduleCalendarMinute(calendar, timeZone);
+            if (scheduledAt === undefined) continue;
+            const scheduledInstant = Date.parse(scheduledAt);
+            if (
+              scheduledInstant <= afterExclusiveInstant ||
+              scheduledInstant > throughInclusiveInstant
+            ) {
+              continue;
+            }
+            candidates.push({
+              scheduledAt,
+              localMinute: calendar.localMinute,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return candidates.sort(
+    (left, right) =>
+      left.scheduledAt.localeCompare(right.scheduledAt) ||
+      left.localMinute.localeCompare(right.localMinute),
+  );
+}
+
 export function resolveScheduleCalendarMinute(
   calendar: ScheduleCalendarMinute,
   timeZone: string,
@@ -564,7 +738,11 @@ export function resolveScheduleCalendarMinute(
     calendar.minute,
   );
   const offsets = new Set<number>();
-  for (let hours = -36; hours <= 36; hours += 1) {
+  for (
+    let hours = -CALENDAR_RESOLUTION_WINDOW_HOURS;
+    hours <= CALENDAR_RESOLUTION_WINDOW_HOURS;
+    hours += 1
+  ) {
     const sample = naiveUtc + hours * 60 * 60 * 1_000;
     const observed = scheduleCalendarMinuteAt(sample, timeZone);
     const observedAsUtc = Date.UTC(

@@ -44,6 +44,7 @@ import {
   requestQueueScheduleInspect,
   requestQueueScheduleList,
   requestQueueScheduleRevisions,
+  requestQueueStatus,
   requestQueueTrigger,
   type QueueStatus,
 } from "../src/protocol.js";
@@ -4011,6 +4012,175 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
     }
   }
   await new Promise((resolve) => setTimeout(resolve, 100));
+});
+
+test("startup catch-up finds sparse annual and IANA DST Occurrences before readiness", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-01-02T00:00:30.000Z"));
+  let controller = new AbortController();
+  let releaseRecovery: (() => void) | undefined;
+  let daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  t.after(async () => {
+    releaseRecovery?.();
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForInProcessSocket(installation.socketPath);
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["--version"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const annual = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "0 0 1 1 *",
+    latePolicy: "skip",
+  });
+  const spring = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { count: 2 },
+    timeZone: "America/New_York",
+    cron: "30 2 8 3 *",
+    latePolicy: "skip",
+  });
+  const autumn = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { count: 3 },
+    timeZone: "America/New_York",
+    cron: "30 1 1 11 *",
+    latePolicy: "skip",
+  });
+  for (const schedule of [annual, spring, autumn]) {
+    await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  }
+
+  controller.abort();
+  await daemon;
+  controller = new AbortController();
+  clock.set("2027-01-02T00:00:30.000Z");
+  let markRecoveryEntered!: () => void;
+  const recoveryEntered = new Promise<void>((resolve) => {
+    markRecoveryEntered = resolve;
+  });
+  const recoveryBlocked = new Promise<void>((resolve) => {
+    releaseRecovery = resolve;
+  });
+  daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    recoverAttempts: async () => {
+      markRecoveryEntered();
+      await recoveryBlocked;
+    },
+    stopSignal: controller.signal,
+  });
+  await waitForInProcessSocket(installation.socketPath);
+  await recoveryEntered;
+
+  const recovering = await requestQueueStatus(installation.env);
+  assert.equal(recovering.queue.state, "recovering");
+  assert.equal(recovering.recovery.phase, "reconciling_attempts");
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, annual.scheduleId))
+      .completion,
+    null,
+  );
+  assert.equal(
+    (await requestQueueEventCatchUp(installation.env, 200)).events.filter(
+      (event) => event.eventCode.startsWith("SCHEDULE_OCCURRENCE_"),
+    ).length,
+    0,
+  );
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      definition.definitionId,
+      "catch-up-recovery-barrier",
+      { count: 4 },
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_RECOVERING",
+  );
+
+  releaseRecovery?.();
+  releaseRecovery = undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if ((await requestQueueStatus(installation.env)).queue.state === "ready") {
+      break;
+    }
+    assert.ok(
+      attempt < 99,
+      "Queue did not become ready after Schedule catch-up",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  const occurrenceEvents = (
+    await requestQueueEventCatchUp(installation.env, 200)
+  ).events.filter((event) => event.eventCode === "SCHEDULE_OCCURRENCE_MISSED");
+  assert.deepEqual(
+    occurrenceEvents.map((event) => ({
+      scheduleId: event.scheduleId,
+      scheduledAt: event.details.scheduledAt,
+      localMinute: event.details.localMinute,
+      timeZone: event.details.timeZone,
+      accountedAt: event.details.accountedAt,
+      latenessMs: event.details.latenessMs,
+      missReason: event.details.missReason,
+    })),
+    [
+      {
+        scheduleId: autumn.scheduleId,
+        scheduledAt: "2026-11-01T05:30:00.000Z",
+        localMinute: "2026-11-01T01:30",
+        timeZone: "America/New_York",
+        accountedAt: "2027-01-02T00:00:30.000Z",
+        latenessMs: 5_337_030_000,
+        missReason: "late_policy_skip",
+      },
+      {
+        scheduleId: annual.scheduleId,
+        scheduledAt: "2027-01-01T00:00:00.000Z",
+        localMinute: "2027-01-01T00:00",
+        timeZone: "UTC",
+        accountedAt: "2027-01-02T00:00:30.000Z",
+        latenessMs: 86_430_000,
+        missReason: "late_policy_skip",
+      },
+    ],
+  );
+  assert.ok(
+    occurrenceEvents.every(
+      (event) =>
+        event.scheduleId !== spring.scheduleId && event.jobId === undefined,
+    ),
+  );
+  assert.equal(
+    (await requestQueueStatus(installation.env)).queue.state,
+    "ready",
+  );
 });
 
 test("production protocol exposes overlap-skipped evidence while an unrelated Schedule fires", async (t) => {
