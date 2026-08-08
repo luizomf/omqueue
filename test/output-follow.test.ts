@@ -677,6 +677,8 @@ test("follow handles Cancellation, signals, disconnected sinks, and daemon loss 
   assert.equal(signalled.code, 0, signalled.stderr.toString("utf8"));
   assert.equal(signalled.stdout.length, 0);
   assert.equal(signalled.stderr.length, 0);
+  await requestQueueJobCancel(installation.env, signalledJob.jobId);
+  await waitForState(installation, signalledJob.jobId, "cancelled", 0);
 
   await requestStartupRemovalCancel(
     installation.env,
@@ -755,13 +757,19 @@ test("follow handles Cancellation, signals, disconnected sinks, and daemon loss 
   );
   assert.equal(rawStderrDisconnectCode, 0);
 
+  const pausedForDaemonLoss = await requestStartupRemovalPreflight(
+    installation.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+  );
+  assert.equal(pausedForDaemonLoss.admissionPaused, true);
   const daemonLossJob = await requestQueueTrigger(
     installation.env,
     definitionId,
     "follow-daemon-loss",
     null,
   );
-  await waitForState(installation, daemonLossJob.jobId, "running", 1);
+  await waitForState(installation, daemonLossJob.jobId, "queued", 0);
   const daemonLossFollow = startCli(
     ["output", "follow", daemonLossJob.jobId, "--json"],
     installation.env,
@@ -773,7 +781,6 @@ test("follow handles Cancellation, signals, disconnected sinks, and daemon loss 
   const daemonLoss = await daemonLossResult;
   assert.equal(daemonLoss.code, 2);
   assert.match(daemonLoss.stderr.toString("utf8"), /QUEUE_DAEMON_UNAVAILABLE/u);
-  await releaseJob(installation, daemonLossJob.jobId);
 });
 
 test("unknown follow drains current raw snapshots then reports stable incomplete evidence", async (t) => {
