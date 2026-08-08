@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, rename } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+} from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { TextDecoder } from "node:util";
 import { canonicalJson } from "./canonical-json.js";
@@ -31,6 +40,10 @@ const CANCELLATION_ACK_FILE_SUFFIX = ".cancel-ack.json";
 const EXECUTION_TIMEOUT_FILE_SUFFIX = ".timeout.json";
 const EXECUTION_TIMEOUT_ACK_FILE_SUFFIX = ".timeout-ack.json";
 const PRIVATE_ATTEMPT_RECORD_MAX_BYTES = 64 * 1024;
+const ATTEMPT_RECORD_OBSERVING_SUFFIX = ".observing";
+const ATTEMPT_RECORD_QUARANTINED_SUFFIX = ".quarantined";
+const observedAttemptRecordPattern =
+  /^\.([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:terminal|supervisor)\.json)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.observing$/u;
 const privateRecordDecoder = new TextDecoder("utf-8", { fatal: true });
 
 export type AttemptOutcomeCode =
@@ -583,20 +596,61 @@ async function readBoundedPrivateRecord<T>(
   }
 }
 
-export async function quarantineAttemptRuntimeEvidence(
+export function observedAttemptRuntimeEvidenceCanonicalName(
+  name: string,
+): string | undefined {
+  return observedAttemptRecordPattern.exec(name)?.[1];
+}
+
+export async function claimAttemptRuntimeEvidence(
   path: string,
 ): Promise<string | undefined> {
-  const quarantinePath = join(
+  const observationPath = join(
     dirname(path),
-    `.${basename(path)}.${randomUUID()}.quarantined`,
+    `.${basename(path)}.${randomUUID()}${ATTEMPT_RECORD_OBSERVING_SUFFIX}`,
   );
   try {
-    await rename(path, quarantinePath);
+    await rename(path, observationPath);
+    return observationPath;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+export async function quarantineClaimedAttemptRuntimeEvidence(
+  observationPath: string,
+): Promise<string | undefined> {
+  if (!observationPath.endsWith(ATTEMPT_RECORD_OBSERVING_SUFFIX)) {
+    throw new Error("Attempt runtime evidence was not claimed for observation");
+  }
+  const quarantinePath = `${observationPath.slice(
+    0,
+    -ATTEMPT_RECORD_OBSERVING_SUFFIX.length,
+  )}${ATTEMPT_RECORD_QUARANTINED_SUFFIX}`;
+  try {
+    await rename(observationPath, quarantinePath);
     return quarantinePath;
   } catch (error) {
     if (errorCode(error) === "ENOENT") return undefined;
     throw error;
   }
+}
+
+export async function restoreClaimedAttemptRuntimeEvidence(
+  observationPath: string,
+  canonicalPath: string,
+): Promise<boolean> {
+  try {
+    await copyFile(observationPath, canonicalPath, fsConstants.COPYFILE_EXCL);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST" || errorCode(error) === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+  await unlink(observationPath).catch(() => undefined);
+  return true;
 }
 
 async function writePrivateAtomic(

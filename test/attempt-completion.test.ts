@@ -16,6 +16,7 @@ import {
   rename,
   rm,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -921,12 +922,39 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   assert.equal(
     state.finalizeAttempt({
       ...packet,
+      output: {
+        stdout: {
+          artifactId: claimed.outputArtifacts.stdout,
+          totalBytes: 0,
+          sha256: "0".repeat(64),
+        },
+        stderr: {
+          artifactId: claimed.outputArtifacts.stderr,
+          totalBytes: 0,
+        },
+      },
+    }),
+    "ignored",
+  );
+  assert.equal(
+    state.finalizeAttempt({
+      ...packet,
       result: {
         ...publishedResult.result,
         totalBytes: publishedResult.result.totalBytes + 1,
       },
     }),
     "retryable",
+  );
+  assert.equal(
+    state.finalizeAttempt({
+      ...packet,
+      result: {
+        ...publishedResult.result,
+        sha256: "0".repeat(64),
+      },
+    }),
+    "ignored",
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
 
@@ -1224,6 +1252,192 @@ test("production Dispatcher quarantines stale and malformed records before later
     terminalEventsFor(state.catchUpEvents(200).events, claimed.jobId).length,
     1,
   );
+});
+
+test("production Dispatcher preserves a valid terminal replacement published after evidence claim", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-claim-race-"));
+  const { stateRoot, hostConfiguration, state, claimed } =
+    await createClaimedAttemptFixture(root, "terminal-replacement-race");
+  let runner: ReturnType<typeof startAttemptRunner> | undefined;
+  t.after(async () => {
+    runner?.stop();
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await ensureOutputArtifactDirectory(stateRoot);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      "",
+      { mode: 0o600 },
+    ),
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stderr),
+      "",
+      { mode: 0o600 },
+    ),
+  ]);
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  const terminalName = `${claimed.attemptId}.terminal.json`;
+  const terminalPath = join(runtimeDirectory, terminalName);
+  const packet: TerminalAttemptPacket = {
+    formatVersion: 1,
+    attemptId: claimed.attemptId,
+    jobId: claimed.jobId,
+    ownershipFence: claimed.ownershipFence,
+    finishedAt: "2026-08-08T12:00:02.000Z",
+    outcomeCode: "COMMAND_SUCCEEDED",
+    exitCode: 0,
+    exitSignal: null,
+    diagnostic: "Command exited successfully.",
+    output: {
+      stdout: { artifactId: claimed.outputArtifacts.stdout, totalBytes: 0 },
+      stderr: { artifactId: claimed.outputArtifacts.stderr, totalBytes: 0 },
+    },
+    result: null,
+  };
+  await publishTerminalAttemptPacket(terminalPath, {
+    ...packet,
+    ownershipFence: randomUUID(),
+  });
+
+  let replacementPublished = false;
+  runner = startAttemptRunner(
+    state,
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+    undefined,
+    {
+      afterRuntimeEvidenceClaim: async (canonicalPath) => {
+        if (replacementPublished || canonicalPath !== terminalPath) return;
+        replacementPublished = true;
+        await publishTerminalAttemptPacket(terminalPath, packet);
+      },
+    },
+  );
+
+  await waitUntil(
+    "valid terminal replacement after evidence claim",
+    () => state.inspectJob(claimed.jobId).job.state === "succeeded",
+  );
+  assert.equal(replacementPublished, true);
+  assert.equal(
+    (await readdir(runtimeDirectory)).filter(
+      (name) =>
+        name.startsWith(`.${terminalName}.`) && name.endsWith(".quarantined"),
+    ).length,
+    1,
+  );
+  assert.equal(
+    terminalEventsFor(state.catchUpEvents(200).events, claimed.jobId).length,
+    1,
+  );
+});
+
+test("production Dispatcher quarantines terminal evidence with permanently unsafe artifacts", async () => {
+  for (const artifactKind of ["output", "result"] as const) {
+    const root = await mkdtemp(
+      join(tmpdir(), `omq-attempt-unsafe-${artifactKind}-`),
+    );
+    const { stateRoot, hostConfiguration, state, claimed } =
+      await createClaimedAttemptFixture(
+        root,
+        `permanently-unsafe-${artifactKind}-artifact`,
+      );
+    let runner: ReturnType<typeof startAttemptRunner> | undefined;
+    try {
+      await ensureOutputArtifactDirectory(stateRoot);
+      const outsideBytes = `unsafe-${artifactKind}-target`;
+      const outsideTarget = join(root, `${artifactKind}-outside`);
+      await writeFile(outsideTarget, outsideBytes, { mode: 0o640 });
+      const stdoutPath = outputArtifactPath(
+        stateRoot,
+        claimed.outputArtifacts.stdout,
+      );
+      const stderrPath = outputArtifactPath(
+        stateRoot,
+        claimed.outputArtifacts.stderr,
+      );
+      let result: TerminalAttemptPacket["result"] = null;
+      if (artifactKind === "output") {
+        await symlink(outsideTarget, stdoutPath);
+      } else {
+        await writeFile(stdoutPath, "", { mode: 0o600 });
+        const publication = await prepareResultArtifactPath(
+          stateRoot,
+          claimed.resultArtifact,
+        );
+        await unlink(publication.path);
+        await symlink(outsideTarget, publication.path);
+        result = {
+          artifactId: claimed.resultArtifact,
+          totalBytes: Buffer.byteLength(outsideBytes),
+          sha256: createHash("sha256").update(outsideBytes).digest("hex"),
+        };
+      }
+      await writeFile(stderrPath, "", { mode: 0o600 });
+
+      const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+      const terminalName = `${claimed.attemptId}.terminal.json`;
+      await publishTerminalAttemptPacket(join(runtimeDirectory, terminalName), {
+        formatVersion: 1,
+        attemptId: claimed.attemptId,
+        jobId: claimed.jobId,
+        ownershipFence: claimed.ownershipFence,
+        finishedAt: "2026-08-08T12:00:03.000Z",
+        outcomeCode: "COMMAND_SUCCEEDED",
+        exitCode: 0,
+        exitSignal: null,
+        diagnostic: "Command exited successfully.",
+        output: {
+          stdout: {
+            artifactId: claimed.outputArtifacts.stdout,
+            totalBytes:
+              artifactKind === "output" ? Buffer.byteLength(outsideBytes) : 0,
+            ...(artifactKind === "output"
+              ? {
+                  sha256: createHash("sha256")
+                    .update(outsideBytes)
+                    .digest("hex"),
+                }
+              : {}),
+          },
+          stderr: {
+            artifactId: claimed.outputArtifacts.stderr,
+            totalBytes: 0,
+          },
+        },
+        result,
+      });
+
+      runner = startAttemptRunner(
+        state,
+        stateRoot,
+        { home: root, user: "omqueue-test", logname: "omqueue-test" },
+        { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+      );
+      await waitUntil(`unsafe ${artifactKind} evidence quarantine`, async () =>
+        (await readdir(runtimeDirectory)).some(
+          (name) =>
+            name.startsWith(`.${terminalName}.`) &&
+            name.endsWith(".quarantined"),
+        ),
+      );
+      assert.equal(
+        state
+          .listActiveAttemptLeases()
+          .some((attempt) => attempt.attemptId === claimed.attemptId),
+        true,
+      );
+      assert.equal(await readFile(outsideTarget, "utf8"), outsideBytes);
+      assert.equal((await lstat(outsideTarget)).mode & 0o777, 0o640);
+    } finally {
+      runner?.stop();
+      state.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
 });
 
 test("production Dispatcher retries partial artifacts before finalizing terminal evidence", async (t) => {
