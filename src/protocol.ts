@@ -747,6 +747,55 @@ function requestError(
   return new ProtocolRequestError(diagnostic.diagnostic, requestId);
 }
 
+type ProtocolFrameAppendResult = "accepted" | "frame_too_large" | "stopped";
+
+class ProtocolFrameAccumulator {
+  readonly #chunks: Buffer[] = [];
+  #byteLength = 0;
+
+  get byteLength(): number {
+    return this.#byteLength;
+  }
+
+  append(
+    chunk: Buffer,
+    handleFrame: (frame: Buffer, remainingChunkBytes: number) => boolean,
+  ): ProtocolFrameAppendResult {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(0x0a, offset);
+      const fragmentEnd = newline < 0 ? chunk.length : newline;
+      const fragmentLength = fragmentEnd - offset;
+      if (this.#byteLength + fragmentLength > PROTOCOL_FRAME_BYTES) {
+        return "frame_too_large";
+      }
+      if (fragmentLength > 0) {
+        this.#chunks.push(chunk.subarray(offset, fragmentEnd));
+        this.#byteLength += fragmentLength;
+      }
+      if (newline < 0) return "accepted";
+
+      const frame = this.takeFrame();
+      offset = newline + 1;
+      if (!handleFrame(frame, chunk.length - offset)) return "stopped";
+    }
+    return "accepted";
+  }
+
+  incompleteFrame(): Buffer {
+    if (this.#chunks.length === 0) return Buffer.alloc(0);
+    if (this.#chunks.length === 1) return this.#chunks[0] as Buffer;
+    return Buffer.concat(this.#chunks, this.#byteLength);
+  }
+
+  private takeFrame(): Buffer {
+    const frame = this.incompleteFrame();
+    this.#chunks.length = 0;
+    this.#byteLength = 0;
+    return frame;
+  }
+}
+
 interface DuplicateFieldAnalysis {
   readonly first: string | undefined;
   readonly duplicateRootRequestId: boolean;
@@ -3151,112 +3200,121 @@ function parseRequest(frame: Buffer): ProtocolRequest {
     );
   }
 
-  if (parsed.operation === "status") {
-    return parseStatusRequest(parsed, requestId);
-  }
-  if (parsed.operation === "check") {
-    return parseCheckRequest(parsed, requestId);
-  }
-  if (
-    parsed.operation === "startup removal preflight" ||
-    parsed.operation === "startup removal cancel"
-  ) {
-    return parseStartupRemovalRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition apply") {
-    return parseApplyRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition inspect") {
-    return parseInspectRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition list") {
-    return parseListRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition revisions") {
-    return parseRevisionsRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition readiness") {
-    return parseReadinessRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition enable") {
-    return parseEnableRequest(parsed, requestId);
-  }
-  if (parsed.operation === "definition archive") {
-    return parseDefinitionArchiveRequest(parsed, requestId);
-  }
-  if (
-    parsed.operation === "definition disable" ||
-    parsed.operation === "definition restore"
-  ) {
-    return parseLifecycleRequest(parsed, requestId, parsed.operation);
-  }
-  if (parsed.operation === "definition export") {
-    return parseExportRequest(parsed, requestId);
-  }
-  if (parsed.operation === "schedule apply") {
-    return parseScheduleApplyRequest(parsed, requestId);
-  }
-  if (
-    parsed.operation === "schedule enable" ||
-    parsed.operation === "schedule disable" ||
-    parsed.operation === "schedule archive" ||
-    parsed.operation === "schedule restore"
-  ) {
-    return parseScheduleIdentityRequest(parsed, requestId, parsed.operation);
-  }
-  if (
-    parsed.operation === "schedule inspect" ||
-    parsed.operation === "schedule export"
-  ) {
-    return parseScheduleInspectRequest(parsed, requestId, parsed.operation);
-  }
-  if (parsed.operation === "schedule list") {
-    return parseScheduleListRequest(parsed, requestId);
-  }
-  if (parsed.operation === "schedule revisions") {
-    return parseScheduleRevisionsRequest(parsed, requestId);
-  }
-  if (parsed.operation === "job list") {
-    return parseJobListRequest(parsed, requestId);
-  }
-  if (parsed.operation === "job inspect") {
-    return parseJobInspectRequest(parsed, requestId);
-  }
-  if (parsed.operation === "job cancel") {
-    return parseJobCancelRequest(parsed, requestId);
-  }
-  if (parsed.operation === "job retry") {
-    return parseJobRetryRequest(parsed, requestId);
-  }
-  if (parsed.operation === "job execution-hold release") {
-    return parseExecutionHoldReleaseRequest(parsed, requestId);
-  }
-  if (parsed.operation === "output read") {
-    return parseOutputReadRequest(parsed, requestId);
-  }
-  if (parsed.operation === "trigger") {
-    return parseTriggerRequest(parsed, requestId);
-  }
-  if (parsed.operation === "event catch-up") {
-    return parseEventCatchUpRequest(parsed, requestId);
-  }
-  if (parsed.operation === "watch") {
-    return parseWatchRequest(parsed, requestId);
-  }
+  try {
+    if (parsed.operation === "status") {
+      return parseStatusRequest(parsed, requestId);
+    }
+    if (parsed.operation === "check") {
+      return parseCheckRequest(parsed, requestId);
+    }
+    if (
+      parsed.operation === "startup removal preflight" ||
+      parsed.operation === "startup removal cancel"
+    ) {
+      return parseStartupRemovalRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition apply") {
+      return parseApplyRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition inspect") {
+      return parseInspectRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition list") {
+      return parseListRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition revisions") {
+      return parseRevisionsRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition readiness") {
+      return parseReadinessRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition enable") {
+      return parseEnableRequest(parsed, requestId);
+    }
+    if (parsed.operation === "definition archive") {
+      return parseDefinitionArchiveRequest(parsed, requestId);
+    }
+    if (
+      parsed.operation === "definition disable" ||
+      parsed.operation === "definition restore"
+    ) {
+      return parseLifecycleRequest(parsed, requestId, parsed.operation);
+    }
+    if (parsed.operation === "definition export") {
+      return parseExportRequest(parsed, requestId);
+    }
+    if (parsed.operation === "schedule apply") {
+      return parseScheduleApplyRequest(parsed, requestId);
+    }
+    if (
+      parsed.operation === "schedule enable" ||
+      parsed.operation === "schedule disable" ||
+      parsed.operation === "schedule archive" ||
+      parsed.operation === "schedule restore"
+    ) {
+      return parseScheduleIdentityRequest(parsed, requestId, parsed.operation);
+    }
+    if (
+      parsed.operation === "schedule inspect" ||
+      parsed.operation === "schedule export"
+    ) {
+      return parseScheduleInspectRequest(parsed, requestId, parsed.operation);
+    }
+    if (parsed.operation === "schedule list") {
+      return parseScheduleListRequest(parsed, requestId);
+    }
+    if (parsed.operation === "schedule revisions") {
+      return parseScheduleRevisionsRequest(parsed, requestId);
+    }
+    if (parsed.operation === "job list") {
+      return parseJobListRequest(parsed, requestId);
+    }
+    if (parsed.operation === "job inspect") {
+      return parseJobInspectRequest(parsed, requestId);
+    }
+    if (parsed.operation === "job cancel") {
+      return parseJobCancelRequest(parsed, requestId);
+    }
+    if (parsed.operation === "job retry") {
+      return parseJobRetryRequest(parsed, requestId);
+    }
+    if (parsed.operation === "job execution-hold release") {
+      return parseExecutionHoldReleaseRequest(parsed, requestId);
+    }
+    if (parsed.operation === "output read") {
+      return parseOutputReadRequest(parsed, requestId);
+    }
+    if (parsed.operation === "trigger") {
+      return parseTriggerRequest(parsed, requestId);
+    }
+    if (parsed.operation === "event catch-up") {
+      return parseEventCatchUpRequest(parsed, requestId);
+    }
+    if (parsed.operation === "watch") {
+      return parseWatchRequest(parsed, requestId);
+    }
 
-  throw requestError(
-    protocolError(
-      "PROTOCOL_OPERATION_UNSUPPORTED",
-      "Queue-protocol operation is unsupported.",
-      {
-        operation: parsed.operation,
-        supportedOperation:
-          "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job list | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
-      },
-      "Set 'operation' to a supported status, check, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
-    ),
-    requestId,
-  );
+    throw requestError(
+      protocolError(
+        "PROTOCOL_OPERATION_UNSUPPORTED",
+        "Queue-protocol operation is unsupported.",
+        {
+          operation: parsed.operation,
+          supportedOperation:
+            "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job list | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
+        },
+        "Set 'operation' to a supported status, check, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
+      ),
+      requestId,
+    );
+  } catch (error) {
+    if (error instanceof ProtocolRequestError) {
+      if (error.requestId !== undefined || requestId === undefined) throw error;
+      throw new ProtocolRequestError(error.diagnostic, requestId);
+    }
+    if (isQueueDiagnosticError(error)) throw requestError(error, requestId);
+    throw new ProtocolRequestError(ordinaryUnexpectedError(), requestId);
+  }
 }
 
 function responseLine(response: unknown): string {
@@ -4479,7 +4537,7 @@ export function createQueueProtocolServer(
   return createServer({ allowHalfOpen: true }, (socket) => {
     let closed = false;
     let mode: "undecided" | "ordinary" | "watch" = "undecided";
-    let buffer = Buffer.alloc(0);
+    const frameAccumulator = new ProtocolFrameAccumulator();
     let ordinaryRequest:
       Exclude<ProtocolRequest, ProtocolWatchRequest> | undefined;
     let ordinaryRequestIdentity: string | undefined;
@@ -4603,100 +4661,78 @@ export function createQueueProtocolServer(
         return;
       }
 
-      buffer = Buffer.concat([buffer, chunk]);
-      while (!closed) {
-        const newline = buffer.indexOf(0x0a);
-        if (newline < 0) {
-          if (buffer.length > PROTOCOL_FRAME_BYTES) {
-            reject(
-              protocolError(
-                "PROTOCOL_FRAME_TOO_LARGE",
-                mode === "watch"
-                  ? "Watch stream frame exceeds the 2 MiB limit."
-                  : "Queue-protocol request exceeds the 2 MiB frame limit.",
-                { maximumBytes: PROTOCOL_FRAME_BYTES },
-                mode === "watch"
-                  ? "Reduce the watch frame to at most 2 MiB and reconnect the stream."
-                  : "Reduce the request to at most 2 MiB and send it on a new connection.",
-              ).diagnostic,
-              ordinaryRequestIdentity,
-            );
+      const appendResult = frameAccumulator.append(
+        chunk,
+        (frame, remainingChunkBytes) => {
+          if (closed) return false;
+          if (mode === "undecided") {
+            try {
+              const parsed = parseRequest(frame);
+              if (parsed.operation === "watch") {
+                ordinaryRequestIdentity = parsed.requestId;
+                mode = "watch";
+                watchStream = createWatchStream(
+                  definitionState,
+                  parsed,
+                  clock,
+                  sendWatchFrame,
+                  reject,
+                );
+                return !closed;
+              }
+              ordinaryRequest = parsed;
+              ordinaryRequestIdentity = parsed.requestId;
+              mode = "ordinary";
+              if (remainingChunkBytes > 0) {
+                reject(
+                  ordinaryExtraRequestDiagnostic().diagnostic,
+                  ordinaryRequestIdentity,
+                );
+              }
+              return !closed;
+            } catch (error) {
+              rejectError(error);
+              return false;
+            }
           }
-          break;
-        }
 
-        const frame = buffer.subarray(0, newline);
-        buffer = buffer.subarray(newline + 1);
-        if (frame.length > PROTOCOL_FRAME_BYTES) {
+          if (mode === "watch") {
+            try {
+              watchStream?.handleClientFrame(frame);
+            } catch (error) {
+              rejectError(error, ordinaryRequestIdentity);
+            }
+            return !closed;
+          }
+
           reject(
-            protocolError(
-              "PROTOCOL_FRAME_TOO_LARGE",
-              mode === "watch"
-                ? "Watch stream frame exceeds the 2 MiB limit."
-                : "Queue-protocol request exceeds the 2 MiB frame limit.",
-              { maximumBytes: PROTOCOL_FRAME_BYTES },
-              mode === "watch"
-                ? "Reduce the watch frame to at most 2 MiB and reconnect the stream."
-                : "Reduce the request to at most 2 MiB and send it on a new connection.",
-            ).diagnostic,
+            ordinaryExtraRequestDiagnostic().diagnostic,
             ordinaryRequestIdentity,
           );
-          break;
-        }
-
-        if (mode === "undecided") {
-          const requestIdentity = availableRequestIdentity(frame);
-          try {
-            const parsed = parseRequest(frame);
-            if (parsed.operation === "watch") {
-              ordinaryRequestIdentity = parsed.requestId ?? requestIdentity;
-              mode = "watch";
-              watchStream = createWatchStream(
-                definitionState,
-                parsed,
-                clock,
-                sendWatchFrame,
-                reject,
-              );
-              continue;
-            }
-            ordinaryRequest = parsed;
-            ordinaryRequestIdentity = parsed.requestId ?? requestIdentity;
-            mode = "ordinary";
-            if (buffer.length > 0) {
-              reject(
-                ordinaryExtraRequestDiagnostic().diagnostic,
-                ordinaryRequestIdentity,
-              );
-            }
-            break;
-          } catch (error) {
-            rejectError(error, undefined, requestIdentity);
-            break;
-          }
-        }
-
-        if (mode === "watch") {
-          try {
-            watchStream?.handleClientFrame(frame);
-          } catch (error) {
-            rejectError(error, ordinaryRequestIdentity);
-          }
-          continue;
-        }
-
+          return false;
+        },
+      );
+      if (appendResult === "frame_too_large" && !closed) {
         reject(
-          ordinaryExtraRequestDiagnostic().diagnostic,
+          protocolError(
+            "PROTOCOL_FRAME_TOO_LARGE",
+            mode === "watch"
+              ? "Watch stream frame exceeds the 2 MiB limit."
+              : "Queue-protocol request exceeds the 2 MiB frame limit.",
+            { maximumBytes: PROTOCOL_FRAME_BYTES },
+            mode === "watch"
+              ? "Reduce the watch frame to at most 2 MiB and reconnect the stream."
+              : "Reduce the request to at most 2 MiB and send it on a new connection.",
+          ).diagnostic,
           ordinaryRequestIdentity,
         );
-        break;
       }
     });
 
     socket.once("end", async () => {
       if (closed) return;
       if (mode === "watch") {
-        if (buffer.length > 0) {
+        if (frameAccumulator.byteLength > 0) {
           reject(
             watchAckInvalid(
               { path: "/", reason: "missing NDJSON newline" },
@@ -4717,11 +4753,11 @@ export function createQueueProtocolServer(
             { reason: "missing NDJSON newline" },
             "Send one JSON request object followed by a newline, then close the request side of the connection.",
           ).diagnostic,
-          availableRequestIdentity(buffer),
+          availableRequestIdentity(frameAccumulator.incompleteFrame()),
         );
         return;
       }
-      if (buffer.length > 0) {
+      if (frameAccumulator.byteLength > 0) {
         reject(
           ordinaryExtraRequestDiagnostic().diagnostic,
           ordinaryRequestIdentity,
@@ -6308,20 +6344,14 @@ function malformedResponse(reason: string): QueueDiagnosticError {
 }
 
 function parseWatchFrame(input: Buffer): QueueEventWatchFrame {
-  if (input.length > PROTOCOL_FRAME_BYTES + 1) {
+  if (input.length > PROTOCOL_FRAME_BYTES) {
     throw malformedResponse("response exceeds protocol frame limit");
-  }
-  const newline = input.indexOf(0x0a);
-  if (newline < 0 || newline !== input.length - 1) {
-    throw malformedResponse(
-      newline < 0 ? "missing NDJSON newline" : "extra response frame data",
-    );
   }
 
   let text: string;
   let parsed: unknown;
   try {
-    text = utf8Decoder.decode(input.subarray(0, -1));
+    text = utf8Decoder.decode(input);
     parsed = JSON.parse(text) as unknown;
   } catch (error) {
     throw new QueueDiagnosticError(
@@ -7077,7 +7107,7 @@ export async function openQueueEventWatch(
     let settled = false;
     let closed = false;
     let userClosed = false;
-    let buffer = Buffer.alloc(0);
+    const frameAccumulator = new ProtocolFrameAccumulator();
     let terminalError: QueueDiagnosticError | undefined;
     const queuedFrames: QueueEventWatchFrame[] = [];
     const waiters: Array<{
@@ -7158,24 +7188,7 @@ export async function openQueueEventWatch(
 
     socket.on("data", (chunk: Buffer) => {
       if (terminalError !== undefined) return;
-      buffer = Buffer.concat([buffer, chunk]);
-      while (true) {
-        const newline = buffer.indexOf(0x0a);
-        if (newline < 0) {
-          if (buffer.length > PROTOCOL_FRAME_BYTES) {
-            fail(
-              protocolError(
-                "PROTOCOL_RESPONSE_TOO_LARGE",
-                "Queue watch frame exceeds the protocol frame limit.",
-                { maximumBytes: PROTOCOL_FRAME_BYTES },
-                "Reconnect watch after reducing the emitted Queue-event detail.",
-              ),
-            );
-          }
-          return;
-        }
-        const frame = buffer.subarray(0, newline + 1);
-        buffer = buffer.subarray(newline + 1);
+      const appendResult = frameAccumulator.append(chunk, (frame) => {
         try {
           const parsed = parseWatchFrame(frame);
           const waiter = waiters.shift();
@@ -7184,14 +7197,25 @@ export async function openQueueEventWatch(
           } else {
             queuedFrames.push(parsed);
           }
+          return true;
         } catch (error) {
           fail(
             isQueueDiagnosticError(error)
               ? error
               : new QueueDiagnosticError(ordinaryUnexpectedError()),
           );
-          return;
+          return false;
         }
+      });
+      if (appendResult === "frame_too_large") {
+        fail(
+          protocolError(
+            "PROTOCOL_RESPONSE_TOO_LARGE",
+            "Queue watch frame exceeds the protocol frame limit.",
+            { maximumBytes: PROTOCOL_FRAME_BYTES },
+            "Reconnect watch after reducing the emitted Queue-event detail.",
+          ),
+        );
       }
     });
 
