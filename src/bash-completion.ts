@@ -54,6 +54,21 @@ _omqueue_job_states() {
   _omqueue_words "$matches"
 }
 
+_omqueue_schedule_statuses() {
+  local statuses="enabled disabled completed"
+  local prefix="" value="$cur" status matches=""
+  if [[ "$cur" == *,* ]]; then
+    prefix="\${cur%,*},"
+    value="\${cur##*,}"
+  fi
+  for status in $statuses; do
+    if [[ "$status" == "$value"* ]]; then
+      matches="$matches $prefix$status"
+    fi
+  done
+  _omqueue_words "$matches"
+}
+
 _omqueue() {
   local cur prev command operation position top_level has_json=false index
   local -a logical_words
@@ -158,8 +173,12 @@ _omqueue() {
     _omqueue_job_states
     return
   fi
+  if [[ "$command $operation $prev" == "schedule list --status" ]]; then
+    _omqueue_schedule_statuses
+    return
+  fi
   case "$prev" in
-    --limit|--cursor|--concurrency-key|--idempotency-key|--recovery-key|--label)
+    --limit|--cursor|--status|--concurrency-key|--idempotency-key|--recovery-key|--label)
       return
       ;;
   esac
@@ -187,8 +206,11 @@ _omqueue() {
     "status "|"daemon run"|"startup start"|"startup restart")
       _omqueue_options "--json --help"
       ;;
-    "check "|"event catch-up"|"definition list"|"schedule list"|"startup remove")
+    "check "|"event catch-up"|"definition list"|"startup remove")
       _omqueue_options "--limit --cursor --json --help"
+      ;;
+    "schedule list")
+      _omqueue_options "--status --limit --cursor --json --help"
       ;;
     "watch ")
       _omqueue_options "--cursor --json --help"

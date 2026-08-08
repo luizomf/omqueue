@@ -215,7 +215,14 @@ export interface DefinitionRevisionsCursor {
   readonly lastRevision: number;
 }
 
-export type ScheduleStatus = "disabled" | "enabled" | "completed" | "archived";
+export const PUBLIC_SCHEDULE_LIST_STATUSES = [
+  "enabled",
+  "disabled",
+  "completed",
+] as const;
+
+export type ScheduleListStatus = (typeof PUBLIC_SCHEDULE_LIST_STATUSES)[number];
+export type ScheduleStatus = ScheduleListStatus | "archived";
 
 export type ScheduleOccurrenceMissReason =
   | "definition_disabled"
@@ -932,7 +939,11 @@ export interface QueueState {
   archiveSchedule(scheduleId: string): ScheduleArchiveResult;
   restoreSchedule(scheduleId: string): ScheduleRestoreResult;
   inspectSchedule(scheduleId: string, revision?: number): ScheduleInspectResult;
-  listSchedules(limit: number, afterScheduleId?: string): ScheduleListPage;
+  listSchedules(
+    limit: number,
+    afterScheduleId?: string,
+    statuses?: readonly ScheduleListStatus[],
+  ): ScheduleListPage;
   listScheduleRevisions(
     scheduleId: string,
     limit: number,
@@ -3421,9 +3432,16 @@ function listSchedulesStatement(database: DatabaseSync) {
       LEFT JOIN schedule_occurrences AS o
         ON o.occurrence_id = s.completion_occurrence_id
      WHERE s.archived_at IS NULL
-       AND (? IS NULL OR s.schedule_id > ?)
+       AND (
+         :status0 IS NULL OR
+         CASE
+           WHEN s.completed_at IS NOT NULL THEN 'completed'
+           ELSE s.status
+         END IN (:status0, :status1, :status2)
+       )
+       AND (:afterScheduleId IS NULL OR s.schedule_id > :afterScheduleId)
      ORDER BY s.schedule_id ASC
-     LIMIT ?
+     LIMIT :limit
   `);
 }
 
@@ -6480,7 +6498,7 @@ export function openQueueState(
       if (row === undefined) throw missingSchedule(scheduleId);
       return inspectScheduleRevisionRow(row);
     },
-    listSchedules(limit, afterScheduleId) {
+    listSchedules(limit, afterScheduleId, statuses) {
       const safeLimit = Math.min(limit, 200);
       if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
         throw new QueueDiagnosticError({
@@ -6490,11 +6508,41 @@ export function openQueueState(
           nextAction: "Use a positive integer limit between 1 and 200.",
         });
       }
-      const rows = listSchedulesSql.all(
-        afterScheduleId ?? null,
-        afterScheduleId ?? null,
-        safeLimit + 1,
-      ) as unknown as ScheduleListRow[];
+      if (statuses !== undefined && statuses.length === 0) {
+        throw new QueueDiagnosticError({
+          code: "SCHEDULE_LIST_INVALID_FILTER",
+          message: "Invalid Schedule status filter.",
+          evidence: { statusCount: 0 },
+          nextAction:
+            "Use at least one normally discoverable Schedule status, or omit the filter.",
+        });
+      }
+      const requestedStatuses = new Set(statuses);
+      if (
+        statuses?.some(
+          (status) =>
+            !(PUBLIC_SCHEDULE_LIST_STATUSES as readonly string[]).includes(
+              status,
+            ),
+        ) === true
+      ) {
+        throw new QueueDiagnosticError({
+          code: "SCHEDULE_LIST_INVALID_FILTER",
+          message: "Invalid Schedule status filter.",
+          evidence: { statusesValid: false },
+          nextAction: `Use only these normally discoverable Schedule statuses: ${PUBLIC_SCHEDULE_LIST_STATUSES.join(",")}.`,
+        });
+      }
+      const normalizedStatuses = PUBLIC_SCHEDULE_LIST_STATUSES.filter(
+        (status) => requestedStatuses.has(status),
+      );
+      const rows = listSchedulesSql.all({
+        afterScheduleId: afterScheduleId ?? null,
+        status0: normalizedStatuses[0] ?? null,
+        status1: normalizedStatuses[1] ?? null,
+        status2: normalizedStatuses[2] ?? null,
+        limit: safeLimit + 1,
+      }) as unknown as ScheduleListRow[];
       const hasMore = rows.length > safeLimit;
       if (hasMore) rows.pop();
       return {

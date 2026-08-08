@@ -483,13 +483,41 @@ Schedule evidence without per-row inspection. Human list output renders absence
 as `(unnamed)` and JSON-quotes and terminal-escapes a supplied Label; structured
 output preserves a supplied Label and omits absence.
 
+`schedule list` accepts an optional `status` string containing one exact
+lowercase token or a comma-separated set. The normally discoverable tokens, in
+canonical public order, are `enabled`, `disabled`, and `completed`; multiple
+statuses use OR semantics, and duplicate or reordered tokens normalize to that
+order before pagination. Whitespace, empty input or segments, leading or
+trailing separators, case variants, `archived`, unknown tokens, and non-string
+values fail as `PROTOCOL_REQUEST_INVALID` with the accepted tokens and repair
+action. Archived Schedules remain excluded. A valid filter with no current
+matches succeeds as an empty complete page.
+
+For example, this request discovers enabled and completed Schedules:
+
+```json
+{
+  "protocolVersion": 1,
+  "operation": "schedule list",
+  "status": "completed,enabled,enabled",
+  "limit": 50
+}
+```
+
 `schedule revisions` orders one identity's revisions numerically. Both list
-operations use a server-issued cursor bound to the effective limit, default 50,
-cap 200, `hasMore`, `nextCursor`, and exact continuation-action conventions as
-Definition lists. Schedule-list membership and current revision evidence are
-reevaluated for each page. A rich Schedule page may return fewer rows than its
-effective limit to remain inside the 2 MiB protocol frame; its cursor anchors the
-exact last returned `scheduleId`, so continuation has no gap or duplicate.
+operations use a server-issued cursor, default limit 50, cap 200, `hasMore`,
+`nextCursor`, and exact continuation-action conventions as Definition lists.
+Schedule-list filtering occurs before the page limit, and membership and current
+revision evidence are reevaluated at each request; no query snapshot is stored.
+A Schedule may therefore enter or leave a filtered traversal between pages. The
+immutable ascending `scheduleId` anchor still prevents newer identities from
+shifting continuation. A Schedule-list cursor binds the normalized complete
+status set and effective limit: reordered or duplicated equivalent sets may
+continue it, while a changed set or limit fails as `PROTOCOL_CURSOR_MISMATCH`.
+An unfiltered cursor remains bound to the omitted filter. A rich Schedule page
+may return fewer rows than its effective limit to remain inside the 2 MiB
+protocol frame; its cursor anchors the exact last returned `scheduleId`, so
+continuation has no gap or duplicate.
 
 ```sh
 omqueue schedule apply schedule.json [--json]
@@ -498,7 +526,7 @@ omqueue schedule disable <schedule-id> [--json]
 omqueue schedule archive <schedule-id> [--json]
 omqueue schedule restore <schedule-id> [--json]
 omqueue schedule inspect <schedule-id> [revision] [--json]
-omqueue schedule list [--limit 50] [--cursor <cursor>] [--json]
+omqueue schedule list [--status <status[,status...]>] [--limit 50] [--cursor <cursor>] [--json]
 omqueue schedule revisions <schedule-id> [--limit 50] [--cursor <cursor>] [--json]
 omqueue schedule export <schedule-id> [revision] [--json]
 ```

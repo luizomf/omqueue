@@ -154,6 +154,7 @@ Use bounded discovery and direct inspection for routine administration:
 
 ```sh
 omqueue schedule list --limit 25
+omqueue schedule list --status enabled,disabled --limit 25
 omqueue schedule inspect <schedule-id>
 omqueue schedule revisions <schedule-id> --limit 25
 omqueue schedule export <schedule-id> > schedule-export.json
@@ -176,10 +177,19 @@ Each `schedule list` row already contains its current safely presented Label or
 `(unnamed)`, Definition identity, status, exact `at` or `cron` timing, time zone,
 Late policy, identity timestamps, and any one-time completion Occurrence and Job
 links. Structured `--json` output preserves a present Label and omits absence.
+Use `--status` with one or more exact lowercase `enabled`, `disabled`, or
+`completed` tokens joined by commas. Multiple statuses use OR semantics;
+duplicates and input order normalize to that public order. Whitespace, empty
+segments, separators at either end, case variants, `archived`, and unknown
+values are rejected. Archived Schedules remain outside normal discovery, and a
+valid filter with no matches succeeds as an empty complete page.
+
 The bounded page excludes Trigger input, wrapper-specific command rendering, and
 computed next-fire predictions, so routine discovery does not require a separate
 `schedule inspect` request for every row. Follow the exact returned continuation
-action; a rich page may stop before its requested record limit to stay within the
+action with the same complete status set and effective limit. Each page evaluates
+current status at request time while preserving its ascending Schedule-identity
+anchor; a rich page may stop before its requested record limit to stay within the
 Queue protocol frame bound.
 
 `schedule disable` prevents future Occurrences, `schedule archive` removes the

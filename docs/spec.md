@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#116](https://github.com/luizomf/omqueue/issues/116) filters bounded
+  normally discoverable Schedule pages by one or more exact current `enabled`,
+  `disabled`, or `completed` statuses, with canonical OR-set normalization,
+  live per-page membership, and query-bound continuation.
 - [#111](https://github.com/luizomf/omqueue/issues/111) enriches bounded
   current-state Schedule discovery with each current immutable revision's
   optional Label, Definition identity, exact `at` or `cron` timing and time zone,

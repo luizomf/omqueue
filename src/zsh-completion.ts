@@ -41,6 +41,22 @@ _omqueue_zsh_job_states() {
   compadd -- "\${matches[@]}"
 }
 
+_omqueue_zsh_schedule_statuses() {
+  local prefix="" value="$words[CURRENT]" schedule_status
+  local -a statuses matches
+  statuses=(enabled disabled completed)
+  if [[ "$value" == *,* ]]; then
+    prefix="\${value%,*},"
+    value="\${value##*,}"
+  fi
+  for schedule_status in "\${statuses[@]}"; do
+    if [[ "$schedule_status" == "$value"* ]]; then
+      matches+=("$prefix$schedule_status")
+    fi
+  done
+  compadd -- "\${matches[@]}"
+}
+
 _omqueue_zsh() {
   local cur prev command operation top_level word
   local -i index position
@@ -149,8 +165,12 @@ _omqueue_zsh() {
     _omqueue_zsh_job_states
     return
   fi
+  if [[ "$command $operation $prev" == "schedule list --status" ]]; then
+    _omqueue_zsh_schedule_statuses
+    return
+  fi
   case "$prev" in
-    --limit|--cursor|--concurrency-key|--idempotency-key|--recovery-key|--label)
+    --limit|--cursor|--status|--concurrency-key|--idempotency-key|--recovery-key|--label)
       return
       ;;
   esac
@@ -178,8 +198,11 @@ _omqueue_zsh() {
     "status "|"daemon run"|"startup start"|"startup restart")
       _omqueue_zsh_options "--json --help"
       ;;
-    "check "|"event catch-up"|"definition list"|"schedule list"|"startup remove")
+    "check "|"event catch-up"|"definition list"|"startup remove")
       _omqueue_zsh_options "--limit --cursor --json --help"
+      ;;
+    "schedule list")
+      _omqueue_zsh_options "--status --limit --cursor --json --help"
       ;;
     "watch ")
       _omqueue_zsh_options "--cursor --json --help"

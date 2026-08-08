@@ -228,6 +228,10 @@ exit 93
       "omqueue job list --state ",
     );
     assert.equal(
+      await complete("omqueue schedule list --sta"),
+      "omqueue schedule list --status ",
+    );
+    assert.equal(
       await complete("omqueue output read artifact --ra"),
       "omqueue output read artifact --raw ",
     );
@@ -246,6 +250,14 @@ exit 93
     assert.equal(
       await complete("omqueue job list --state queued,cancel_r"),
       "omqueue job list --state queued,cancel_requested ",
+    );
+    assert.equal(
+      await complete("omqueue schedule list --status ena"),
+      "omqueue schedule list --status enabled ",
+    );
+    assert.equal(
+      await complete("omqueue schedule list --status enabled,c"),
+      "omqueue schedule list --status enabled,completed ",
     );
     assert.equal(
       await complete("omqueue completion z"),
