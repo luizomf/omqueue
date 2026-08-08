@@ -756,6 +756,9 @@ test("schema v16 late evidence gains readable retained metadata and later collec
   const version16 = new DatabaseSync(domain.databasePath);
   try {
     version16.exec(`
+      DROP TRIGGER jobs_label_immutable;
+      ALTER TABLE jobs DROP COLUMN label;
+      DELETE FROM omqueue_schema_migrations WHERE version = 26;
       ALTER TABLE schedule_revisions DROP COLUMN label;
       DELETE FROM omqueue_schema_migrations WHERE version = 25;
       DELETE FROM omqueue_schema_migrations WHERE version = 24;

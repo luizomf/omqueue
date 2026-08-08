@@ -401,6 +401,9 @@ test("trigger help explains asynchronous acceptance and safe Idempotency", async
   assert.match(normalized, /Stable Definition identity/u);
   assert.match(normalized, /One strict UTF-8 JSON Trigger-input document/u);
   assert.match(normalized, /Required caller-chosen Idempotency key/u);
+  assert.match(normalized, /Optional immutable Job Label/u);
+  assert.match(normalized, /nonblank well-formed Unicode/u);
+  assert.match(normalized, /at most 256 UTF-8 bytes/u);
   assert.match(normalized, /validation findings, not Jobs/u);
   assert.match(normalized, /50 findings or 64 KiB/u);
   assert.match(normalized, /capped at 200 findings/u);
@@ -421,7 +424,7 @@ test("trigger help explains asynchronous acceptance and safe Idempotency", async
   assert.match(normalized, /selected Definition revision's limit/u);
   assert.match(
     normalized,
-    /same Definition and canonical input returns the original/u,
+    /same Definition, canonical input, and exact Label absence or value returns the original/u,
   );
   assert.match(normalized, /different request conflicts/u);
   assert.match(normalized, /new key for each intentional new execution/u);
@@ -444,7 +447,9 @@ test("Job recovery and Output help explains observation and safety scope", async
     ],
     "job inspect": [
       /Stable Job identity/u,
-      /compact Job summary, captured Definition revision and snapshot hashes/u,
+      /compact Job summary, exact immutable Label when present/u,
+      /captured Definition revision and snapshot hashes/u,
+      /unnamed.*JSON omits an absent Label/u,
       /immutable Attempt outcomes/u,
       /first 2 KiB and last 6 KiB/u,
       /does not read SQLite, artifact files, or process state/u,

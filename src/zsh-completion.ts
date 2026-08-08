@@ -150,7 +150,7 @@ _omqueue_zsh() {
     return
   fi
   case "$prev" in
-    --limit|--cursor|--concurrency-key|--idempotency-key|--recovery-key)
+    --limit|--cursor|--concurrency-key|--idempotency-key|--recovery-key|--label)
       return
       ;;
   esac
@@ -197,7 +197,7 @@ _omqueue_zsh() {
       _omqueue_zsh_options "--json --help"
       ;;
     "trigger "*)
-      _omqueue_zsh_options "--idempotency-key --limit --cursor --json --help"
+      _omqueue_zsh_options "--idempotency-key --label --limit --cursor --json --help"
       ;;
     "job list")
       _omqueue_zsh_options "--state --concurrency-key --limit --cursor --json --help"

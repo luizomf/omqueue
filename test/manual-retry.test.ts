@@ -138,8 +138,9 @@ function submit(
   fixture: DomainFixture,
   definitionId: string,
   key: string,
+  label?: string,
 ): DurableJob {
-  const admission = fixture.state.triggerJob(definitionId, key, null);
+  const admission = fixture.state.triggerJob(definitionId, key, null, label);
   assert.equal(admission.kind, "accepted");
   assert.ok(admission.kind === "accepted");
   return admission.job;
@@ -213,9 +214,11 @@ test("Manual Retry preserves exhausted automatic history and grants one explicit
   });
 
   const definitionId = applyDefinition(fixture, 2);
-  const job = submit(fixture, definitionId, "manual-retry-source");
+  const label = "Manual Retry source";
+  const job = submit(fixture, definitionId, "manual-retry-source", label);
   const exhausted = await exhaustAutomaticBudget(fixture, job, 2);
   assert.equal(exhausted.job.state, "failed");
+  assert.equal(exhausted.job.label, label);
   assert.equal(exhausted.deadLetter, true);
   const priorAttempts = structuredClone(exhausted.attempts);
   const priorAutomaticRetries = structuredClone(exhausted.automaticRetries);
@@ -246,6 +249,7 @@ test("Manual Retry preserves exhausted automatic history and grants one explicit
   );
   assert.equal(accepted.changed, true);
   assert.equal(accepted.job.state, "queued");
+  assert.equal(accepted.job.label, label);
   assert.equal(accepted.manualRetry.attemptNumber, 3);
   assert.equal(accepted.manualRetry.claimedAt, null);
   const replay = fixture.state.retryJob(
@@ -291,6 +295,7 @@ test("Manual Retry preserves exhausted automatic history and grants one explicit
   assert.equal(secondAttempt.attemptId, second.manualRetry.attemptId);
   await finalizeFailure(fixture, secondAttempt);
   const final = fixture.state.inspectJob(job.jobId);
+  assert.equal(final.job.label, label);
   assert.equal(final.attempts.length, 4);
   assert.equal(final.manualRetries.length, 2);
   assert.deepEqual(final.attempts.slice(0, 2), priorAttempts);
@@ -1037,6 +1042,9 @@ test("schema 21 migration preserves populated current history and adds empty dur
 
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    DROP TRIGGER jobs_label_immutable;
+    ALTER TABLE jobs DROP COLUMN label;
+    DELETE FROM omqueue_schema_migrations WHERE version = 26;
     ALTER TABLE schedule_revisions DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 25;
     DELETE FROM omqueue_schema_migrations WHERE version = 24;
@@ -1096,6 +1104,9 @@ test("failed schema 21 Manual Retry migration rolls back its complete binding sc
   t.after(async () => rm(fixture.root, { recursive: true, force: true }));
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    DROP TRIGGER jobs_label_immutable;
+    ALTER TABLE jobs DROP COLUMN label;
+    DELETE FROM omqueue_schema_migrations WHERE version = 26;
     ALTER TABLE schedule_revisions DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 25;
     DELETE FROM omqueue_schema_migrations WHERE version = 24;

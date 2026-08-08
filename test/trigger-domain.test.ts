@@ -337,6 +337,184 @@ test("SQLite Trigger admission binds one immutable Job and replays it across Def
   }
 });
 
+test("manual Job Labels validate before mutation, bind exact replay, and survive every Job state and restart", async (t) => {
+  const domain = await createDomain();
+  let state = domain.state;
+  t.after(async () => {
+    state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const created = state.applyDefinition(definitionDocument());
+  state.enableDefinition(created.definitionId);
+  const input = { count: 1, nested: { a: 1, b: 2 } };
+  for (const [index, label] of [
+    null,
+    "",
+    " \t\n",
+    "\u0085",
+    "\uFEFF",
+    "contains\0null",
+    "\ud800",
+    "é".repeat(129),
+  ].entries()) {
+    assert.throws(
+      () =>
+        state.triggerJob(
+          created.definitionId,
+          `invalid-label-${index}`,
+          input,
+          label as string,
+        ),
+      (error: unknown) =>
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "TRIGGER_LABEL_INVALID" &&
+        error.diagnostic.evidence.path === "/label",
+    );
+  }
+  assert.deepEqual(durableCounts(domain.databasePath), {
+    jobs: 0,
+    bindings: 0,
+    queuedEvents: 0,
+  });
+
+  const label = '  Café "manual" e\u0301\n  ';
+  const accepted = state.triggerJob(
+    created.definitionId,
+    "labeled-request",
+    input,
+    label,
+  );
+  assert.equal(accepted.kind, "accepted");
+  if (accepted.kind !== "accepted") assert.fail("expected accepted Trigger");
+  assert.equal(accepted.job.label, label);
+  assert.equal(state.inspectJob(accepted.job.jobId).job.label, label);
+
+  assert.deepEqual(
+    state.triggerJob(
+      created.definitionId,
+      "labeled-request",
+      { nested: { b: 2, a: 1 }, count: 1 },
+      label,
+    ),
+    accepted,
+  );
+  for (const changedLabel of [undefined, `${label}!`]) {
+    assert.throws(
+      () =>
+        state.triggerJob(
+          created.definitionId,
+          "labeled-request",
+          input,
+          changedLabel,
+        ),
+      (error: unknown) =>
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "IDEMPOTENCY_CONFLICT" &&
+        error.diagnostic.evidence.originalJobId === accepted.job.jobId,
+    );
+  }
+
+  const duplicate = state.triggerJob(
+    created.definitionId,
+    "duplicate-label-request",
+    { count: 2, nested: { a: 2, b: 2 } },
+    label,
+  );
+  assert.equal(duplicate.kind, "accepted");
+  if (duplicate.kind !== "accepted") assert.fail("expected accepted Trigger");
+  assert.notEqual(duplicate.job.jobId, accepted.job.jobId);
+  assert.equal(duplicate.job.label, label);
+
+  const unlabeled = state.triggerJob(
+    created.definitionId,
+    "unlabeled-request",
+    { count: 3, nested: { a: 3, b: 3 } },
+  );
+  assert.equal(unlabeled.kind, "accepted");
+  if (unlabeled.kind !== "accepted") assert.fail("expected accepted Trigger");
+  assert.equal(Object.hasOwn(unlabeled.job, "label"), false);
+
+  const boundaryLabel = "é".repeat(128);
+  const states = [
+    "queued",
+    "running",
+    "retry_wait",
+    "succeeded",
+    "failed",
+    "cancel_requested",
+    "cancelled",
+    "unknown",
+  ] as const;
+  const stateJobs = states.map((jobState, index) => {
+    const admission = state.triggerJob(
+      created.definitionId,
+      `lifecycle-label-${jobState}`,
+      { count: index + 10, nested: { a: index, b: index } },
+      boundaryLabel,
+    );
+    assert.equal(admission.kind, "accepted");
+    if (admission.kind !== "accepted") assert.fail("expected accepted Trigger");
+    return { jobId: admission.job.jobId, jobState };
+  });
+  const fixture = new DatabaseSync(domain.databasePath);
+  try {
+    for (const { jobId, jobState } of stateJobs) {
+      fixture
+        .prepare("UPDATE jobs SET state = ? WHERE job_id = ?")
+        .run(jobState, jobId);
+    }
+    assert.throws(
+      () =>
+        fixture
+          .prepare("UPDATE jobs SET label = 'renamed' WHERE job_id = ?")
+          .run(accepted.job.jobId),
+      /Job Label is immutable/u,
+    );
+    const eventDetails = fixture
+      .prepare(
+        "SELECT details_json FROM queue_events WHERE event_code = 'JOB_QUEUED'",
+      )
+      .all() as unknown as readonly { readonly details_json: string }[];
+    assert.ok(
+      eventDetails.every(
+        ({ details_json }) =>
+          !Object.hasOwn(JSON.parse(details_json) as object, "label"),
+      ),
+    );
+  } finally {
+    fixture.close();
+  }
+  for (const { jobId, jobState } of stateJobs) {
+    const inspected = state.inspectJob(jobId).job;
+    assert.equal(inspected.state, jobState);
+    assert.equal(inspected.label, boundaryLabel);
+  }
+
+  state.applyDefinition(
+    definitionDocument({
+      definitionId: created.definitionId,
+      baseRevision: 1,
+      arguments: ["revision-2"],
+    }),
+  );
+  assert.deepEqual(
+    state.triggerJob(created.definitionId, "labeled-request", input, label),
+    accepted,
+  );
+
+  state.close();
+  state = openQueueState(domain.databasePath, {
+    hostConfiguration: cloneHostConfiguration(),
+    hostConfigurationFile: join(domain.root, "config.json"),
+  });
+  assert.equal(state.inspectJob(accepted.job.jobId).job.label, label);
+  assert.equal(
+    Object.hasOwn(state.inspectJob(unlabeled.job.jobId).job, "label"),
+    false,
+  );
+});
+
 test("disabling a Definition preserves accepted Jobs and appends one convergent lifecycle event", async (t) => {
   const domain = await createDomain();
   t.after(async () => {

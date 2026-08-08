@@ -240,6 +240,7 @@ test("loaded Bash completion stays static while completing grammar, values, and 
       4,
     );
     assert.ok(triggerOptions.includes("--idempotency-key"));
+    assert.ok(triggerOptions.includes("--label"));
     assert.equal(triggerOptions.includes("--recovery-key"), false);
 
     const states = await complete(["omqueue", "job", "list", "--state", ""], 4);

@@ -15,6 +15,7 @@ import {
   type QueueDiagnostic,
 } from "./diagnostic.js";
 import { locateXdgRoots } from "./host-config.js";
+import { labelValidationFailure } from "./label.js";
 import {
   buildDefinitionProtectionPage,
   pageDefinitionProtectionFindingLimit,
@@ -421,6 +422,7 @@ interface ProtocolTriggerRequest {
   readonly definitionId: string;
   readonly idempotencyKey: string;
   readonly input: unknown;
+  readonly label?: string;
   readonly limit?: number;
   readonly cursor?: string;
 }
@@ -660,6 +662,7 @@ interface TriggerValidationCursorPayload {
   readonly definitionId: string;
   readonly idempotencyKeyHash: string;
   readonly inputHash: string;
+  readonly labelHash?: string;
   readonly definitionRevision: number;
   readonly limit: number;
   readonly offset: number;
@@ -2147,6 +2150,7 @@ function assertTriggerValidationCursor(
   definitionId: string,
   idempotencyKeyHash: string,
   inputHash: string,
+  labelHash: string | undefined,
   limit: number,
 ): TriggerValidationCursorPayload {
   const cursor = decodeCursor(cursorText);
@@ -2170,6 +2174,7 @@ function assertTriggerValidationCursor(
     cursor.definitionId !== definitionId ||
     cursor.idempotencyKeyHash !== idempotencyKeyHash ||
     cursor.inputHash !== inputHash ||
+    cursor.labelHash !== labelHash ||
     cursor.limit !== limit
   ) {
     throw requestError(
@@ -2177,7 +2182,7 @@ function assertTriggerValidationCursor(
         "PROTOCOL_CURSOR_MISMATCH",
         "Queue cursor does not match the current Trigger validation query.",
         { path: "/cursor" },
-        "Repeat the exact Definition, Idempotency key, Trigger input, and limit that produced this cursor.",
+        "Repeat the exact Definition, Idempotency key, Trigger input, Label, and limit that produced this cursor.",
       ),
       undefined,
     );
@@ -2207,6 +2212,7 @@ function assertTriggerValidationCursor(
     definitionId,
     idempotencyKeyHash,
     inputHash,
+    ...(labelHash === undefined ? {} : { labelHash }),
     definitionRevision: cursor.definitionRevision as number,
     limit,
     offset: cursor.offset as number,
@@ -2707,6 +2713,7 @@ function parseTriggerRequest(
       "definitionId",
       "idempotencyKey",
       "input",
+      "label",
       "limit",
       "cursor",
     ],
@@ -2735,6 +2742,20 @@ function parseTriggerRequest(
       requestId,
     );
   }
+  const label = Object.hasOwn(parsed, "label") ? parsed.label : undefined;
+  const labelFailure =
+    label === undefined ? undefined : labelValidationFailure(label);
+  if (labelFailure !== undefined) {
+    throw requestError(
+      protocolError(
+        "TRIGGER_LABEL_INVALID",
+        "Manual Trigger Label is invalid.",
+        { path: "/label", reason: labelFailure.reason },
+        "Set '/label' to nonblank well-formed Unicode without null bytes and at most 256 UTF-8 bytes, or omit it, then retry the Trigger.",
+      ),
+      requestId,
+    );
+  }
   if (!Object.hasOwn(parsed, "input")) {
     throw requestError(
       protocolError(
@@ -2752,6 +2773,7 @@ function parseTriggerRequest(
   );
   const idempotencyKeyHash = hashUtf8(parsed.idempotencyKey);
   const inputHash = hashUtf8(canonicalJson(parsed.input));
+  const labelHash = label === undefined ? undefined : hashUtf8(label as string);
   const canonicalCursor = (() => {
     if (!Object.hasOwn(parsed, "cursor")) return undefined;
     if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
@@ -2771,6 +2793,7 @@ function parseTriggerRequest(
         definitionId,
         idempotencyKeyHash,
         inputHash,
+        labelHash,
         limit,
       ),
     );
@@ -2782,6 +2805,7 @@ function parseTriggerRequest(
     definitionId,
     idempotencyKey: parsed.idempotencyKey,
     input: parsed.input,
+    ...(label === undefined ? {} : { label: label as string }),
     limit,
     ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
     ...(requestId === undefined ? {} : { requestId }),
@@ -3381,7 +3405,7 @@ function triggerValidationContinuationAction(
   if (nextCursor === undefined) {
     return "No further Trigger validation page is available; this result is complete.";
   }
-  return `Repeat the same Trigger request with unchanged definitionId, idempotencyKey, and input, setting limit=${limit} and cursor=${JSON.stringify(nextCursor)} to fetch the next validation page.`;
+  return `Repeat the same Trigger request with unchanged definitionId, idempotencyKey, input, and Label, setting limit=${limit} and cursor=${JSON.stringify(nextCursor)} to fetch the next validation page.`;
 }
 
 function definitionProtectionContinuationAction(
@@ -4284,6 +4308,7 @@ async function dispatchOrdinaryRequest(
       request.definitionId,
       request.idempotencyKey,
       request.input,
+      request.label,
       cursorPayload === undefined
         ? undefined
         : {
@@ -4309,6 +4334,9 @@ async function dispatchOrdinaryRequest(
             definitionId: request.definitionId,
             idempotencyKeyHash: hashUtf8(request.idempotencyKey),
             inputHash: hashUtf8(canonicalJson(request.input)),
+            ...(request.label === undefined
+              ? {}
+              : { labelHash: hashUtf8(request.label) }),
             definitionRevision: admission.evaluation.definitionRevision,
             limit,
             offset: nextOffset,
@@ -5722,6 +5750,8 @@ function isDurableJob(value: unknown): value is DurableJob {
     typeof value.definitionId !== "string" ||
     value.definitionId.length === 0 ||
     !isPositiveSafeInteger(value.definitionRevision) ||
+    (value.label !== undefined &&
+      labelValidationFailure(value.label) !== undefined) ||
     !isJobState(value.state) ||
     !isExactUtcInstant(value.createdAt) ||
     !isExactUtcInstant(value.queuedAt) ||
@@ -7064,6 +7094,7 @@ export async function requestQueueTrigger(
   input: unknown,
   limit?: number,
   cursor?: string,
+  label?: string,
 ): Promise<DurableJob> {
   return requestWithShape<DurableJob>(
     env,
@@ -7073,6 +7104,7 @@ export async function requestQueueTrigger(
       definitionId,
       idempotencyKey,
       input,
+      ...(label === undefined ? {} : { label }),
       ...(limit === undefined ? {} : { limit }),
       ...(cursor === undefined ? {} : { cursor }),
     },

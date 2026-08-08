@@ -236,6 +236,10 @@ exit 93
       "omqueue trigger definition-id trigger.json --idempotency-key ",
     );
     assert.equal(
+      await complete("omqueue trigger definition-id trigger.json --lab"),
+      "omqueue trigger definition-id trigger.json --label ",
+    );
+    assert.equal(
       await complete("omqueue job list --state retry_w"),
       "omqueue job list --state retry_wait ",
     );

@@ -36,13 +36,13 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 25 and the oldest supported existing baseline is
+The current schema version is 26 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
 16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, 22-to-23,
-23-to-24, and 24-to-25 steps. Existing supported databases are upgraded to
-version 25 in one transaction and gain
+23-to-24, 24-to-25, and 25-to-26 steps. Existing supported databases are
+upgraded to version 26 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -100,8 +100,11 @@ admitting immutable `overlap_skipped` Occurrences with direct blocking Job
 state and optional unresolved Execution-hold identity. The 24-to-25 step adds
 nullable Label storage to immutable Schedule revisions. Every existing revision
 remains unlabeled through SQL `NULL`; the migration rewrites neither its content
-hash nor its timing, lifecycle, Occurrence, Job, or Queue-event history. A
-database already at version 25 is opened idempotently without another migration
+hash nor its timing, lifecycle, Occurrence, Job, or Queue-event history. The
+25-to-26 step adds nullable immutable Label storage to Jobs. Existing Jobs and
+Trigger Idempotency bindings remain unlabeled through SQL `NULL`; no Job
+snapshot, binding, lifecycle state, Attempt, or Queue event is rewritten. A
+database already at version 26 is opened idempotently without another migration
 or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
@@ -114,7 +117,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 25 fails before backup rotation, writable database
+A schema newer than version 26 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -515,7 +518,9 @@ revision and the loaded effective input-byte ceiling. Revalidation records
 `trigger_input_invalid` or `trigger_input_too_large` without a Job. Every fired
 Job snapshots that current Definition revision and Trigger input, and directly
 identifies its Schedule revision, Occurrence, scheduled instant, and lateness.
-Schedule-originated Jobs do not use the manual Trigger Idempotency-key namespace.
+Schedule-originated Jobs do not use the manual Trigger Idempotency-key namespace
+and remain unlabeled in this delivery; copying a Schedule revision Label into its
+Job is a separate delivery.
 
 `schedule inspect` and `schedule list` expose `status: "completed"` plus a
 `completion` object containing the exact completion instant and direct
@@ -594,6 +599,7 @@ Dispatch or command completion:
   "operation": "trigger",
   "definitionId": "7bc075d8-f958-42b0-b879-8f852ef86f67",
   "idempotencyKey": "caller-operation-2026-08-01",
+  "label": "Build the example",
   "input": {
     "subject": "example"
   },
@@ -603,14 +609,20 @@ Dispatch or command completion:
 
 `definitionId`, `idempotencyKey`, and `input` are required. `input` may be any
 JSON value, including explicit `null` and values nested more deeply than the
-JavaScript call stack. The Idempotency key is a non-empty, well-formed Unicode
-caller string without unpaired surrogate code units and uses one
-installation-wide manual-Trigger namespace. Its first successful use atomically
-binds the stable Definition identity, canonical Trigger input, and new Job. Concurrent or later reuse with the same identity and canonical input
+JavaScript call stack. The optional top-level `label` must be a nonblank,
+well-formed Unicode string without null bytes and at most 256 UTF-8 bytes.
+`TRIGGER_LABEL_INVALID` rejects explicit `null`, malformed Unicode, null bytes,
+blank text including U+0085 or U+FEFF, and oversized text before mutation.
+Accepted Label text is preserved exactly without trimming or normalization.
+The Idempotency key is a non-empty, well-formed Unicode caller string without
+unpaired surrogate code units and uses one installation-wide manual-Trigger
+namespace. Its first successful use atomically binds the stable Definition
+identity, canonical Trigger input, Label absence or exact value, and new Job.
+Concurrent or later reuse with the same identity, canonical input, and Label
 returns that Job, even after later Definition revisions. Reuse for another
-Definition or canonical input fails with `IDEMPOTENCY_CONFLICT` and identifies
-the original Job without creating a Job, binding, or Queue event. A rejected
-Trigger does not consume its key.
+Definition, canonical input, or Label fails with `IDEMPOTENCY_CONFLICT` and
+identifies the original Job without creating a Job, binding, or Queue event. A
+rejected Trigger does not consume its key.
 
 OMQueue canonical JSON has these deterministic rules:
 
@@ -641,8 +653,9 @@ Diagnostic page with complete counts and bounded findings. Findings identify
 input path, schema path, keyword, and a correction action without copying input
 values. Pages default to 50 findings, cap requested counts at 200, and remain
 within 64 KiB. Continue by repeating the exact rejected Trigger with unchanged
-Definition, Idempotency key, input, and effective `limit`, adding the returned
-`cursor`. A changed request fails with `PROTOCOL_CURSOR_MISMATCH`; a changed
+Definition, Idempotency key, input, Label absence or exact value, and effective
+`limit`, adding the returned `cursor`. A changed request fails with
+`PROTOCOL_CURSOR_MISMATCH`; a changed
 selected Definition revision or validation source fails with
 `PROTOCOL_CURSOR_STALE` rather than mixing evaluations. Exceptionally long paths
 that cannot fit exactly carry the byte length and SHA-256 locator of the path
@@ -653,22 +666,29 @@ The durable Job stores the complete canonical Trigger input and complete
 canonical selected Definition configuration independently of later Definition
 edits. The compact Trigger response contains `jobId`, `definitionId`,
 `definitionRevision`, state, exact creation and queue timestamps, canonical
-input byte count, Trigger-input SHA-256, and Definition-snapshot SHA-256. It does
-not expose SQLite as a client API and remains bounded even when the stored schema
-and input are large.
+input byte count, Trigger-input SHA-256, and Definition-snapshot SHA-256. It
+also includes the exact accepted `label` when present and omits the field when
+absent. The immutable Label remains attached through Definition edits, Retry,
+Cancellation, recovery, daemon restart, and every Job lifecycle state. It does
+not enter Queue events or any scheduling, Dispatch, Concurrency, readiness,
+authorization, or Command execution decision. The response does not expose
+SQLite as a client API and remains bounded even when the stored schema and input
+are large.
 
 The CLI reads one strict UTF-8 JSON input document and exposes the same request:
 
 ```sh
 omqueue trigger <definition-id> <input.json> \
-  --idempotency-key <key> [--limit 50] [--cursor <cursor>] [--json]
+  --idempotency-key <key> [--label <text>] \
+  [--limit 50] [--cursor <cursor>] [--json]
 ```
 
 Duplicate object fields in the input document fail as
 `TRIGGER_INPUT_MALFORMED`. Human and JSON output contain the same Job identity,
-revision, state, and timestamp evidence; validation errors expose the same page
-and continuation cursor. The command never opens a pager and does not wait for
-execution.
+revision, state, timestamp, and Label evidence; human output renders `(unnamed)`
+for absence and safely JSON-quotes supplied text. Structured output omits an
+absent Label. Validation errors expose the same page and continuation cursor.
+The command never opens a pager and does not wait for execution.
 
 ## Bounded current-state Job discovery
 

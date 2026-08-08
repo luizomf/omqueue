@@ -90,12 +90,18 @@ Submit a manual Trigger with a caller-chosen Idempotency key:
 
 ```sh
 omqueue trigger <definition-id> ./input.json \
-  --idempotency-key <caller-key>
+  --idempotency-key <caller-key> [--label <text>]
 ```
 
 Successful submission returns after durable Job acceptance; it does not wait for
-execution. Preserve the key when retrying the same submission, and use a new key
-for an intentional new execution.
+execution. `--label` optionally records immutable presentation text on the Job.
+A supplied Label must contain non-whitespace well-formed Unicode, contain no null
+byte, and fit within 256 UTF-8 bytes; accepted text is preserved exactly. Preserve
+the key, input, and exact Label absence or value when retrying the same
+submission. A Label-only change under the same key conflicts; use a new key for
+an intentional new execution. Structured Trigger and Job inspection output omit
+an absent Label and preserve a present Label. Human output shows `(unnamed)` for
+absence and safely quotes supplied text.
 
 List a bounded page of current Jobs, optionally filtering by public state or the
 captured Concurrency key, then inspect one Job's structured evidence:

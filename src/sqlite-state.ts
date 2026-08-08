@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 25;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 26;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1754,6 +1754,28 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
         );
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (25, 24);
+      `);
+    },
+  },
+  {
+    fromVersion: 25,
+    toVersion: 26,
+    purpose: "retain optional immutable Labels on manually Triggered Jobs",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE jobs ADD COLUMN label TEXT CHECK (
+          label IS NULL OR (
+            length(CAST(label AS BLOB)) BETWEEN 1 AND 256 AND
+            instr(label, char(0)) = 0
+          )
+        );
+        CREATE TRIGGER jobs_label_immutable
+          BEFORE UPDATE OF label ON jobs
+          BEGIN
+            SELECT RAISE(ABORT, 'Job Label is immutable');
+          END;
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (26, 25);
       `);
     },
   },
