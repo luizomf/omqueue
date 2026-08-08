@@ -160,8 +160,12 @@ contain no null byte, and fit within 256 UTF-8 bytes. Accepted text is preserved
 exactly. Change it through an ordinary immutable revision; remove it by omitting
 `label` from the next apply document. Human inspection shows `(unnamed)` when it
 is absent and safely quotes supplied text. Structured inspection and export omit
-an absent Label and preserve a present Label exactly. Stable Schedule identities,
-not Labels, remain authoritative for every operation.
+an absent Label and preserve a present Label exactly. Each fired Occurrence
+copies the exact Label or absence from its recorded immutable Schedule revision
+into the resulting Job. Later Schedule Label changes or removal affect only
+future Occurrences; accepted Jobs keep their Label through Retry, Cancellation,
+recovery, and daemon restart. Stable Schedule identities, not Labels, remain
+authoritative for every operation.
 
 `schedule disable` prevents future Occurrences, `schedule archive` removes the
 Schedule from normal discovery while preserving history, and `schedule restore`

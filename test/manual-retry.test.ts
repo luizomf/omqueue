@@ -206,6 +206,78 @@ function assertCode(code: string): (error: unknown) => boolean {
     isQueueDiagnosticError(error) && error.diagnostic.code === code;
 }
 
+test("Schedule-produced Job Label survives automatic Retry, Manual Retry, and later Definition revisions", async (t) => {
+  const fixture = await createDomain();
+  t.after(async () => {
+    fixture.state.close();
+    await rm(fixture.root, { recursive: true, force: true });
+  });
+
+  const definitionId = applyDefinition(fixture, 2);
+  const label = '  Scheduled "recovery" e\u0301  ';
+  const scheduledAt = new Date(
+    Math.floor(fixture.clock.now().getTime() / 60_000) * 60_000,
+  ).toISOString();
+  const schedule = fixture.state.applySchedule({
+    label,
+    definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    at: scheduledAt,
+    latePolicy: "fire_once",
+  });
+  fixture.state.enableSchedule(schedule.scheduleId);
+  const accounting = fixture.state.accountDueSchedules();
+  assert.equal(accounting.length, 1);
+  const job = accounting[0]?.job;
+  assert.ok(job !== undefined);
+  assert.equal(job.label, label);
+
+  const exhausted = await exhaustAutomaticBudget(fixture, job, 2);
+  assert.equal(exhausted.job.state, "failed");
+  assert.equal(exhausted.job.label, label);
+  assert.equal(exhausted.attempts.length, 2);
+
+  fixture.state.applyDefinition(
+    parseDefinitionApplyPayload({
+      definitionId,
+      baseRevision: 1,
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: fixture.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 2 },
+    }),
+  );
+
+  const recovery = fixture.state.retryJob(
+    job.jobId,
+    "schedule-label-recovery",
+    false,
+  );
+  assert.equal(recovery.job.state, "queued");
+  assert.equal(recovery.job.label, label);
+  const manualAttempt = fixture.state.claimNextQueuedJob();
+  assert.ok(manualAttempt !== undefined);
+  assert.deepEqual(manualAttempt.command.arguments, ["-e", "process.exit(7)"]);
+  assert.equal(manualAttempt.canonicalTriggerInput, "null");
+  await finalizeFailure(fixture, manualAttempt);
+  assert.equal(fixture.state.inspectJob(job.jobId).job.label, label);
+  assert.ok(
+    fixture.state
+      .catchUpEvents(200)
+      .events.filter((event) => event.jobId === job.jobId)
+      .every((event) => !Object.hasOwn(event.details, "label")),
+  );
+});
+
 test("Manual Retry preserves exhausted automatic history and grants one explicit Attempt per fresh Recovery key", async (t) => {
   const fixture = await createDomain();
   t.after(async () => {

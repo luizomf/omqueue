@@ -730,11 +730,8 @@ test("Schedule Labels use immutable revision semantics without entering Queue me
   );
   const scheduledJob = accounted[0]?.job;
   assert.ok(scheduledJob !== undefined);
-  assert.equal(Object.hasOwn(scheduledJob, "label"), false);
-  assert.equal(
-    Object.hasOwn(domain.state.inspectJob(scheduledJob.jobId).job, "label"),
-    false,
-  );
+  assert.equal(scheduledJob.label, label);
+  assert.equal(domain.state.inspectJob(scheduledJob.jobId).job.label, label);
   assert.deepEqual(scheduledJob.origin, {
     kind: "schedule",
     scheduleId: created.scheduleId,
@@ -763,6 +760,23 @@ test("Schedule Labels use immutable revision semantics without entering Queue me
     domain.state.inspectSchedule(created.scheduleId, 2).label,
     label,
   );
+  assert.equal(domain.state.inspectJob(scheduledJob.jobId).job.label, label);
+
+  const cancelled = domain.state.requestCancellation(scheduledJob.jobId);
+  assert.equal(cancelled.job.state, "cancelled");
+  assert.equal(cancelled.job.label, label);
+  clock.set("2026-08-02T12:30:30.000Z");
+  const unlabeledAccounting = domain.state.accountDueSchedules();
+  assert.equal(unlabeledAccounting.length, 1);
+  assert.equal(unlabeledAccounting[0]?.occurrence.scheduleRevision, 3);
+  const unlabeledJob = unlabeledAccounting[0]?.job;
+  assert.ok(unlabeledJob !== undefined);
+  assert.equal(Object.hasOwn(unlabeledJob, "label"), false);
+  assert.equal(
+    Object.hasOwn(domain.state.inspectJob(unlabeledJob.jobId).job, "label"),
+    false,
+  );
+  assert.equal(domain.state.inspectJob(scheduledJob.jobId).job.label, label);
 
   const reverted = domain.state.applySchedule({
     scheduleId: created.scheduleId,
@@ -1004,7 +1018,9 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
 
   const definition = state.applyDefinition(definitionDocument());
   state.enableDefinition(definition.definitionId);
+  const label = "Restart-safe Schedule Job";
   const schedule = state.applySchedule({
+    label,
     definitionId: definition.definitionId,
     triggerInput: { count: 1 },
     timeZone: "America/Sao_Paulo",
@@ -1060,6 +1076,7 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
   assert.equal(accounted.occurrence.scheduledAt, "2026-08-01T12:30:00.000Z");
   assert.equal(accounted.occurrence.latenessMs, 0);
   assert.equal(accounted.job.definitionRevision, 2);
+  assert.equal(accounted.job.label, label);
   assert.deepEqual(accounted.job.origin, {
     kind: "schedule",
     scheduleId: schedule.scheduleId,
@@ -1105,6 +1122,7 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
   );
   assert.deepEqual(state.accountDueSchedules(), []);
   assert.deepEqual(counts(domain.databasePath), beforeRestart);
+  assert.equal(state.inspectJob(accounted.job.jobId).job.label, label);
 
   const mutationProbe = new DatabaseSync(domain.databasePath);
   try {
@@ -1554,6 +1572,7 @@ test("Schedule catch-up accounts every due instant and fire_once creates only th
   domain.state.enableDefinition(definition.definitionId);
   const create = (latePolicy: "skip" | "fire_once") => {
     const schedule = domain.state.applySchedule({
+      label: `Late ${latePolicy}`,
       definitionId: definition.definitionId,
       triggerInput: { count: 1 },
       timeZone: "UTC",
@@ -1603,6 +1622,7 @@ test("Schedule catch-up accounts every due instant and fire_once creates only th
     fireOnceDecisions.filter(({ job }) => job !== undefined).length,
     1,
   );
+  assert.equal(fireOnceDecisions[2]?.job?.label, "Late fire_once");
   assert.equal(counts(domain.databasePath).occurrences, 6);
   assert.equal(counts(domain.databasePath).jobs, 1);
   const database = new DatabaseSync(domain.databasePath, { readOnly: true });
