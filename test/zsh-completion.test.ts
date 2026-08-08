@@ -235,6 +235,10 @@ exit 93
       await complete("omqueue schedule list --sta"),
       "omqueue schedule list --status ",
     );
+    assert.equal(
+      await complete("omqueue schedule list --lab"),
+      "omqueue schedule list --label ",
+    );
     assert.equal(await complete("omqueue output f"), "omqueue output follow ");
     assert.equal(
       await complete("omqueue output read artifact --ra"),

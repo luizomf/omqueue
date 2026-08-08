@@ -6,20 +6,22 @@
 > Observable changes require an accepted issue or specification and must update
 > this document when they amend this contract.
 
-## Accepted amendments in delivery
+## Delivered amendments
+
+The following accepted contracts extend or clarify the original delivery:
 
 - [#110](https://github.com/luizomf/omqueue/issues/110) adds optional immutable
   Labels, bounded operational Job and Schedule discovery, exact Label filters,
   and supported live Output following through the existing Queue boundary.
 
-## Delivered amendments
-
-The following accepted contracts extend or clarify the original delivery:
-
 - [#113](https://github.com/luizomf/omqueue/issues/113) filters bounded current
   Job discovery by one exact case-sensitive immutable Label, composes it with
   state and captured Concurrency-key filters, and binds only its SHA-256 digest
   into opaque continuation.
+- [#114](https://github.com/luizomf/omqueue/issues/114) filters bounded current
+  Schedule discovery by one exact case-sensitive current-revision Label,
+  composes it with the canonical Schedule-status set, and binds only its SHA-256
+  digest into opaque continuation.
 - [#117](https://github.com/luizomf/omqueue/issues/117) follows one Job's
   latest visible and later Attempt Output in one long-lived CLI process through
   ordinary bounded Queue reads, with safe tagged, NDJSON, and exact raw modes,
