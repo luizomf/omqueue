@@ -659,10 +659,13 @@ Options:
                      records.
   --json             Operational output is stable JSON; help stays human text.
 
-Records are ordered in ascending scheduleId order and include current
-revision, status, and any one-time completion summary. The cursor is bound to
-this operation and effective limit. Archived identities are excluded; direct
-operations remain available by stable identity.
+Records are ordered in ascending scheduleId order. Each row includes the current
+revision's safely presented Label, Definition identity, status, exact at or cron
+timing, time zone, Late policy, identity timestamps, and any one-time completion
+links. Rows exclude Trigger input and computed next-fire predictions. The cursor
+is bound to this operation and effective limit. A page may shorten to stay within
+the protocol frame bound. Archived identities are excluded; direct operations
+remain available by stable identity.
 `,
   "schedule revisions": `List one Schedule's immutable revision-history records.
 
@@ -2029,8 +2032,12 @@ async function runScheduleList(
     });
   } else {
     for (const schedule of response.schedules) {
+      const timing =
+        schedule.at === undefined
+          ? `cron=${JSON.stringify(schedule.cron)}`
+          : `at=${schedule.at}`;
       context.io.stdout.write(
-        `Schedule ${schedule.scheduleId} @ revision ${schedule.currentRevision} status=${schedule.status}${schedule.completion === null ? "" : ` occurrence=${schedule.completion.occurrence.occurrenceId}${schedule.completion.occurrence.jobId === null ? "" : ` job=${schedule.completion.occurrence.jobId}`}`}\n`,
+        `Schedule ${schedule.scheduleId} @ revision ${schedule.currentRevision} status=${schedule.status}${schedule.completion === null ? "" : ` occurrence=${schedule.completion.occurrence.occurrenceId}${schedule.completion.occurrence.jobId === null ? "" : ` job=${schedule.completion.occurrence.jobId}`} completedAt=${schedule.completion.completedAt}`} label=${schedule.label === undefined ? "(unnamed)" : terminalSafeJson(schedule.label)} createdAt=${schedule.createdAt} updatedAt=${schedule.updatedAt} definition=${schedule.definitionId} ${timing} timeZone=${schedule.timeZone} latePolicy=${schedule.latePolicy}\n`,
       );
     }
     context.io.stdout.write(`Has more: ${response.hasMore}\n`);

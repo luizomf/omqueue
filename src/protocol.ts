@@ -4129,25 +4129,46 @@ async function dispatchOrdinaryRequest(
         ? undefined
         : (decodeCursor(request.cursor) as ScheduleListCursorPayload);
     const page = definitionState.listSchedules(limit, cursor?.afterScheduleId);
-    const nextCursor =
-      page.hasMore && page.nextAfterScheduleId !== undefined
-        ? encodeScheduleListCursor({
-            schema: 1,
-            operation: "schedule list",
-            limit,
-            afterScheduleId: page.nextAfterScheduleId,
-          })
-        : undefined;
-    result = {
-      schedules: page.schedules,
-      hasMore: page.hasMore,
-      ...(nextCursor === undefined ? {} : { nextCursor }),
-      nextAction: scheduleListContinuationAction(
-        "schedule list",
-        limit,
-        nextCursor,
-      ),
-    };
+    const schedules = [...page.schedules];
+    for (;;) {
+      const last = schedules.at(-1);
+      const hasMore = page.hasMore || schedules.length < page.schedules.length;
+      const nextCursor =
+        hasMore && last !== undefined
+          ? encodeScheduleListCursor({
+              schema: 1,
+              operation: "schedule list",
+              limit,
+              afterScheduleId: last.scheduleId,
+            })
+          : undefined;
+      const candidate: ScheduleListResponse = {
+        schedules,
+        hasMore,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+        nextAction: scheduleListContinuationAction(
+          "schedule list",
+          limit,
+          nextCursor,
+        ),
+      };
+      const responseBytes = Buffer.byteLength(
+        responseLine({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          result: candidate,
+        }),
+        "utf8",
+      );
+      if (responseBytes <= PROTOCOL_FRAME_BYTES + 1 || schedules.length <= 1) {
+        result = candidate;
+        break;
+      }
+      schedules.pop();
+    }
   } else if (request.operation === "schedule revisions") {
     const limit = request.limit ?? DEFAULT_LIST_LIMIT;
     const cursor =
@@ -5559,7 +5580,16 @@ function isScheduleSummary(value: unknown): boolean {
     isExactUtcInstant(value.createdAt) &&
     isExactUtcInstant(value.updatedAt) &&
     (value.completion === null || isScheduleCompletion(value.completion)) &&
-    (value.status !== "completed" || value.completion !== null)
+    (value.status !== "completed" || value.completion !== null) &&
+    isSchedulePayload({
+      ...(value.label === undefined ? {} : { label: value.label }),
+      definitionId: value.definitionId,
+      triggerInput: null,
+      timeZone: value.timeZone,
+      ...(value.at === undefined ? {} : { at: value.at }),
+      ...(value.cron === undefined ? {} : { cron: value.cron }),
+      latePolicy: value.latePolicy,
+    })
   );
 }
 

@@ -253,14 +253,24 @@ export interface ScheduleCompletion {
   readonly occurrence: ScheduleOccurrence;
 }
 
-export interface ScheduleSummary {
+interface ScheduleSummaryBase {
   readonly scheduleId: string;
   readonly currentRevision: number;
   readonly status: ScheduleStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completion: ScheduleCompletion | null;
+  readonly label?: string;
+  readonly definitionId: string;
+  readonly timeZone: string;
+  readonly latePolicy: LatePolicy;
 }
+
+export type ScheduleSummary = ScheduleSummaryBase &
+  (
+    | { readonly at: string; readonly cron?: never }
+    | { readonly at?: never; readonly cron: string }
+  );
 
 export interface ScheduleRevisionSummary {
   readonly revision: number;
@@ -490,6 +500,16 @@ interface ScheduleSummaryRow extends ScheduleCompletionColumns {
   readonly archived_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+interface ScheduleListRow extends ScheduleSummaryRow {
+  readonly label: string | null;
+  readonly definition_id: string;
+  readonly time_zone: string;
+  readonly schedule_kind: string;
+  readonly at_utc: string | null;
+  readonly cron: string | null;
+  readonly late_policy: string;
 }
 
 interface ScheduleRevisionSummaryRow {
@@ -3378,6 +3398,8 @@ function listSchedulesStatement(database: DatabaseSync) {
     SELECT
       s.schedule_id, s.current_revision, s.status, s.archived_at,
       s.completed_at, s.completion_occurrence_id, s.created_at, s.updated_at,
+      r.label, r.definition_id, r.time_zone, r.schedule_kind, r.at_utc,
+      r.cron, r.late_policy,
       o.schedule_id AS occurrence_schedule_id,
       o.schedule_revision AS occurrence_schedule_revision,
       o.scheduled_at AS occurrence_scheduled_at,
@@ -3393,6 +3415,9 @@ function listSchedulesStatement(database: DatabaseSync) {
       o.overlap_blocking_execution_hold_attempt_id
         AS occurrence_overlap_blocking_execution_hold_attempt_id
       FROM schedules AS s
+      JOIN schedule_revisions AS r
+        ON r.schedule_id = s.schedule_id
+       AND r.revision = s.current_revision
       LEFT JOIN schedule_occurrences AS o
         ON o.occurrence_id = s.completion_occurrence_id
      WHERE s.archived_at IS NULL
@@ -3704,8 +3729,49 @@ function scheduleNotArchived(
   });
 }
 
-function toScheduleSummary(row: ScheduleSummaryRow): ScheduleSummary {
-  return {
+function toScheduleSummary(row: ScheduleListRow): ScheduleSummary {
+  const validRule =
+    (row.schedule_kind === "at" && row.at_utc !== null && row.cron === null) ||
+    (row.schedule_kind === "cron" && row.cron !== null && row.at_utc === null);
+  if (!validRule) {
+    throw malformedDefinitionState(
+      "schedule/list/rule",
+      "invalid Schedule rule association",
+    );
+  }
+
+  let payload: ScheduleApplyPayload;
+  try {
+    payload = extractSchedulePayload(
+      parseScheduleApplyPayload({
+        ...(row.label === null ? {} : { label: row.label }),
+        definitionId: row.definition_id,
+        triggerInput: null,
+        timeZone: row.time_zone,
+        ...(row.at_utc === null ? {} : { at: row.at_utc }),
+        ...(row.cron === null ? {} : { cron: row.cron }),
+        latePolicy: row.late_policy,
+      }),
+    );
+  } catch {
+    throw malformedDefinitionState(
+      "schedule/list/revision",
+      "stored current Schedule revision summary is invalid",
+    );
+  }
+  if (
+    payload.timeZone !== row.time_zone ||
+    payload.at !== (row.at_utc ?? undefined) ||
+    payload.cron !== (row.cron ?? undefined) ||
+    payload.latePolicy !== row.late_policy
+  ) {
+    throw malformedDefinitionState(
+      "schedule/list/revision",
+      "stored current Schedule revision summary is not canonical",
+    );
+  }
+
+  const summary: ScheduleSummaryBase = {
     scheduleId: row.schedule_id,
     currentRevision: row.current_revision,
     status: parseScheduleStatus(
@@ -3717,7 +3783,17 @@ function toScheduleSummary(row: ScheduleSummaryRow): ScheduleSummary {
     createdAt: parseExactUtcInstant(row.created_at, "schedule/createdAt"),
     updatedAt: parseExactUtcInstant(row.updated_at, "schedule/updatedAt"),
     completion: scheduleCompletion(row),
+    ...(payload.label === undefined ? {} : { label: payload.label }),
+    definitionId: payload.definitionId,
+    timeZone: payload.timeZone,
+    latePolicy: payload.latePolicy,
   };
+  if (payload.at !== undefined) return { ...summary, at: payload.at };
+  if (payload.cron !== undefined) return { ...summary, cron: payload.cron };
+  throw malformedDefinitionState(
+    "schedule/list/rule",
+    "current Schedule revision has no timing rule",
+  );
 }
 
 function toSummary(row: DefinitionSummaryRow): DefinitionSummary {
@@ -6418,7 +6494,7 @@ export function openQueueState(
         afterScheduleId ?? null,
         afterScheduleId ?? null,
         safeLimit + 1,
-      ) as unknown as ScheduleSummaryRow[];
+      ) as unknown as ScheduleListRow[];
       const hasMore = rows.length > safeLimit;
       if (hasMore) rows.pop();
       return {
