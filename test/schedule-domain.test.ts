@@ -15,6 +15,7 @@ import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 import {
   canonicalizeCron,
   cronMatchesCalendarMinute,
+  enumerateRecurringScheduleCandidates,
   parseScheduleApplyDocument,
   parseScheduleApplyPayload,
   resolveScheduleCalendarMinute,
@@ -342,6 +343,23 @@ test("cron grammar boundaries and traditional day-field OR semantics are determi
     assert.equal(typeof diagnostic.diagnostic.evidence.path, "string");
     assert.ok(diagnostic.diagnostic.nextAction.length > 0);
   }
+});
+
+test("sparse annual candidate discovery returns only matching local calendar minutes", () => {
+  assert.deepEqual(
+    enumerateRecurringScheduleCandidates(
+      "0 0 1 1 *",
+      "UTC",
+      Date.parse("2026-01-02T00:00:00.000Z"),
+      Date.parse("2027-01-02T00:00:00.000Z"),
+    ),
+    [
+      {
+        scheduledAt: "2027-01-01T00:00:00.000Z",
+        localMinute: "2027-01-01T00:00",
+      },
+    ],
+  );
 });
 
 test("IANA calendar resolution omits spring gaps and chooses the earlier autumn instant", () => {
