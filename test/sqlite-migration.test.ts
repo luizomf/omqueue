@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
+import { openQueueState } from "../src/definition-store.js";
 import { requestQueueJobInspect } from "../src/protocol.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
@@ -25,6 +26,7 @@ import {
   DEFAULT_HOST_CONFIGURATION,
   parseHostConfiguration,
 } from "../src/host-config.js";
+import { hashScheduleApplyPayload } from "../src/schedule.js";
 import {
   CURRENT_QUEUE_SCHEMA_VERSION,
   OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION,
@@ -905,7 +907,16 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion25ScheduleLabelSchema(database: DatabaseSync): void {
+  database.exec(`
+    ALTER TABLE schedule_revisions DROP COLUMN label;
+    DELETE FROM omqueue_schema_migrations WHERE version = 25;
+    PRAGMA user_version = 24;
+  `);
+}
+
 function removeVersion24ScheduleOverlapSchema(database: DatabaseSync): void {
+  removeVersion25ScheduleLabelSchema(database);
   database.exec(`
     PRAGMA foreign_keys = OFF;
     BEGIN IMMEDIATE;
@@ -1354,6 +1365,79 @@ async function createVersion20Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion21Database(path: string): Promise<void> {
+  await createVersion20Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion22ManualRetrySchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion22Database(path: string): Promise<void> {
+  await createVersion21Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion23ScheduleFrontierSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion23Database(path: string): Promise<void> {
+  await createVersion22Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion24ScheduleOverlapSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+async function createVersion24Database(path: string): Promise<void> {
+  await createVersion23Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion25ScheduleLabelSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
+const supportedSchemaFixtureCreators: readonly ((
+  path: string,
+) => Promise<void>)[] = [
+  async (path) => void (await createVersion1Database(path)),
+  createVersion2Database,
+  createVersion3Database,
+  createVersion4Database,
+  createVersion5Database,
+  createVersion6Database,
+  createVersion7Database,
+  createVersion8Database,
+  createVersion9Database,
+  createVersion10Database,
+  createVersion11Database,
+  createVersion12Database,
+  createVersion13Database,
+  createVersion14Database,
+  createVersion15Database,
+  createVersion16Database,
+  createVersion17Database,
+  createVersion18Database,
+  createVersion19Database,
+  createVersion20Database,
+  createVersion21Database,
+  createVersion22Database,
+  createVersion23Database,
+  createVersion24Database,
+];
+
 function inspectDefinitionTables(path: string): {
   readonly definitions: boolean;
   readonly definitionRevisions: boolean;
@@ -1569,6 +1653,44 @@ function createFutureDatabase(path: string, version: number): void {
   }
 }
 
+test("Schedule Label schema migrates from every supported existing origin", async (t) => {
+  assert.equal(
+    supportedSchemaFixtureCreators.length,
+    CURRENT_QUEUE_SCHEMA_VERSION - OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION,
+  );
+  for (const [
+    index,
+    createFixture,
+  ] of supportedSchemaFixtureCreators.entries()) {
+    const origin = index + OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION;
+    await t.test(`schema version ${origin}`, async (t) => {
+      const installation = await createInstallation();
+      t.after(async () => {
+        await rm(installation.root, { recursive: true, force: true });
+      });
+      await createFixture(installation.databasePath);
+
+      const migration = await runQueueMigrationGate(installation.stateRoot);
+      assert.equal(migration.migratedFrom, origin);
+      assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+      assert.equal(inspectDatabase(installation.backupPath).version, origin);
+      const migrated = new DatabaseSync(installation.databasePath, {
+        readOnly: true,
+      });
+      try {
+        const columns = (
+          migrated.prepare("PRAGMA table_info(schedule_revisions)").all() as {
+            readonly name: string;
+          }[]
+        ).map(({ name }) => name);
+        assert.equal(columns.includes("label"), true);
+      } finally {
+        migrated.close();
+      }
+    });
+  }
+});
+
 test("fresh initialization and repeated attached startup are idempotent", async (t) => {
   const installation = await createInstallation();
   t.after(async () => {
@@ -1674,6 +1796,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 23,
+        toVersion: 24,
+      },
+      {
+        fromVersion: 24,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1838,7 +1964,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24,
+      22, 23, 24, 25,
     ],
   });
 });
@@ -1866,7 +1992,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24,
+      22, 23, 24, 25,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -1990,7 +2116,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
       ).map((row) => row.version),
       [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24,
+        21, 22, 23, 24, 25,
       ],
     );
   } finally {
@@ -3671,6 +3797,185 @@ test("a failed version 3 Definition status migration rolls back its schema and h
     integrity: "ok",
     fixtureRows: [],
   });
+});
+
+test("schema version 24 retains legacy Schedule revision hashes and adds absent Labels", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const legacyPayload = {
+    definitionId: "label-migration-definition",
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "0 9 * * *",
+    latePolicy: "skip" as const,
+  };
+  const legacyHash = hashScheduleApplyPayload(legacyPayload);
+  const version24 = new DatabaseSync(installation.databasePath);
+  try {
+    version24.exec(`
+      INSERT INTO definitions (
+        definition_id, current_revision, status, created_at, updated_at,
+        archived_at
+      ) VALUES (
+        'label-migration-definition', 1, 'disabled',
+        '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z', NULL
+      );
+      INSERT INTO definition_revisions (
+        definition_id, revision, created_at, command_executable,
+        command_arguments_json, command_working_directory,
+        trigger_input_schema_json, trigger_input_byte_limit,
+        attempt_output_byte_limit, result_artifact_byte_limit,
+        retry_policy_json, execution_timeout_ms, concurrency_key,
+        definition_snapshot_hash
+      ) VALUES (
+        'label-migration-definition', 1, '2026-08-01T00:00:00.000Z',
+        '/bin/sh', '[]', '/tmp', 'true', 1024, 1024, 1024,
+        '{"maxAttempts":1}', NULL, NULL, 'legacy-definition-hash'
+      );
+      INSERT INTO schedules (
+        schedule_id, current_revision, status, created_at, updated_at,
+        archived_at, completed_at, completion_occurrence_id,
+        accounting_frontier_at
+      ) VALUES (
+        'label-migration-schedule', 1, 'disabled',
+        '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z',
+        NULL, NULL, NULL, NULL
+      );
+    `);
+    version24
+      .prepare(
+        `INSERT INTO schedule_revisions (
+           schedule_id, revision, created_at, label, definition_id,
+           trigger_input_json, time_zone, schedule_kind, at_utc, cron,
+           late_policy, schedule_snapshot_hash
+         ) VALUES (?, 1, '2026-08-01T00:00:00.000Z', NULL, ?, 'null',
+                   'UTC', 'cron', NULL, '0 9 * * *', 'skip', ?)`,
+      )
+      .run("label-migration-schedule", legacyPayload.definitionId, legacyHash);
+    version24.exec(`
+      INSERT INTO queue_events (
+        created_at, event_code, schedule_id, schedule_revision, details_json
+      ) VALUES (
+        '2026-08-01T00:00:00.000Z', 'SCHEDULE_APPLIED',
+        'label-migration-schedule', 1,
+        '{"created":true,"revision":1,"scheduleId":"label-migration-schedule","status":"disabled"}'
+      );
+    `);
+    removeVersion25ScheduleLabelSchema(version24);
+  } finally {
+    version24.close();
+  }
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 24);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 24);
+
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            `SELECT label, definition_id, trigger_input_json, time_zone,
+                    schedule_kind, at_utc, cron, late_policy,
+                    schedule_snapshot_hash
+               FROM schedule_revisions
+              WHERE schedule_id = 'label-migration-schedule' AND revision = 1`,
+          )
+          .get() as Record<string, unknown>),
+      },
+      {
+        label: null,
+        definition_id: legacyPayload.definitionId,
+        trigger_input_json: "null",
+        time_zone: "UTC",
+        schedule_kind: "cron",
+        at_utc: null,
+        cron: "0 9 * * *",
+        late_policy: "skip",
+        schedule_snapshot_hash: legacyHash,
+      },
+    );
+    assert.equal(
+      (
+        migrated
+          .prepare(
+            "SELECT count(*) AS count FROM queue_events WHERE schedule_id = 'label-migration-schedule'",
+          )
+          .get() as { readonly count: number }
+      ).count,
+      1,
+    );
+  } finally {
+    migrated.close();
+  }
+
+  const state = openQueueState(installation.databasePath, {
+    hostConfiguration: JSON.parse(
+      JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+    ) as typeof DEFAULT_HOST_CONFIGURATION,
+    hostConfigurationFile: join(installation.root, "config.json"),
+  });
+  try {
+    const inspected = state.inspectSchedule("label-migration-schedule");
+    assert.equal(Object.hasOwn(inspected, "label"), false);
+    assert.equal(inspected.cron, "0 9 * * *");
+    assert.equal(inspected.status, "disabled");
+    assert.equal(
+      Object.hasOwn(
+        state.exportSchedule("label-migration-schedule").schedule,
+        "label",
+      ),
+      false,
+    );
+  } finally {
+    state.close();
+  }
+});
+
+test("a failed schema version 24 Label migration rolls back the nullable column", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const version24 = new DatabaseSync(installation.databasePath);
+  removeVersion25ScheduleLabelSchema(version24);
+  version24.close();
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep(step) {
+        if (step.toVersion === 25) {
+          throw new Error("deterministic Schedule Label migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 24);
+  assert.equal(inspectDatabase(installation.backupPath).version, 24);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const columns = (
+      rolledBack.prepare("PRAGMA table_info(schedule_revisions)").all() as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(columns.includes("label"), false);
+  } finally {
+    rolledBack.close();
+  }
 });
 
 test("schema version 23 preserves populated history and admits constrained overlap-skipped Occurrences", async (t) => {

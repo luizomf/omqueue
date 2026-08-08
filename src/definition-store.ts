@@ -259,6 +259,7 @@ export interface ScheduleInspectResult {
   readonly status: ScheduleStatus;
   readonly createdAt: string;
   readonly completion: ScheduleCompletion | null;
+  readonly label?: string;
   readonly definitionId: string;
   readonly triggerInput: unknown;
   readonly timeZone: string;
@@ -488,6 +489,7 @@ interface ScheduleRevisionRow extends ScheduleCompletionColumns {
   readonly status: string;
   readonly archived_at: string | null;
   readonly created_at: string;
+  readonly label: string | null;
   readonly definition_id: string;
   readonly trigger_input_json: string;
   readonly time_zone: string;
@@ -1419,6 +1421,7 @@ function inspectScheduleRevisionRow(
   }
 
   const storedPayload = {
+    ...(row.label === null ? {} : { label: row.label }),
     definitionId: row.definition_id,
     triggerInput,
     timeZone: row.time_zone,
@@ -1468,6 +1471,7 @@ function schedulePayload(
   schedule: ScheduleInspectResult,
 ): ScheduleApplyPayload {
   return {
+    ...(schedule.label === undefined ? {} : { label: schedule.label }),
     definitionId: schedule.definitionId,
     triggerInput: schedule.triggerInput,
     timeZone: schedule.timeZone,
@@ -3121,12 +3125,12 @@ function buildRevisionParameters(
 function insertScheduleRevisionStatement(database: DatabaseSync) {
   return database.prepare(`
     INSERT INTO schedule_revisions (
-      schedule_id, revision, created_at, definition_id, trigger_input_json,
-      time_zone, schedule_kind, at_utc, cron, late_policy,
+      schedule_id, revision, created_at, label, definition_id,
+      trigger_input_json, time_zone, schedule_kind, at_utc, cron, late_policy,
       schedule_snapshot_hash
     ) VALUES (
-      :scheduleId, :revision, :createdAt, :definitionId, :triggerInputJson,
-      :timeZone, :scheduleKind, :atUtc, :cron, :latePolicy,
+      :scheduleId, :revision, :createdAt, :label, :definitionId,
+      :triggerInputJson, :timeZone, :scheduleKind, :atUtc, :cron, :latePolicy,
       :scheduleSnapshotHash
     )
   `);
@@ -3143,6 +3147,7 @@ function buildScheduleRevisionParameters(
     scheduleId,
     revision,
     createdAt,
+    label: payload.label ?? null,
     definitionId: payload.definitionId,
     triggerInputJson: canonicalJson(payload.triggerInput),
     timeZone: payload.timeZone,
@@ -3302,7 +3307,7 @@ function inspectLatestScheduleStatement(database: DatabaseSync) {
     SELECT
       s.schedule_id, s.current_revision, s.status, s.archived_at,
       s.completed_at, s.completion_occurrence_id,
-      r.revision, r.created_at, r.definition_id, r.trigger_input_json,
+      r.revision, r.created_at, r.label, r.definition_id, r.trigger_input_json,
       r.time_zone, r.schedule_kind, r.at_utc, r.cron, r.late_policy,
       r.schedule_snapshot_hash,
       o.schedule_id AS occurrence_schedule_id,
@@ -3334,7 +3339,7 @@ function inspectScheduleRevisionStatement(database: DatabaseSync) {
     SELECT
       s.current_revision, s.status, s.archived_at,
       s.completed_at, s.completion_occurrence_id,
-      r.schedule_id, r.revision, r.created_at, r.definition_id,
+      r.schedule_id, r.revision, r.created_at, r.label, r.definition_id,
       r.trigger_input_json, r.time_zone, r.schedule_kind, r.at_utc, r.cron,
       r.late_policy, r.schedule_snapshot_hash,
       o.schedule_id AS occurrence_schedule_id,
@@ -3702,7 +3707,7 @@ export function openQueueState(
     SELECT
       s.schedule_id, s.current_revision, s.status, s.archived_at,
       s.completed_at, s.completion_occurrence_id,
-      r.revision, r.created_at, r.definition_id, r.trigger_input_json,
+      r.revision, r.created_at, r.label, r.definition_id, r.trigger_input_json,
       r.time_zone, r.schedule_kind, r.at_utc, r.cron, r.late_policy,
       r.schedule_snapshot_hash,
       o.schedule_id AS occurrence_schedule_id,

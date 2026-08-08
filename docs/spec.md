@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#119](https://github.com/luizomf/omqueue/issues/119) retains optional bounded
+  Labels in immutable Schedule revisions, including validation, migration,
+  convergence, inspection, export, and safe human presentation, without changing
+  scheduling mechanics.
 - [#73](https://github.com/luizomf/omqueue/issues/73) makes contextual CLI
   help self-explanatory, adds static offline Bash and Zsh completion, and adds a
   concise task-oriented CLI guide without changing Queue behavior or existing

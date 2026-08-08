@@ -290,6 +290,60 @@ test("Schedule apply parsing canonicalizes instants, zones, cron, and default La
   );
 });
 
+test("Schedule Label parsing preserves exact bounded Unicode and omission", () => {
+  const base = {
+    definitionId: "definition-1",
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "0 0 * * *",
+  };
+  const unlabeled = parseScheduleApplyPayload(base);
+  assert.equal(Object.hasOwn(unlabeled, "label"), false);
+
+  const label = "  Café e\u0301  ";
+  const labeled = parseScheduleApplyPayload({ ...base, label });
+  assert.equal(
+    (labeled as unknown as { readonly label?: string }).label,
+    label,
+  );
+});
+
+test("Schedule Label validation rejects unsafe forms at the bounded field path", () => {
+  const base = {
+    definitionId: "definition-1",
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "0 0 * * *",
+  };
+  const boundary = "é".repeat(128);
+  assert.equal(
+    parseScheduleApplyPayload({ ...base, label: boundary }).label,
+    boundary,
+  );
+
+  for (const label of [
+    "",
+    " \t\n\u3000",
+    "\u0085",
+    "\ud800",
+    "contains\0null",
+    "é".repeat(129),
+    null,
+  ]) {
+    assert.throws(
+      () => parseScheduleApplyPayload({ ...base, label }),
+      (error: unknown) => {
+        assert.ok(isQueueDiagnosticError(error));
+        assert.equal(error.diagnostic.code, "SCHEDULE_APPLY_INVALID");
+        assert.equal(error.diagnostic.evidence.path, "/label");
+        assert.ok(error.diagnostic.nextAction.length > 0);
+        assert.ok(error.diagnostic.nextAction.length <= 256);
+        return true;
+      },
+    );
+  }
+});
+
 test("cron grammar boundaries and traditional day-field OR semantics are deterministic", () => {
   assert.equal(
     canonicalizeCron("0,15,30,45 9-17/2 1-31 1,6,12 0,7"),
@@ -577,6 +631,149 @@ test("Schedule revisions converge, validate enabled candidates, remain inert, an
   } finally {
     mutationProbe.close();
   }
+});
+
+test("Schedule Labels use immutable revision semantics without entering Queue mechanics", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const created = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "30 12 * * *",
+  });
+  assert.equal(
+    Object.hasOwn(domain.state.inspectSchedule(created.scheduleId), "label"),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(
+      domain.state.exportSchedule(created.scheduleId).schedule,
+      "label",
+    ),
+    false,
+  );
+  domain.state.enableSchedule(created.scheduleId);
+
+  const label = '  Café "daily" e\u0301  ';
+  const labeled = domain.state.applySchedule({
+    scheduleId: created.scheduleId,
+    baseRevision: 1,
+    label,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "30 12 * * *",
+  });
+  assert.equal(labeled.revision, 2);
+  assert.equal(domain.state.inspectSchedule(created.scheduleId).label, label);
+  assert.equal(
+    domain.state.exportSchedule(created.scheduleId).schedule.label,
+    label,
+  );
+
+  const converged = domain.state.applySchedule({
+    scheduleId: created.scheduleId,
+    baseRevision: 1,
+    label,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "30 12 * * *",
+  });
+  assert.equal(converged.changed, false);
+  assert.equal(converged.revision, 2);
+
+  const beforeConflict = counts(domain.databasePath);
+  assert.throws(
+    () =>
+      domain.state.applySchedule({
+        scheduleId: created.scheduleId,
+        baseRevision: 1,
+        label: "stale label",
+        definitionId: definition.definitionId,
+        triggerInput: { count: 1 },
+        timeZone: "UTC",
+        cron: "30 12 * * *",
+      }),
+    assertCode("SCHEDULE_UPDATE_REJECTED"),
+  );
+  assert.throws(
+    () =>
+      domain.state.applySchedule({
+        scheduleId: created.scheduleId,
+        baseRevision: 2,
+        label: " \t\n",
+        definitionId: definition.definitionId,
+        triggerInput: { count: 1 },
+        timeZone: "UTC",
+        cron: "30 12 * * *",
+      }),
+    assertCode("SCHEDULE_APPLY_INVALID"),
+  );
+  assert.deepEqual(counts(domain.databasePath), beforeConflict);
+
+  clock.set("2026-08-01T12:30:30.000Z");
+  const accounted = domain.state.accountDueSchedules();
+  assert.equal(accounted.length, 1);
+  assert.equal(accounted[0]?.occurrence.scheduleRevision, 2);
+  assert.equal(
+    accounted[0]?.occurrence.scheduledAt,
+    "2026-08-01T12:30:00.000Z",
+  );
+  assert.deepEqual(accounted[0]?.job?.origin, {
+    kind: "schedule",
+    scheduleId: created.scheduleId,
+    scheduleRevision: 2,
+    occurrenceId: accounted[0]?.occurrence.occurrenceId,
+    scheduledAt: "2026-08-01T12:30:00.000Z",
+    localMinute: "2026-08-01T12:30",
+    timeZone: "UTC",
+    latenessMs: 0,
+  });
+
+  const removed = domain.state.applySchedule({
+    scheduleId: created.scheduleId,
+    baseRevision: 2,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "30 12 * * *",
+  });
+  assert.equal(removed.revision, 3);
+  assert.equal(
+    Object.hasOwn(domain.state.inspectSchedule(created.scheduleId), "label"),
+    false,
+  );
+  assert.equal(
+    domain.state.inspectSchedule(created.scheduleId, 2).label,
+    label,
+  );
+
+  const reverted = domain.state.applySchedule({
+    scheduleId: created.scheduleId,
+    baseRevision: 3,
+    label,
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    cron: "30 12 * * *",
+  });
+  assert.equal(reverted.revision, 4);
+  assert.equal(domain.state.inspectSchedule(created.scheduleId).label, label);
+
+  const events = domain.state
+    .catchUpEvents(50)
+    .events.filter((event) => event.scheduleId === created.scheduleId);
+  assert.ok(events.length > 0);
+  assert.ok(events.every((event) => !Object.hasOwn(event.details, "label")));
 });
 
 test("Schedule enable rejects Trigger input above the effective byte ceiling without mutation", async (t) => {
@@ -1586,6 +1783,8 @@ test("populated schema-v22 migration baselines recurring catch-up and preserves 
 
   const version22 = new DatabaseSync(domain.databasePath);
   version22.exec(`
+    ALTER TABLE schedule_revisions DROP COLUMN label;
+    DELETE FROM omqueue_schema_migrations WHERE version = 25;
     DELETE FROM omqueue_schema_migrations WHERE version = 24;
     ALTER TABLE schedules DROP COLUMN accounting_frontier_at;
     DROP TRIGGER schedule_occurrences_coalescing_valid;
