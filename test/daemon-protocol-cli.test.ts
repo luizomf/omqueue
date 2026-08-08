@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { connect, createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -642,6 +643,30 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       code: "PROTOCOL_REQUEST_INVALID",
       requestId: `job-concurrency-${name}`,
     })),
+    ...[
+      { name: "empty", value: "" },
+      { name: "blank", value: " \u0085\uFEFF" },
+      { name: "null-byte", value: "invalid\0label" },
+      { name: "unpaired-surrogate", value: "invalid\ud800label" },
+      { name: "oversized", value: "x".repeat(257) },
+      { name: "non-string", value: 7 },
+      { name: "null", value: null },
+    ].map(({ name, value }) => ({
+      name: `invalid Job Label filter ${name}`,
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: `job-label-${name}`, operation: "job list", label: value })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: `job-label-${name}`,
+    })),
+    {
+      name: "duplicate Job Label filter field",
+      input: Buffer.from(
+        '{"protocolVersion":1,"requestId":"job-label-duplicate","operation":"job list","label":"one","label":"two"}\n',
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: "job-label-duplicate",
+    },
     {
       name: "unknown Job list field",
       input: Buffer.from(
@@ -1510,6 +1535,247 @@ test("Job list exposes compact current state through protocol and real CLI with 
   }
 });
 
+test("Job list filters exact immutable Labels through protocol and real CLI", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const shared = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({ concurrencyKey: "label-shared" }),
+  );
+  const other = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({ concurrencyKey: "label-other" }),
+  );
+  await requestQueueDefinitionEnable(installation.env, shared.definitionId);
+  await requestQueueDefinitionEnable(installation.env, other.definitionId);
+  const trigger = async (definitionId: string, key: string, label?: string) =>
+    requestQueueTrigger(
+      installation.env,
+      definitionId,
+      key,
+      {},
+      undefined,
+      undefined,
+      label,
+    );
+
+  const exact = await Promise.all([
+    trigger(shared.definitionId, "label-exact-1", "Café"),
+    trigger(shared.definitionId, "label-exact-2", "Café"),
+    trigger(other.definitionId, "label-exact-other", "Café"),
+  ]);
+  const decomposed = await trigger(
+    shared.definitionId,
+    "label-decomposed",
+    "Café",
+  );
+  const differentCase = await trigger(
+    shared.definitionId,
+    "label-case",
+    "café",
+  );
+  const unlabeled = await trigger(shared.definitionId, "label-absent");
+  const everyState =
+    "unknown,queued,running,retry_wait,succeeded,failed,cancel_requested,cancelled,queued";
+
+  const exactPage = await requestQueueJobList(
+    installation.env,
+    20,
+    undefined,
+    everyState,
+    undefined,
+    "Café",
+  );
+  assert.deepEqual(
+    new Set(exactPage.jobs.map((job) => job.jobId)),
+    new Set(exact.map((job) => job.jobId)),
+  );
+  assert.equal(
+    exactPage.jobs.some(
+      (job) =>
+        job.jobId === decomposed.jobId ||
+        job.jobId === differentCase.jobId ||
+        job.jobId === unlabeled.jobId,
+    ),
+    false,
+  );
+  const composed = await requestQueueJobList(
+    installation.env,
+    20,
+    undefined,
+    everyState,
+    "label-shared",
+    "Café",
+  );
+  assert.deepEqual(
+    new Set(composed.jobs.map((job) => job.jobId)),
+    new Set(exact.slice(0, 2).map((job) => job.jobId)),
+  );
+  assert.deepEqual(
+    (
+      await requestQueueJobList(
+        installation.env,
+        20,
+        undefined,
+        undefined,
+        undefined,
+        "Café",
+      )
+    ).jobs.map((job) => job.jobId),
+    [decomposed.jobId],
+  );
+  assert.deepEqual(
+    (
+      await requestQueueJobList(
+        installation.env,
+        20,
+        undefined,
+        undefined,
+        undefined,
+        "café",
+      )
+    ).jobs.map((job) => job.jobId),
+    [differentCase.jobId],
+  );
+  const unmatched = await requestQueueJobList(
+    installation.env,
+    20,
+    undefined,
+    undefined,
+    undefined,
+    "unmatched",
+  );
+  assert.deepEqual(unmatched.jobs, []);
+  assert.equal(unmatched.hasMore, false);
+  assert.equal(
+    (await requestQueueJobList(installation.env)).jobs.some(
+      (job) => job.jobId === unlabeled.jobId,
+    ),
+    true,
+  );
+
+  const first = await requestQueueJobList(
+    installation.env,
+    1,
+    undefined,
+    everyState,
+    "label-shared",
+    "Café",
+  );
+  assert.ok(first.nextCursor !== undefined);
+  assert.equal(first.nextCursor.includes("Café"), false);
+  const decodedCursor = Buffer.from(first.nextCursor, "base64").toString(
+    "utf8",
+  );
+  assert.equal(decodedCursor.includes("Café"), false);
+  assert.equal(
+    (JSON.parse(decodedCursor) as { readonly labelHash?: string }).labelHash,
+    createHash("sha256").update("Café", "utf8").digest("hex"),
+  );
+  assert.equal(first.nextAction.includes("Café"), false);
+  const continued = await requestQueueJobList(
+    installation.env,
+    1,
+    first.nextCursor,
+    "queued,running,retry_wait,succeeded,failed,cancel_requested,cancelled,unknown",
+    "label-shared",
+    "Café",
+  );
+  assert.equal(continued.jobs.length, 1);
+  await assert.rejects(
+    requestQueueJobList(
+      installation.env,
+      1,
+      first.nextCursor,
+      everyState,
+      "label-shared",
+      "CAFÉ",
+    ),
+    (error: unknown) => {
+      if (
+        !isQueueDiagnosticError(error) ||
+        error.diagnostic.code !== "PROTOCOL_CURSOR_MISMATCH"
+      ) {
+        return false;
+      }
+      const diagnostic = JSON.stringify(error.diagnostic);
+      assert.equal(diagnostic.includes("Café"), false);
+      assert.equal(diagnostic.includes("CAFÉ"), false);
+      return true;
+    },
+  );
+
+  const json = await runCommand(
+    ["job", "list", "--label", "Café", "--json"],
+    installation.env,
+  );
+  assert.equal(json.code, 0, json.stderr);
+  const jsonBody = JSON.parse(json.stdout) as {
+    readonly jobs: readonly {
+      readonly jobId: string;
+      readonly label?: string;
+    }[];
+  };
+  assert.deepEqual(
+    new Set(jsonBody.jobs.map((job) => job.jobId)),
+    new Set(exact.map((job) => job.jobId)),
+  );
+  assert.ok(jsonBody.jobs.every((job) => job.label === "Café"));
+
+  const human = await runCommand(
+    ["job", "list", "--label", "Café"],
+    installation.env,
+  );
+  assert.equal(human.code, 0, human.stderr);
+  for (const job of exact)
+    assert.match(human.stdout, new RegExp(job.jobId, "u"));
+  for (const job of [decomposed, differentCase, unlabeled]) {
+    assert.equal(human.stdout.includes(job.jobId), false);
+  }
+  assert.match(human.stdout, /label="Café"/u);
+
+  const unmatchedCli = await runCommand(
+    ["job", "list", "--label", "unmatched", "--json"],
+    installation.env,
+  );
+  assert.equal(unmatchedCli.code, 0, unmatchedCli.stderr);
+  assert.deepEqual(
+    (JSON.parse(unmatchedCli.stdout) as { readonly jobs: readonly unknown[] })
+      .jobs,
+    [],
+  );
+  const unmatchedHuman = await runCommand(
+    ["job", "list", "--label", "unmatched"],
+    installation.env,
+  );
+  assert.equal(unmatchedHuman.code, 0, unmatchedHuman.stderr);
+  assert.doesNotMatch(unmatchedHuman.stdout, /^Job /mu);
+  assert.match(unmatchedHuman.stdout, /Has more: false/u);
+  assert.match(unmatchedHuman.stdout, /result is complete/u);
+  for (const args of [
+    ["job", "list", "--label", "", "--json"],
+    ["job", "list", "--label", "x".repeat(257), "--json"],
+    ["job", "list", "--label", "one", "--label", "two", "--json"],
+  ]) {
+    const invalid = await runCommand(args, installation.env);
+    assert.equal(invalid.code, 2);
+    const body = JSON.parse(invalid.stderr) as {
+      readonly error: { readonly code: string; readonly nextAction: string };
+    };
+    assert.match(
+      body.error.code,
+      /PROTOCOL_REQUEST_INVALID|CLI_USAGE_INVALID/u,
+    );
+    assert.ok(body.error.nextAction.length > 0);
+  }
+});
+
 test("Job list exposes Labels and latest Attempt artifact identities through protocol and real CLI", async (t) => {
   const configuration = cloneConfiguration();
   Object.assign(configuration.dispatcher, { capacity: 1 });
@@ -1868,6 +2134,7 @@ test("Job list keeps large captured Concurrency-key pages within the protocol fr
   await waitForSocket(installation.socketPath, daemon);
 
   const concurrencyKey = "k".repeat(300_000);
+  const label = "é".repeat(128);
   const definition = await requestQueueDefinitionApply(
     installation.env,
     definitionDocument({ concurrencyKey, retryPolicy: { maxAttempts: 1 } }),
@@ -1880,6 +2147,9 @@ test("Job list keeps large captured Concurrency-key pages within the protocol fr
       definition.definitionId,
       `large-concurrency-key-${index}`,
       {},
+      undefined,
+      undefined,
+      label,
     );
     submitted.push(job.jobId);
   }
@@ -1893,13 +2163,16 @@ test("Job list keeps large captured Concurrency-key pages within the protocol fr
       cursor,
       undefined,
       concurrencyKey,
+      label,
     );
     traversed.push(...page.jobs.map((job) => job.jobId));
     if (page.hasMore) {
       assert.ok(page.jobs.length > 0 && page.jobs.length < 8);
       assert.ok(page.nextCursor !== undefined);
       assert.ok(page.nextCursor.length < 1_000);
+      assert.equal(page.nextCursor.includes(label), false);
       assert.equal(page.nextAction.includes(concurrencyKey), false);
+      assert.equal(page.nextAction.includes(label), false);
     }
     cursor = page.nextCursor;
   } while (cursor !== undefined);

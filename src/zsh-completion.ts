@@ -223,7 +223,7 @@ _omqueue_zsh() {
       _omqueue_zsh_options "--idempotency-key --label --limit --cursor --json --help"
       ;;
     "job list")
-      _omqueue_zsh_options "--state --concurrency-key --limit --cursor --json --help"
+      _omqueue_zsh_options "--state --concurrency-key --label --limit --cursor --json --help"
       ;;
     "job inspect"|"job cancel")
       _omqueue_zsh_options "--json --help"

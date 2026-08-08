@@ -446,7 +446,10 @@ test("Job recovery and Output help explains observation and safety scope", async
     "job list": [
       /newest first/u,
       /queued, running, retry_wait, succeeded, failed, cancel_requested/u,
-      /Multiple states use OR; state and Concurrency-key filters use AND/u,
+      /Exact case-sensitive immutable Job Label/u,
+      /Preserved without trimming/u,
+      /no fuzzy or normalized matching/u,
+      /Multiple states use OR; state, Concurrency-key, and Label filters use AND/u,
       /Default 50 records; capped at 200/u,
       /reevaluates current-state membership/u,
       /job inspect <job-id>/u,

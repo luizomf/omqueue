@@ -43,6 +43,7 @@ import {
   requestQueueDefinitionReadiness,
   openQueueEventWatch,
   normalizeConcurrencyKeyFilter,
+  normalizeJobLabelFilter,
   normalizeJobStateFilter,
   normalizeScheduleStatusFilter,
   requestQueueDefinitionRestore,
@@ -771,7 +772,8 @@ Run 'omqueue job <command> --help' for operation details and safety scope.
 
 Usage:
   omqueue job list [--state <state[,state...]>]
-      [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
+      [--concurrency-key <key>] [--label <label>] [--limit <count>]
+      [--cursor <cursor>] [--json]
 
 Inputs:
   No positional inputs.
@@ -781,15 +783,20 @@ Options:
                               succeeded, failed, cancel_requested, cancelled,
                               or unknown.
   --concurrency-key <key>     Exact captured Concurrency-key filter.
+  --label <label>             Exact case-sensitive immutable Job Label; nonblank
+                              well-formed Unicode, no null bytes, at most 256
+                              UTF-8 bytes. Preserved without trimming; no fuzzy
+                              or normalized matching.
   --limit <count>             Maximum records. Default 50 records; capped at 200.
   --cursor <cursor>           Server-issued opaque continuation for this query.
   --json                      Operational output is stable JSON; help stays
                               human text.
 
-Multiple states use OR; state and Concurrency-key filters use AND. Ordering is by
-immutable creation time and identity, newest first. The cursor is bound to this
-operation, normalized filters, and effective limit. Each page reevaluates
-current-state membership, so a Job may enter or leave the filter between pages.
+Multiple states use OR; state, Concurrency-key, and Label filters use AND.
+Ordering is by immutable creation time and identity, newest first. The cursor is
+bound to this operation, normalized states, exact filters, and effective limit.
+Each page reevaluates current-state membership, so a Job may enter or leave the
+filter between pages.
 Each row includes the optional immutable Label and either no latest Attempt or
 the highest persisted Attempt's compact state, timestamps, outcome, stdout,
 stderr, and optional Result artifact identities. Use 'omqueue job inspect
@@ -2358,6 +2365,7 @@ async function runJobList(
   let cursor: string | undefined;
   let state: string | undefined;
   let concurrencyKey: string | undefined;
+  let label: string | undefined;
   for (let index = 2; index < positional.length; index += 1) {
     const argument = positional[index];
     const value = positional[index + 1];
@@ -2377,6 +2385,8 @@ async function runJobList(
       concurrencyKey === undefined
     ) {
       concurrencyKey = normalizeConcurrencyKeyFilter(value);
+    } else if (argument === "--label" && label === undefined) {
+      label = normalizeJobLabelFilter(value);
     } else {
       throw usageDiagnostic("job list");
     }
@@ -2388,6 +2398,7 @@ async function runJobList(
     cursor,
     state,
     concurrencyKey,
+    label,
   );
   if (json) {
     renderJson(context.io, {

@@ -277,6 +277,191 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
   );
 });
 
+test("SQLite Job list filters exact immutable Labels and composes with state and Concurrency key", async (t) => {
+  const clock = new ControlledClock(new Date("2026-07-29T11:45:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const shared = domain.state.applyDefinition(
+    definitionDocument("shared-resource"),
+  );
+  const other = domain.state.applyDefinition(
+    definitionDocument("other-resource"),
+  );
+  domain.state.enableDefinition(shared.definitionId);
+  domain.state.enableDefinition(other.definitionId);
+
+  const exactQueued = acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "exact-queued", null, "Café"),
+  );
+  const exactCancelled = acceptedJobId(
+    domain.state.triggerJob(
+      shared.definitionId,
+      "exact-cancelled",
+      null,
+      "Café",
+    ),
+  );
+  domain.state.requestCancellation(exactCancelled);
+  const duplicateOtherKey = acceptedJobId(
+    domain.state.triggerJob(other.definitionId, "exact-other", null, "Café"),
+  );
+  const decomposed = acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "decomposed", null, "Café"),
+  );
+  const differentCase = acceptedJobId(
+    domain.state.triggerJob(
+      shared.definitionId,
+      "different-case",
+      null,
+      "café",
+    ),
+  );
+  const padded = acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "padded", null, "  Café  "),
+  );
+  acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "unlabeled", null),
+  );
+
+  assert.deepEqual(
+    new Set(
+      domain.state
+        .listJobs(20, undefined, undefined, undefined, "Café")
+        .jobs.map((job) => job.jobId),
+    ),
+    new Set([exactQueued, exactCancelled, duplicateOtherKey]),
+  );
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, undefined, undefined, "Café")
+      .jobs.map((job) => job.jobId),
+    [decomposed],
+  );
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, undefined, undefined, "café")
+      .jobs.map((job) => job.jobId),
+    [differentCase],
+  );
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, undefined, undefined, "  Café  ")
+      .jobs.map((job) => job.jobId),
+    [padded],
+  );
+  assert.deepEqual(
+    new Set(
+      domain.state
+        .listJobs(
+          20,
+          undefined,
+          ["queued", "cancelled"],
+          "shared-resource",
+          "Café",
+        )
+        .jobs.map((job) => job.jobId),
+    ),
+    new Set([exactQueued, exactCancelled]),
+  );
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, ["queued"], "shared-resource", "Café")
+      .jobs.map((job) => job.jobId),
+    [exactQueued],
+  );
+  assert.deepEqual(
+    domain.state.listJobs(20, undefined, undefined, undefined, "unmatched"),
+    { jobs: [], hasMore: false, nextCursor: undefined },
+  );
+  assert.deepEqual(
+    domain.state.listJobs(20, undefined, undefined, undefined, "é".repeat(128)),
+    { jobs: [], hasMore: false, nextCursor: undefined },
+  );
+
+  for (const invalidLabel of [
+    "",
+    " \u0085\uFEFF",
+    "invalid\0label",
+    "invalid\ud800label",
+    "x".repeat(257),
+    null as unknown as string,
+  ]) {
+    assert.throws(
+      () =>
+        domain.state.listJobs(
+          20,
+          undefined,
+          undefined,
+          undefined,
+          invalidLabel,
+        ),
+      (error: unknown) =>
+        error instanceof Error &&
+        "diagnostic" in error &&
+        (error as { readonly diagnostic: { readonly code: string } }).diagnostic
+          .code === "JOB_LIST_INVALID_FILTER",
+    );
+  }
+
+  clock.set("2026-07-29T11:50:00.000Z");
+  const existingOlder = acceptedJobId(
+    domain.state.triggerJob(
+      shared.definitionId,
+      "label-existing-older",
+      null,
+      "Paged",
+    ),
+  );
+  domain.state.requestCancellation(existingOlder);
+  clock.set("2026-07-29T12:00:00.000Z");
+  const enteringOlder = acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "label-enters", null, "Paged"),
+  );
+  clock.set("2026-07-29T13:00:00.000Z");
+  const firstMatch = acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "label-first", null, "Paged"),
+  );
+  domain.state.requestCancellation(firstMatch);
+  const firstPage = domain.state.listJobs(
+    1,
+    undefined,
+    ["cancelled"],
+    "shared-resource",
+    "Paged",
+  );
+  assert.deepEqual(
+    firstPage.jobs.map((job) => job.jobId),
+    [firstMatch],
+  );
+  assert.ok(firstPage.nextCursor !== undefined);
+
+  clock.set("2026-07-29T14:00:00.000Z");
+  const insertedNewer = acceptedJobId(
+    domain.state.triggerJob(shared.definitionId, "label-newer", null, "Paged"),
+  );
+  domain.state.requestCancellation(insertedNewer);
+  domain.state.requestCancellation(enteringOlder);
+  const secondPage = domain.state.listJobs(
+    2,
+    firstPage.nextCursor,
+    ["cancelled"],
+    "shared-resource",
+    "Paged",
+  );
+  assert.deepEqual(
+    secondPage.jobs.map((job) => job.jobId),
+    [enteringOlder, existingOlder],
+  );
+  assert.equal(
+    secondPage.jobs.some((job) => job.jobId === insertedNewer),
+    false,
+  );
+});
+
 test("SQLite Job list covers every public state and reevaluates membership between pages", async (t) => {
   const clock = new ControlledClock(new Date("2026-07-29T12:00:00.000Z"));
   const domain = await createDomain(clock);
@@ -677,6 +862,12 @@ test("SQLite Job list is compact, newest-first, capped, and keyset-stable across
     .jobs.find((job) => job.jobId === accounted[0]?.job?.jobId);
   assert.deepEqual(scheduledRow?.origin, { kind: "schedule" });
   assert.equal(scheduledRow?.label, "Scheduled Job");
+  assert.deepEqual(
+    domain.state
+      .listJobs(20, undefined, undefined, undefined, "Scheduled Job")
+      .jobs.map((job) => job.jobId),
+    [accounted[0]?.job?.jobId],
+  );
   assert.equal(
     JSON.stringify(scheduledRow).includes("privateScheduleInput"),
     false,
