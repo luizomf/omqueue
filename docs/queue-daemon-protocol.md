@@ -1309,6 +1309,62 @@ collection instants, and an action to inspect structured Job history or Trigger
 new work only when fresh Output is required. Expected collection is never
 reported as Queue storage corruption.
 
+### Output follow CLI composition
+
+`omqueue output follow <job-id> [--json | --raw]` is one long-lived CLI process
+composed only from the supported `job inspect` operation and ordinary bounded
+`output read` requests. Each request still uses the existing one-request
+Queue-protocol connection and returns at most 65,536 Output bytes. Follow adds
+no protocol operation, daemon stream, schema, lifecycle transition, artifact
+authority, Queue-event field, or Output bytes in Queue events. The CLI never
+reads SQLite, artifact files, runtime files, logs, or processes directly.
+
+The first Job inspection fixes the observation journey. When Attempts are
+already visible, follow selects the highest Attempt number and starts that
+Attempt's stdout and stderr at byte zero; older Attempts are never replayed. If
+no Attempt exists, it waits through `queued` until the first claim. It also waits
+through `running`, `retry_wait`, and `cancel_requested`, following later
+Attempts created before terminal Job observation in Attempt-number order. A
+Manual Retry accepted before that terminal observation is therefore included;
+one accepted afterward requires a new invocation.
+
+Each followed Attempt has separate stdout and stderr artifact identities and
+byte cursors. Each successful bounded read advances its cursor only after the
+matching destination accepts the chunk and drains any backpressure. Byte order
+is preserved independently within each stream. OMQueue makes no stdout-versus-
+stderr ordering claim. Reaching a current endpoint while the Job is nonterminal
+continues polling supported inspection; polling cadence and internal request
+connections are not public configuration.
+
+Ordinary mode emits one deterministic terminal-safe line per non-empty chunk.
+Every line carries Job identity, Attempt identity and number, artifact identity,
+stream, half-open byte range, observed endpoint, and the existing tagged UTF-8
+or Base64 payload. `--json` emits the equivalent stable NDJSON frame with
+`ok: true`, operation `output follow`, and that evidence under `output`. Neither
+mode decodes arbitrary bytes, chooses presentation from TTY state, or opens a
+pager.
+
+Explicit `--raw` is incompatible with `--json`. On successful observation it
+injects no labels, separators, newlines, completion messages, or other Queue
+presentation bytes. Captured stdout bytes are written only to process stdout and
+captured stderr bytes only to process stderr, preserving exact bytes. If raw
+observation fails after captured stderr, the stable Queue diagnostic may follow
+those bytes on process stderr; it never enters process stdout.
+
+A Job observed as `succeeded`, final `failed`, or `cancelled` completes only
+after all selected terminal Output totals drain. A waiting Job cancelled before
+any Attempt succeeds with zero bytes. Follow then exits zero independently of
+the Job's mechanical outcome. An `unknown` Attempt with attached late terminal
+Output evidence can drain those proven totals. Without that evidence, follow
+freezes and drains the current stdout and stderr snapshots, then fails with
+`OUTPUT_FOLLOW_INCOMPLETE`; it never presents the snapshot endpoints as complete
+Output.
+
+Follow does not automatically reconnect after a failed daemon request. `SIGINT`
+and `SIGTERM` stop it cleanly, and a disconnected output sink retains the same
+clean CLI termination behavior as watch. A subsequent invocation starts a new
+journey from the latest Attempt then visible.
+
 ## Artifact retention and garbage collection
 
 The daemon uses the loaded Host configuration's `retention.artifactMs`. A

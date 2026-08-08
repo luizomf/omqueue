@@ -124,7 +124,7 @@ _omqueue_zsh() {
       ;;
     output)
       if (( position == 1 )); then
-        _omqueue_zsh_words "read --help"
+        _omqueue_zsh_words "read follow --help"
         return
       fi
       ;;
@@ -233,6 +233,9 @@ _omqueue_zsh() {
       ;;
     "output read")
       _omqueue_zsh_options "--cursor --raw --json --help"
+      ;;
+    "output follow")
+      _omqueue_zsh_options "--raw --json --help"
       ;;
     "config validate"|"config apply")
       _omqueue_zsh_options "--json --help"

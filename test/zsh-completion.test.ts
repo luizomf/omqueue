@@ -231,9 +231,18 @@ exit 93
       await complete("omqueue schedule list --sta"),
       "omqueue schedule list --status ",
     );
+    assert.equal(await complete("omqueue output f"), "omqueue output follow ");
     assert.equal(
       await complete("omqueue output read artifact --ra"),
       "omqueue output read artifact --raw ",
+    );
+    assert.equal(
+      await complete("omqueue output follow job-id --ra"),
+      "omqueue output follow job-id --raw ",
+    );
+    assert.equal(
+      await complete("omqueue output follow job-id --raw --js"),
+      "omqueue output follow job-id --raw --js",
     );
     assert.equal(
       await complete("omqueue trigger definition-id trigger.json --ide"),
