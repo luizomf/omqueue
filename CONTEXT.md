@@ -33,8 +33,12 @@ A durable link from a Schedule to a stable Job Definition identity; enabling the
 _Avoid_: Broken enabled Schedule, cascading administrative edit, generic reference error, partial mutation, pinned Definition revision, silent dependency change
 
 **Job**:
-One execution created from a Job Definition and tracked by the Job queue under a stable identity. It owns an immutable snapshot of the definition accepted by its Trigger, so later definition edits affect only future Jobs.
+One execution created from a Job Definition and tracked by the Job queue under a stable identity. It owns an immutable snapshot of the definition accepted by its Trigger plus any optional Label accepted for that Job, so later Definition or Schedule edits affect only future Jobs.
 _Avoid_: Job Definition, mutable execution plan, Workflow, pipeline, step
+
+**Label**:
+Optional non-unique presentation metadata that records operator intent on one immutable Schedule revision or Job without becoming its identity, authorization, execution input, Workflow state, or business meaning. A supplied Label is a nonblank well-formed Unicode string without null bytes, bounded to 256 UTF-8 bytes and preserved exactly without trimming or Unicode normalization; absence remains absent in durable and structured data, while human output may show `(unnamed)`. A manual Trigger may supply a Job Label, and a Schedule-produced Job copies the Label from the exact Schedule revision recorded by its Occurrence; later changes never rename an accepted Job. Stable Queue identities remain authoritative for every action.
+_Avoid_: Name as identity, unique key, Concurrency key, tag set, mutable rename, Trigger-input inference, stored unnamed fallback
 
 **Trigger**:
 A durable request that creates a Job from a Job Definition. A Trigger may be manual or produced by a Schedule Occurrence.
@@ -69,7 +73,7 @@ The atomic durable acceptance of a Job that returns its identity and initial sta
 _Avoid_: Job completion, synchronous execution
 
 **Idempotency key**:
-A required caller-chosen identity unique across one Queue installation for every externally initiated Trigger, generated once per invocation by ordinary local clients and preserved across retries by external gateways. Its first use atomically binds the canonical Definition identity and Trigger input to the resulting Job for as long as that Job's structured history exists; reuse with the same request returns that original Job despite later Definition revisions, reuse with a different request is a conflict, and an intentional new execution uses a new key.
+A required caller-chosen identity unique across one Queue installation for every externally initiated Trigger, generated once per invocation by ordinary local clients and preserved across retries by external gateways. Its first use atomically binds the canonical Definition identity, Trigger input, and optional Label to the resulting Job for as long as that Job's structured history exists; reuse with the same request returns that original Job despite later Definition revisions, reuse with a different input or Label is a conflict, and an intentional new execution uses a new key.
 _Avoid_: Job ID, input hash, payload-based deduplication, released terminal key, timestamp deduplication
 
 **Recovery idempotency key**:
@@ -113,16 +117,20 @@ The public lifecycle value `queued`, `running`, `retry_wait`, `succeeded`, `fail
 _Avoid_: Internal claim state, provider-specific status, Dead Letter as lifecycle value
 
 **Job summary**:
-The compact structured Queue-protocol view of a Job's definition revision, state, exact timestamps, Attempt count, next action, outcome code, concise diagnostic, bounded Output previews, and direct artifact or event references. It centralizes the evidence an operator or model needs to choose the next action without discovering or correlating host files.
-_Avoid_: Raw log, prose reconstruction, filesystem scavenger hunt
+The compact structured Queue-protocol view of a Job's Label, Definition revision, state, exact timestamps, latest persisted Attempt, next action, outcome code, and direct Output or Result artifact references. Bounded Job discovery carries only the latest Attempt evidence needed for routine observation; complete Attempt history and bounded Output previews remain available through Job inspection. It centralizes the evidence an operator or model needs to choose the next action without discovering or correlating host files.
+_Avoid_: Raw log, unbounded Attempt history in a list row, prose reconstruction, filesystem scavenger hunt
 
 **Output artifact**:
 Raw Runner stdout or stderr bytes streamed outside memory and queryable queue state under a configurable per-Attempt size limit, then referenced by an Attempt outcome with bounded previews in the Job summary. It is diagnostic evidence, never the service result; exceeding the limit fails the Attempt explicitly, and retained bytes expire under configured retention while structured metadata remains.
 _Avoid_: Service result, buffered process output, silently truncated success, database log blob, permanent raw history, status message
 
 **Output view**:
-The bounded Queue-protocol presentation of each Output stream, showing the first 2 KiB, last 6 KiB, omitted and total byte counts, expiry state, and a direct artifact reference. Full reads use byte cursors with chunks capped at 64 KiB and identify each chunk as UTF-8 when valid or Base64 otherwise; the CLI writes exact bytes only under explicit `output read --raw`, while Queue events announce available offsets rather than embedding Output bytes.
+The bounded Queue-protocol presentation of each Output stream, showing the first 2 KiB, last 6 KiB, omitted and total byte counts, expiry state, and a direct artifact reference. Full reads use byte cursors with chunks capped at 64 KiB and identify each chunk as UTF-8 when valid or Base64 otherwise; the CLI writes exact bytes only under explicit raw Output commands, while Queue events never embed Output bytes.
 _Avoid_: Automatic binary terminal output, entire log in Job summary, Output bytes in Queue event, hidden omission, line-number cursor, lossy decoding
+
+**Output follow**:
+One explicit long-lived OMQueue CLI observation that uses supported Job inspection and bounded Output reads to follow the latest Attempt visible at invocation plus later Attempts created while that Job remains nonterminal. It keeps independent byte cursors and process descriptors for stdout and stderr, applies backpressure, injects no bytes in raw mode, and stops only after a proven terminal Job drains its observed Output; `unknown` without terminal evidence is reported as incomplete rather than complete. It is one client process, not a new streaming protocol or single-socket guarantee.
+_Avoid_: Artifact-file tail, Output bytes in Queue events, historical Attempt replay, cross-stream ordering claim, terminal endpoint guess, automatic daemon reconnection
 
 **Output limit breach**:
 The mechanical failure raised at the first byte beyond an Attempt's combined Output limit, preserving every byte already captured plus any valid Result reference before initiating the standard graceful-then-forced termination of its process group. The supervisor drains but does not persist later bytes to avoid pipe deadlock, and records `OUTPUT_LIMIT_EXCEEDED` regardless of a subsequent zero exit without retrying automatically or rolling back external effects.
@@ -257,7 +265,7 @@ The canonical five-field numeric recurrence syntax for a Schedule, supporting `*
 _Avoid_: Named field, natural language, nonstandard alias, seconds field
 
 **Schedule**:
-A durable one-time ISO 8601 instant or recurring five-field cron expression with one-minute resolution and traditional day-of-month/day-of-week OR semantics that produces Occurrences for one Job Definition in an explicit IANA time zone. It has a stable identity and immutable numbered revisions: editing its rule, target, Trigger input, or Late policy creates a revision used only by future Occurrences, while recorded Occurrences identify the revision that planned them. Each terminal Job leaves future recurrence unchanged; the Schedule permits at most one nonterminal Job or unresolved Execution hold at a time, disabling or archiving affects only future Occurrences, a nonexistent daylight-saving minute produces nothing, and a repeated local minute produces at most one Occurrence.
+A durable one-time ISO 8601 instant or recurring five-field cron expression with one-minute resolution and traditional day-of-month/day-of-week OR semantics that produces Occurrences for one Job Definition in an explicit IANA time zone. It has a stable identity and immutable numbered revisions: editing its Label, rule, target, Trigger input, or Late policy creates a revision used only by future Occurrences, while recorded Occurrences identify the revision that planned them. Each terminal Job leaves future recurrence unchanged; the Schedule permits at most one nonterminal Job or unresolved Execution hold at a time, disabling or archiving affects only future Occurrences, a nonexistent daylight-saving minute produces nothing, and a repeated local minute produces at most one Occurrence.
 _Avoid_: Job, mutable revision, overlapping execution, conjunctive day-field semantics, failure-driven auto-disable, relative date, sub-minute timer, custom recurrence language, destructive deletion, implicit catch-up
 
 **Schedule status**:

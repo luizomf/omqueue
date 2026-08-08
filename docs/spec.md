@@ -8,7 +8,9 @@
 
 ## Accepted amendments in delivery
 
-None.
+- [#110](https://github.com/luizomf/omqueue/issues/110) adds optional immutable
+  Labels, bounded operational Job and Schedule discovery, exact Label filters,
+  and supported live Output following through the existing Queue boundary.
 
 ## Delivered amendments
 
@@ -42,6 +44,8 @@ A Job Definition fixes a structured executable, argument vector, working directo
 The Queue owns durable admission, scheduling, dispatch, lifecycle, capacity, Output, mechanical outcomes, and actionable diagnostics. The invoked command remains free to orchestrate agents, network access, filesystem changes, PTYs, sockets, subprocesses, SSH, and external services; OMQueue neither interprets nor secures that internal behavior.
 
 The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue`, the bootstrap configuration is `${XDG_CONFIG_HOME:-~/.config}/omqueue/config.json`, and ephemeral sockets and locks use `${XDG_RUNTIME_DIR}/omqueue` when available or the private state-root fallback.
+
+Operator intent may be captured as an optional immutable Label on a Schedule revision or Job without changing Queue identity or mechanics. Existing bounded Job and Schedule discovery grows additively to expose those Labels and the compact current evidence needed for routine observation. Exact Label filters return stable identities even when Labels repeat. One explicit long-lived CLI invocation follows a Job's live Output through supported Queue reads without exposing SQLite, artifacts, runtime files, or processes directly.
 
 ## User Stories
 
@@ -163,6 +167,23 @@ The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue
 116. As an operator upgrading OMQueue, I want supported older SQLite schemas migrated automatically under the installation lock before the protocol opens, so that user services recover without manual migration steps.
 117. As an operator upgrading OMQueue, I want one consistent private pre-migration backup retained and migrations committed transactionally, so that interrupted or logically incorrect upgrades remain recoverable.
 118. As an operator using an older binary, I want a newer database schema rejected without automatic downgrade, so that incompatible code cannot rewrite newer durable state.
+119. As a caller, I want an optional bounded Label on a Schedule revision or manually Triggered Job, so that operator intent is visible without becoming Queue identity or execution input.
+120. As a caller, I want Labels validated as nonblank well-formed Unicode without null bytes and capped at 256 UTF-8 bytes, so that presentation metadata remains safe and bounded.
+121. As a structured client, I want an absent Label omitted rather than stored or serialized as `unnamed`, so that absence remains distinguishable from user text.
+122. As a Scheduler user, I want a Label change or removal to create an ordinary immutable Schedule revision, so that Label history follows existing convergence and conflict rules.
+123. As an operator, I want each Job to retain its accepted Label permanently, including the Label copied from the exact Schedule revision that produced it, so that later revisions never rename recorded work.
+124. As a caller, I want Trigger Idempotency equality to include Label absence or exact value, so that replay cannot silently return a differently labeled Job.
+125. As an operator, I want Labels ignored by scheduling, Dispatch, Concurrency, Retry, Cancellation, readiness, recovery, authorization, and execution, so that presentation metadata cannot alter Queue mechanics.
+126. As an operator, I want bounded Job discovery to expose each Job's Label and compact latest-Attempt and Output/Result references, so that routine recent-Job observation does not require per-row inspection.
+127. As an operator, I want bounded Schedule discovery to expose each current Label, status, Definition reference, timing rule, time zone, and Late policy, so that routine Schedule observation does not require per-row inspection or Trigger-input interpretation.
+128. As an operator, I want normally discoverable Schedules filtered by one or more exact current statuses, so that a bounded page can answer enabled and disabled operational questions without scanning all Schedules.
+129. As an operator, I want exact case-sensitive Label filters on Job and Schedule discovery, so that I can find labeled work without fuzzy or normalized matching.
+130. As an operator, I want duplicate Labels to return every matching stable Queue identity, so that effects continue to target identities rather than presentation text.
+131. As an operator, I want one explicit CLI process to follow a Job's live stdout and stderr through bounded Queue reads, so that observation does not repeatedly launch another client process.
+132. As an operator following Output, I want the latest Attempt visible at invocation and later Attempts created while the Job remains nonterminal followed in Attempt order without replaying older history, so that Retry remains observable without an unbounded historical read.
+133. As an operator, I want Output follow to drain proven terminal bytes before exiting and report unresolved `unknown` Output as incomplete, so that reaching a current byte endpoint is never mistaken for terminal evidence.
+134. As a model or CLI user, I want safe tagged human chunks, stable NDJSON chunks, and explicit raw stdout/stderr modes with backpressure, so that arbitrary bytes remain lossless and automation remains deterministic.
+135. As an existing client author, I want unlabeled documents, requests, responses, and workflows to remain compatible while these fields and filters are added, so that adoption is incremental.
 
 ## Implementation Decisions
 
@@ -211,6 +232,24 @@ The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue
 - Separate fast `status` from comprehensive read-only `check`.
 - Retain Queue events for thirty days or 250,000 events, whichever bound is reached first, independently of structured Job history.
 - Follow accepted architecture decisions: SQLite-backed durable transitions, independent Attempt supervisors, and forward-only automatic SQLite migrations.
+- Treat a Label as optional non-unique presentation metadata accepted only on Schedule apply documents and manual Trigger requests. Do not add Definition Labels or infer Labels from Trigger input.
+- Validate a present Label as a nonblank well-formed Unicode string without null bytes and no more than 256 UTF-8 bytes. Preserve accepted text exactly without trimming or Unicode normalization; reject explicit `null` rather than treating it as omission.
+- Persist Label absence as SQL `NULL` and omit it from structured representations. Human presentation may show `(unnamed)` and must quote or escape supplied Labels so literal user text remains distinguishable from the fallback.
+- Include the Label in canonical Schedule revision content and convergence. Omitting a previously present Label creates an ordinary unlabeled revision; stale-base behavior remains unchanged.
+- Include Label absence or exact value in manual Trigger Idempotency equality and validation-cursor identity. Existing unlabeled bindings replay as omitted Labels; a different Label under the same key fails with `IDEMPOTENCY_CONFLICT`.
+- Copy a Schedule-produced Job's Label from the exact immutable Schedule revision recorded by its Occurrence. Keep Job Labels immutable across Retry, Cancellation, recovery, Definition edits, and later Schedule revisions.
+- Keep Labels out of Queue-event details and every scheduling, Dispatch, Concurrency, Retry, Cancellation, readiness, recovery, authorization, and Command execution decision.
+- Extend existing `job list` and `schedule list` rows additively rather than duplicating their ordering, pagination, and filter contracts in new operational-summary operations.
+- Define the latest Job-list Attempt as the highest persisted Attempt number. Its compact row includes identity, number, state, claim and optional finish timestamps, optional outcome code, separate stdout and stderr artifact identities, and an optional Result artifact identity; it excludes Output bytes, previews, diagnostics, hashes, private paths, and complete Attempt history.
+- Enrich Schedule-list rows from the current revision with Label, Definition identity, `at` or `cron` plus time zone, and Late policy. Do not expose Trigger input, infer wrapper commands, or compute a speculative next-fire instant.
+- Preserve existing list ordering and live current-state membership. Richer pages may shorten before the protocol frame bound and continue exactly from the last returned row.
+- Add an exact comma-separated Schedule-status filter for normally discoverable `enabled`, `disabled`, and `completed` Schedules. Normalize duplicates and token order, combine states with OR, bind the canonical set to the cursor, and keep archived Schedules excluded from normal discovery.
+- Add exact case-sensitive byte-preserving Label filters to Job and Schedule lists. Combine a Job Label with state and Concurrency-key filters using AND; combine a Schedule Label with status using AND; bind the exact Label by digest to the opaque cursor; return every duplicate Label under its stable identity.
+- Expose `omqueue output follow <job-id> [--json | --raw]` as one long-lived client process composed from supported Job inspection and bounded `output read` requests. Ordinary requests may still use separate Queue-protocol connections; do not add a streaming protocol in this amendment.
+- Start Output follow at byte zero of the latest Attempt visible at invocation, skip older Attempts, and follow later Attempts created before the observed Job becomes terminal. Keep one cursor per Attempt and stream, preserve byte order independently for stdout and stderr, apply sink backpressure, and make no cross-stream ordering claim.
+- Complete Output follow only after a proven `succeeded`, final `failed`, or `cancelled` Job has drained observed terminal totals; a waiting Job cancelled without an Attempt completes with no bytes. A later Manual Retry starts a new observation journey.
+- Treat successful observation independently from Job outcome and exit zero. If a Job becomes `unknown` without terminal Output evidence, drain current snapshots, fail with `OUTPUT_FOLLOW_INCOMPLETE`, and never claim completeness. Do not reconnect automatically after daemon loss.
+- Emit safe lossless tagged chunks in ordinary mode and stable NDJSON chunks under `--json`. Explicit `--raw` writes only captured stdout bytes to process stdout and captured stderr bytes to process stderr on successful completion; Queue diagnostics may share process stderr after a raw failure. Follow existing clean termination behavior for signals and disconnected sinks.
 
 ## Testing Decisions
 
@@ -224,6 +263,10 @@ The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue
 - **Protocol:** verify 2 MiB frame enforcement, protocol-major rejection before effects, NDJSON framing, dedicated watch streams, cursor stability/staleness, Diagnostic-page byte bounds, expired event cursors, human/JSON parity, and raw binary Output reads.
 - **Platform tests:** keep normal tests hermetic and verify generated launchd/systemd behavior through the controlled platform seam; reserve real launchd/systemd, SSH, model, TTS, and external-service checks for opt-in platform smoke tests.
 - **Prior art:** no OMQueue runtime tests exist yet. Historical `luizomf/ompi-old` tests may supply individual scenarios for atomic claim, fencing, Cancellation races, migrations, and daemon-finalization crashes only after each scenario is aligned with this spec.
+- **Label compatibility:** cover legacy Schedule documents, Trigger requests, schema origins, Jobs, and Idempotency bindings that omit Labels; verify Label-only Schedule convergence/conflicts, immutable propagation, exact Idempotency replay, duplicate Labels, absent structured fields, and mechanical neutrality.
+- **Operational reads:** verify enriched Job and Schedule rows through temporary SQLite, production protocol, and real CLI; cover no-Attempt Jobs, latest-Attempt selection, exact artifact references, status and Label filter composition, cursor binding, insert/state changes between pages, deterministic ordering, and frame-bounded continuation without client N+1 inspection.
+- **Output follow:** use deterministic binary-producing fixtures and the real protocol/CLI to cover pre-claim waiting, chunks larger than 64 KiB, independent streams, backpressure, automatic and Manual Retry timing, terminal drain, no-Attempt Cancellation, incomplete `unknown`, signal/disconnected-sink handling, and exact successful raw bytes.
+- **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
 ## Out of Scope
 
@@ -239,6 +282,13 @@ The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue
 - Automatic structured-history pruning in the first delivery.
 - Automatic daemon restart after Host configuration changes, live configuration watching, automatic repair, automatic database downgrade, or automatic release of uncertain execution.
 - Destructive deletion of Definitions, Schedules, Jobs, Attempts, or structured history in the first delivery.
+- Mandatory or unique Labels, mutable Job rename, Definition Labels, generic tags, annotations, descriptions, arbitrary metadata, or Label-based authorization and effectful selection.
+- Substring, prefix, fuzzy, case-folded, or Unicode-normalized Label search in this amendment.
+- Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
+- Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
+- Bulk Cancellation, bulk Schedule administration, new effectful lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
+- A TUI, browser UI, Electron application, desktop package, UI framework selection, or richer-interface delivery before post-delivery usage evidence establishes a separate need.
+- Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes
 
