@@ -1117,6 +1117,40 @@ the Queue.
 `,
 };
 
+function triggerOptionValueIndexes(
+  argv: readonly string[],
+): ReadonlySet<number> {
+  const valueIndexes = new Set<number>();
+  const command = argv.filter((argument) => argument !== "--json");
+  if (command[0] !== "trigger") return valueIndexes;
+
+  let positionalCount = 0;
+  let optionsStart = argv.length;
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === "--json") continue;
+    positionalCount += 1;
+    if (positionalCount === 3) {
+      optionsStart = index + 1;
+      break;
+    }
+  }
+
+  for (let index = optionsStart; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (
+      argument !== "--idempotency-key" &&
+      argument !== "--label" &&
+      argument !== "--limit" &&
+      argument !== "--cursor"
+    ) {
+      continue;
+    }
+    if (index + 1 < argv.length) valueIndexes.add(index + 1);
+    index += 1;
+  }
+  return valueIndexes;
+}
+
 function contextualHelpKey(argv: readonly string[]): string | undefined {
   const command = argv.filter(
     (argument) => argument !== "--help" && argument !== "--json",
@@ -2850,8 +2884,14 @@ export async function runCli(
   argv: readonly string[],
   context: CliContext = defaultContext,
 ): Promise<number> {
-  const json = argv.includes("--json");
-  const positional = argv.filter((argument) => argument !== "--json");
+  const optionValueIndexes = triggerOptionValueIndexes(argv);
+  const json = argv.some(
+    (argument, index) =>
+      argument === "--json" && !optionValueIndexes.has(index),
+  );
+  const positional = argv.filter(
+    (argument, index) => argument !== "--json" || optionValueIndexes.has(index),
+  );
 
   try {
     if (
@@ -2862,7 +2902,12 @@ export async function runCli(
       return 0;
     }
 
-    if (argv.includes("--help")) {
+    if (
+      argv.some(
+        (argument, index) =>
+          argument === "--help" && !optionValueIndexes.has(index),
+      )
+    ) {
       const key = contextualHelpKey(argv);
       if (key === undefined) throw usageDiagnostic();
       renderContextualHelp(context.io, key);

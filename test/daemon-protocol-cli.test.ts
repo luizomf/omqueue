@@ -2639,6 +2639,28 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
     inspectedHuman.stdout,
     /  Label: "\(unnamed\)\\n\\"quoted\\"\\u202e"/u,
   );
+  const globalFlagLabelJobIds: string[] = [];
+  for (const [index, globalFlagLabel] of ["--json", "--help"].entries()) {
+    const globalFlagLabelResult = await runCommand(
+      [
+        "trigger",
+        created.definitionId,
+        inputPath,
+        "--idempotency-key",
+        `cli-global-flag-label-${index}`,
+        "--label",
+        globalFlagLabel,
+        "--json",
+      ],
+      installation.env,
+    );
+    assert.equal(globalFlagLabelResult.code, 0, globalFlagLabelResult.stderr);
+    const globalFlagLabelBody = JSON.parse(globalFlagLabelResult.stdout) as {
+      readonly job: { readonly jobId: string; readonly label: string };
+    };
+    assert.equal(globalFlagLabelBody.job.label, globalFlagLabel);
+    globalFlagLabelJobIds.push(globalFlagLabelBody.job.jobId);
+  }
   await assert.rejects(
     requestQueueTrigger(
       installation.env,
@@ -2770,9 +2792,13 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
   assert.ok(Buffer.byteLength(JSON.stringify(largeJob), "utf8") < 2048);
 
   await Promise.all(
-    [original.jobId, current.jobId, cliBody.job.jobId, largeJob.jobId].map(
-      (jobId) => waitForJobTerminal(installation.env, jobId),
-    ),
+    [
+      original.jobId,
+      current.jobId,
+      cliBody.job.jobId,
+      ...globalFlagLabelJobIds,
+      largeJob.jobId,
+    ].map((jobId) => waitForJobTerminal(installation.env, jobId)),
   );
 
   const database = new DatabaseSync(installation.databasePath, {
@@ -2785,8 +2811,8 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
           readonly count: number;
         }
       ).count;
-    assert.equal(count("jobs"), 4);
-    assert.equal(count("trigger_idempotency_bindings"), 4);
+    assert.equal(count("jobs"), 6);
+    assert.equal(count("trigger_idempotency_bindings"), 6);
     assert.equal(
       (
         database
@@ -2795,7 +2821,7 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
           )
           .get() as { readonly count: number }
       ).count,
-      4,
+      6,
     );
   } finally {
     database.close();
