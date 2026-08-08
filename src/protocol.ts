@@ -36,7 +36,10 @@ import {
   parseScheduleApplyPayload,
   type ScheduleApplyDocument,
 } from "./schedule.js";
-import { DefinitionProtectionError } from "./definition-store.js";
+import {
+  DefinitionProtectionError,
+  PUBLIC_SCHEDULE_LIST_STATUSES,
+} from "./definition-store.js";
 import type {
   DefinitionApplyExport,
   DefinitionApplyResult,
@@ -57,6 +60,7 @@ import type {
   ScheduleEnableResult,
   ScheduleInspectResult,
   ScheduleListPage,
+  ScheduleListStatus,
   ScheduleRevisionListPage,
   ScheduleRestoreResult,
   QueueClock,
@@ -355,6 +359,7 @@ interface ProtocolScheduleListRequest {
   readonly operation: "schedule list";
   readonly limit?: number;
   readonly cursor?: string;
+  readonly statuses?: readonly ScheduleListStatus[];
 }
 
 interface ProtocolScheduleRevisionsRequest {
@@ -621,6 +626,7 @@ interface ScheduleListCursorPayload {
   readonly schema: 1;
   readonly operation: "schedule list";
   readonly limit: number;
+  readonly statuses?: readonly ScheduleListStatus[];
   readonly afterScheduleId: string;
 }
 
@@ -1090,7 +1096,33 @@ function assertDefinitionRevisionsCursor(
   return { lastRevision: cursor.afterRevision };
 }
 
-function assertScheduleListCursor(cursorText: string, limit: number): string {
+function sameScheduleListStatuses(
+  first: readonly ScheduleListStatus[] | undefined,
+  second: readonly ScheduleListStatus[] | undefined,
+): boolean {
+  return JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
+}
+
+function isCanonicalScheduleListStatuses(
+  value: unknown,
+): value is readonly ScheduleListStatus[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    JSON.stringify(value) ===
+      JSON.stringify(
+        PUBLIC_SCHEDULE_LIST_STATUSES.filter((status) =>
+          value.includes(status),
+        ),
+      )
+  );
+}
+
+function assertScheduleListCursor(
+  cursorText: string,
+  limit: number,
+  statuses: readonly ScheduleListStatus[] | undefined,
+): ScheduleListCursorPayload {
   const cursor = decodeCursor(cursorText);
   if (
     !isRecord(cursor) ||
@@ -1107,18 +1139,58 @@ function assertScheduleListCursor(cursorText: string, limit: number): string {
       undefined,
     );
   }
-  if (!Number.isSafeInteger(cursor.limit) || cursor.limit !== limit) {
+  if (!Number.isSafeInteger(cursor.limit)) {
     throw requestError(
       protocolError(
-        "PROTOCOL_CURSOR_MISMATCH",
-        "Queue cursor does not match the current Schedule list query.",
-        { path: "/cursor", requestedLimit: limit },
-        "Repeat Schedule list with the same limit used when the cursor was issued.",
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Schedule cursor contains an invalid page limit.",
+        { path: "/cursor" },
+        "Restart Schedule list without this cursor.",
       ),
       undefined,
     );
   }
-  if (typeof cursor.afterScheduleId !== "string") {
+  if (
+    cursor.statuses !== undefined &&
+    !isCanonicalScheduleListStatuses(cursor.statuses)
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Schedule cursor contains an invalid status filter.",
+        { path: "/cursor" },
+        "Restart Schedule list without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    cursor.limit !== limit ||
+    !sameScheduleListStatuses(cursor.statuses, statuses)
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the current Schedule list query.",
+        {
+          path: "/cursor",
+          cursorLimit: cursor.limit as number,
+          requestedLimit: limit,
+          cursorStatuses:
+            (
+              cursor.statuses as readonly ScheduleListStatus[] | undefined
+            )?.join(",") ?? "",
+          requestedStatuses: statuses?.join(",") ?? "",
+        },
+        "Repeat Schedule list with the same effective limit and complete status set used when the cursor was issued.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    typeof cursor.afterScheduleId !== "string" ||
+    cursor.afterScheduleId.length === 0
+  ) {
     throw requestError(
       protocolError(
         "PROTOCOL_CURSOR_INVALID",
@@ -1129,7 +1201,13 @@ function assertScheduleListCursor(cursorText: string, limit: number): string {
       undefined,
     );
   }
-  return cursor.afterScheduleId;
+  return {
+    schema: 1,
+    operation: "schedule list",
+    limit,
+    ...(statuses === undefined ? {} : { statuses }),
+    afterScheduleId: cursor.afterScheduleId,
+  };
 }
 
 function assertScheduleRevisionsCursor(
@@ -1663,16 +1741,60 @@ function parseScheduleInspectRequest(
   };
 }
 
+export function normalizeScheduleStatusFilter(
+  value: unknown,
+): readonly ScheduleListStatus[] {
+  if (typeof value !== "string" || value.length === 0) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Schedule status filter is invalid.",
+        { path: "/status", reason: "expected a non-empty status token set" },
+        `Set '/status' to one or more exact lowercase normally discoverable Schedule statuses joined by commas: ${PUBLIC_SCHEDULE_LIST_STATUSES.join(",")}.`,
+      ),
+      undefined,
+    );
+  }
+  const requested = value.split(",");
+  if (
+    requested.some(
+      (status) =>
+        !(PUBLIC_SCHEDULE_LIST_STATUSES as readonly string[]).includes(status),
+    )
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Schedule status filter is invalid.",
+        {
+          path: "/status",
+          reason:
+            "expected exact lowercase comma-separated normally discoverable Schedule statuses",
+        },
+        `Use only these exact tokens without whitespace or empty segments: ${PUBLIC_SCHEDULE_LIST_STATUSES.join(",")}.`,
+      ),
+      undefined,
+    );
+  }
+  const statusSet = new Set(requested);
+  return PUBLIC_SCHEDULE_LIST_STATUSES.filter((status) =>
+    statusSet.has(status),
+  );
+}
+
 function parseScheduleListRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
 ): ProtocolScheduleListRequest {
   strictUnknownRootFields(
     parsed,
-    ["protocolVersion", "requestId", "operation", "limit", "cursor"],
+    ["protocolVersion", "requestId", "operation", "limit", "cursor", "status"],
     requestId,
   );
   const limit = parseLimit(parsed.limit, "/limit");
+  const statuses = Object.hasOwn(parsed, "status")
+    ? normalizeScheduleStatusFilter(parsed.status)
+    : undefined;
   let cursor: string | undefined;
   if (Object.hasOwn(parsed, "cursor")) {
     if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
@@ -1686,18 +1808,16 @@ function parseScheduleListRequest(
         requestId,
       );
     }
-    cursor = encodeScheduleListCursor({
-      schema: 1,
-      operation: "schedule list",
-      limit,
-      afterScheduleId: assertScheduleListCursor(parsed.cursor, limit),
-    });
+    cursor = encodeScheduleListCursor(
+      assertScheduleListCursor(parsed.cursor, limit, statuses),
+    );
   }
   return {
     protocolVersion: PROTOCOL_MAJOR,
     operation: "schedule list",
     limit,
     ...(cursor === undefined ? {} : { cursor }),
+    ...(statuses === undefined ? {} : { statuses }),
     ...(requestId === undefined ? {} : { requestId }),
   };
 }
@@ -3369,6 +3489,7 @@ function scheduleListContinuationAction(
   limit: number,
   nextCursor: string | undefined,
   scheduleId?: string,
+  statuses?: readonly ScheduleListStatus[],
 ): string {
   if (nextCursor === undefined) {
     return `No further '${operation}' page is available; this result is complete.`;
@@ -3377,6 +3498,7 @@ function scheduleListContinuationAction(
     protocolVersion: PROTOCOL_MAJOR,
     operation,
     ...(scheduleId === undefined ? {} : { scheduleId }),
+    ...(statuses === undefined ? {} : { status: statuses.join(",") }),
     limit,
     cursor: nextCursor,
   })} on a new connection to fetch the next page.`;
@@ -4128,7 +4250,11 @@ async function dispatchOrdinaryRequest(
       request.cursor === undefined
         ? undefined
         : (decodeCursor(request.cursor) as ScheduleListCursorPayload);
-    const page = definitionState.listSchedules(limit, cursor?.afterScheduleId);
+    const page = definitionState.listSchedules(
+      limit,
+      cursor?.afterScheduleId,
+      request.statuses,
+    );
     const schedules = [...page.schedules];
     for (;;) {
       const last = schedules.at(-1);
@@ -4139,6 +4265,9 @@ async function dispatchOrdinaryRequest(
               schema: 1,
               operation: "schedule list",
               limit,
+              ...(request.statuses === undefined
+                ? {}
+                : { statuses: request.statuses }),
               afterScheduleId: last.scheduleId,
             })
           : undefined;
@@ -4150,6 +4279,8 @@ async function dispatchOrdinaryRequest(
           "schedule list",
           limit,
           nextCursor,
+          undefined,
+          request.statuses,
         ),
       };
       const responseBytes = Buffer.byteLength(
@@ -6963,6 +7094,7 @@ export async function requestQueueScheduleList(
   env: NodeJS.ProcessEnv,
   limit?: number,
   cursor?: string,
+  status?: string,
 ): Promise<ScheduleListResponse> {
   return requestWithShape<ScheduleListResponse>(
     env,
@@ -6971,6 +7103,7 @@ export async function requestQueueScheduleList(
       operation: "schedule list",
       ...(limit === undefined ? {} : { limit }),
       ...(cursor === undefined ? {} : { cursor }),
+      ...(status === undefined ? {} : { status }),
     },
     isScheduleListResponse,
   );

@@ -44,6 +44,7 @@ import {
   openQueueEventWatch,
   normalizeConcurrencyKeyFilter,
   normalizeJobStateFilter,
+  normalizeScheduleStatusFilter,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
   requestQueueEventCatchUp,
@@ -647,23 +648,29 @@ accepted.
   "schedule list": `List non-archived stable Schedule identity records.
 
 Usage:
-  omqueue schedule list [--limit <count>] [--cursor <cursor>] [--json]
+  omqueue schedule list [--status <status[,status...]>] [--limit <count>]
+      [--cursor <cursor>] [--json]
 
 Inputs:
   No positional inputs.
 
 Options:
-  --limit <count>    Maximum identity records on this page. Default 50 records;
-                     capped at 200.
-  --cursor <cursor>  Server-issued opaque continuation for those identity
-                     records.
-  --json             Operational output is stable JSON; help stays human text.
+  --status <status[,status...]>  Exact current statuses: enabled, disabled, or
+                                 completed.
+  --limit <count>                Maximum identity records on this page. Default
+                                 50 records; capped at 200.
+  --cursor <cursor>              Server-issued opaque continuation for this
+                                 query.
+  --json                         Operational output is stable JSON;
+                                 help stays human text.
 
+Multiple statuses use OR semantics and normalize to canonical public order.
 Records are ordered in ascending scheduleId order. Each row includes the current
 revision's safely presented Label, Definition identity, status, exact at or cron
 timing, time zone, Late policy, identity timestamps, and any one-time completion
 links. Rows exclude Trigger input and computed next-fire predictions. The cursor
-is bound to this operation and effective limit. A page may shorten to stay within
+is bound to this operation, normalized complete status set, and effective limit.
+Each page evaluates current status at request time and may shorten to stay within
 the protocol frame bound. Archived identities are excluded; direct operations
 remain available by stable identity.
 `,
@@ -2018,11 +2025,33 @@ async function runScheduleList(
   context: CliContext,
   json: boolean,
 ): Promise<number> {
-  const page = parseSchedulePageArguments(positional, 2);
+  let limit = 50;
+  let cursor: string | undefined;
+  let status: string | undefined;
+  for (let index = 2; index < positional.length; index += 1) {
+    const argument = positional[index];
+    const value = positional[index + 1];
+    if (value === undefined) throw usageDiagnostic("schedule list");
+    if (argument === "--limit") {
+      limit = parseIntArg(value, "/limit");
+    } else if (
+      argument === "--cursor" &&
+      cursor === undefined &&
+      value.length > 0
+    ) {
+      cursor = value;
+    } else if (argument === "--status" && status === undefined) {
+      status = normalizeScheduleStatusFilter(value).join(",");
+    } else {
+      throw usageDiagnostic("schedule list");
+    }
+    index += 1;
+  }
   const response = await requestQueueScheduleList(
     context.env,
-    page.limit,
-    page.cursor,
+    limit,
+    cursor,
+    status,
   );
   if (json) {
     renderJson(context.io, {

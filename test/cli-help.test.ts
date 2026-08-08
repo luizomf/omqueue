@@ -352,9 +352,14 @@ test("Schedule operation help explains safe inputs and effects", async () => {
     ],
     list: [
       /non-archived stable Schedule identity records/u,
+      /--status <status\[,status\.\.\.\]>/u,
+      /Exact current statuses: enabled, disabled, or completed/u,
+      /Multiple statuses use OR semantics and normalize to canonical public order/u,
       /ascending scheduleId order/u,
       /Default 50 records; capped at 200/u,
-      /opaque continuation for those identity records/u,
+      /opaque continuation for this query/u,
+      /normalized complete status set, and effective limit/u,
+      /evaluates current status at request time/u,
       /direct operations remain available/u,
     ],
     revisions: [

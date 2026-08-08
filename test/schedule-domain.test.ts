@@ -780,6 +780,88 @@ test("Schedule list exposes bounded current revision evidence across live keyset
   assert.equal(revisedRow?.label, "Changed between pages");
 });
 
+test("Schedule list filters current normally discoverable statuses before keyset pagination", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const disabled = domain.state.applySchedule(
+    scheduleDocument(definition.definitionId, { cron: "0 0 1 1 *" }),
+  );
+  const enabled = domain.state.applySchedule(
+    scheduleDocument(definition.definitionId, { cron: "1 0 1 1 *" }),
+  );
+  domain.state.enableSchedule(enabled.scheduleId);
+  const completed = domain.state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: { count: 1 },
+    timeZone: "UTC",
+    at: "2026-08-01T12:30:00.000Z",
+    latePolicy: "skip",
+  });
+  domain.state.enableSchedule(completed.scheduleId);
+  const archived = domain.state.applySchedule(
+    scheduleDocument(definition.definitionId, { cron: "2 0 1 1 *" }),
+  );
+  domain.state.archiveSchedule(archived.scheduleId);
+
+  clock.set("2026-08-01T12:30:30.000Z");
+  domain.state.accountDueSchedules();
+
+  for (const [status, scheduleId] of [
+    ["enabled", enabled.scheduleId],
+    ["disabled", disabled.scheduleId],
+    ["completed", completed.scheduleId],
+  ] as const) {
+    const page = domain.state.listSchedules(50, undefined, [status]);
+    assert.deepEqual(
+      page.schedules.map((schedule) => [schedule.scheduleId, schedule.status]),
+      [[scheduleId, status]],
+    );
+    assert.equal(page.hasMore, false);
+  }
+
+  const combined = domain.state.listSchedules(50, undefined, [
+    "completed",
+    "enabled",
+    "enabled",
+  ]);
+  assert.deepEqual(
+    combined.schedules.map(({ scheduleId }) => scheduleId),
+    [enabled.scheduleId, completed.scheduleId].sort(),
+  );
+  assert.equal(
+    combined.schedules.some(
+      ({ scheduleId }) => scheduleId === archived.scheduleId,
+    ),
+    false,
+  );
+
+  const firstPage = domain.state.listSchedules(1, undefined, [
+    "disabled",
+    "enabled",
+  ]);
+  assert.equal(firstPage.schedules.length, 1);
+  assert.equal(firstPage.hasMore, true);
+  const firstScheduleId = firstPage.schedules[0]?.scheduleId;
+  assert.ok(firstScheduleId !== undefined);
+  const continuation = domain.state.listSchedules(50, firstScheduleId, [
+    "enabled",
+    "disabled",
+  ]);
+  assert.deepEqual(
+    [firstPage.schedules[0]!, ...continuation.schedules].map(
+      ({ scheduleId }) => scheduleId,
+    ),
+    [disabled.scheduleId, enabled.scheduleId].sort(),
+  );
+});
+
 test("Schedule Labels use immutable revision semantics without entering Queue mechanics", async (t) => {
   const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
   const domain = await createDomain(clock);
