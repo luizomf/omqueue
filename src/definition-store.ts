@@ -985,6 +985,7 @@ export interface QueueState {
     cursor?: JobListCursor,
     states?: readonly JobState[],
     concurrencyKey?: string,
+    label?: string,
   ): JobListPage;
   inspectJob(jobId: string): JobInspection;
   retryJob(
@@ -4312,6 +4313,9 @@ export function openQueueState(
       :concurrencyKey IS NULL OR
       json_extract(j.definition_snapshot_json, '$.concurrencyKey') = :concurrencyKey
     ) AND (
+      :label IS NULL OR
+      j.label = :label COLLATE BINARY
+    ) AND (
       :createdAt IS NULL OR
       j.created_at < :createdAt OR
       (j.created_at = :createdAt AND j.job_id < :jobId)
@@ -7269,7 +7273,7 @@ export function openQueueState(
         );
       }
     },
-    listJobs(limit, cursor, states, concurrencyKey) {
+    listJobs(limit, cursor, states, concurrencyKey, label) {
       const safeLimit = Math.min(limit, 200);
       if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
         throw new QueueDiagnosticError({
@@ -7318,10 +7322,22 @@ export function openQueueState(
             "Use a non-empty, well-formed Unicode Concurrency key without null bytes, or omit the filter.",
         });
       }
+      const labelFailure =
+        label === undefined ? undefined : labelValidationFailure(label);
+      if (labelFailure !== undefined) {
+        throw new QueueDiagnosticError({
+          code: "JOB_LIST_INVALID_FILTER",
+          message: "Invalid Job Label filter.",
+          evidence: { path: "/label", reason: labelFailure.reason },
+          nextAction:
+            "Use one nonblank well-formed Unicode Label without null bytes and at most 256 UTF-8 bytes, or omit the filter.",
+        });
+      }
       const rows = listJobsSql.all({
         createdAt: cursor?.createdAt ?? null,
         jobId: cursor?.jobId ?? null,
         concurrencyKey: concurrencyKey ?? null,
+        label: label ?? null,
         state0: normalizedStates[0] ?? null,
         state1: normalizedStates[1] ?? null,
         state2: normalizedStates[2] ?? null,

@@ -748,6 +748,7 @@ event catch-up remains ascending lifecycle replay.
   "operation": "job list",
   "state": "queued,running",
   "concurrencyKey": "omnews-tts-playback",
+  "label": "Morning playback",
   "limit": 50,
   "cursor": "server-issued-opaque-cursor"
 }
@@ -763,9 +764,17 @@ unknown tokens, and non-string values fail strictly. Optional `concurrencyKey`
 performs exact literal matching against the key captured in each Job's immutable
 Definition snapshot. It must be a non-empty, well-formed Unicode string without
 null bytes. A valid key with no matches succeeds with an empty complete page.
-Concurrency-key and state filters use AND semantics; multiple states retain OR
-semantics. An empty matching result is a successful complete page. The limit
-defaults to 50 and is capped at 200. Each compact row contains `jobId`, current public `state`, immutable
+Optional `label` performs exact case-sensitive matching against the immutable
+Job Label. It accepts exactly one nonblank well-formed Unicode string without
+null bytes and at most 256 UTF-8 bytes, preserving the request exactly without
+trimming or Unicode normalization. Explicit `null`, blank text, malformed
+Unicode, null bytes, oversized text, and non-string values fail as
+`PROTOCOL_REQUEST_INVALID` with a correction action. Unlabeled Jobs do not
+match; duplicate Labels return every matching stable Job identity. Substring,
+prefix, fuzzy, case-folded, and Unicode-normalized search are not supported.
+Label, Concurrency-key, and state filters use AND semantics; multiple states
+retain OR semantics. An empty matching result is a successful complete page.
+The limit defaults to 50 and is capped at 200. Each compact row contains `jobId`, current public `state`, immutable
 `createdAt`, `queuedAt`, captured `definitionId`, captured
 `definitionRevision`, captured `concurrencyKey` (including explicit `null`), and
 `origin: { "kind": "manual" | "schedule" }`. A present immutable Job Label is
@@ -791,11 +800,13 @@ Each page reevaluates the requested current states at request time; filtered
 membership is not frozen or persisted. A Job may therefore enter or leave the
 matching set between pages. The immutable creation-time and identity anchor
 still prevents newer Jobs from shifting older traversal. Cursors are bound to
-`job list`, the exact Concurrency key when present, the normalized complete
+`job list`, the exact Label when present through its SHA-256 digest, the exact
+Concurrency key when present through its SHA-256 digest, the normalized complete
 state set, and the effective limit. Equivalent reordered or duplicated state
-sets may continue the same cursor; a genuinely changed key, state set, or limit
-returns `PROTOCOL_CURSOR_MISMATCH`. A
-different operation returns `PROTOCOL_CURSOR_INVALID`. Every response includes
+sets may continue the same cursor; a genuinely changed Label, key, state set, or
+limit returns `PROTOCOL_CURSOR_MISMATCH`. Neither the cursor nor its mismatch
+diagnostic or continuation action exposes Label text. A different operation
+returns `PROTOCOL_CURSOR_INVALID`. Every response includes
 `hasMore` and `nextAction`;
 a partial response also includes `nextCursor`, while a complete response omits
 it and states that no further page is available. A page may contain fewer than
@@ -804,7 +815,7 @@ the Queue protocol's frame bound; continuation still returns every older
 matching Job without gaps or duplicates.
 
 ```sh
-omqueue job list [--state <state[,state...]>] [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
+omqueue job list [--state <state[,state...]>] [--concurrency-key <key>] [--label <label>] [--limit <count>] [--cursor <cursor>] [--json]
 ```
 
 Human output safely renders an absent Label as `(unnamed)` and JSON-quotes a
@@ -812,10 +823,8 @@ supplied Label, then shows the compact latest-Attempt state and artifact
 identities or `none`; it still gives `omqueue job inspect <job-id>` for complete
 history. Explicit `--json` emits the stable compact fields and continuation
 metadata. Neither form uses TTY-dependent presentation or opens a pager. For
-example,
-`omqueue job list --state running --concurrency-key omnews-tts-playback --json`
-identifies the current playback Job without Queue-event replay or per-candidate
-inspection.
+example, `omqueue job list --label 'Morning playback' --json` identifies every
+exact matching Job without Queue-event replay or per-candidate inspection.
 
 ## Automatic Retry and Dead Letters
 

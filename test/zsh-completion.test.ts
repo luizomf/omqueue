@@ -228,6 +228,10 @@ exit 93
       "omqueue job list --state ",
     );
     assert.equal(
+      await complete("omqueue job list --lab"),
+      "omqueue job list --label ",
+    );
+    assert.equal(
       await complete("omqueue schedule list --sta"),
       "omqueue schedule list --status ",
     );

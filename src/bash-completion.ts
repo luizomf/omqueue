@@ -231,7 +231,7 @@ _omqueue() {
       _omqueue_options "--idempotency-key --label --limit --cursor --json --help"
       ;;
     "job list")
-      _omqueue_options "--state --concurrency-key --limit --cursor --json --help"
+      _omqueue_options "--state --concurrency-key --label --limit --cursor --json --help"
       ;;
     "job inspect"|"job cancel")
       _omqueue_options "--json --help"

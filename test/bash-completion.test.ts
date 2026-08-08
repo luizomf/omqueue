@@ -226,6 +226,7 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     const jobListOptions = await complete(["omqueue", "job", "list", "--"], 3);
     assert.ok(jobListOptions.includes("--state"));
     assert.ok(jobListOptions.includes("--concurrency-key"));
+    assert.ok(jobListOptions.includes("--label"));
     assert.equal(jobListOptions.includes("--raw"), false);
 
     const scheduleListOptions = await complete(

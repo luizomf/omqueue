@@ -103,18 +103,31 @@ an intentional new execution. Structured Trigger and Job inspection output omit
 an absent Label and preserve a present Label. Human output shows `(unnamed)` for
 absence and safely quotes supplied text.
 
-List a bounded page of current Jobs, optionally filtering by public state or the
-captured Concurrency key, then inspect one Job's structured evidence:
+List a bounded page of current Jobs, optionally filtering by public state, the
+captured Concurrency key, or one immutable Label, then inspect one Job's
+structured evidence:
 
 ```sh
 omqueue job list --state queued,running --limit 25
 omqueue job list --concurrency-key <key> --limit 25
+omqueue job list --label <label> --limit 25
 omqueue job inspect <job-id>
 ```
 
-Follow the returned continuation action when a page has more results. Each Job
-list row already carries its safely presented Label, or `(unnamed)`, and either
-no latest Attempt or the highest persisted Attempt's state, timestamps, outcome,
+`--label` accepts exactly one valid Label under the same 256-byte contract as a
+manual Trigger and matches it exactly, case-sensitively, and without trimming or
+Unicode normalization. Unlabeled Jobs do not match. Repeated Labels return every
+matching stable Job identity, while a valid unmatched Label succeeds with an
+empty complete page. There is no substring, prefix, fuzzy, case-folded, or
+normalized search. Label, state, and Concurrency-key filters combine with AND;
+multiple states retain OR semantics.
+
+Follow the returned continuation action with the same exact Label, captured
+Concurrency key, normalized complete state set, and effective limit when a page
+has more results. The opaque cursor binds only a SHA-256 digest of Label text and
+continuation diagnostics do not expose it. Each Job list row already carries its
+safely presented Label, or `(unnamed)`, and either no latest Attempt or the
+highest persisted Attempt's state, timestamps, outcome,
 separate stdout and stderr artifact identities, and optional Result artifact
 identity. Use the stdout and stderr identities directly with `output read` for
 routine recent observation. Inspection remains the bounded source for complete
