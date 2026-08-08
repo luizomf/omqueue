@@ -324,6 +324,7 @@ test("Schedule Label validation rejects unsafe forms at the bounded field path",
   for (const label of [
     "",
     " \t\n\u3000",
+    "\u0085",
     "\ud800",
     "contains\0null",
     "é".repeat(129),

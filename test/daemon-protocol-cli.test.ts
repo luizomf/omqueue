@@ -3959,6 +3959,7 @@ test("Schedule Labels validate and round-trip through production protocol and re
   const invalidLabels: readonly unknown[] = [
     "",
     " \t\n\u3000",
+    "\u0085",
     "\ud800",
     "contains\0null",
     "é".repeat(129),

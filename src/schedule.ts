@@ -161,7 +161,7 @@ function scheduleLabel(value: unknown): string {
       "Remove the null byte from '/label', then apply the document again.",
     );
   }
-  if (value.trim().length === 0) {
+  if (/^[\p{White_Space}\uFEFF]*$/u.test(value)) {
     throw invalid(
       "/label",
       "expected a nonblank string",
