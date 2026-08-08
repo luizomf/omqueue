@@ -39,6 +39,7 @@ import {
   type DefinitionProtectionOperation,
 } from "./definition-protection.js";
 import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import { labelValidationFailure } from "./label.js";
 import {
   expiredOutputView,
   inspectOutputArtifact,
@@ -504,6 +505,7 @@ interface JobRow {
   readonly job_id: string;
   readonly definition_id: string;
   readonly definition_revision: number;
+  readonly label: string | null;
   readonly schedule_id: string | null;
   readonly schedule_revision: number | null;
   readonly occurrence_id: string | null;
@@ -913,6 +915,7 @@ export interface QueueState {
     definitionId: string,
     idempotencyKey: string,
     input: unknown,
+    label?: string,
     cursorExpectation?: TriggerValidationCursorExpectation,
   ): TriggerAdmissionResult;
   listJobs(
@@ -1589,6 +1592,10 @@ function durableJob(row: JobRow): DurableJob {
     );
   }
 
+  if (row.label !== null && labelValidationFailure(row.label) !== undefined) {
+    throw malformedDefinitionState("job/label", "invalid persisted Job Label");
+  }
+
   return {
     jobId: row.job_id,
     definitionId: row.definition_id,
@@ -1596,6 +1603,7 @@ function durableJob(row: JobRow): DurableJob {
       row.definition_revision,
       "job/definitionRevision",
     ),
+    ...(row.label === null ? {} : { label: row.label }),
     origin: manualOrigin
       ? { kind: "manual" }
       : {
@@ -2879,6 +2887,7 @@ function boundedRequestedDefinitionIdentity(
 function triggerIdempotencyConflict(
   requestedDefinitionId: string,
   requestedCanonicalInput: string,
+  requestedLabel: string | undefined,
   binding: TriggerIdempotencyRow,
 ): QueueDiagnosticError {
   return new QueueDiagnosticError({
@@ -2889,10 +2898,14 @@ function triggerIdempotencyConflict(
       originalDefinitionId: binding.definition_id,
       requestedInputSha256: hashUtf8(requestedCanonicalInput),
       originalInputSha256: hashUtf8(binding.canonical_trigger_input_json),
+      requestedLabelSha256:
+        requestedLabel === undefined ? "absent" : hashUtf8(requestedLabel),
+      originalLabelSha256:
+        binding.label === null ? "absent" : hashUtf8(binding.label),
       originalJobId: binding.job_id,
     },
     nextAction:
-      "Retry the original Definition and Trigger input to retrieve the original Job, or use a new Idempotency key for an intentional new execution.",
+      "Retry the original Definition, Trigger input, and Label to retrieve the original Job, or use a new Idempotency key for an intentional new execution.",
   });
 }
 
@@ -2957,6 +2970,16 @@ function triggerInputTooLarge(
     },
     nextAction:
       "Reduce the canonical JSON Trigger input below the effective limit, then retry with the same Idempotency key.",
+  });
+}
+
+function invalidTriggerLabel(reason: string): QueueDiagnosticError {
+  return new QueueDiagnosticError({
+    code: "TRIGGER_LABEL_INVALID",
+    message: "Manual Trigger Label is invalid.",
+    evidence: { path: "/label", reason },
+    nextAction:
+      "Set '/label' to nonblank well-formed Unicode without null bytes and at most 256 UTF-8 bytes, or omit it, then retry the Trigger.",
   });
 }
 
@@ -3942,6 +3965,7 @@ export function openQueueState(
       j.job_id,
       j.definition_id,
       j.definition_revision,
+      j.label,
       j.schedule_id,
       j.schedule_revision,
       j.occurrence_id,
@@ -3965,6 +3989,7 @@ export function openQueueState(
       job_id,
       definition_id,
       definition_revision,
+      label,
       schedule_id,
       schedule_revision,
       occurrence_id,
@@ -3977,6 +4002,7 @@ export function openQueueState(
       :jobId,
       :definitionId,
       :definitionRevision,
+      :label,
       :scheduleId,
       :scheduleRevision,
       :occurrenceId,
@@ -4033,6 +4059,7 @@ export function openQueueState(
       j.job_id,
       j.definition_id,
       j.definition_revision,
+      j.label,
       j.schedule_id,
       j.schedule_revision,
       j.occurrence_id,
@@ -6521,6 +6548,7 @@ export function openQueueState(
               jobId,
               definitionId,
               definitionRevision: selectedDefinition.revision,
+              label: null,
               scheduleId,
               scheduleRevision,
               occurrenceId,
@@ -6533,6 +6561,7 @@ export function openQueueState(
               job_id: jobId,
               definition_id: definitionId,
               definition_revision: selectedDefinition.revision,
+              label: null,
               schedule_id: scheduleId,
               schedule_revision: scheduleRevision,
               occurrence_id: occurrenceId,
@@ -6754,7 +6783,12 @@ export function openQueueState(
       }[];
       return rows.map((row) => this.readDefinitionReadiness(row.definition_id));
     },
-    triggerJob(definitionId, idempotencyKey, input, cursorExpectation) {
+    triggerJob(definitionId, idempotencyKey, input, label, cursorExpectation) {
+      const labelFailure =
+        label === undefined ? undefined : labelValidationFailure(label);
+      if (labelFailure !== undefined) {
+        throw invalidTriggerLabel(labelFailure.reason);
+      }
       if (idempotencyKey.length === 0) {
         throw invalidTriggerIdempotencyKey("expected non-empty string");
       }
@@ -6781,11 +6815,13 @@ export function openQueueState(
           }
           if (
             binding.definition_id !== definitionId ||
-            binding.canonical_trigger_input_json !== canonicalInput
+            binding.canonical_trigger_input_json !== canonicalInput ||
+            binding.label !== (label ?? null)
           ) {
             throw triggerIdempotencyConflict(
               definitionId,
               canonicalInput,
+              label,
               binding,
             );
           }
@@ -6870,6 +6906,7 @@ export function openQueueState(
           jobId,
           definitionId,
           definitionRevision: currentRevision,
+          label: label ?? null,
           scheduleId: null,
           scheduleRevision: null,
           occurrenceId: null,
@@ -6902,6 +6939,7 @@ export function openQueueState(
           job_id: jobId,
           definition_id: definitionId,
           definition_revision: currentRevision,
+          label: label ?? null,
           schedule_id: null,
           schedule_revision: null,
           occurrence_id: null,

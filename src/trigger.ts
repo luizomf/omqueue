@@ -8,6 +8,7 @@ import type {
   DiagnosticFinding,
   DiagnosticSummaryEntry,
 } from "./definition-readiness.js";
+export { isWellFormedUnicode } from "./label.js";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const DEFAULT_DIAGNOSTIC_FINDING_LIMIT = 50;
@@ -26,21 +27,6 @@ export type JobState =
   | "cancelled"
   | "unknown";
 
-export function isWellFormedUnicode(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const codeUnit = value.charCodeAt(index);
-    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-      if (index + 1 >= value.length) return false;
-      const next = value.charCodeAt(index + 1);
-      if (next < 0xdc00 || next > 0xdfff) return false;
-      index += 1;
-    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
-}
-
 export interface ScheduleJobOrigin {
   readonly scheduleId: string;
   readonly scheduleRevision: number;
@@ -55,6 +41,7 @@ export interface DurableJob {
   readonly jobId: string;
   readonly definitionId: string;
   readonly definitionRevision: number;
+  readonly label?: string;
   readonly origin:
     | { readonly kind: "manual" }
     | ({ readonly kind: "schedule" } & ScheduleJobOrigin);

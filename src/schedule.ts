@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { canonicalJson } from "./canonical-json.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
+import { labelValidationFailure } from "./label.js";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const OFFSET_DATE_TIME =
@@ -140,43 +141,15 @@ function nonEmptyString(value: unknown, path: string): string {
 }
 
 function scheduleLabel(value: unknown): string {
-  if (typeof value !== "string") {
+  const failure = labelValidationFailure(value);
+  if (failure !== undefined) {
     throw invalid(
       "/label",
-      "expected a string when present",
-      "Set '/label' to a nonblank Unicode string, or omit it.",
+      failure.reason,
+      "Set '/label' to nonblank well-formed Unicode without null bytes and at most 256 UTF-8 bytes, or omit it, then apply the document again.",
     );
   }
-  if (!value.isWellFormed()) {
-    throw invalid(
-      "/label",
-      "string contains an unpaired surrogate code unit",
-      "Replace malformed Unicode in '/label', then apply the document again.",
-    );
-  }
-  if (value.includes("\0")) {
-    throw invalid(
-      "/label",
-      "string contains a null byte",
-      "Remove the null byte from '/label', then apply the document again.",
-    );
-  }
-  if (/^[\p{White_Space}\uFEFF]*$/u.test(value)) {
-    throw invalid(
-      "/label",
-      "expected a nonblank string",
-      "Set '/label' to text containing a non-whitespace character, or omit it.",
-    );
-  }
-  const utf8Bytes = Buffer.byteLength(value, "utf8");
-  if (utf8Bytes > 256) {
-    throw invalid(
-      "/label",
-      `UTF-8 representation is ${utf8Bytes} bytes; maximum is 256`,
-      "Shorten '/label' to at most 256 UTF-8 bytes, then apply the document again.",
-    );
-  }
-  return value;
+  return value as string;
 }
 
 function positiveSafeInteger(value: unknown, path: string): number {

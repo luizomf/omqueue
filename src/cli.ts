@@ -706,7 +706,7 @@ or Occurrence. See 'docs/queue-daemon-protocol.md' for exact scheduler semantics
 
 Usage:
   omqueue trigger <definition-id> <input.json> --idempotency-key <key>
-      [--limit <count>] [--cursor <cursor>] [--json]
+      [--label <text>] [--limit <count>] [--cursor <cursor>] [--json]
 
 Inputs:
   Exactly two positional inputs:
@@ -717,6 +717,8 @@ Inputs:
 Options:
   --idempotency-key <key>  Required caller-chosen Idempotency key for this
                            installation-wide manual-Trigger namespace.
+  --label <text>           Optional immutable Job Label: nonblank well-formed
+                           Unicode, no null bytes, at most 256 UTF-8 bytes.
   --limit <count>          Maximum Trigger-input validation findings on this
                            Diagnostic page. Default 50; capped at 200 findings.
   --cursor <cursor>        Opaque continuation for validation findings, not Jobs.
@@ -729,10 +731,10 @@ without coercion or defaults and is captured unchanged in the Job snapshot. Its
 canonical UTF-8 bytes must fit the lower of the loaded Host ceiling, which defaults
 to 1 MiB, and the selected Definition revision's limit.
 
-Reusing a key with the same Definition and canonical input returns the original
-Job, even after Definition edits. Reuse for a different request conflicts and
-creates nothing. Use a new key for each intentional new execution; rejected
-Triggers do not consume the key.
+Reusing a key with the same Definition, canonical input, and exact Label absence
+or value returns the original Job, even after Definition edits. Reuse for a
+different request conflicts and creates nothing. Use a new key for each
+intentional new execution; rejected Triggers do not consume the key.
 
 A validation page stops at the first of 50 findings or 64 KiB, is capped at 200
 findings, and has an absolute bound of 1 MiB. Continue with the exact rejected
@@ -795,10 +797,12 @@ Inputs:
 Options:
   --json   Operational output is stable JSON; help stays human text.
 
-Inspect returns the compact Job summary, captured Definition revision and
-snapshot hashes, current state, immutable Attempt outcomes, Retry, Cancellation,
-Schedule origin, Execution-hold evidence, and bounded Output and Result
-references. Available Output views retain at most the first 2 KiB and last 6 KiB
+Inspect returns the compact Job summary, exact immutable Label when present,
+captured Definition revision and snapshot hashes, current state, immutable
+Attempt outcomes, Retry, Cancellation, Schedule origin, Execution-hold evidence,
+and bounded Output and Result references. Human output safely quotes a supplied
+Label and shows (unnamed) for absence; JSON omits an absent Label. Available
+Output views retain at most the first 2 KiB and last 6 KiB
 of each stream. It is read-only and uses the Queue protocol; it does not read
 SQLite, artifact files, or process state. Use each Output artifact identity with
 'omqueue output read'.
@@ -1112,6 +1116,40 @@ operation, stop and rerun 'omqueue daemon run'. Apply does not contact or start
 the Queue.
 `,
 };
+
+function triggerOptionValueIndexes(
+  argv: readonly string[],
+): ReadonlySet<number> {
+  const valueIndexes = new Set<number>();
+  const command = argv.filter((argument) => argument !== "--json");
+  if (command[0] !== "trigger") return valueIndexes;
+
+  let positionalCount = 0;
+  let optionsStart = argv.length;
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === "--json") continue;
+    positionalCount += 1;
+    if (positionalCount === 3) {
+      optionsStart = index + 1;
+      break;
+    }
+  }
+
+  for (let index = optionsStart; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (
+      argument !== "--idempotency-key" &&
+      argument !== "--label" &&
+      argument !== "--limit" &&
+      argument !== "--cursor"
+    ) {
+      continue;
+    }
+    if (index + 1 < argv.length) valueIndexes.add(index + 1);
+    index += 1;
+  }
+  return valueIndexes;
+}
 
 function contextualHelpKey(argv: readonly string[]): string | undefined {
   const command = argv.filter(
@@ -2105,6 +2143,9 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   );
   io.stdout.write(`  Created: ${job.createdAt}\n`);
   io.stdout.write(`  Queued: ${job.queuedAt}\n`);
+  io.stdout.write(
+    `  Label: ${job.label === undefined ? "(unnamed)" : terminalSafeJson(job.label)}\n`,
+  );
   if (job.origin.kind === "manual") {
     io.stdout.write("  Origin: manual\n");
   } else {
@@ -2768,6 +2809,7 @@ async function runTrigger(
   }
 
   let idempotencyKey: string | undefined;
+  let label: string | undefined;
   let limit = 50;
   let cursor: string | undefined;
   for (let index = 3; index < positional.length; index += 1) {
@@ -2779,6 +2821,12 @@ async function runTrigger(
         throw usageDiagnostic();
       }
       idempotencyKey = value;
+      index += 1;
+      continue;
+    }
+    if (argument === "--label") {
+      if (label !== undefined) throw usageDiagnostic();
+      label = value;
       index += 1;
       continue;
     }
@@ -2811,6 +2859,7 @@ async function runTrigger(
     input,
     limit,
     cursor,
+    label,
   );
   if (json) {
     renderJson(context.io, { ok: true, operation: "trigger", job });
@@ -2818,6 +2867,9 @@ async function runTrigger(
   }
   context.io.stdout.write(
     `Job ${job.jobId} ${job.state} from Definition ${job.definitionId} revision ${job.definitionRevision} createdAt=${job.createdAt} queuedAt=${job.queuedAt}.\n`,
+  );
+  context.io.stdout.write(
+    `Label: ${job.label === undefined ? "(unnamed)" : terminalSafeJson(job.label)}\n`,
   );
   context.io.stdout.write(
     `Trigger input: bytes=${job.triggerInputBytes} sha256=${job.triggerInputSha256}\n`,
@@ -2832,8 +2884,14 @@ export async function runCli(
   argv: readonly string[],
   context: CliContext = defaultContext,
 ): Promise<number> {
-  const json = argv.includes("--json");
-  const positional = argv.filter((argument) => argument !== "--json");
+  const optionValueIndexes = triggerOptionValueIndexes(argv);
+  const json = argv.some(
+    (argument, index) =>
+      argument === "--json" && !optionValueIndexes.has(index),
+  );
+  const positional = argv.filter(
+    (argument, index) => argument !== "--json" || optionValueIndexes.has(index),
+  );
 
   try {
     if (
@@ -2844,7 +2902,12 @@ export async function runCli(
       return 0;
     }
 
-    if (argv.includes("--help")) {
+    if (
+      argv.some(
+        (argument, index) =>
+          argument === "--help" && !optionValueIndexes.has(index),
+      )
+    ) {
       const key = contextualHelpKey(argv);
       if (key === undefined) throw usageDiagnostic();
       renderContextualHelp(context.io, key);

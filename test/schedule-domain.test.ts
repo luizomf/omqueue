@@ -728,7 +728,14 @@ test("Schedule Labels use immutable revision semantics without entering Queue me
     accounted[0]?.occurrence.scheduledAt,
     "2026-08-01T12:30:00.000Z",
   );
-  assert.deepEqual(accounted[0]?.job?.origin, {
+  const scheduledJob = accounted[0]?.job;
+  assert.ok(scheduledJob !== undefined);
+  assert.equal(Object.hasOwn(scheduledJob, "label"), false);
+  assert.equal(
+    Object.hasOwn(domain.state.inspectJob(scheduledJob.jobId).job, "label"),
+    false,
+  );
+  assert.deepEqual(scheduledJob.origin, {
     kind: "schedule",
     scheduleId: created.scheduleId,
     scheduleRevision: 2,
@@ -1783,6 +1790,9 @@ test("populated schema-v22 migration baselines recurring catch-up and preserves 
 
   const version22 = new DatabaseSync(domain.databasePath);
   version22.exec(`
+    DROP TRIGGER jobs_label_immutable;
+    ALTER TABLE jobs DROP COLUMN label;
+    DELETE FROM omqueue_schema_migrations WHERE version = 26;
     ALTER TABLE schedule_revisions DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 25;
     DELETE FROM omqueue_schema_migrations WHERE version = 24;

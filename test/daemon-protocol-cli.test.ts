@@ -2581,6 +2581,7 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
 
   const inputPath = join(installation.root, "trigger-input.json");
   await writeFile(inputPath, '{"cli":true,"ordered":{"z":2,"a":1}}', "utf8");
+  const label = '(unnamed)\n"quoted"\u202e';
   const cliJson = await runCommand(
     [
       "trigger",
@@ -2588,6 +2589,8 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
       inputPath,
       "--idempotency-key",
       "cli-manual-trigger",
+      "--label",
+      label,
       "--json",
     ],
     installation.env,
@@ -2596,11 +2599,21 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
   const cliBody = JSON.parse(cliJson.stdout) as {
     readonly ok: boolean;
     readonly operation: string;
-    readonly job: { readonly jobId: string; readonly state: string };
+    readonly job: {
+      readonly jobId: string;
+      readonly state: string;
+      readonly label: string;
+    };
   };
   assert.equal(cliBody.ok, true);
   assert.equal(cliBody.operation, "trigger");
   assert.equal(cliBody.job.state, "queued");
+  assert.equal(cliBody.job.label, label);
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, cliBody.job.jobId)).job
+      .label,
+    label,
+  );
   const cliHuman = await runCommand(
     [
       "trigger",
@@ -2608,12 +2621,124 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
       inputPath,
       "--idempotency-key",
       "cli-manual-trigger",
+      "--label",
+      label,
     ],
     installation.env,
   );
   assert.equal(cliHuman.code, 0, cliHuman.stderr);
   assert.match(cliHuman.stdout, new RegExp(cliBody.job.jobId, "u"));
   assert.match(cliHuman.stdout, / (queued|running|succeeded|failed) /u);
+  assert.match(cliHuman.stdout, /Label: "\(unnamed\)\\n\\"quoted\\"\\u202e"/u);
+  const inspectedHuman = await runCommand(
+    ["job", "inspect", cliBody.job.jobId],
+    installation.env,
+  );
+  assert.equal(inspectedHuman.code, 0, inspectedHuman.stderr);
+  assert.match(
+    inspectedHuman.stdout,
+    /  Label: "\(unnamed\)\\n\\"quoted\\"\\u202e"/u,
+  );
+  const globalFlagLabelJobIds: string[] = [];
+  for (const [index, globalFlagLabel] of ["--json", "--help"].entries()) {
+    const globalFlagLabelResult = await runCommand(
+      [
+        "trigger",
+        created.definitionId,
+        inputPath,
+        "--idempotency-key",
+        `cli-global-flag-label-${index}`,
+        "--label",
+        globalFlagLabel,
+        "--json",
+      ],
+      installation.env,
+    );
+    assert.equal(globalFlagLabelResult.code, 0, globalFlagLabelResult.stderr);
+    const globalFlagLabelBody = JSON.parse(globalFlagLabelResult.stdout) as {
+      readonly job: { readonly jobId: string; readonly label: string };
+    };
+    assert.equal(globalFlagLabelBody.job.label, globalFlagLabel);
+    globalFlagLabelJobIds.push(globalFlagLabelBody.job.jobId);
+  }
+  await assert.rejects(
+    requestQueueTrigger(
+      installation.env,
+      created.definitionId,
+      "cli-manual-trigger",
+      { cli: true, ordered: { a: 1, z: 2 } },
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "IDEMPOTENCY_CONFLICT" &&
+      error.diagnostic.evidence.originalJobId === cliBody.job.jobId,
+  );
+
+  const invalidLabelCounts = (): {
+    readonly jobs: number;
+    readonly events: number;
+  } => {
+    const database = new DatabaseSync(installation.databasePath, {
+      readOnly: true,
+    });
+    try {
+      return {
+        jobs: (
+          database.prepare("SELECT count(*) AS count FROM jobs").get() as {
+            readonly count: number;
+          }
+        ).count,
+        events: (
+          database
+            .prepare(
+              "SELECT count(*) AS count FROM queue_events WHERE event_code = 'JOB_QUEUED'",
+            )
+            .get() as { readonly count: number }
+        ).count,
+      };
+    } finally {
+      database.close();
+    }
+  };
+  const countsBeforeInvalidLabels = invalidLabelCounts();
+  for (const [index, invalidLabel] of [
+    null,
+    "",
+    " \t\n",
+    "\u0085",
+    "\uFEFF",
+    "contains\0null",
+    "\ud800",
+    "é".repeat(129),
+  ].entries()) {
+    const response = JSON.parse(
+      (
+        await exchangeProtocolFrame(
+          installation.socketPath,
+          Buffer.from(
+            `${JSON.stringify({
+              protocolVersion: 1,
+              operation: "trigger",
+              definitionId: created.definitionId,
+              idempotencyKey: `invalid-label-${index}`,
+              input: {},
+              label: invalidLabel,
+            })}\n`,
+          ),
+        )
+      ).toString("utf8"),
+    ) as {
+      readonly ok: boolean;
+      readonly error: {
+        readonly code: string;
+        readonly evidence: { readonly path: string };
+      };
+    };
+    assert.equal(response.ok, false);
+    assert.equal(response.error.code, "TRIGGER_LABEL_INVALID");
+    assert.equal(response.error.evidence.path, "/label");
+  }
+  assert.deepEqual(invalidLabelCounts(), countsBeforeInvalidLabels);
 
   const duplicateInputPath = join(installation.root, "duplicate-trigger.json");
   await writeFile(duplicateInputPath, '{"value":1,"value":2}', "utf8");
@@ -2667,9 +2792,13 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
   assert.ok(Buffer.byteLength(JSON.stringify(largeJob), "utf8") < 2048);
 
   await Promise.all(
-    [original.jobId, current.jobId, cliBody.job.jobId, largeJob.jobId].map(
-      (jobId) => waitForJobTerminal(installation.env, jobId),
-    ),
+    [
+      original.jobId,
+      current.jobId,
+      cliBody.job.jobId,
+      ...globalFlagLabelJobIds,
+      largeJob.jobId,
+    ].map((jobId) => waitForJobTerminal(installation.env, jobId)),
   );
 
   const database = new DatabaseSync(installation.databasePath, {
@@ -2682,8 +2811,8 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
           readonly count: number;
         }
       ).count;
-    assert.equal(count("jobs"), 4);
-    assert.equal(count("trigger_idempotency_bindings"), 4);
+    assert.equal(count("jobs"), 6);
+    assert.equal(count("trigger_idempotency_bindings"), 6);
     assert.equal(
       (
         database
@@ -2692,7 +2821,7 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
           )
           .get() as { readonly count: number }
       ).count,
-      4,
+      6,
     );
   } finally {
     database.close();
@@ -2726,7 +2855,11 @@ test("Trigger schema failures paginate every path and reject stale or mismatched
   );
   await requestQueueDefinitionEnable(installation.env, created.definitionId);
 
-  const readValidationError = async (input: unknown, cursor?: string) => {
+  const readValidationError = async (
+    input: unknown,
+    cursor?: string,
+    label?: string,
+  ) => {
     try {
       await requestQueueTrigger(
         installation.env,
@@ -2735,6 +2868,7 @@ test("Trigger schema failures paginate every path and reject stale or mismatched
         input,
         7,
         cursor,
+        label,
       );
       assert.fail("invalid Trigger unexpectedly created a Job");
     } catch (error) {
@@ -2843,6 +2977,21 @@ test("Trigger schema failures paginate every path and reject stale or mismatched
 
   const mismatch = await readValidationError({ changed: true }, firstCursor);
   assert.equal(mismatch.code, "PROTOCOL_CURSOR_MISMATCH");
+
+  const labeledFirst = await readValidationError({}, undefined, "first Label");
+  assert.ok(labeledFirst.validation?.nextCursor !== undefined);
+  const labelMismatch = await readValidationError(
+    {},
+    labeledFirst.validation.nextCursor,
+    "second Label",
+  );
+  assert.equal(labelMismatch.code, "PROTOCOL_CURSOR_MISMATCH");
+  const labeledContinuation = await readValidationError(
+    {},
+    labeledFirst.validation.nextCursor,
+    "first Label",
+  );
+  assert.equal(labeledContinuation.code, "TRIGGER_INPUT_INVALID");
 
   await requestQueueDefinitionApply(
     installation.env,

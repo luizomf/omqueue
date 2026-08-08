@@ -211,8 +211,17 @@ async function submit(
   installation: Installation,
   definitionId: string,
   key: string,
+  label?: string,
 ): Promise<DurableJob> {
-  return requestQueueTrigger(installation.env, definitionId, key, null);
+  return requestQueueTrigger(
+    installation.env,
+    definitionId,
+    key,
+    null,
+    undefined,
+    undefined,
+    label,
+  );
 }
 
 async function waitForState(
@@ -274,7 +283,13 @@ test("concurrent queued Cancellation is direct, idempotent, and restart-safe wit
   const definitionId = await applyDefinition(installation, "wait");
   const blocker = await submit(installation, definitionId, "queued-blocker");
   await waitForState(installation, blocker.jobId, "running");
-  const queued = await submit(installation, definitionId, "queued-cancelled");
+  const label = "Queued Cancellation";
+  const queued = await submit(
+    installation,
+    definitionId,
+    "queued-cancelled",
+    label,
+  );
   assert.equal(
     (await requestQueueJobInspect(installation.env, queued.jobId)).job.state,
     "queued",
@@ -288,6 +303,7 @@ test("concurrent queued Cancellation is direct, idempotent, and restart-safe wit
   const requestId = assertOneCancellationTransition(results);
   for (const result of results) {
     assert.equal(result.job.state, "cancelled");
+    assert.equal(result.job.label, label);
     assert.equal(result.cancellation.attemptId, null);
     assert.equal(result.cancellation.status, "cancelled");
     assert.equal(result.cancellation.signalDeliveredAt, null);
@@ -309,6 +325,7 @@ test("concurrent queued Cancellation is direct, idempotent, and restart-safe wit
     queued.jobId,
   );
   assert.equal(inspection.job.state, "cancelled");
+  assert.equal(inspection.job.label, label);
   assert.equal(inspection.attempts.length, 0);
   assert.equal(await launchCount(installation, queued.jobId), 0);
 

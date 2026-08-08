@@ -21,6 +21,7 @@ import { runForegroundDaemon } from "../src/daemon.js";
 import { openQueueState } from "../src/definition-store.js";
 import { requestQueueJobInspect } from "../src/protocol.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
+import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
   applyHostConfiguration,
   DEFAULT_HOST_CONFIGURATION,
@@ -907,7 +908,17 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion26JobLabelSchema(database: DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER jobs_label_immutable;
+    ALTER TABLE jobs DROP COLUMN label;
+    DELETE FROM omqueue_schema_migrations WHERE version = 26;
+    PRAGMA user_version = 25;
+  `);
+}
+
 function removeVersion25ScheduleLabelSchema(database: DatabaseSync): void {
+  removeVersion26JobLabelSchema(database);
   database.exec(`
     ALTER TABLE schedule_revisions DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 25;
@@ -1409,6 +1420,17 @@ async function createVersion24Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion25Database(path: string): Promise<void> {
+  await createVersion24Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion26JobLabelSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
 const supportedSchemaFixtureCreators: readonly ((
   path: string,
 ) => Promise<void>)[] = [
@@ -1436,6 +1458,7 @@ const supportedSchemaFixtureCreators: readonly ((
   createVersion22Database,
   createVersion23Database,
   createVersion24Database,
+  createVersion25Database,
 ];
 
 function inspectDefinitionTables(path: string): {
@@ -1653,7 +1676,7 @@ function createFutureDatabase(path: string, version: number): void {
   }
 }
 
-test("Schedule Label schema migrates from every supported existing origin", async (t) => {
+test("Job and Schedule Label schema migrates from every supported existing origin", async (t) => {
   assert.equal(
     supportedSchemaFixtureCreators.length,
     CURRENT_QUEUE_SCHEMA_VERSION - OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION,
@@ -1678,12 +1701,14 @@ test("Schedule Label schema migrates from every supported existing origin", asyn
         readOnly: true,
       });
       try {
-        const columns = (
-          migrated.prepare("PRAGMA table_info(schedule_revisions)").all() as {
-            readonly name: string;
-          }[]
-        ).map(({ name }) => name);
-        assert.equal(columns.includes("label"), true);
+        const columns = (table: "jobs" | "schedule_revisions") =>
+          (
+            migrated.prepare(`PRAGMA table_info(${table})`).all() as {
+              readonly name: string;
+            }[]
+          ).map(({ name }) => name);
+        assert.equal(columns("schedule_revisions").includes("label"), true);
+        assert.equal(columns("jobs").includes("label"), true);
       } finally {
         migrated.close();
       }
@@ -1800,6 +1825,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 24,
+        toVersion: 25,
+      },
+      {
+        fromVersion: 25,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1964,7 +1993,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25,
+      22, 23, 24, 25, 26,
     ],
   });
 });
@@ -1992,7 +2021,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25,
+      22, 23, 24, 25, 26,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -2116,7 +2145,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
       ).map((row) => row.version),
       [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 25,
+        21, 22, 23, 24, 25, 26,
       ],
     );
   } finally {
@@ -2871,8 +2900,11 @@ test("populated schema version 20 gains waiting-Job Cancellation evidence withou
   });
   try {
     assert.deepEqual(
-      database.prepare("SELECT * FROM jobs ORDER BY job_id").all(),
-      jobsBefore,
+      database
+        .prepare("SELECT * FROM jobs ORDER BY job_id")
+        .all()
+        .map((job) => ({ ...job })),
+      jobsBefore.map((job) => ({ ...job, label: null })),
     );
     assert.deepEqual(
       database.prepare("SELECT * FROM attempts ORDER BY attempt_id").all(),
@@ -3936,6 +3968,163 @@ test("schema version 24 retains legacy Schedule revision hashes and adds absent 
     );
   } finally {
     state.close();
+  }
+});
+
+test("schema version 25 preserves legacy unlabeled Jobs and Idempotency replay", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  let state = openQueueState(installation.databasePath, {
+    hostConfiguration: JSON.parse(
+      JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+    ) as typeof DEFAULT_HOST_CONFIGURATION,
+    hostConfigurationFile: join(installation.root, "config.json"),
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: "/bin/sh",
+        arguments: ["-c", "exit 0"],
+        workingDirectory: "/tmp",
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const accepted = state.triggerJob(
+    definition.definitionId,
+    "legacy-unlabeled-binding",
+    { legacy: true },
+  );
+  assert.equal(accepted.kind, "accepted");
+  if (accepted.kind !== "accepted") assert.fail("expected accepted Trigger");
+  state.close();
+
+  const version25 = new DatabaseSync(installation.databasePath);
+  removeVersion26JobLabelSchema(version25);
+  version25.close();
+  t.after(async () => {
+    state.close();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 25);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 25);
+
+  const migrated = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      {
+        ...(migrated
+          .prepare(
+            "SELECT job_id, label, trigger_input_json FROM jobs WHERE job_id = ?",
+          )
+          .get(accepted.job.jobId) as Record<string, unknown>),
+      },
+      {
+        job_id: accepted.job.jobId,
+        label: null,
+        trigger_input_json: '{"legacy":true}',
+      },
+    );
+    const queuedEvent = migrated
+      .prepare(
+        "SELECT details_json FROM queue_events WHERE event_code = 'JOB_QUEUED' AND job_id = ?",
+      )
+      .get(accepted.job.jobId) as { readonly details_json: string };
+    assert.equal(
+      Object.hasOwn(JSON.parse(queuedEvent.details_json) as object, "label"),
+      false,
+    );
+  } finally {
+    migrated.close();
+  }
+
+  state = openQueueState(installation.databasePath, {
+    hostConfiguration: JSON.parse(
+      JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+    ) as typeof DEFAULT_HOST_CONFIGURATION,
+    hostConfigurationFile: join(installation.root, "config.json"),
+  });
+  assert.equal(
+    Object.hasOwn(state.inspectJob(accepted.job.jobId).job, "label"),
+    false,
+  );
+  assert.deepEqual(
+    state.triggerJob(definition.definitionId, "legacy-unlabeled-binding", {
+      legacy: true,
+    }),
+    accepted,
+  );
+  assert.throws(
+    () =>
+      state.triggerJob(
+        definition.definitionId,
+        "legacy-unlabeled-binding",
+        { legacy: true },
+        "new Label",
+      ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "IDEMPOTENCY_CONFLICT" &&
+      error.diagnostic.evidence.originalJobId === accepted.job.jobId,
+  );
+});
+
+test("a failed schema version 25 Job Label migration rolls back the nullable column and immutability trigger", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const version25 = new DatabaseSync(installation.databasePath);
+  removeVersion26JobLabelSchema(version25);
+  version25.close();
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep(step) {
+        if (step.toVersion === 26) {
+          throw new Error("deterministic Job Label migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 25);
+  assert.equal(inspectDatabase(installation.backupPath).version, 25);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const columns = (
+      rolledBack.prepare("PRAGMA table_info(jobs)").all() as {
+        readonly name: string;
+      }[]
+    ).map(({ name }) => name);
+    assert.equal(columns.includes("label"), false);
+    assert.equal(
+      rolledBack
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'jobs_label_immutable'",
+        )
+        .get(),
+      undefined,
+    );
+  } finally {
+    rolledBack.close();
   }
 });
 
