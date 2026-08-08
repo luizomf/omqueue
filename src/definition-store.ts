@@ -945,7 +945,12 @@ export interface QueueState {
   ): boolean;
   finalizeAttempt(
     packet: TerminalAttemptPacket,
-  ): "finalized" | "late-evidence" | "already-finalized" | "ignored";
+  ):
+    | "finalized"
+    | "late-evidence"
+    | "already-finalized"
+    | "retryable"
+    | "ignored";
   reconcileInterruptedArtifactCollection(): Promise<ArtifactCollectionResult>;
   collectExpiredArtifacts(): Promise<ArtifactCollectionResult>;
   catchUpEvents(
@@ -2509,6 +2514,106 @@ function terminalPacketResult(
     bytes: packet.result.totalBytes,
     sha256: packet.result.sha256,
   };
+}
+
+function terminalPacketArtifactClaimsArePossible(
+  attempt: AttemptFinalizationRow,
+  packet: TerminalAttemptPacket,
+): boolean {
+  if (
+    (packet.outcomeCode === "RESULT_PUBLICATION_INVALID" ||
+      packet.outcomeCode === "RESULT_LIMIT_EXCEEDED") &&
+    packet.result !== null
+  ) {
+    return false;
+  }
+  const outputCapture = parseOutputCapture(attempt.output_capture);
+  if (outputCapture === 0 && packet.output !== undefined) return false;
+  if (
+    outputCapture === 1 &&
+    (packet.output === undefined ||
+      packet.output.stdout.artifactId !== attempt.stdout_artifact_id ||
+      packet.output.stderr.artifactId !== attempt.stderr_artifact_id)
+  ) {
+    return false;
+  }
+
+  const resultCapture = parseCaptureMarker(
+    attempt.result_capture,
+    "attempt/result/capture",
+  );
+  if (resultCapture === 0 && packet.result !== undefined) return false;
+  if (
+    resultCapture === 1 &&
+    (packet.result === undefined ||
+      (packet.result !== null &&
+        packet.result.artifactId !== attempt.result_artifact_id))
+  ) {
+    return false;
+  }
+
+  if (
+    attempt.attempt_output_byte_limit === null ||
+    attempt.result_artifact_byte_limit === null
+  ) {
+    return (
+      attempt.attempt_output_byte_limit === null &&
+      attempt.result_artifact_byte_limit === null &&
+      packet.outcomeCode !== "OUTPUT_LIMIT_EXCEEDED" &&
+      packet.outcomeCode !== "RESULT_LIMIT_EXCEEDED"
+    );
+  }
+  const outputLimit = parsePositiveSafeInteger(
+    attempt.attempt_output_byte_limit,
+    "attempt/output/byteLimit",
+  );
+  const resultLimit = parsePositiveSafeInteger(
+    attempt.result_artifact_byte_limit,
+    "attempt/result/byteLimit",
+  );
+  if (packet.output !== undefined) {
+    const outputBytes =
+      packet.output.stdout.totalBytes + packet.output.stderr.totalBytes;
+    if (
+      outputBytes > outputLimit ||
+      (packet.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" &&
+        outputBytes !== outputLimit)
+    ) {
+      return false;
+    }
+  }
+  return packet.result === null || packet.result === undefined
+    ? true
+    : packet.result.totalBytes <= resultLimit;
+}
+
+function terminalPacketMatchesRetainedArtifacts(
+  packet: TerminalAttemptPacket,
+  retainedArtifacts: ReadonlyMap<string, ArtifactRow>,
+): boolean {
+  for (const reference of [packet.output?.stdout, packet.output?.stderr]) {
+    if (reference === undefined) continue;
+    const retained = retainedArtifacts.get(reference.artifactId);
+    if (
+      retained !== undefined &&
+      (retained.total_bytes !== reference.totalBytes ||
+        (reference.sha256 !== undefined &&
+          retained.sha256 !== reference.sha256))
+    ) {
+      return false;
+    }
+  }
+  if (packet.result !== undefined && packet.result !== null) {
+    const retained = retainedArtifacts.get(packet.result.artifactId);
+    if (
+      retained !== undefined &&
+      (retained.total_bytes !== packet.result.totalBytes ||
+        retained.sha256 !== packet.result.sha256)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function terminalPacketRespectsResourceLimits(
@@ -8109,6 +8214,10 @@ export function openQueueState(
               ? "already-finalized"
               : "ignored";
           }
+          if (!terminalPacketArtifactClaimsArePossible(attempt, packet)) {
+            database.exec("COMMIT");
+            return "ignored";
+          }
           const retainedArtifacts = new Map<string, ArtifactRow>();
           for (const reference of [
             packet.output?.stdout,
@@ -8125,6 +8234,12 @@ export function openQueueState(
               );
             }
           }
+          if (
+            !terminalPacketMatchesRetainedArtifacts(packet, retainedArtifacts)
+          ) {
+            database.exec("COMMIT");
+            return "ignored";
+          }
           const output = terminalPacketOutputMetadata(
             attempt,
             packet,
@@ -8139,9 +8254,11 @@ export function openQueueState(
               ? undefined
               : retainedArtifacts.get(packet.result.artifactId),
           );
+          if (output === undefined || result === undefined) {
+            database.exec("COMMIT");
+            return "retryable";
+          }
           if (
-            output === undefined ||
-            result === undefined ||
             !terminalPacketRespectsResourceLimits(
               attempt,
               packet,
@@ -8269,11 +8386,17 @@ export function openQueueState(
           database.exec("COMMIT");
           return "ignored";
         }
+        if (!terminalPacketArtifactClaimsArePossible(attempt, packet)) {
+          database.exec("COMMIT");
+          return "ignored";
+        }
         const output = terminalPacketOutputMetadata(attempt, packet, stateRoot);
         const result = terminalPacketResult(attempt, packet, stateRoot);
+        if (output === undefined || result === undefined) {
+          database.exec("COMMIT");
+          return "retryable";
+        }
         if (
-          output === undefined ||
-          result === undefined ||
           !terminalPacketRespectsResourceLimits(attempt, packet, output, result)
         ) {
           database.exec("COMMIT");

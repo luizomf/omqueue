@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   spawn,
   type ChildProcess,
@@ -12,6 +12,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rename,
   rm,
   symlink,
@@ -468,6 +469,46 @@ function terminalEventsFor(
   );
 }
 
+async function createClaimedAttemptFixture(
+  root: string,
+  idempotencyKey: string,
+) {
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  const migration = await runQueueMigrationGate(stateRoot);
+  const hostConfiguration = cloneConfiguration();
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration,
+    hostConfigurationFile: join(root, "host.json"),
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const admission = state.triggerJob(
+    definition.definitionId,
+    idempotencyKey,
+    null,
+  );
+  assert.equal(admission.kind, "accepted");
+  const claimed = state.claimNextQueuedJob();
+  assert.ok(claimed !== undefined);
+  return { stateRoot, hostConfiguration, state, claimed };
+}
+
 test("process identity verification rejects stale start evidence for a live PID", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "omq-process-identity-"));
   const releasePath = join(root, "release");
@@ -874,7 +915,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
         },
       },
     }),
-    "ignored",
+    "retryable",
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
   assert.equal(
@@ -885,7 +926,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
         totalBytes: publishedResult.result.totalBytes + 1,
       },
     }),
-    "ignored",
+    "retryable",
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
 
@@ -991,6 +1032,340 @@ test("Attempt runtime recovery rejects symlinks without repairing their targets"
       error.diagnostic.evidence.reason === "symbolic-link",
   );
   assert.equal((await lstat(outside)).mode & 0o777, 0o755);
+});
+
+test("production Dispatcher quarantines malformed, oversized, and unsafe private Attempt records", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  const daemons = [daemon];
+  t.after(async () => {
+    for (const running of daemons) await stopDaemon(running);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation, daemon);
+
+  const runtimeDirectory = attemptRuntimeDirectory(installation.stateRoot);
+  const malformedTerminalName = `${randomUUID()}.terminal.json`;
+  const oversizedTerminalName = `${randomUUID()}.terminal.json`;
+  const malformedSupervisorName = `${randomUUID()}.supervisor.json`;
+  const oversizedSupervisorName = `${randomUUID()}.supervisor.json`;
+  const unsafeTerminalName = `${randomUUID()}.terminal.json`;
+  const unsafeSupervisorName = `${randomUUID()}.supervisor.json`;
+  const outsideTarget = join(installation.root, "outside-evidence.json");
+  await Promise.all([
+    writeFile(join(runtimeDirectory, malformedTerminalName), "{malformed", {
+      mode: 0o600,
+    }),
+    writeFile(
+      join(runtimeDirectory, oversizedTerminalName),
+      JSON.stringify({ padding: "x".repeat(1024 * 1024) }),
+      { mode: 0o600 },
+    ),
+    writeFile(join(runtimeDirectory, malformedSupervisorName), "{malformed", {
+      mode: 0o600,
+    }),
+    writeFile(
+      join(runtimeDirectory, oversizedSupervisorName),
+      JSON.stringify({ padding: "x".repeat(1024 * 1024) }),
+      { mode: 0o600 },
+    ),
+    writeFile(outsideTarget, "outside evidence must remain unchanged", {
+      mode: 0o640,
+    }),
+  ]);
+  await Promise.all([
+    symlink(outsideTarget, join(runtimeDirectory, unsafeTerminalName)),
+    symlink(outsideTarget, join(runtimeDirectory, unsafeSupervisorName)),
+  ]);
+
+  const canonicalNames = [
+    malformedTerminalName,
+    oversizedTerminalName,
+    malformedSupervisorName,
+    oversizedSupervisorName,
+    unsafeTerminalName,
+    unsafeSupervisorName,
+  ];
+  await waitUntil("private Attempt evidence quarantine", async () =>
+    (
+      await Promise.all(
+        canonicalNames.map(
+          async (name) => !(await pathExists(join(runtimeDirectory, name))),
+        ),
+      )
+    ).every(Boolean),
+  );
+
+  const names = await readdir(runtimeDirectory);
+  const quarantinedNames = canonicalNames.map((canonicalName) => {
+    const matches = names.filter(
+      (name) =>
+        name.startsWith(`.${canonicalName}.`) && name.endsWith(".quarantined"),
+    );
+    assert.equal(matches.length, 1, canonicalName);
+    return matches[0] as string;
+  });
+  for (const name of quarantinedNames.slice(0, 4)) {
+    assert.equal(
+      (await lstat(join(runtimeDirectory, name))).mode & 0o777,
+      0o600,
+    );
+  }
+  for (const name of quarantinedNames.slice(4)) {
+    assert.equal(
+      (await lstat(join(runtimeDirectory, name))).isSymbolicLink(),
+      true,
+    );
+  }
+  assert.equal(
+    await readFile(outsideTarget, "utf8"),
+    "outside evidence must remain unchanged",
+  );
+  assert.equal((await lstat(outsideTarget)).mode & 0o777, 0o640);
+
+  await stopDaemon(daemon);
+  const restarted = startDaemon(installation);
+  daemons.push(restarted);
+  await waitForSocket(installation, restarted);
+  await stopDaemon(restarted);
+  const namesAfterRestart = await readdir(runtimeDirectory);
+  assert.ok(quarantinedNames.every((name) => namesAfterRestart.includes(name)));
+});
+
+test("production Dispatcher quarantines stale and malformed records before later valid terminal evidence", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-stale-evidence-"));
+  const { stateRoot, hostConfiguration, state, claimed } =
+    await createClaimedAttemptFixture(
+      root,
+      "stale-then-valid-terminal-evidence",
+    );
+  let runner: ReturnType<typeof startAttemptRunner> | undefined;
+  t.after(async () => {
+    runner?.stop();
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await ensureOutputArtifactDirectory(stateRoot);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      "",
+      { mode: 0o600 },
+    ),
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stderr),
+      "",
+      { mode: 0o600 },
+    ),
+  ]);
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  const terminalName = `${claimed.attemptId}.terminal.json`;
+  const terminalPath = join(runtimeDirectory, terminalName);
+  const packet: TerminalAttemptPacket = {
+    formatVersion: 1,
+    attemptId: claimed.attemptId,
+    jobId: claimed.jobId,
+    ownershipFence: claimed.ownershipFence,
+    finishedAt: "2026-08-08T12:00:00.000Z",
+    outcomeCode: "COMMAND_SUCCEEDED",
+    exitCode: 0,
+    exitSignal: null,
+    diagnostic: "Command exited successfully.",
+    output: {
+      stdout: { artifactId: claimed.outputArtifacts.stdout, totalBytes: 0 },
+      stderr: { artifactId: claimed.outputArtifacts.stderr, totalBytes: 0 },
+    },
+    result: null,
+  };
+  await publishTerminalAttemptPacket(terminalPath, {
+    ...packet,
+    ownershipFence: randomUUID(),
+  });
+
+  runner = startAttemptRunner(
+    state,
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+  );
+  await waitUntil(
+    "stale terminal evidence quarantine",
+    async () => !(await pathExists(terminalPath)),
+  );
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  const quarantined = (await readdir(runtimeDirectory)).filter(
+    (name) =>
+      name.startsWith(`.${terminalName}.`) && name.endsWith(".quarantined"),
+  );
+  assert.equal(quarantined.length, 1);
+
+  await writeFile(terminalPath, "{malformed", { mode: 0o600 });
+  await waitUntil(
+    "malformed terminal evidence quarantine",
+    async () => !(await pathExists(terminalPath)),
+  );
+  const quarantinedBeforeValid = (await readdir(runtimeDirectory)).filter(
+    (name) =>
+      name.startsWith(`.${terminalName}.`) && name.endsWith(".quarantined"),
+  );
+  assert.equal(quarantinedBeforeValid.length, 2);
+
+  await publishTerminalAttemptPacket(terminalPath, packet);
+  await waitUntil(
+    "valid replacement terminal evidence",
+    () => state.inspectJob(claimed.jobId).job.state === "succeeded",
+  );
+  assert.equal(await pathExists(terminalPath), false);
+  const namesAfterValid = await readdir(runtimeDirectory);
+  assert.ok(
+    quarantinedBeforeValid.every((name) => namesAfterValid.includes(name)),
+  );
+  assert.equal(
+    terminalEventsFor(state.catchUpEvents(200).events, claimed.jobId).length,
+    1,
+  );
+});
+
+test("production Dispatcher retries partial artifacts before finalizing terminal evidence", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-retry-evidence-"));
+  const { stateRoot, hostConfiguration, state, claimed } =
+    await createClaimedAttemptFixture(root, "retry-partial-terminal-artifacts");
+  let runner: ReturnType<typeof startAttemptRunner> | undefined;
+  t.after(async () => {
+    runner?.stop();
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await ensureOutputArtifactDirectory(stateRoot);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      "a",
+      { mode: 0o600 },
+    ),
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stderr),
+      "",
+      { mode: 0o600 },
+    ),
+  ]);
+  const resultPublication = await prepareResultArtifactPath(
+    stateRoot,
+    claimed.resultArtifact,
+  );
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  const terminalName = `${claimed.attemptId}.terminal.json`;
+  const terminalPath = join(runtimeDirectory, terminalName);
+  const packet: TerminalAttemptPacket = {
+    formatVersion: 1,
+    attemptId: claimed.attemptId,
+    jobId: claimed.jobId,
+    ownershipFence: claimed.ownershipFence,
+    finishedAt: "2026-08-08T12:00:01.000Z",
+    outcomeCode: "COMMAND_SUCCEEDED",
+    exitCode: 0,
+    exitSignal: null,
+    diagnostic: "Command exited successfully.",
+    output: {
+      stdout: { artifactId: claimed.outputArtifacts.stdout, totalBytes: 3 },
+      stderr: { artifactId: claimed.outputArtifacts.stderr, totalBytes: 0 },
+    },
+    result: {
+      artifactId: claimed.resultArtifact,
+      totalBytes: 3,
+      sha256: createHash("sha256").update("xyz").digest("hex"),
+    },
+  };
+  await publishTerminalAttemptPacket(terminalPath, packet);
+
+  runner = startAttemptRunner(
+    state,
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+  );
+  await delay(250);
+  assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
+  assert.equal(await pathExists(terminalPath), true);
+  assert.equal(
+    (await readdir(runtimeDirectory)).some(
+      (name) =>
+        name.startsWith(`.${terminalName}.`) && name.endsWith(".quarantined"),
+    ),
+    false,
+  );
+
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      "abc",
+    ),
+    writeFile(resultPublication.stagingPath, "xyz"),
+  ]);
+  await rename(resultPublication.stagingPath, resultPublication.path);
+  await waitUntil(
+    "terminal evidence after complete artifact publication",
+    () => state.inspectJob(claimed.jobId).job.state === "succeeded",
+  );
+  const inspection = state.inspectJob(claimed.jobId);
+  assert.equal(inspection.attempts[0]?.output.stdout.totalBytes, 3);
+  assert.equal(inspection.attempts[0]?.result?.totalBytes, 3);
+  assert.equal(await pathExists(terminalPath), false);
+});
+
+test("production Dispatcher reads one supervisor record at most once per tick", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-one-read-"));
+  const { stateRoot, hostConfiguration, state, claimed } =
+    await createClaimedAttemptFixture(root, "one-supervisor-record-read");
+  let runner: ReturnType<typeof startAttemptRunner> | undefined;
+  t.after(async () => {
+    runner?.stop();
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  const identity = await captureProcessIdentity(process.pid);
+  await publishAttemptSupervisorRecord(
+    attemptSupervisorPath(runtimeDirectory, claimed.attemptId),
+    {
+      formatVersion: 1,
+      attemptId: claimed.attemptId,
+      jobId: claimed.jobId,
+      ownershipFence: claimed.ownershipFence,
+      supervisorPid: identity.pid,
+      supervisorStartEvidence: identity.startEvidence,
+      heartbeatSequence: 1,
+      heartbeatAt: "2026-08-08T12:00:00.000Z",
+      terminalPacketPath: join(
+        runtimeDirectory,
+        `${claimed.attemptId}.terminal.json`,
+      ),
+    },
+  );
+
+  let reads = 0;
+  let firstRead!: () => void;
+  const observed = new Promise<void>((resolve) => {
+    firstRead = resolve;
+  });
+  runner = startAttemptRunner(
+    state,
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+    undefined,
+    {
+      onSupervisorRecordRead: () => {
+        reads += 1;
+        runner?.stop();
+        firstRead();
+      },
+    },
+  );
+  await observed;
+  await delay(50);
+  runner.stop();
+  assert.equal(reads, 1);
 });
 
 test("terminal collection completes before the full controlled reconciliation window starts", async (t) => {
@@ -1621,11 +1996,8 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
   await stopDaemon(firstDaemon);
   process.kill(supervisorIdentity.pid, "SIGKILL");
   await waitForIdentityState(supervisorIdentity, "dead");
-  await writeFile(
-    join(runtimeDirectory, `${attemptId}.terminal.json`),
-    "{corrupt terminal packet",
-    { mode: 0o600 },
-  );
+  const terminalPath = join(runtimeDirectory, `${attemptId}.terminal.json`);
+  await writeFile(terminalPath, "{corrupt terminal packet", { mode: 0o600 });
   const staleRecord = await readAttemptSupervisorRecord(supervisorPath);
   assert.ok(staleRecord !== undefined);
   await writeFile(
@@ -1665,6 +2037,22 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
     (await requestQueueStatus(installation.env)).queue.state,
     "ready",
   );
+  assert.equal(await pathExists(terminalPath), false);
+  assert.equal(await pathExists(supervisorPath), false);
+  const quarantinedRecoveryNames = await readdir(runtimeDirectory);
+  for (const canonicalName of [
+    `${attemptId}.terminal.json`,
+    `${attemptId}.supervisor.json`,
+  ]) {
+    assert.equal(
+      quarantinedRecoveryNames.filter(
+        (name) =>
+          name.startsWith(`.${canonicalName}.`) &&
+          name.endsWith(".quarantined"),
+      ).length,
+      1,
+    );
+  }
   const reconciled = await requestQueueJobInspect(
     installation.env,
     submitted.jobId,
