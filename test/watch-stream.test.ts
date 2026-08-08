@@ -9,7 +9,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { connect } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,7 @@ import {
 } from "../src/host-config.js";
 import {
   openQueueEventWatch,
+  PROTOCOL_FRAME_BYTES,
   requestQueueDefinitionApply,
   requestQueueEventCatchUp,
 } from "../src/protocol.js";
@@ -216,8 +217,61 @@ async function withTimeout<T>(
   }
 }
 
+interface FrameDelivery {
+  readonly bodyBytes?: number;
+  readonly fragmentCount?: number;
+}
+
+function encodeFrame(
+  value: Readonly<Record<string, unknown>>,
+  bodyBytes?: number,
+): Buffer {
+  const json = Buffer.from(JSON.stringify(value));
+  const targetBytes = bodyBytes ?? json.length;
+  assert.ok(json.length <= targetBytes);
+  return Buffer.concat([
+    Buffer.alloc(targetBytes - json.length, 0x20),
+    json,
+    Buffer.from("\n"),
+  ]);
+}
+
+async function writeFrame(
+  socket: Socket,
+  frame: Buffer,
+  fragmentCount: number,
+): Promise<void> {
+  for (let index = 0; index < fragmentCount; index += 1) {
+    const fragment = frame.subarray(
+      Math.floor((frame.length * index) / fragmentCount),
+      Math.floor((frame.length * (index + 1)) / fragmentCount),
+    );
+    await new Promise<void>((resolve, reject) => {
+      socket.write(fragment, (error) => (error ? reject(error) : resolve()));
+    });
+    if (fragmentCount > 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+}
+
+async function writeJsonFrame(
+  socket: Socket,
+  value: Readonly<Record<string, unknown>>,
+  delivery: FrameDelivery = {},
+): Promise<void> {
+  await writeFrame(
+    socket,
+    encodeFrame(value, delivery.bodyBytes),
+    delivery.fragmentCount ?? 1,
+  );
+}
+
 interface RawWatchConnection {
-  writeJson(value: Readonly<Record<string, unknown>>): Promise<void>;
+  writeJson(
+    value: Readonly<Record<string, unknown>>,
+    delivery?: FrameDelivery,
+  ): Promise<void>;
   endWithPartialJson(value: Readonly<Record<string, unknown>>): Promise<void>;
   nextJson(timeoutMs?: number): Promise<unknown>;
   close(): Promise<void>;
@@ -226,6 +280,7 @@ interface RawWatchConnection {
 async function openRawWatchConnection(
   socketPath: string,
   cursor?: string,
+  requestDelivery?: FrameDelivery,
 ): Promise<RawWatchConnection> {
   return await new Promise<RawWatchConnection>((resolve, reject) => {
     const socket = connect(socketPath);
@@ -276,65 +331,62 @@ async function openRawWatchConnection(
     });
 
     socket.once("connect", () => {
-      socket.write(
-        `${JSON.stringify({
+      void writeJsonFrame(
+        socket,
+        {
           protocolVersion: 1,
           operation: "watch",
           ...(cursor === undefined ? {} : { cursor }),
-        })}\n`,
-        () => {
-          resolve({
-            writeJson(value) {
-              if (closed) {
-                return Promise.reject(
-                  closeError ?? new Error("watch socket closed"),
-                );
-              }
-              return new Promise<void>((resolveWrite) => {
-                socket.write(`${JSON.stringify(value)}\n`, () =>
-                  resolveWrite(),
-                );
-              });
-            },
-            endWithPartialJson(value) {
-              if (closed) {
-                return Promise.reject(
-                  closeError ?? new Error("watch socket closed"),
-                );
-              }
-              return new Promise<void>((resolveWrite) => {
-                socket.end(JSON.stringify(value), () => resolveWrite());
-              });
-            },
-            nextJson(timeoutMs = 2_000) {
-              const nextLine = (() => {
-                const line = queued.shift();
-                if (line !== undefined) return Promise.resolve(line);
-                if (closed) {
-                  return Promise.reject(
-                    closeError ?? new Error("watch socket closed"),
-                  );
-                }
-                return new Promise<string>((resolveLine, rejectLine) => {
-                  waiters.push({ resolve: resolveLine, reject: rejectLine });
-                });
-              })();
-              return withTimeout(
-                nextLine.then((line) => JSON.parse(line) as unknown),
-                timeoutMs,
-                "timed out waiting for raw watch frame",
-              );
-            },
-            async close() {
-              if (closed) return;
-              await new Promise<void>((resolveClose) => {
-                socket.once("close", () => resolveClose());
-                socket.end();
-              });
-            },
-          });
         },
-      );
+        requestDelivery,
+      ).then(() => {
+        resolve({
+          writeJson(value, delivery) {
+            if (closed) {
+              return Promise.reject(
+                closeError ?? new Error("watch socket closed"),
+              );
+            }
+            return writeJsonFrame(socket, value, delivery);
+          },
+          endWithPartialJson(value) {
+            if (closed) {
+              return Promise.reject(
+                closeError ?? new Error("watch socket closed"),
+              );
+            }
+            return new Promise<void>((resolveWrite) => {
+              socket.end(JSON.stringify(value), () => resolveWrite());
+            });
+          },
+          nextJson(timeoutMs = 2_000) {
+            const nextLine = (() => {
+              const line = queued.shift();
+              if (line !== undefined) return Promise.resolve(line);
+              if (closed) {
+                return Promise.reject(
+                  closeError ?? new Error("watch socket closed"),
+                );
+              }
+              return new Promise<string>((resolveLine, rejectLine) => {
+                waiters.push({ resolve: resolveLine, reject: rejectLine });
+              });
+            })();
+            return withTimeout(
+              nextLine.then((line) => JSON.parse(line) as unknown),
+              timeoutMs,
+              "timed out waiting for raw watch frame",
+            );
+          },
+          async close() {
+            if (closed) return;
+            await new Promise<void>((resolveClose) => {
+              socket.once("close", () => resolveClose());
+              socket.end();
+            });
+          },
+        });
+      }, reject);
     });
   });
 }
@@ -559,6 +611,132 @@ test("watch uses a dedicated stream connection before client EOF and accepts ack
   assert.equal(second.ok, true);
   assert.equal(second.type, "event");
   assert.equal(second.event.sequence, 2);
+});
+
+test("watch daemon ingress preserves near-limit fragmented request and acknowledgement outcomes", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2026-05-01T12:00:00.000Z");
+  const stop = await startControlledDaemon(installation, clock);
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("one"),
+  );
+  const nearLimitBodyBytes = PROTOCOL_FRAME_BYTES - 1_024;
+  const unfragmented = await openRawWatchConnection(
+    installation.socketPath,
+    undefined,
+    { bodyBytes: nearLimitBodyBytes },
+  );
+  const fragmented = await openRawWatchConnection(
+    installation.socketPath,
+    undefined,
+    { bodyBytes: nearLimitBodyBytes, fragmentCount: 512 },
+  );
+  t.after(async () => {
+    await unfragmented.close().catch(() => undefined);
+    await fragmented.close().catch(() => undefined);
+    await stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const unfragmentedFirst = (await unfragmented.nextJson()) as {
+    readonly type: string;
+    readonly event: { readonly sequence: number };
+    readonly cursor: string;
+  };
+  const fragmentedFirst =
+    (await fragmented.nextJson()) as typeof unfragmentedFirst;
+  assert.deepEqual(fragmentedFirst, unfragmentedFirst);
+  assert.equal(fragmentedFirst.event.sequence, 1);
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("two"),
+  );
+  await unfragmented.writeJson(
+    { type: "ack", cursor: unfragmentedFirst.cursor },
+    { bodyBytes: nearLimitBodyBytes },
+  );
+  await fragmented.writeJson(
+    { type: "ack", cursor: fragmentedFirst.cursor },
+    { bodyBytes: nearLimitBodyBytes, fragmentCount: 512 },
+  );
+
+  const unfragmentedSecond = await unfragmented.nextJson();
+  const fragmentedSecond = await fragmented.nextJson();
+  assert.deepEqual(fragmentedSecond, unfragmentedSecond);
+  assert.equal(
+    (fragmentedSecond as { readonly event: { readonly sequence: number } })
+      .event.sequence,
+    2,
+  );
+});
+
+test("production watch client preserves near-limit fragmented response outcomes", async (t) => {
+  const installation = await createInstallation();
+  const nearLimitBodyBytes = PROTOCOL_FRAME_BYTES - 1_024;
+  const response = {
+    ok: true,
+    protocolVersion: 1,
+    type: "event",
+    event: {
+      sequence: 1,
+      createdAt: "2026-05-01T12:00:00.000Z",
+      eventCode: "FIXTURE_EVENT",
+      details: { padding: "" },
+    },
+    cursor: "fixture-cursor",
+  };
+  const unpaddedBytes = Buffer.byteLength(JSON.stringify(response));
+  response.event.details.padding = "x".repeat(
+    nearLimitBodyBytes - unpaddedBytes,
+  );
+  const responseFrame = encodeFrame(response);
+  assert.equal(responseFrame.length, nearLimitBodyBytes + 1);
+
+  const fragmentCounts = [1, 512];
+  const fixtureWrites: Promise<void>[] = [];
+  const fixtureSockets = new Set<Socket>();
+  const fixture = createServer((socket) => {
+    fixtureSockets.add(socket);
+    socket.once("close", () => fixtureSockets.delete(socket));
+    const fragmentCount = fragmentCounts.shift();
+    if (fragmentCount === undefined) {
+      socket.destroy();
+      return;
+    }
+    socket.once("data", () => {
+      const write = writeFrame(socket, responseFrame, fragmentCount);
+      fixtureWrites.push(write);
+      void write.catch(() => socket.destroy());
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    fixture.once("error", reject);
+    fixture.listen(installation.socketPath, () => resolve());
+  });
+  await chmod(installation.socketPath, 0o600);
+  t.after(async () => {
+    for (const socket of fixtureSockets) socket.destroy();
+    await new Promise<void>((resolve) => fixture.close(() => resolve()));
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const unfragmented = await openQueueEventWatch(installation.env);
+  const unfragmentedFrame = await unfragmented.nextFrame();
+  await unfragmented.close();
+  const fragmented = await openQueueEventWatch(installation.env);
+  const fragmentedFrame = await fragmented.nextFrame();
+  await fragmented.close();
+
+  await Promise.all(fixtureWrites);
+  assert.equal(fragmentCounts.length, 0);
+  assert.deepEqual(fragmentedFrame, unfragmentedFrame);
+  assert.equal(fragmentedFrame.type, "event");
+  assert.equal(
+    (fragmentedFrame.event.details.padding as string).length,
+    response.event.details.padding.length,
+  );
 });
 
 test("watch resumes only from acknowledged progress and preserves ordered catch-up into live delivery", async (t) => {

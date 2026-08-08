@@ -194,6 +194,38 @@ async function exchangeProtocolFrame(
   });
 }
 
+function protocolFrameWithBodyBytes(
+  value: Readonly<Record<string, unknown>>,
+  bodyBytes: number,
+): Buffer {
+  const json = Buffer.from(JSON.stringify(value));
+  assert.ok(json.length <= bodyBytes);
+  return Buffer.concat([
+    Buffer.alloc(bodyBytes - json.length, 0x20),
+    json,
+    Buffer.from("\n"),
+  ]);
+}
+
+function splitFrame(frame: Buffer, fragmentCount: number): readonly Buffer[] {
+  return Array.from({ length: fragmentCount }, (_, index) =>
+    frame.subarray(
+      Math.floor((frame.length * index) / fragmentCount),
+      Math.floor((frame.length * (index + 1)) / fragmentCount),
+    ),
+  );
+}
+
+async function writeSocketFragment(
+  socket: ReturnType<typeof connect>,
+  fragment: Buffer,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    socket.write(fragment, (error) => (error ? reject(error) : resolve()));
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 async function createInstallation(
   configuration: HostConfiguration = cloneConfiguration(),
 ): Promise<Installation> {
@@ -2839,6 +2871,92 @@ test("Trigger schema failures paginate every path and reject stale or mismatched
   } finally {
     database.close();
   }
+});
+
+test("ordinary protocol reads a near-limit fragmented request while an independent status remains responsive", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-08-08T12:00:00.000Z"));
+  const controller = new AbortController();
+  let readyResolve!: () => void;
+  const ready = new Promise<void>((resolve) => (readyResolve = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    onReady: readyResolve,
+  });
+  let fragmentedSocket: ReturnType<typeof connect> | undefined;
+  t.after(async () => {
+    fragmentedSocket?.destroy();
+    controller.abort();
+    await daemon;
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await ready;
+  await waitForInProcessSocket(installation.socketPath);
+
+  const frame = protocolFrameWithBodyBytes(
+    {
+      protocolVersion: 1,
+      requestId: "near-limit-status",
+      operation: "status",
+    },
+    PROTOCOL_FRAME_BYTES - 1_024,
+  );
+  const unfragmented = await exchangeProtocolFrame(
+    installation.socketPath,
+    frame,
+  );
+  const fragments = splitFrame(frame, 512);
+  fragmentedSocket = connect(installation.socketPath);
+  const fragmentedResponse = new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let receivedBytes = 0;
+    fragmentedSocket?.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+      receivedBytes += chunk.length;
+    });
+    fragmentedSocket?.once("error", reject);
+    fragmentedSocket?.once("close", () =>
+      resolve(Buffer.concat(chunks, receivedBytes)),
+    );
+  });
+  if (fragmentedSocket.connecting) {
+    await new Promise<void>((resolve, reject) => {
+      fragmentedSocket?.once("connect", resolve);
+      fragmentedSocket?.once("error", reject);
+    });
+  }
+
+  for (const fragment of fragments.slice(0, -1)) {
+    await writeSocketFragment(fragmentedSocket, fragment);
+  }
+  let fragmentedSettled = false;
+  void fragmentedResponse.then(
+    () => {
+      fragmentedSettled = true;
+    },
+    () => {
+      fragmentedSettled = true;
+    },
+  );
+
+  const independentStatus = await requestQueueStatus(installation.env);
+  assert.equal(independentStatus.queue.state, "ready");
+  assert.equal(
+    fragmentedSettled,
+    false,
+    "fragmented request completed before its final fragment and write-side EOF",
+  );
+
+  const finalFragment = fragments.at(-1);
+  assert.ok(finalFragment);
+  fragmentedSocket.end(finalFragment);
+  const fragmented = await fragmentedResponse;
+  assert.deepEqual(
+    JSON.parse(fragmented.toString("utf8")),
+    JSON.parse(unfragmented.toString("utf8")),
+  );
 });
 
 test("ordinary protocol dispatch waits for the client write-side EOF", async (t) => {
