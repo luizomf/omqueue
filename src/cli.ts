@@ -64,6 +64,11 @@ import {
   type QueueStatus,
 } from "./protocol.js";
 import type { JobInspection } from "./trigger.js";
+import {
+  followJobOutput,
+  type OutputFollowIo,
+  type OutputFollowMode,
+} from "./output-follow.js";
 import type {
   LosslessOutputPayload,
   OutputReadResult,
@@ -74,16 +79,7 @@ import {
   type TriggerValidationPage,
 } from "./trigger.js";
 
-interface CliIo {
-  readonly stdout: {
-    write(chunk: string | Uint8Array): unknown;
-    once?(event: "drain" | "close", listener: () => void): unknown;
-    once?(event: "error", listener: (error: Error) => void): unknown;
-    off?(event: "drain" | "close", listener: () => void): unknown;
-    off?(event: "error", listener: (error: Error) => void): unknown;
-  };
-  readonly stderr: { write(chunk: string | Uint8Array): unknown };
-}
+interface CliIo extends OutputFollowIo {}
 
 export interface CliContext {
   readonly env: NodeJS.ProcessEnv;
@@ -150,7 +146,7 @@ Manage work:
   schedule     Manage durable Schedules
   trigger      Create a Job from a Definition
   job          Inspect and recover Jobs
-  output       Read captured stdout and stderr
+  output       Read or follow captured stdout and stderr
 
 Operate:
   daemon       Run the Queue daemon in the foreground
@@ -921,15 +917,17 @@ Usage:
 
 Inputs:
   Required command:
-  read   Read one safe chunk or explicitly stream exact raw bytes
+  read     Read one safe chunk or explicitly stream exact raw bytes
+  follow   Follow one Job's latest and later Attempt Output
 
 Options:
   --json   Operational output is stable JSON; help stays human text.
 
 Find artifact identities with 'omqueue job inspect <job-id>'. Read returns a safe
-structured UTF-8 or Base64 chunk by default. Emit exact bytes only with explicit
---raw; Output may still be active. Run 'omqueue output read --help' for cursor,
-chunk-bound, raw-endpoint, and option-incompatibility details.
+structured UTF-8 or Base64 chunk by default. Follow observes one Job through
+supported inspection and bounded reads. Emit exact bytes only with explicit
+--raw; Output may still be active. Run the operation's contextual help for
+chunk bounds, completion evidence, and option incompatibilities.
 `,
   "output read": `Read captured stdout or stderr bytes by opaque artifact identity.
 
@@ -951,6 +949,37 @@ reads preserve arbitrary bytes with tagged UTF-8 or Base64. Raw mode follows the
 first response's currently available endpoint and writes only exact bytes, with
 no label or added newline. Output may still be active; reaching that endpoint
 does not imply Output completion.
+`,
+  "output follow": `Follow one Job's live stdout and stderr through bounded reads.
+
+Usage:
+  omqueue output follow <job-id> [--json]
+  omqueue output follow <job-id> --raw
+
+Inputs:
+  <job-id>  Stable Job identity.
+
+Options:
+  --json   Emit stable lossless NDJSON chunk frames; incompatible with --raw.
+           Help stays human text.
+  --raw    Write captured stdout bytes only to process stdout and captured
+           stderr bytes only to process stderr; incompatible with --json.
+
+Follow may start before claim and waits through queued, running, retry_wait, and
+cancel_requested. It starts at byte zero of the latest Attempt visible at
+invocation, skips older Attempts, and follows later Attempts created before the
+Job is observed terminal. Reads remain at most 65,536 bytes with independent
+stdout and stderr cursors and sink backpressure; no cross-stream order is
+claimed. Human chunks safely tag Job, Attempt, artifact, stream, byte range,
+endpoint, and UTF-8 or Base64 payload evidence.
+
+A succeeded, final failed, or cancelled Job completes only after observed
+terminal totals drain, then exits zero independently of outcome. Cancellation
+before any Attempt completes with no bytes. Unknown Output without terminal
+evidence drains its current snapshots and fails as OUTPUT_FOLLOW_INCOMPLETE.
+A Manual Retry after terminal observation needs a new invocation. Follow does
+not reconnect automatically after daemon loss, choose format by TTY, open a
+pager, read Queue files directly, or add Output bytes to Queue events.
 `,
   daemon: `Run the attached foreground Queue daemon.
 
@@ -2556,6 +2585,30 @@ async function writeRawOutput(io: CliIo, bytes: Uint8Array): Promise<void> {
   }
 }
 
+async function runOutputFollow(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  if (
+    positional[0] !== "output" ||
+    positional[1] !== "follow" ||
+    positional[2] === undefined
+  ) {
+    throw usageDiagnostic();
+  }
+  const jobId = positional[2];
+  let raw = false;
+  for (let index = 3; index < positional.length; index += 1) {
+    if (positional[index] !== "--raw" || raw) throw usageDiagnostic();
+    raw = true;
+  }
+  if (raw && json) throw usageDiagnostic();
+  const mode: OutputFollowMode = raw ? "raw" : json ? "json" : "human";
+  await followJobOutput(context.env, context.io, jobId, mode);
+  return 0;
+}
+
 async function runOutputRead(
   positional: readonly string[],
   context: CliContext,
@@ -3284,6 +3337,14 @@ export async function runCli(
       positional[1] === "read"
     ) {
       return await runOutputRead(positional, context, json);
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "output" &&
+      positional[1] === "follow"
+    ) {
+      return await runOutputFollow(positional, context, json);
     }
 
     if (positional.length >= 1 && positional[0] === "trigger") {

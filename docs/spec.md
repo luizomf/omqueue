@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#117](https://github.com/luizomf/omqueue/issues/117) follows one Job's
+  latest visible and later Attempt Output in one long-lived CLI process through
+  ordinary bounded Queue reads, with safe tagged, NDJSON, and exact raw modes,
+  terminal draining, backpressure, and explicit incomplete-unknown evidence.
 - [#116](https://github.com/luizomf/omqueue/issues/116) filters bounded
   normally discoverable Schedule pages by one or more exact current `enabled`,
   `disabled`, or `completed` statuses, with canonical OR-set normalization,

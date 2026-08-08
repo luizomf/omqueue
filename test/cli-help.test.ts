@@ -68,6 +68,7 @@ const contextualHelp: Record<string, string> = {
   "job execution-hold release": "omqueue job execution-hold release <job-id>",
   output: "omqueue output <command> [options]",
   "output read": "omqueue output read <artifact-id>",
+  "output follow": "omqueue output follow <job-id> [--json]",
   daemon: "omqueue daemon <command> [options]",
   "daemon run": "omqueue daemon run [--json]",
   startup: "omqueue startup <command> [options]",
@@ -491,6 +492,7 @@ test("Job recovery and Output help explains observation and safety scope", async
     output: [
       /Find artifact identities with 'omqueue job inspect <job-id>'/u,
       /safe structured UTF-8 or Base64 chunk/u,
+      /Follow observes one Job through supported inspection and bounded reads/u,
       /exact bytes only with explicit --raw/u,
     ],
     "output read": [
@@ -500,6 +502,21 @@ test("Job recovery and Output help explains observation and safety scope", async
       /first response's currently available endpoint/u,
       /no label or added newline/u,
       /does not imply Output completion/u,
+    ],
+    "output follow": [
+      /Stable Job identity/u,
+      /latest Attempt visible at invocation/u,
+      /skips older Attempts/u,
+      /later Attempts created before the Job is observed terminal/u,
+      /at most 65,536 bytes/u,
+      /independent stdout and stderr cursors and sink backpressure/u,
+      /no cross-stream order is claimed/u,
+      /UTF-8 or Base64 payload evidence/u,
+      /terminal totals drain/u,
+      /Unknown Output without terminal evidence/u,
+      /OUTPUT_FOLLOW_INCOMPLETE/u,
+      /Manual Retry after terminal observation needs a new invocation/u,
+      /does not reconnect automatically/u,
     ],
   };
 
@@ -763,6 +780,7 @@ const offlineHelpCommands = [
   ["job", "execution-hold", "release"],
   ["output"],
   ["output", "read"],
+  ["output", "follow"],
   ["daemon"],
   ["daemon", "run"],
   ["startup"],

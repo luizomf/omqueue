@@ -138,8 +138,39 @@ receiver:
 omqueue output read <artifact-id> --raw > output.bin
 ```
 
-Raw mode and `--json` are incompatible. Output reads are bounded snapshots, not
-a live-follow interface.
+Raw mode and `--json` are incompatible. `output read` remains one bounded
+snapshot rather than a live-follow interface.
+
+Follow one Job through one long-lived CLI process when live observation is
+needed:
+
+```sh
+omqueue output follow <job-id>
+omqueue output follow <job-id> --json
+omqueue output follow <job-id> --raw
+```
+
+Human mode emits terminal-safe lossless tagged chunks, and `--json` emits the
+equivalent stable NDJSON frames. Each frame identifies the Job, Attempt,
+artifact, stream, byte range, observed endpoint, and a tagged UTF-8 or Base64
+payload. Explicit `--raw`, which is incompatible with `--json`, adds no Queue
+presentation bytes on successful observation: captured stdout goes only to
+process stdout and captured stderr only to process stderr.
+
+Follow may start while the Job is queued. It begins at byte zero of the highest
+Attempt visible at invocation, never replays older Attempts, and observes later
+Attempts created before it sees a terminal Job. Each Attempt and stream keeps an
+independent byte cursor; reads stay within 65,536 bytes and wait for the matching
+output destination's backpressure. There is no cross-stream ordering guarantee.
+
+A succeeded, final failed, or cancelled Job exits follow successfully only after
+its observed terminal Output totals drain. Cancellation before any Attempt
+produces no bytes. Observation success is independent of Job outcome. An
+`unknown` Job without terminal Output evidence drains its current snapshots and
+fails with `OUTPUT_FOLLOW_INCOMPLETE`; inspect for late evidence and start a new
+invocation. A Manual Retry accepted after terminal observation also requires a
+new invocation. Follow does not reconnect automatically after daemon loss and
+never reads SQLite, artifact files, runtime files, or process state directly.
 
 ## Administer Schedules
 

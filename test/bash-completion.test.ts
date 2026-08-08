@@ -235,12 +235,32 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     assert.ok(scheduleListOptions.includes("--status"));
     assert.equal(scheduleListOptions.includes("--state"), false);
 
+    const outputOperations = await complete(["omqueue", "output", ""], 2);
+    assert.ok(outputOperations.includes("read"));
+    assert.ok(outputOperations.includes("follow"));
+
     const outputOptions = await complete(
       ["omqueue", "output", "read", "artifact", "--"],
       4,
     );
     assert.ok(outputOptions.includes("--raw"));
     assert.equal(outputOptions.includes("--state"), false);
+    const followOptions = await complete(
+      ["omqueue", "output", "follow", "job-id", "--"],
+      4,
+    );
+    assert.ok(followOptions.includes("--raw"));
+    assert.ok(followOptions.includes("--json"));
+    assert.equal(followOptions.includes("--cursor"), false);
+    assert.equal(
+      (
+        await complete(
+          ["omqueue", "output", "follow", "job-id", "--raw", "--"],
+          5,
+        )
+      ).includes("--json"),
+      false,
+    );
 
     const triggerOptions = await complete(
       ["omqueue", "trigger", "definition-id", "trigger.json", "--"],

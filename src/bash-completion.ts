@@ -132,7 +132,7 @@ _omqueue() {
       ;;
     output)
       if (( position == 1 )); then
-        _omqueue_words "read --help"
+        _omqueue_words "read follow --help"
         return
       fi
       ;;
@@ -241,6 +241,9 @@ _omqueue() {
       ;;
     "output read")
       _omqueue_options "--cursor --raw --json --help"
+      ;;
+    "output follow")
+      _omqueue_options "--raw --json --help"
       ;;
     "config validate"|"config apply")
       _omqueue_options "--json --help"
