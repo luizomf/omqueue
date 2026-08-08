@@ -76,7 +76,10 @@ import {
 interface CliIo {
   readonly stdout: {
     write(chunk: string | Uint8Array): unknown;
-    once?(event: "drain", listener: () => void): unknown;
+    once?(event: "drain" | "close", listener: () => void): unknown;
+    once?(event: "error", listener: (error: Error) => void): unknown;
+    off?(event: "drain" | "close", listener: () => void): unknown;
+    off?(event: "error", listener: (error: Error) => void): unknown;
   };
   readonly stderr: { write(chunk: string | Uint8Array): unknown };
 }
@@ -2578,18 +2581,12 @@ function renderEventCatchUp(
   io.stdout.write(`Next action: ${response.nextAction}\n`);
 }
 
-function renderWatchFrame(io: CliIo, frame: QueueEventWatchFrame): void {
+function renderWatchFrame(frame: QueueEventWatchFrame): string {
   if (frame.type === "heartbeat") {
-    io.stdout.write(
-      `Heartbeat at ${frame.sentAt} confirmedCursor=${frame.confirmedCursor}\n`,
-    );
-    return;
+    return `Heartbeat at ${frame.sentAt} confirmedCursor=${frame.confirmedCursor}\n`;
   }
   const references = queueEventReferences(frame.event);
-  io.stdout.write(
-    `Event ${frame.event.sequence} ${frame.event.eventCode} at ${frame.event.createdAt}${references.length === 0 ? "" : ` ${references}`} details=${JSON.stringify(frame.event.details)}\n`,
-  );
-  io.stdout.write(`Resume cursor: ${frame.cursor}\n`);
+  return `Event ${frame.event.sequence} ${frame.event.eventCode} at ${frame.event.createdAt}${references.length === 0 ? "" : ` ${references}`} details=${JSON.stringify(frame.event.details)}\nResume cursor: ${frame.cursor}\n`;
 }
 
 async function runEventCatchUp(
@@ -2632,6 +2629,47 @@ async function runEventCatchUp(
   return 0;
 }
 
+async function writeWatchOutput(
+  io: CliIo,
+  output: string,
+  stopSignal: AbortSignal,
+): Promise<boolean> {
+  if (io.stdout.write(output) !== false) return true;
+  if (io.stdout.once === undefined) {
+    if (stopSignal.aborted) return false;
+    await new Promise<void>((resolve) =>
+      stopSignal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return false;
+  }
+
+  return await new Promise<boolean>((resolve, reject) => {
+    let settled = false;
+    const onDrain = (): void => settle(() => resolve(true));
+    const onClose = (): void => settle(() => resolve(false));
+    const onError = (error: Error): void => settle(() => reject(error));
+    const onStop = (): void => settle(() => resolve(false));
+    const cleanUp = (): void => {
+      io.stdout.off?.("drain", onDrain);
+      io.stdout.off?.("close", onClose);
+      io.stdout.off?.("error", onError);
+      stopSignal.removeEventListener("abort", onStop);
+    };
+    const settle = (complete: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanUp();
+      complete();
+    };
+
+    io.stdout.once?.("drain", onDrain);
+    io.stdout.once?.("close", onClose);
+    io.stdout.once?.("error", onError);
+    stopSignal.addEventListener("abort", onStop, { once: true });
+    if (stopSignal.aborted) onStop();
+  });
+}
+
 async function runWatch(
   positional: readonly string[],
   context: CliContext,
@@ -2659,13 +2697,15 @@ async function runWatch(
 
   const watch = await openQueueEventWatch(context.env, cursor);
   let stopped = false;
-  let stopResolve!: () => void;
+  const stopController = new AbortController();
   const stopSignal = new Promise<void>((resolve) => {
-    stopResolve = resolve;
+    stopController.signal.addEventListener("abort", () => resolve(), {
+      once: true,
+    });
   });
   const stop = (): void => {
     stopped = true;
-    stopResolve();
+    stopController.abort();
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
@@ -2688,10 +2728,13 @@ async function runWatch(
         throw next.error;
       }
       const frame: QueueEventWatchFrame = next.frame;
-      if (json) {
-        renderJson(context.io, { ok: true, operation: "watch", ...frame });
-      } else {
-        renderWatchFrame(context.io, frame);
+      const output = json
+        ? `${terminalSafeJson({ ok: true, operation: "watch", ...frame })}\n`
+        : renderWatchFrame(frame);
+      if (
+        !(await writeWatchOutput(context.io, output, stopController.signal))
+      ) {
+        return 0;
       }
       if (frame.type === "event") {
         await watch.acknowledge(frame.cursor);
