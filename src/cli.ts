@@ -1166,34 +1166,47 @@ the Queue.
 `,
 };
 
-function triggerOptionValueIndexes(
+function commandOptionValueIndexes(
   argv: readonly string[],
 ): ReadonlySet<number> {
   const valueIndexes = new Set<number>();
   const command = argv.filter((argument) => argument !== "--json");
-  if (command[0] !== "trigger") return valueIndexes;
+  let commandArgumentCount: number;
+  let valueOptions: ReadonlySet<string>;
+  if (command[0] === "trigger") {
+    commandArgumentCount = 3;
+    valueOptions = new Set([
+      "--idempotency-key",
+      "--label",
+      "--limit",
+      "--cursor",
+    ]);
+  } else if (command[0] === "job" && command[1] === "list") {
+    commandArgumentCount = 2;
+    valueOptions = new Set([
+      "--state",
+      "--concurrency-key",
+      "--label",
+      "--limit",
+      "--cursor",
+    ]);
+  } else {
+    return valueIndexes;
+  }
 
   let positionalCount = 0;
   let optionsStart = argv.length;
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--json") continue;
     positionalCount += 1;
-    if (positionalCount === 3) {
+    if (positionalCount === commandArgumentCount) {
       optionsStart = index + 1;
       break;
     }
   }
 
   for (let index = optionsStart; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (
-      argument !== "--idempotency-key" &&
-      argument !== "--label" &&
-      argument !== "--limit" &&
-      argument !== "--cursor"
-    ) {
-      continue;
-    }
+    if (!valueOptions.has(argv[index] ?? "")) continue;
     if (index + 1 < argv.length) valueIndexes.add(index + 1);
     index += 1;
   }
@@ -2995,7 +3008,7 @@ export async function runCli(
   argv: readonly string[],
   context: CliContext = defaultContext,
 ): Promise<number> {
-  const optionValueIndexes = triggerOptionValueIndexes(argv);
+  const optionValueIndexes = commandOptionValueIndexes(argv);
   const json = argv.some(
     (argument, index) =>
       argument === "--json" && !optionValueIndexes.has(index),

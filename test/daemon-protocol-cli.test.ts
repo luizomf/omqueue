@@ -1581,6 +1581,11 @@ test("Job list filters exact immutable Labels through protocol and real CLI", as
     "café",
   );
   const unlabeled = await trigger(shared.definitionId, "label-absent");
+  const optionLikeLabels = await Promise.all(
+    ["--json", "--help"].map((label, index) =>
+      trigger(shared.definitionId, `label-option-like-${index}`, label),
+    ),
+  );
   const everyState =
     "unknown,queued,running,retry_wait,succeeded,failed,cancel_requested,cancelled,queued";
 
@@ -1739,6 +1744,36 @@ test("Job list filters exact immutable Labels through protocol and real CLI", as
     assert.equal(human.stdout.includes(job.jobId), false);
   }
   assert.match(human.stdout, /label="Café"/u);
+
+  for (const [index, label] of ["--json", "--help"].entries()) {
+    const optionLikeJson = await runCommand(
+      ["job", "list", "--label", label, "--json"],
+      installation.env,
+    );
+    assert.equal(optionLikeJson.code, 0, optionLikeJson.stderr);
+    const optionLikeJsonBody = JSON.parse(optionLikeJson.stdout) as {
+      readonly jobs: readonly {
+        readonly jobId: string;
+        readonly label?: string;
+      }[];
+    };
+    assert.equal(optionLikeJsonBody.jobs.length, 1);
+    assert.equal(
+      optionLikeJsonBody.jobs[0]?.jobId,
+      optionLikeLabels[index]?.jobId,
+    );
+    assert.equal(optionLikeJsonBody.jobs[0]?.label, label);
+
+    const optionLikeHuman = await runCommand(
+      ["job", "list", "--label", label],
+      installation.env,
+    );
+    assert.equal(optionLikeHuman.code, 0, optionLikeHuman.stderr);
+    assert.match(
+      optionLikeHuman.stdout,
+      new RegExp(optionLikeLabels[index]?.jobId ?? "unreachable", "u"),
+    );
+  }
 
   const unmatchedCli = await runCommand(
     ["job", "list", "--label", "unmatched", "--json"],
