@@ -1,16 +1,27 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
 import {
+  applyHostConfiguration,
   DEFAULT_HOST_CONFIGURATION,
+  parseHostConfiguration,
   type HostConfiguration,
 } from "../src/host-config.js";
 import {
@@ -332,6 +343,75 @@ interface RunningCli {
   readonly output: { stdout: string; stderr: string };
   nextStdoutLine(timeoutMs?: number): Promise<string>;
   stop(): Promise<CommandResult>;
+}
+
+class ControlledWatchStdout extends EventEmitter {
+  readonly chunks: string[] = [];
+  #backpressured = true;
+
+  write(chunk: string | Uint8Array): boolean {
+    this.chunks.push(
+      typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
+    );
+    this.emit("write");
+    return !this.#backpressured;
+  }
+
+  async waitForWriteCount(count: number, timeoutMs = 2_000): Promise<void> {
+    await withTimeout(
+      (async () => {
+        while (this.chunks.length < count) {
+          await new Promise<void>((resolve) => this.once("write", resolve));
+        }
+      })(),
+      timeoutMs,
+      `timed out waiting for ${count} controlled stdout writes`,
+    );
+  }
+
+  release(): void {
+    if (!this.#backpressured) return;
+    this.#backpressured = false;
+    this.emit("drain");
+  }
+}
+
+interface ControlledWatchCli {
+  readonly stdout: ControlledWatchStdout;
+  readonly output: { stderr: string };
+  stop(): Promise<number>;
+}
+
+function startControlledWatchCli(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ControlledWatchCli {
+  const stdout = new ControlledWatchStdout();
+  const output = { stderr: "" };
+  const context: CliContext = {
+    env,
+    io: {
+      stdout,
+      stderr: {
+        write: (chunk) => {
+          output.stderr += chunk.toString();
+        },
+      },
+    },
+    readDocument: readFile,
+    validate: parseHostConfiguration,
+    apply: applyHostConfiguration,
+  };
+  const completion = runCli(args, context);
+  return {
+    stdout,
+    output,
+    async stop() {
+      process.emit("SIGINT", "SIGINT");
+      stdout.release();
+      return await completion;
+    },
+  };
 }
 
 async function runCliWithClosedStdout(
@@ -699,6 +779,141 @@ test("watch CLI exits quietly when its stdout consumer disconnects", async (t) =
   );
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stderr, "");
+});
+
+test("watch CLI pauses acknowledged JSON replay until stdout drains", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2026-05-05T00:00:00.000Z");
+  const stopDaemon = await startControlledDaemon(installation, clock);
+  let cli: ControlledWatchCli | undefined;
+  t.after(async () => {
+    await cli?.stop().catch(() => undefined);
+    await stopDaemon();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("one"),
+  );
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("two"),
+  );
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("three"),
+  );
+  cli = startControlledWatchCli(["watch", "--json"], installation.env);
+
+  await cli.stdout.waitForWriteCount(1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    cli.stdout.chunks.length,
+    1,
+    "watch replay advanced while stdout was backpressured",
+  );
+
+  cli.stdout.release();
+  await cli.stdout.waitForWriteCount(3);
+  const sequences = cli.stdout.chunks.slice(0, 3).map((line) => {
+    const frame = JSON.parse(line) as {
+      readonly type: string;
+      readonly event: { readonly sequence: number };
+    };
+    assert.equal(frame.type, "event");
+    assert.equal(line.endsWith("\n"), true);
+    assert.equal(line.slice(0, -1).includes("\n"), false);
+    return frame.event.sequence;
+  });
+  assert.deepEqual(sequences, [1, 2, 3]);
+  assert.equal(await cli.stop(), 0);
+  assert.equal(cli.output.stderr, "");
+});
+
+test("watch CLI treats each human event as one backpressured acknowledgement unit", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2026-05-05T00:00:00.000Z");
+  const stopDaemon = await startControlledDaemon(installation, clock);
+  let cli: ControlledWatchCli | undefined;
+  t.after(async () => {
+    await cli?.stop().catch(() => undefined);
+    await stopDaemon();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("one"),
+  );
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("two"),
+  );
+  cli = startControlledWatchCli(["watch"], installation.env);
+
+  await cli.stdout.waitForWriteCount(1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    cli.stdout.chunks.length,
+    1,
+    "human watch evidence was split or replay advanced before drain",
+  );
+  assert.match(cli.stdout.chunks[0] ?? "", /^Event 1 DEFINITION_APPLIED at /u);
+  assert.match(cli.stdout.chunks[0] ?? "", /\nResume cursor: [^\n]+\n$/u);
+
+  cli.stdout.release();
+  await cli.stdout.waitForWriteCount(2);
+  assert.match(cli.stdout.chunks[1] ?? "", /^Event 2 DEFINITION_APPLIED at /u);
+  assert.match(cli.stdout.chunks[1] ?? "", /\nResume cursor: [^\n]+\n$/u);
+  assert.equal(await cli.stop(), 0);
+  assert.equal(cli.output.stderr, "");
+});
+
+test("watch CLI waits for backpressured heartbeat output before reading the next frame", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2026-05-05T00:00:00.000Z");
+  const stopDaemon = await startControlledDaemon(installation, clock);
+  let cli: ControlledWatchCli | undefined;
+  t.after(async () => {
+    await cli?.stop().catch(() => undefined);
+    await stopDaemon();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const position = await requestQueueEventCatchUp(installation.env);
+  cli = startControlledWatchCli(
+    ["watch", "--cursor", position.nextCursor, "--json"],
+    installation.env,
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  clock.set("2026-05-05T00:00:05.000Z");
+  await cli.stdout.waitForWriteCount(1);
+  clock.set("2026-05-05T00:00:10.000Z");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    cli.stdout.chunks.length,
+    1,
+    "watch read another heartbeat while stdout was backpressured",
+  );
+
+  cli.stdout.release();
+  await cli.stdout.waitForWriteCount(2);
+  const heartbeatInstants = cli.stdout.chunks.map((line) => {
+    const frame = JSON.parse(line) as {
+      readonly type: string;
+      readonly sentAt: string;
+    };
+    assert.equal(frame.type, "heartbeat");
+    return frame.sentAt;
+  });
+  assert.deepEqual(heartbeatInstants, [
+    "2026-05-05T00:00:05.000Z",
+    "2026-05-05T00:00:10.000Z",
+  ]);
+  assert.equal(await cli.stop(), 0);
+  assert.equal(cli.output.stderr, "");
 });
 
 test("watch CLI exposes matching event evidence in JSON and human modes without a pager", async (t) => {
