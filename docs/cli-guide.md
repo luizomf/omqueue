@@ -116,14 +116,15 @@ Follow the returned continuation action when a page has more results. Each Job
 list row already carries its safely presented Label, or `(unnamed)`, and either
 no latest Attempt or the highest persisted Attempt's state, timestamps, outcome,
 separate stdout and stderr artifact identities, and optional Result artifact
-identity. Use those identities directly with `output read` for routine recent
-observation. Inspection remains the bounded source for complete Attempt history
-and Output previews without requiring access to Queue files or SQLite.
+identity. Use the stdout and stderr identities directly with `output read` for
+routine recent observation. Inspection remains the bounded source for complete
+Attempt history and Output previews without requiring access to Queue files or
+SQLite.
 
 ## Read Output
 
-Read one safe structured chunk from an artifact identity found through Job
-inspection:
+Read one safe structured chunk from a stdout or stderr artifact identity found
+through Job discovery or inspection:
 
 ```sh
 omqueue output read <artifact-id>

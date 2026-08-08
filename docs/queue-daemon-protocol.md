@@ -742,7 +742,8 @@ claim persists it in Attempt history.
 The row excludes Trigger input, command environment, Output bytes and previews,
 diagnostics, hashes, private paths, and complete Attempt history. Use `job
 inspect` for complete structured Attempt history and bounded Output views; use
-the direct artifact identities from either operation with `output read`.
+the stdout and stderr artifact identities from either operation with `output
+read`.
 
 Rows use keyset continuation after the last `(createdAt, jobId)` pair returned.
 Each page reevaluates the requested current states at request time; filtered
