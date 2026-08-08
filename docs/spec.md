@@ -6,15 +6,13 @@
 > Observable changes require an accepted issue or specification and must update
 > this document when they amend this contract.
 
-## Accepted amendments in delivery
+## Delivered amendments
+
+The following accepted contracts extend or clarify the original delivery:
 
 - [#110](https://github.com/luizomf/omqueue/issues/110) adds optional immutable
   Labels, bounded operational Job and Schedule discovery, exact Label filters,
   and supported live Output following through the existing Queue boundary.
-
-## Delivered amendments
-
-The following accepted contracts extend or clarify the original delivery:
 
 - [#113](https://github.com/luizomf/omqueue/issues/113) filters bounded current
   Job discovery by one exact case-sensitive immutable Label, composes it with
