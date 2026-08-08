@@ -3678,6 +3678,7 @@ async function dispatchOrdinaryRequest(
   readCheck?: () => Promise<QueueCheckEvaluation>,
   prepareStartupRemoval?: () => void,
   cancelStartupRemoval?: () => void,
+  requestScheduleAccounting?: () => void,
 ): Promise<ProtocolSuccessResult> {
   const effectful =
     request.operation === "trigger" ||
@@ -4020,7 +4021,9 @@ async function dispatchOrdinaryRequest(
   } else if (request.operation === "schedule apply") {
     result = definitionState.applySchedule(request.schedule);
   } else if (request.operation === "schedule enable") {
-    result = definitionState.enableSchedule(request.scheduleId);
+    const enablement = definitionState.enableSchedule(request.scheduleId);
+    result = enablement;
+    if (enablement.changed) requestScheduleAccounting?.();
   } else if (request.operation === "schedule disable") {
     result = definitionState.disableSchedule(request.scheduleId);
   } else if (request.operation === "schedule archive") {
@@ -4469,6 +4472,7 @@ export function createQueueProtocolServer(
     readonly readCheck?: () => Promise<QueueCheckEvaluation>;
     readonly prepareStartupRemoval?: () => void;
     readonly cancelStartupRemoval?: () => void;
+    readonly requestScheduleAccounting?: () => void;
   } = {},
 ): Server {
   const clock: QueueClock = options.clock ?? { now: () => new Date() };
@@ -4738,6 +4742,7 @@ export function createQueueProtocolServer(
           options.readCheck,
           options.prepareStartupRemoval,
           options.cancelStartupRemoval,
+          options.requestScheduleAccounting,
         );
         finish({
           ok: true,

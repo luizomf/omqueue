@@ -467,15 +467,23 @@ omqueue schedule export <schedule-id> [revision] [--json]
 ```
 
 After Startup recovery completes, the daemon Scheduler immediately accounts for
-due enabled Schedules before Dispatch begins, then continues ticking once per
-second while the daemon runs. Each enabled Schedule advances one durable UTC
-minute accounting frontier atomically with all Occurrences, Jobs, and Queue
-events decided through that minute. Disabling or archiving closes the enabled
-window; enabling or re-enabling starts a new window that excludes older disabled
-time while still admitting a matching current on-time calendar minute. A
-one-time instant is on time throughout its UTC calendar minute; lateness begins
-at the next minute. Its atomic decision creates
-one immutable Occurrence and completes the Schedule exactly once.
+due enabled Schedules before Dispatch begins, then continues heartbeating once
+per second while the daemon runs. After one successful accounting pass for an
+observed UTC minute, later heartbeats in that same minute refresh Scheduler
+status without repeating Schedule accounting. A distinct observed minute
+accounts again, and a failed pass remains retryable on the next heartbeat. This
+suppression is daemon-local, so restart always performs the immediate
+post-recovery pass. Enabling or re-enabling a Schedule also requests another
+pass so its matching current on-time calendar minute remains eligible.
+
+Each enabled Schedule advances one durable UTC minute accounting frontier
+atomically with all Occurrences, Jobs, and Queue events decided through that
+minute. Disabling or archiving closes the enabled window; enabling or
+re-enabling starts a new window that excludes older disabled time while still
+admitting a matching current on-time calendar minute. A one-time instant is on
+time throughout its UTC calendar minute; lateness begins at the next minute. Its
+atomic decision creates one immutable Occurrence and completes the Schedule
+exactly once.
 
 An on-time instant fires one queued Schedule-originated Job. A late instant
 fires only under `fire_once`; `skip` records a missed Occurrence with reason
@@ -500,9 +508,9 @@ forms expose the same Schedule revision and Occurrence origin. A completed
 one-time Schedule cannot be edited, enabled, or archived; create a new Schedule
 for another intended instant.
 
-For an enabled recurring Schedule, each Scheduler tick evaluates the current
-five-field cron revision against the current local calendar minute in its
-canonical IANA time zone. Restricted day-of-month and day-of-week fields use
+For an enabled recurring Schedule, each Schedule accounting pass evaluates the
+current five-field cron revision against the current local calendar minute in
+its canonical IANA time zone. Restricted day-of-month and day-of-week fields use
 traditional OR semantics; if either field starts with a wildcard, both selected
 field sets must match. A matching on-time minute creates one atomic Occurrence
 and Schedule-originated Job using the current Schedule revision and current

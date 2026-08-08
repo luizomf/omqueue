@@ -14,6 +14,7 @@ import { QueueDiagnosticError } from "../src/diagnostic.js";
 import {
   openQueueState,
   type ClaimedAttempt,
+  type QueueState,
 } from "../src/definition-store.js";
 import {
   applyHostConfiguration,
@@ -28,6 +29,9 @@ import {
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
   requestQueueJobInspect,
+  requestQueueScheduleApply,
+  requestQueueScheduleEnable,
+  requestQueueScheduleInspect,
   requestQueueStatus,
   requestQueueTrigger,
   requestStartupRemovalCancel,
@@ -75,6 +79,10 @@ class ControlledClock {
   advance(milliseconds: number): void {
     this.instant = new Date(this.instant.getTime() + milliseconds);
     this.monotonic += milliseconds;
+  }
+
+  set(instant: string): void {
+    this.instant = new Date(instant);
   }
 }
 
@@ -179,6 +187,18 @@ async function startDaemon(
       await stopped;
     },
   };
+}
+
+async function waitForCondition(
+  condition: () => boolean | Promise<boolean>,
+  failureMessage: string,
+): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(failureMessage);
 }
 
 function definition(maxAttempts: number, root: string) {
@@ -521,6 +541,210 @@ test("startup removal preparation binds daemon ownership and automatically resum
     if (attempt === 99) throw new Error("resumed Job did not become terminal");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+});
+
+test("successful same-minute Scheduler heartbeats account once and stay healthy", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2032-01-01T00:00:00.000Z");
+  let accountingCalls = 0;
+  const daemon = await startDaemon(installation, {
+    clock,
+    schedulerTick: (state) => {
+      accountingCalls += 1;
+      state.accountDueSchedules();
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  assert.equal(accountingCalls, 1);
+  clock.advance(15_000);
+  await waitForCondition(async () => {
+    const status = await requestQueueStatus(installation.env);
+    return status.scheduler.heartbeatAt === "2032-01-01T00:00:15.000Z";
+  }, "same-minute Scheduler heartbeat did not refresh");
+
+  const status = await requestQueueStatus(installation.env);
+  assert.equal(accountingCalls, 1);
+  assert.equal(status.scheduler.health, "healthy");
+  assert.equal(status.scheduler.heartbeatAt, "2032-01-01T00:00:15.000Z");
+  assert.equal(status.scheduler.intervalMs, 1_000);
+  assert.equal(status.scheduler.diagnostic, null);
+});
+
+test("enabling a Schedule reopens accounting for the current minute once", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2032-01-01T00:00:30.000Z");
+  let accountingCalls = 0;
+  const daemon = await startDaemon(installation, {
+    clock,
+    schedulerTick: (state) => {
+      accountingCalls += 1;
+      state.accountDueSchedules();
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  assert.equal(accountingCalls, 1);
+  const appliedDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definition(1, installation.root),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    appliedDefinition.definitionId,
+  );
+  const appliedSchedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: appliedDefinition.definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    at: "2032-01-01T00:00:00.000Z",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleEnable(
+    installation.env,
+    appliedSchedule.scheduleId,
+  );
+
+  await waitForCondition(async () => {
+    const schedule = await requestQueueScheduleInspect(
+      installation.env,
+      appliedSchedule.scheduleId,
+    );
+    return schedule.status === "completed";
+  }, "enabled Schedule was not accounted in its current minute");
+
+  const completed = await requestQueueScheduleInspect(
+    installation.env,
+    appliedSchedule.scheduleId,
+  );
+  assert.equal(accountingCalls, 2);
+  assert.equal(completed.completion?.occurrence.status, "fired");
+  assert.equal(
+    completed.completion?.occurrence.scheduledAt,
+    "2032-01-01T00:00:00.000Z",
+  );
+  assert.equal(completed.completion?.occurrence.latenessMs, 0);
+
+  clock.advance(1_000);
+  await waitForCondition(async () => {
+    const status = await requestQueueStatus(installation.env);
+    return status.scheduler.heartbeatAt === "2032-01-01T00:00:31.000Z";
+  }, "same-minute heartbeat did not resume after Schedule accounting");
+  assert.equal(accountingCalls, 2);
+});
+
+test("Scheduler accounts every distinct UTC minute including rollback and revisit", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2032-01-01T12:00:30.000Z");
+  let accountingCalls = 0;
+  const daemon = await startDaemon(installation, {
+    clock,
+    schedulerTick: (state) => {
+      accountingCalls += 1;
+      state.accountDueSchedules();
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  assert.equal(accountingCalls, 1);
+  for (const [instant, expectedCalls] of [
+    ["2032-01-01T12:01:00.000Z", 2],
+    ["2032-01-01T11:59:00.000Z", 3],
+    ["2032-01-01T12:01:30.000Z", 4],
+  ] as const) {
+    clock.set(instant);
+    await waitForCondition(
+      () => accountingCalls === expectedCalls,
+      `Scheduler did not account distinct UTC minute ${instant}`,
+    );
+  }
+
+  const status = await requestQueueStatus(installation.env);
+  assert.equal(status.scheduler.health, "healthy");
+  assert.equal(status.scheduler.heartbeatAt, "2032-01-01T12:01:30.000Z");
+});
+
+test("failed Scheduler accounting retries before suppressing the successful minute", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2032-01-01T00:00:00.000Z");
+  let accountingAttempts = 0;
+  const daemon = await startDaemon(installation, {
+    clock,
+    schedulerTick: (state) => {
+      accountingAttempts += 1;
+      if (accountingAttempts === 1) {
+        throw new Error("controlled Scheduler accounting failure");
+      }
+      state.accountDueSchedules();
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const failed = await requestQueueStatus(installation.env);
+  assert.equal(accountingAttempts, 1);
+  assert.equal(failed.scheduler.health, "degraded");
+  assert.equal(
+    failed.scheduler.diagnostic?.code,
+    "SCHEDULER_HEARTBEAT_UNAVAILABLE",
+  );
+
+  clock.advance(1_000);
+  await waitForCondition(
+    () => accountingAttempts === 2,
+    "failed Scheduler accounting was not retried",
+  );
+  clock.advance(1_000);
+  await waitForCondition(async () => {
+    const status = await requestQueueStatus(installation.env);
+    return status.scheduler.heartbeatAt === "2032-01-01T00:00:02.000Z";
+  }, "successful same-minute retry did not refresh its next heartbeat");
+
+  const recovered = await requestQueueStatus(installation.env);
+  assert.equal(accountingAttempts, 2);
+  assert.equal(recovered.scheduler.health, "healthy");
+  assert.equal(recovered.scheduler.diagnostic, null);
+});
+
+test("daemon restart accounts immediately without remembering the prior successful minute", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2032-01-01T00:00:30.000Z");
+  let accountingCalls = 0;
+  const options = {
+    clock,
+    schedulerTick: (state: QueueState) => {
+      accountingCalls += 1;
+      state.accountDueSchedules();
+    },
+  };
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  t.after(async () => {
+    await daemon?.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  daemon = await startDaemon(installation, options);
+  assert.equal(accountingCalls, 1);
+  await daemon.stop();
+  daemon = undefined;
+
+  daemon = await startDaemon(installation, options);
+  assert.equal(accountingCalls, 2);
+  const status = await requestQueueStatus(installation.env);
+  assert.equal(status.queue.state, "ready");
+  assert.equal(status.scheduler.health, "healthy");
+  assert.equal(status.scheduler.heartbeatAt, "2032-01-01T00:00:30.000Z");
 });
 
 test("complete fast status exposes healthy zero-valued dimensions through protocol and both CLI views without exhaustive probes", async (t) => {
