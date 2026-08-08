@@ -29,6 +29,9 @@ import {
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
   requestQueueJobInspect,
+  requestQueueScheduleApply,
+  requestQueueScheduleEnable,
+  requestQueueScheduleInspect,
   requestQueueStatus,
   requestQueueTrigger,
   requestStartupRemovalCancel,
@@ -569,6 +572,71 @@ test("successful same-minute Scheduler heartbeats account once and stay healthy"
   assert.equal(status.scheduler.heartbeatAt, "2032-01-01T00:00:15.000Z");
   assert.equal(status.scheduler.intervalMs, 1_000);
   assert.equal(status.scheduler.diagnostic, null);
+});
+
+test("enabling a Schedule reopens accounting for the current minute once", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock("2032-01-01T00:00:30.000Z");
+  let accountingCalls = 0;
+  const daemon = await startDaemon(installation, {
+    clock,
+    schedulerTick: (state) => {
+      accountingCalls += 1;
+      state.accountDueSchedules();
+    },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  assert.equal(accountingCalls, 1);
+  const appliedDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definition(1, installation.root),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    appliedDefinition.definitionId,
+  );
+  const appliedSchedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: appliedDefinition.definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    at: "2032-01-01T00:00:00.000Z",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleEnable(
+    installation.env,
+    appliedSchedule.scheduleId,
+  );
+
+  await waitForCondition(async () => {
+    const schedule = await requestQueueScheduleInspect(
+      installation.env,
+      appliedSchedule.scheduleId,
+    );
+    return schedule.status === "completed";
+  }, "enabled Schedule was not accounted in its current minute");
+
+  const completed = await requestQueueScheduleInspect(
+    installation.env,
+    appliedSchedule.scheduleId,
+  );
+  assert.equal(accountingCalls, 2);
+  assert.equal(completed.completion?.occurrence.status, "fired");
+  assert.equal(
+    completed.completion?.occurrence.scheduledAt,
+    "2032-01-01T00:00:00.000Z",
+  );
+  assert.equal(completed.completion?.occurrence.latenessMs, 0);
+
+  clock.advance(1_000);
+  await waitForCondition(async () => {
+    const status = await requestQueueStatus(installation.env);
+    return status.scheduler.heartbeatAt === "2032-01-01T00:00:31.000Z";
+  }, "same-minute heartbeat did not resume after Schedule accounting");
+  assert.equal(accountingCalls, 2);
 });
 
 test("Scheduler accounts every distinct UTC minute including rollback and revisit", async (t) => {
