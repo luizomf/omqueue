@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#115](https://github.com/luizomf/omqueue/issues/115) retains optional bounded
+  Labels on manually Triggered Jobs, including exact Idempotency and
+  validation-cursor identity, migration compatibility, immutable inspection,
+  and safe human presentation, without changing Queue mechanics.
 - [#119](https://github.com/luizomf/omqueue/issues/119) retains optional bounded
   Labels in immutable Schedule revisions, including validation, migration,
   convergence, inspection, export, and safe human presentation, without changing
