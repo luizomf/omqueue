@@ -667,6 +667,33 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       code: "PROTOCOL_REQUEST_INVALID",
       requestId: "job-label-duplicate",
     },
+    ...[
+      { name: "empty", value: "" },
+      { name: "blank", value: " \u0085\uFEFF" },
+      { name: "null-byte", value: "invalid\0label" },
+      { name: "unpaired-surrogate", value: "invalid\ud800label" },
+      { name: "oversized", value: "x".repeat(257) },
+      { name: "multibyte-oversized", value: "é".repeat(129) },
+      { name: "non-string", value: 7 },
+      { name: "null", value: null },
+    ].map(({ name, value }) => ({
+      name: `invalid Schedule Label filter ${name}`,
+      input: Buffer.from(
+        `${JSON.stringify({ protocolVersion: 1, requestId: `schedule-label-${name}`, operation: "schedule list", label: value })}\n`,
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: `schedule-label-${name}`,
+      path: "/label",
+      nextActionPattern: /exact nonblank well-formed Unicode Label/u,
+    })),
+    {
+      name: "duplicate Schedule Label filter field",
+      input: Buffer.from(
+        '{"protocolVersion":1,"requestId":"schedule-label-duplicate","operation":"schedule list","label":"one","label":"two"}\n',
+      ),
+      code: "PROTOCOL_REQUEST_INVALID",
+      requestId: "schedule-label-duplicate",
+    },
     {
       name: "unknown Job list field",
       input: Buffer.from(
@@ -699,12 +726,25 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
       const response = JSON.parse(raw.toString("utf8")) as {
         ok: boolean;
         requestId?: string;
-        error: { code: string; nextAction: string };
+        error: {
+          code: string;
+          evidence?: { path?: string };
+          nextAction: string;
+        };
       };
       assert.equal(response.ok, false);
       assert.equal(response.requestId, testCase.requestId);
       assert.equal(response.error.code, testCase.code);
       assert.ok(response.error.nextAction.length > 0);
+      if ("path" in testCase) {
+        assert.equal(response.error.evidence?.path, testCase.path);
+      }
+      if (
+        "nextActionPattern" in testCase &&
+        testCase.nextActionPattern instanceof RegExp
+      ) {
+        assert.match(response.error.nextAction, testCase.nextActionPattern);
+      }
     });
   }
 });
@@ -4889,6 +4929,491 @@ test("Schedule list status filters normalize across live protocol and CLI pages"
   assert.match(emptyBody.nextAction, /result is complete/u);
 });
 
+test("Schedule list filters exact current Labels through protocol and real CLI", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const controller = new AbortController();
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+  });
+  t.after(async () => {
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForInProcessSocket(installation.socketPath);
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  let scheduleCount = 0;
+  const applyRecurring = async (label?: string) => {
+    const count = scheduleCount;
+    scheduleCount += 1;
+    const payload = {
+      definitionId: definition.definitionId,
+      triggerInput: { count },
+      timeZone: "UTC",
+      cron: `${count} 0 1 1 *`,
+      latePolicy: "skip" as const,
+    };
+    const result = await requestQueueScheduleApply(installation.env, {
+      ...(label === undefined ? {} : { label }),
+      ...payload,
+    });
+    return {
+      scheduleId: result.scheduleId,
+      revision: result.revision,
+      payload,
+    };
+  };
+  const reviseLabel = async (
+    schedule: Awaited<ReturnType<typeof applyRecurring>>,
+    label?: string,
+  ) => {
+    const result = await requestQueueScheduleApply(installation.env, {
+      scheduleId: schedule.scheduleId,
+      baseRevision: schedule.revision,
+      ...(label === undefined ? {} : { label }),
+      ...schedule.payload,
+    });
+    schedule.revision = result.revision;
+    return result;
+  };
+
+  const exactDisabled = await applyRecurring("Café");
+  const exactEnabled = await applyRecurring("Café");
+  await requestQueueScheduleEnable(installation.env, exactEnabled.scheduleId);
+  const exactArchived = await applyRecurring("Café");
+  await runCommand(
+    ["schedule", "archive", exactArchived.scheduleId, "--json"],
+    installation.env,
+  );
+  const decomposed = await applyRecurring("Café");
+  const differentCase = await applyRecurring("café");
+  const unlabeled = await applyRecurring();
+  const optionLike = await Promise.all(
+    ["--json", "--help"].map((label) => applyRecurring(label)),
+  );
+  const paged = await Promise.all([
+    applyRecurring(),
+    applyRecurring(),
+    applyRecurring(),
+  ]);
+  paged.sort((left, right) => left.scheduleId.localeCompare(right.scheduleId));
+  const [firstPaged, enteringPaged, leavingPaged] = paged;
+  assert.ok(
+    firstPaged !== undefined &&
+      enteringPaged !== undefined &&
+      leavingPaged !== undefined,
+  );
+  await reviseLabel(firstPaged, "Paged");
+  await reviseLabel(enteringPaged, "other");
+  await reviseLabel(leavingPaged, "Paged");
+
+  const completed = await requestQueueScheduleApply(installation.env, {
+    label: "Café",
+    definitionId: definition.definitionId,
+    triggerInput: { count: 100 },
+    timeZone: "UTC",
+    at: "2026-08-01T12:30:00.000Z",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleEnable(installation.env, completed.scheduleId);
+  clock.set("2026-08-01T12:30:30.000Z");
+  let completedStatus = "enabled";
+  for (
+    let attempt = 0;
+    attempt < 100 && completedStatus !== "completed";
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    completedStatus = (
+      await requestQueueScheduleInspect(installation.env, completed.scheduleId)
+    ).status;
+  }
+  assert.equal(completedStatus, "completed");
+
+  const noFilter = await requestQueueScheduleList(installation.env, 50);
+  assert.deepEqual(
+    noFilter.schedules.map(({ scheduleId }) => scheduleId),
+    [...noFilter.schedules.map(({ scheduleId }) => scheduleId)].sort(),
+  );
+  assert.equal(
+    noFilter.schedules.some(
+      ({ scheduleId }) => scheduleId === unlabeled.scheduleId,
+    ),
+    true,
+  );
+  assert.equal(
+    noFilter.schedules.some(
+      ({ scheduleId }) => scheduleId === exactArchived.scheduleId,
+    ),
+    false,
+  );
+  assert.equal(
+    new Set(noFilter.schedules.map(({ createdAt }) => createdAt)).size,
+    1,
+    "ascending identity ordering must remain deterministic when timestamps tie",
+  );
+  const unfilteredFirst = await requestQueueScheduleList(installation.env, 1);
+  assert.ok(unfilteredFirst.nextCursor !== undefined);
+  const unfilteredSecond = await requestQueueScheduleList(
+    installation.env,
+    1,
+    unfilteredFirst.nextCursor,
+  );
+  assert.deepEqual(
+    [
+      ...unfilteredFirst.schedules.map(({ scheduleId }) => scheduleId),
+      ...unfilteredSecond.schedules.map(({ scheduleId }) => scheduleId),
+    ],
+    noFilter.schedules.slice(0, 2).map(({ scheduleId }) => scheduleId),
+  );
+
+  const everyStatus = "completed,disabled,enabled,enabled";
+  const expectedExactIds = [
+    exactDisabled.scheduleId,
+    exactEnabled.scheduleId,
+    completed.scheduleId,
+  ].sort();
+  const exact = await requestQueueScheduleList(
+    installation.env,
+    50,
+    undefined,
+    everyStatus,
+    "Café",
+  );
+  assert.deepEqual(
+    exact.schedules.map(({ scheduleId }) => scheduleId),
+    expectedExactIds,
+  );
+  assert.ok(exact.schedules.every(({ label }) => label === "Café"));
+  for (const schedule of exact.schedules) {
+    assert.deepEqual(
+      schedule,
+      noFilter.schedules.find(
+        ({ scheduleId }) => scheduleId === schedule.scheduleId,
+      ),
+    );
+  }
+  assert.equal(
+    exact.schedules.some(
+      ({ scheduleId }) =>
+        scheduleId === decomposed.scheduleId ||
+        scheduleId === differentCase.scheduleId ||
+        scheduleId === unlabeled.scheduleId ||
+        scheduleId === exactArchived.scheduleId,
+    ),
+    false,
+  );
+  assert.deepEqual(
+    (
+      await requestQueueScheduleList(
+        installation.env,
+        50,
+        undefined,
+        undefined,
+        "Café",
+      )
+    ).schedules.map(({ scheduleId }) => scheduleId),
+    [decomposed.scheduleId],
+  );
+  assert.deepEqual(
+    (
+      await requestQueueScheduleList(
+        installation.env,
+        50,
+        undefined,
+        undefined,
+        "café",
+      )
+    ).schedules.map(({ scheduleId }) => scheduleId),
+    [differentCase.scheduleId],
+  );
+  assert.deepEqual(
+    await requestQueueScheduleList(
+      installation.env,
+      50,
+      undefined,
+      undefined,
+      "unmatched",
+    ),
+    {
+      schedules: [],
+      hasMore: false,
+      nextAction:
+        "No further 'schedule list' page is available; this result is complete.",
+    },
+  );
+
+  const disabledExact = await requestQueueScheduleList(
+    installation.env,
+    50,
+    undefined,
+    "disabled",
+    "Café",
+  );
+  assert.deepEqual(
+    disabledExact.schedules.map(({ scheduleId }) => scheduleId),
+    [exactDisabled.scheduleId],
+  );
+
+  const first = await requestQueueScheduleList(
+    installation.env,
+    1,
+    undefined,
+    everyStatus,
+    "Café",
+  );
+  assert.ok(first.nextCursor !== undefined);
+  assert.equal(first.nextCursor.includes("Café"), false);
+  const decodedCursor = Buffer.from(first.nextCursor, "base64").toString(
+    "utf8",
+  );
+  assert.equal(decodedCursor.includes("Café"), false);
+  const cursorPayload = JSON.parse(decodedCursor) as Readonly<
+    Record<string, unknown>
+  > & {
+    readonly statuses?: readonly string[];
+    readonly labelHash?: string;
+  };
+  assert.deepEqual(cursorPayload.statuses, [
+    "enabled",
+    "disabled",
+    "completed",
+  ]);
+  assert.equal(
+    cursorPayload.labelHash,
+    createHash("sha256").update("Café", "utf8").digest("hex"),
+  );
+  assert.equal(first.nextAction.includes("Café"), false);
+  assert.match(first.nextAction, /same Schedule list query/u);
+  const invalidBindingCursor = Buffer.from(
+    JSON.stringify({ ...cursorPayload, labelHash: "not-a-digest" }),
+  ).toString("base64");
+  await assert.rejects(
+    requestQueueScheduleList(
+      installation.env,
+      1,
+      invalidBindingCursor,
+      everyStatus,
+      "Café",
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_INVALID" &&
+      !JSON.stringify(error.diagnostic).includes("Café"),
+  );
+  const continued = await requestQueueScheduleList(
+    installation.env,
+    1,
+    first.nextCursor,
+    "enabled,completed,disabled",
+    "Café",
+  );
+  assert.equal(continued.schedules.length, 1);
+
+  for (const [status, limit, label] of [
+    [everyStatus, 1, "CAFÉ"],
+    ["enabled,disabled", 1, "Café"],
+    [everyStatus, 2, "Café"],
+  ] as const) {
+    await assert.rejects(
+      requestQueueScheduleList(
+        installation.env,
+        limit,
+        first.nextCursor,
+        status,
+        label,
+      ),
+      (error: unknown) => {
+        if (
+          !isQueueDiagnosticError(error) ||
+          error.diagnostic.code !== "PROTOCOL_CURSOR_MISMATCH"
+        ) {
+          return false;
+        }
+        const diagnostic = JSON.stringify(error.diagnostic);
+        assert.equal(diagnostic.includes("Café"), false);
+        assert.equal(diagnostic.includes("CAFÉ"), false);
+        return true;
+      },
+    );
+  }
+  await assert.rejects(
+    requestQueueScheduleList(
+      installation.env,
+      1,
+      first.nextCursor,
+      everyStatus,
+    ),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH",
+  );
+
+  const pagedFirst = await requestQueueScheduleList(
+    installation.env,
+    1,
+    undefined,
+    "disabled",
+    "Paged",
+  );
+  assert.deepEqual(
+    pagedFirst.schedules.map(({ scheduleId }) => scheduleId),
+    [firstPaged.scheduleId],
+  );
+  assert.ok(pagedFirst.nextCursor !== undefined);
+  await reviseLabel(enteringPaged, "Paged");
+  await reviseLabel(leavingPaged);
+  const pagedSecond = await requestQueueScheduleList(
+    installation.env,
+    1,
+    pagedFirst.nextCursor,
+    "disabled",
+    "Paged",
+  );
+  assert.deepEqual(
+    pagedSecond.schedules.map(({ scheduleId, currentRevision, label }) => [
+      scheduleId,
+      currentRevision,
+      label,
+    ]),
+    [[enteringPaged.scheduleId, enteringPaged.revision, "Paged"]],
+  );
+  assert.equal(pagedSecond.hasMore, false);
+  const removed = noFilter.schedules.find(
+    ({ scheduleId }) => scheduleId === leavingPaged.scheduleId,
+  );
+  assert.ok(removed !== undefined);
+  const currentRemoved = (
+    await requestQueueScheduleList(installation.env, 50)
+  ).schedules.find(({ scheduleId }) => scheduleId === leavingPaged.scheduleId);
+  assert.ok(currentRemoved !== undefined);
+  assert.equal(currentRemoved.currentRevision, leavingPaged.revision);
+  assert.equal(Object.hasOwn(currentRemoved, "label"), false);
+
+  const json = await runCommand(
+    ["schedule", "list", "--status", everyStatus, "--label", "Café", "--json"],
+    installation.env,
+  );
+  assert.equal(json.code, 0, json.stderr);
+  const jsonSchedules = (
+    JSON.parse(json.stdout) as {
+      readonly schedules: readonly {
+        readonly scheduleId: string;
+        readonly label?: string;
+      }[];
+    }
+  ).schedules;
+  assert.deepEqual(
+    jsonSchedules.map(({ scheduleId }) => scheduleId),
+    expectedExactIds,
+  );
+  assert.deepEqual(jsonSchedules, exact.schedules);
+
+  const human = await runCommand(
+    ["schedule", "list", "--status", everyStatus, "--label", "Café"],
+    installation.env,
+  );
+  assert.equal(human.code, 0, human.stderr);
+  const humanIds = human.stdout
+    .split("\n")
+    .filter((line) => line.startsWith("Schedule "))
+    .map((line) => line.split(" ")[1]);
+  assert.deepEqual(humanIds, expectedExactIds);
+  assert.match(human.stdout, /label="Café"/u);
+
+  for (const [index, label] of ["--json", "--help"].entries()) {
+    const optionLikeJson = await runCommand(
+      ["schedule", "list", "--label", label, "--json"],
+      installation.env,
+    );
+    assert.equal(optionLikeJson.code, 0, optionLikeJson.stderr);
+    const optionLikeBody = JSON.parse(optionLikeJson.stdout) as {
+      readonly schedules: readonly {
+        readonly scheduleId: string;
+        readonly label?: string;
+      }[];
+    };
+    assert.deepEqual(optionLikeBody.schedules, [
+      {
+        ...noFilter.schedules.find(
+          ({ scheduleId }) => scheduleId === optionLike[index]?.scheduleId,
+        )!,
+        label,
+      },
+    ]);
+
+    const optionLikeHuman = await runCommand(
+      ["schedule", "list", "--label", label],
+      installation.env,
+    );
+    assert.equal(optionLikeHuman.code, 0, optionLikeHuman.stderr);
+    assert.match(
+      optionLikeHuman.stdout,
+      new RegExp(optionLike[index]?.scheduleId ?? "unreachable", "u"),
+    );
+  }
+
+  const unmatchedCli = await runCommand(
+    ["schedule", "list", "--label", "unmatched", "--json"],
+    installation.env,
+  );
+  assert.equal(unmatchedCli.code, 0, unmatchedCli.stderr);
+  assert.deepEqual(
+    (
+      JSON.parse(unmatchedCli.stdout) as {
+        readonly schedules: readonly unknown[];
+      }
+    ).schedules,
+    [],
+  );
+  const unmatchedHuman = await runCommand(
+    ["schedule", "list", "--label", "unmatched"],
+    installation.env,
+  );
+  assert.equal(unmatchedHuman.code, 0, unmatchedHuman.stderr);
+  assert.doesNotMatch(unmatchedHuman.stdout, /^Schedule /mu);
+  assert.match(unmatchedHuman.stdout, /Has more: false/u);
+  assert.match(unmatchedHuman.stdout, /result is complete/u);
+  for (const args of [
+    ["schedule", "list", "--label", "", "--json"],
+    ["schedule", "list", "--label", "x".repeat(257), "--json"],
+    ["schedule", "list", "--label", "one", "--label", "two", "--json"],
+  ]) {
+    const invalid = await runCommand(args, installation.env);
+    assert.equal(invalid.code, 2);
+    const body = JSON.parse(invalid.stderr) as {
+      readonly error: { readonly code: string; readonly nextAction: string };
+    };
+    assert.match(
+      body.error.code,
+      /PROTOCOL_REQUEST_INVALID|CLI_USAGE_INVALID/u,
+    );
+    assert.ok(body.error.nextAction.length > 0);
+  }
+});
+
 test("Schedule list shortens rich pages at the protocol frame and continues from the exact last row", async (t) => {
   const installation = await createInstallation();
   let daemon = startDaemon(installation);
@@ -4905,6 +5430,7 @@ test("Schedule list shortens rich pages at the protocol frame and continues from
     (_, index) => `frame-schedule-${String(index).padStart(2, "0")}`,
   );
   const schedulePayload = {
+    label: "Frame Label",
     definitionId,
     triggerInput: null,
     timeZone: "UTC",
@@ -4950,13 +5476,18 @@ test("Schedule list shortens rich pages at the protocol frame and continues from
          schedule_id, revision, created_at, label, definition_id,
          trigger_input_json, time_zone, schedule_kind, at_utc, cron,
          late_policy, schedule_snapshot_hash
-       ) VALUES (?, 1, '2026-08-01T00:00:00.000Z', NULL, ?, 'null', 'UTC',
+       ) VALUES (?, 1, '2026-08-01T00:00:00.000Z', ?, ?, 'null', 'UTC',
                  'cron', NULL, '0 9 * * *', 'skip', ?)`,
     );
     const scheduleHash = hashScheduleApplyPayload(schedulePayload);
     for (const scheduleId of scheduleIds) {
       insertSchedule.run(scheduleId);
-      insertRevision.run(scheduleId, definitionId, scheduleHash);
+      insertRevision.run(
+        scheduleId,
+        schedulePayload.label,
+        definitionId,
+        scheduleHash,
+      );
     }
   } finally {
     database.close();
@@ -4975,6 +5506,7 @@ test("Schedule list shortens rich pages at the protocol frame and continues from
           protocolVersion: 1,
           operation: "schedule list",
           status: "disabled",
+          label: schedulePayload.label,
           limit: 8,
           ...(cursor === undefined ? {} : { cursor }),
         })}\n`,
@@ -5003,7 +5535,20 @@ test("Schedule list shortens rich pages at the protocol frame and continues from
     if (response.result.hasMore) {
       assert.ok(cursor !== undefined);
       assert.equal(response.result.nextAction.includes(cursor), true);
-      assert.match(response.result.nextAction, /"status":"disabled"/u);
+      assert.equal(
+        response.result.nextAction.includes(schedulePayload.label),
+        false,
+      );
+      assert.match(response.result.nextAction, /same Schedule list query/u);
+      const decoded = JSON.parse(
+        Buffer.from(cursor, "base64").toString("utf8"),
+      ) as { readonly labelHash?: string };
+      assert.equal(
+        decoded.labelHash,
+        createHash("sha256")
+          .update(schedulePayload.label, "utf8")
+          .digest("hex"),
+      );
     } else {
       assert.equal(cursor, undefined);
     }

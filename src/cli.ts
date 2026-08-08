@@ -45,6 +45,7 @@ import {
   normalizeConcurrencyKeyFilter,
   normalizeJobLabelFilter,
   normalizeJobStateFilter,
+  normalizeScheduleLabelFilter,
   normalizeScheduleStatusFilter,
   requestQueueDefinitionRestore,
   requestQueueDefinitionRevisions,
@@ -645,8 +646,8 @@ accepted.
   "schedule list": `List non-archived stable Schedule identity records.
 
 Usage:
-  omqueue schedule list [--status <status[,status...]>] [--limit <count>]
-      [--cursor <cursor>] [--json]
+  omqueue schedule list [--status <status[,status...]>] [--label <label>]
+      [--limit <count>] [--cursor <cursor>] [--json]
 
 Inputs:
   No positional inputs.
@@ -654,6 +655,10 @@ Inputs:
 Options:
   --status <status[,status...]>  Exact current statuses: enabled, disabled, or
                                  completed.
+  --label <label>                Exact case-sensitive current immutable Schedule
+                                 Label; nonblank well-formed Unicode, no null
+                                 bytes, at most 256 UTF-8 bytes. Preserved without
+                                 trimming; no fuzzy or normalized matching.
   --limit <count>                Maximum identity records on this page. Default
                                  50 records; capped at 200.
   --cursor <cursor>              Server-issued opaque continuation for this
@@ -661,15 +666,16 @@ Options:
   --json                         Operational output is stable JSON;
                                  help stays human text.
 
-Multiple statuses use OR semantics and normalize to canonical public order.
+Multiple statuses use OR semantics and normalize to canonical public order;
+status and Label filters use AND. Unlabeled Schedules do not match a Label.
 Records are ordered in ascending scheduleId order. Each row includes the current
 revision's safely presented Label, Definition identity, status, exact at or cron
 timing, time zone, Late policy, identity timestamps, and any one-time completion
 links. Rows exclude Trigger input and computed next-fire predictions. The cursor
-is bound to this operation, normalized complete status set, and effective limit.
-Each page evaluates current status at request time and may shorten to stay within
-the protocol frame bound. Archived identities are excluded; direct operations
-remain available by stable identity.
+is bound to this operation, Label digest, normalized complete status set, and
+effective limit. Each page evaluates current revision and status at request time
+and may shorten to stay within the protocol frame bound. Archived identities are
+excluded; direct operations remain available by stable identity.
 `,
   "schedule revisions": `List one Schedule's immutable revision-history records.
 
@@ -1190,6 +1196,9 @@ function commandOptionValueIndexes(
       "--limit",
       "--cursor",
     ]);
+  } else if (command[0] === "schedule" && command[1] === "list") {
+    commandArgumentCount = 2;
+    valueOptions = new Set(["--status", "--label", "--limit", "--cursor"]);
   } else {
     return valueIndexes;
   }
@@ -2077,6 +2086,7 @@ async function runScheduleList(
   let limit = 50;
   let cursor: string | undefined;
   let status: string | undefined;
+  let label: string | undefined;
   for (let index = 2; index < positional.length; index += 1) {
     const argument = positional[index];
     const value = positional[index + 1];
@@ -2091,6 +2101,8 @@ async function runScheduleList(
       cursor = value;
     } else if (argument === "--status" && status === undefined) {
       status = normalizeScheduleStatusFilter(value).join(",");
+    } else if (argument === "--label" && label === undefined) {
+      label = normalizeScheduleLabelFilter(value);
     } else {
       throw usageDiagnostic("schedule list");
     }
@@ -2101,6 +2113,7 @@ async function runScheduleList(
     limit,
     cursor,
     status,
+    label,
   );
   if (json) {
     renderJson(context.io, {

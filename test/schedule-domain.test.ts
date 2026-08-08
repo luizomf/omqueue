@@ -862,6 +862,201 @@ test("Schedule list filters current normally discoverable statuses before keyset
   );
 });
 
+test("Schedule list filters exact current Labels across live status keyset pages", async (t) => {
+  const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const schedules = Array.from({ length: 10 }, (_, index) =>
+    domain.state.applySchedule(
+      scheduleDocument(definition.definitionId, {
+        cron: `${index} 0 1 1 *`,
+      }),
+    ),
+  ).sort((left, right) => left.scheduleId.localeCompare(right.scheduleId));
+  const [
+    firstPaged,
+    enteringPaged,
+    leavingPaged,
+    exactDisabled,
+    exactEnabled,
+    exactArchived,
+    decomposed,
+    differentCase,
+    padded,
+    unlabeled,
+  ] = schedules;
+  assert.ok(
+    firstPaged !== undefined &&
+      enteringPaged !== undefined &&
+      leavingPaged !== undefined &&
+      exactDisabled !== undefined &&
+      exactEnabled !== undefined &&
+      exactArchived !== undefined &&
+      decomposed !== undefined &&
+      differentCase !== undefined &&
+      padded !== undefined &&
+      unlabeled !== undefined,
+  );
+
+  const reviseLabel = (scheduleId: string, label?: string) => {
+    const current = domain.state.inspectSchedule(scheduleId);
+    return domain.state.applySchedule({
+      scheduleId,
+      baseRevision: current.currentRevision,
+      ...(label === undefined ? {} : { label }),
+      definitionId: current.definitionId,
+      triggerInput: current.triggerInput,
+      timeZone: current.timeZone,
+      ...(current.at === undefined
+        ? { cron: current.cron! }
+        : { at: current.at }),
+      latePolicy: current.latePolicy,
+    });
+  };
+
+  reviseLabel(firstPaged.scheduleId, "Paged");
+  reviseLabel(enteringPaged.scheduleId, "other");
+  reviseLabel(leavingPaged.scheduleId, "Paged");
+  reviseLabel(exactDisabled.scheduleId, "Café");
+  reviseLabel(exactEnabled.scheduleId, "Café");
+  reviseLabel(exactArchived.scheduleId, "Café");
+  reviseLabel(decomposed.scheduleId, "Café");
+  reviseLabel(differentCase.scheduleId, "café");
+  reviseLabel(padded.scheduleId, "  Café  ");
+  domain.state.enableSchedule(exactEnabled.scheduleId);
+  domain.state.archiveSchedule(exactArchived.scheduleId);
+
+  assert.deepEqual(
+    domain.state
+      .listSchedules(50, undefined, undefined, "Café")
+      .schedules.map(({ scheduleId }) => scheduleId),
+    [exactDisabled.scheduleId, exactEnabled.scheduleId].sort(),
+  );
+  assert.deepEqual(
+    domain.state
+      .listSchedules(50, undefined, ["disabled"], "Café")
+      .schedules.map(({ scheduleId }) => scheduleId),
+    [exactDisabled.scheduleId],
+  );
+  assert.deepEqual(
+    domain.state
+      .listSchedules(50, undefined, ["enabled", "disabled", "enabled"], "Café")
+      .schedules.map(({ scheduleId }) => scheduleId),
+    [exactDisabled.scheduleId, exactEnabled.scheduleId].sort(),
+  );
+  assert.deepEqual(
+    domain.state
+      .listSchedules(50, undefined, undefined, "Café")
+      .schedules.map(({ scheduleId }) => scheduleId),
+    [decomposed.scheduleId],
+  );
+  assert.deepEqual(
+    domain.state
+      .listSchedules(50, undefined, undefined, "café")
+      .schedules.map(({ scheduleId }) => scheduleId),
+    [differentCase.scheduleId],
+  );
+  assert.deepEqual(
+    domain.state
+      .listSchedules(50, undefined, undefined, "  Café  ")
+      .schedules.map(({ scheduleId }) => scheduleId),
+    [padded.scheduleId],
+  );
+  assert.deepEqual(
+    domain.state.listSchedules(50, undefined, undefined, "unmatched"),
+    { schedules: [], hasMore: false, nextAfterScheduleId: undefined },
+  );
+  assert.deepEqual(
+    domain.state.listSchedules(50, undefined, undefined, "é".repeat(128)),
+    { schedules: [], hasMore: false, nextAfterScheduleId: undefined },
+  );
+  assert.equal(
+    domain.state
+      .listSchedules(50)
+      .schedules.some(({ scheduleId }) => scheduleId === unlabeled.scheduleId),
+    true,
+  );
+  assert.equal(
+    domain.state
+      .listSchedules(50, undefined, undefined, "Café")
+      .schedules.some(
+        ({ scheduleId }) => scheduleId === exactArchived.scheduleId,
+      ),
+    false,
+  );
+
+  for (const invalidLabel of [
+    "",
+    " \u0085\uFEFF",
+    "invalid\0label",
+    "invalid\ud800label",
+    "x".repeat(257),
+    "é".repeat(129),
+    null as unknown as string,
+    7 as unknown as string,
+  ]) {
+    assert.throws(
+      () => domain.state.listSchedules(50, undefined, undefined, invalidLabel),
+      (error: unknown) =>
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "SCHEDULE_LIST_INVALID_FILTER" &&
+        error.diagnostic.evidence.path === "/label",
+    );
+  }
+
+  const firstPage = domain.state.listSchedules(
+    1,
+    undefined,
+    ["disabled"],
+    "Paged",
+  );
+  assert.deepEqual(
+    firstPage.schedules.map(({ scheduleId }) => scheduleId),
+    [firstPaged.scheduleId],
+  );
+  assert.equal(firstPage.hasMore, true);
+  assert.equal(firstPage.nextAfterScheduleId, firstPaged.scheduleId);
+
+  const enteredRevision = reviseLabel(enteringPaged.scheduleId, "Paged");
+  const removedRevision = reviseLabel(leavingPaged.scheduleId);
+  const continuation = domain.state.listSchedules(
+    50,
+    firstPage.nextAfterScheduleId,
+    ["disabled"],
+    "Paged",
+  );
+  assert.deepEqual(
+    continuation.schedules.map(({ scheduleId, currentRevision, label }) => [
+      scheduleId,
+      currentRevision,
+      label,
+    ]),
+    [[enteringPaged.scheduleId, enteredRevision.revision, "Paged"]],
+  );
+  assert.equal(continuation.hasMore, false);
+  assert.equal(
+    domain.state.inspectSchedule(leavingPaged.scheduleId).currentRevision,
+    removedRevision.revision,
+  );
+  assert.equal(
+    Object.hasOwn(
+      domain.state
+        .listSchedules(50)
+        .schedules.find(
+          ({ scheduleId }) => scheduleId === leavingPaged.scheduleId,
+        ) ?? {},
+      "label",
+    ),
+    false,
+  );
+});
+
 test("Schedule Labels use immutable revision semantics without entering Queue mechanics", async (t) => {
   const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
   const domain = await createDomain(clock);

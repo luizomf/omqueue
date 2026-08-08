@@ -943,6 +943,7 @@ export interface QueueState {
     limit: number,
     afterScheduleId?: string,
     statuses?: readonly ScheduleListStatus[],
+    label?: string,
   ): ScheduleListPage;
   listScheduleRevisions(
     scheduleId: string,
@@ -3440,6 +3441,7 @@ function listSchedulesStatement(database: DatabaseSync) {
            ELSE s.status
          END IN (:status0, :status1, :status2)
        )
+       AND (:label IS NULL OR r.label = :label COLLATE BINARY)
        AND (:afterScheduleId IS NULL OR s.schedule_id > :afterScheduleId)
      ORDER BY s.schedule_id ASC
      LIMIT :limit
@@ -6502,7 +6504,7 @@ export function openQueueState(
       if (row === undefined) throw missingSchedule(scheduleId);
       return inspectScheduleRevisionRow(row);
     },
-    listSchedules(limit, afterScheduleId, statuses) {
+    listSchedules(limit, afterScheduleId, statuses, label) {
       const safeLimit = Math.min(limit, 200);
       if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
         throw new QueueDiagnosticError({
@@ -6540,8 +6542,20 @@ export function openQueueState(
       const normalizedStatuses = PUBLIC_SCHEDULE_LIST_STATUSES.filter(
         (status) => requestedStatuses.has(status),
       );
+      const labelFailure =
+        label === undefined ? undefined : labelValidationFailure(label);
+      if (labelFailure !== undefined) {
+        throw new QueueDiagnosticError({
+          code: "SCHEDULE_LIST_INVALID_FILTER",
+          message: "Invalid Schedule Label filter.",
+          evidence: { path: "/label", reason: labelFailure.reason },
+          nextAction:
+            "Use one nonblank well-formed Unicode Label without null bytes and at most 256 UTF-8 bytes, or omit the filter.",
+        });
+      }
       const rows = listSchedulesSql.all({
         afterScheduleId: afterScheduleId ?? null,
+        label: label ?? null,
         status0: normalizedStatuses[0] ?? null,
         status1: normalizedStatuses[1] ?? null,
         status2: normalizedStatuses[2] ?? null,

@@ -202,7 +202,7 @@ _omqueue_zsh() {
       _omqueue_zsh_options "--limit --cursor --json --help"
       ;;
     "schedule list")
-      _omqueue_zsh_options "--status --limit --cursor --json --help"
+      _omqueue_zsh_options "--status --label --limit --cursor --json --help"
       ;;
     "watch ")
       _omqueue_zsh_options "--cursor --json --help"

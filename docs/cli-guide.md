@@ -199,6 +199,7 @@ Use bounded discovery and direct inspection for routine administration:
 ```sh
 omqueue schedule list --limit 25
 omqueue schedule list --status enabled,disabled --limit 25
+omqueue schedule list --label <label> --limit 25
 omqueue schedule inspect <schedule-id>
 omqueue schedule revisions <schedule-id> --limit 25
 omqueue schedule export <schedule-id> > schedule-export.json
@@ -228,13 +229,23 @@ segments, separators at either end, case variants, `archived`, and unknown
 values are rejected. Archived Schedules remain outside normal discovery, and a
 valid filter with no matches succeeds as an empty complete page.
 
+`--label` accepts exactly one valid Label under the same 256-byte contract as a
+Schedule apply document. It matches the current immutable Schedule revision
+exactly and case-sensitively without trimming or Unicode normalization.
+Unlabeled Schedules do not match. Repeated Labels return every matching stable
+Schedule identity; an unmatched valid Label succeeds with an empty complete
+page. There is no substring, prefix, fuzzy, case-folded, or normalized search.
+Label and status filters combine with AND while multiple statuses retain OR.
+Archived Schedules remain excluded.
+
 The bounded page excludes Trigger input, wrapper-specific command rendering, and
 computed next-fire predictions, so routine discovery does not require a separate
-`schedule inspect` request for every row. Follow the exact returned continuation
-action with the same complete status set and effective limit. Each page evaluates
-current status at request time while preserving its ascending Schedule-identity
-anchor; a rich page may stop before its requested record limit to stay within the
-Queue protocol frame bound.
+`schedule inspect` request for every row. Follow the returned continuation action
+with the same exact Label, complete normalized status set, and effective limit.
+The opaque cursor binds only a SHA-256 digest of Label text and does not expose
+it. Each page evaluates current Label revision and status at request time while
+preserving its ascending Schedule-identity anchor; a rich page may stop before
+its requested record limit to stay within the Queue protocol frame bound.
 
 `schedule disable` prevents future Occurrences, `schedule archive` removes the
 Schedule from normal discovery while preserving history, and `schedule restore`

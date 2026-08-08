@@ -234,6 +234,7 @@ test("loaded Bash completion stays static while completing grammar, values, and 
       3,
     );
     assert.ok(scheduleListOptions.includes("--status"));
+    assert.ok(scheduleListOptions.includes("--label"));
     assert.equal(scheduleListOptions.includes("--state"), false);
 
     const outputOperations = await complete(["omqueue", "output", ""], 2);
@@ -289,6 +290,10 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     assert.deepEqual(
       await complete(["omqueue", "schedule", "list", "--status", ""], 4),
       ["enabled", "disabled", "completed"],
+    );
+    assert.deepEqual(
+      await complete(["omqueue", "schedule", "list", "--label", ""], 4),
+      [],
     );
     assert.deepEqual(
       await complete(

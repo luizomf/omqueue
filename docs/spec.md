@@ -20,6 +20,10 @@ The following accepted contracts extend or clarify the original delivery:
   Job discovery by one exact case-sensitive immutable Label, composes it with
   state and captured Concurrency-key filters, and binds only its SHA-256 digest
   into opaque continuation.
+- [#114](https://github.com/luizomf/omqueue/issues/114) filters bounded current
+  Schedule discovery by one exact case-sensitive current-revision Label,
+  composes it with the canonical Schedule-status set, and binds only its SHA-256
+  digest into opaque continuation.
 - [#117](https://github.com/luizomf/omqueue/issues/117) follows one Job's
   latest visible and later Attempt Output in one long-lived CLI process through
   ordinary bounded Queue reads, with safe tagged, NDJSON, and exact raw modes,

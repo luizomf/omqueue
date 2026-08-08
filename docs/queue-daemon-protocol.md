@@ -493,13 +493,27 @@ values fail as `PROTOCOL_REQUEST_INVALID` with the accepted tokens and repair
 action. Archived Schedules remain excluded. A valid filter with no current
 matches succeeds as an empty complete page.
 
-For example, this request discovers enabled and completed Schedules:
+The optional `label` accepts exactly one nonblank well-formed Unicode string
+without null bytes and at most 256 UTF-8 bytes. It matches the current immutable
+Schedule revision's Label exactly and case-sensitively, preserving the request
+without trimming or Unicode normalization. Explicit `null`, blank text,
+malformed Unicode, null bytes, oversized text, and non-string values fail as
+`PROTOCOL_REQUEST_INVALID` with a correction action. Unlabeled Schedules do not
+match; duplicate Labels return every matching stable Schedule identity.
+Substring, prefix, fuzzy, case-folded, and Unicode-normalized search are not
+supported. Label and status filters use AND semantics while multiple statuses
+retain OR semantics. Archived Schedules remain excluded even when their current
+revision has the requested Label.
+
+For example, this request discovers enabled and completed Schedules whose
+current immutable revision has the exact Label `Morning report`:
 
 ```json
 {
   "protocolVersion": 1,
   "operation": "schedule list",
   "status": "completed,enabled,enabled",
+  "label": "Morning report",
   "limit": 50
 }
 ```
@@ -507,17 +521,20 @@ For example, this request discovers enabled and completed Schedules:
 `schedule revisions` orders one identity's revisions numerically. Both list
 operations use a server-issued cursor, default limit 50, cap 200, `hasMore`,
 `nextCursor`, and exact continuation-action conventions as Definition lists.
-Schedule-list filtering occurs before the page limit, and membership and current
-revision evidence are reevaluated at each request; no query snapshot is stored.
-A Schedule may therefore enter or leave a filtered traversal between pages. The
-immutable ascending `scheduleId` anchor still prevents newer identities from
-shifting continuation. A Schedule-list cursor binds the normalized complete
-status set and effective limit: reordered or duplicated equivalent sets may
-continue it, while a changed set or limit fails as `PROTOCOL_CURSOR_MISMATCH`.
-An unfiltered cursor remains bound to the omitted filter. A rich Schedule page
-may return fewer rows than its effective limit to remain inside the 2 MiB
-protocol frame; its cursor anchors the exact last returned `scheduleId`, so
-continuation has no gap or duplicate.
+Schedule-list filtering occurs before the page limit, and membership, current
+revision evidence, Label, and status are reevaluated at each request; no query
+snapshot is stored. A Schedule may therefore enter or leave a filtered
+traversal between pages. The immutable ascending `scheduleId` anchor still
+prevents newer identities from shifting continuation. A Schedule-list cursor
+binds the exact Label when present through only its SHA-256 digest, the
+normalized complete status set, and the effective limit. Reordered or duplicated
+equivalent status sets may continue it, while a changed Label, status set, or
+limit fails as `PROTOCOL_CURSOR_MISMATCH`. Neither the cursor nor its mismatch
+diagnostic or continuation action exposes Label text. An unfiltered cursor
+remains bound to the omitted Label and status filters. A rich Schedule page may
+return fewer rows than its effective limit to remain inside the 2 MiB protocol
+frame; its cursor anchors the exact last returned `scheduleId`, so continuation
+has no gap or duplicate.
 
 ```sh
 omqueue schedule apply schedule.json [--json]
@@ -526,7 +543,7 @@ omqueue schedule disable <schedule-id> [--json]
 omqueue schedule archive <schedule-id> [--json]
 omqueue schedule restore <schedule-id> [--json]
 omqueue schedule inspect <schedule-id> [revision] [--json]
-omqueue schedule list [--status <status[,status...]>] [--limit 50] [--cursor <cursor>] [--json]
+omqueue schedule list [--status <status[,status...]>] [--label <label>] [--limit 50] [--cursor <cursor>] [--json]
 omqueue schedule revisions <schedule-id> [--limit 50] [--cursor <cursor>] [--json]
 omqueue schedule export <schedule-id> [revision] [--json]
 ```

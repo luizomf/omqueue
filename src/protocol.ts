@@ -360,6 +360,7 @@ interface ProtocolScheduleListRequest {
   readonly limit?: number;
   readonly cursor?: string;
   readonly statuses?: readonly ScheduleListStatus[];
+  readonly label?: string;
 }
 
 interface ProtocolScheduleRevisionsRequest {
@@ -628,6 +629,7 @@ interface ScheduleListCursorPayload {
   readonly operation: "schedule list";
   readonly limit: number;
   readonly statuses?: readonly ScheduleListStatus[];
+  readonly labelHash?: string;
   readonly afterScheduleId: string;
 }
 
@@ -1124,6 +1126,7 @@ function assertScheduleListCursor(
   cursorText: string,
   limit: number,
   statuses: readonly ScheduleListStatus[] | undefined,
+  label: string | undefined,
 ): ScheduleListCursorPayload {
   const cursor = decodeCursor(cursorText);
   if (
@@ -1167,8 +1170,25 @@ function assertScheduleListCursor(
     );
   }
   if (
+    cursor.labelHash !== undefined &&
+    (typeof cursor.labelHash !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(cursor.labelHash))
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue Schedule cursor contains an invalid Label filter binding.",
+        { path: "/cursor" },
+        "Restart Schedule list without this cursor.",
+      ),
+      undefined,
+    );
+  }
+  const labelHash = label === undefined ? undefined : hashUtf8(label);
+  if (
     cursor.limit !== limit ||
-    !sameScheduleListStatuses(cursor.statuses, statuses)
+    !sameScheduleListStatuses(cursor.statuses, statuses) ||
+    cursor.labelHash !== labelHash
   ) {
     throw requestError(
       protocolError(
@@ -1183,8 +1203,9 @@ function assertScheduleListCursor(
               cursor.statuses as readonly ScheduleListStatus[] | undefined
             )?.join(",") ?? "",
           requestedStatuses: statuses?.join(",") ?? "",
+          labelMatches: cursor.labelHash === labelHash,
         },
-        "Repeat Schedule list with the same effective limit and complete status set used when the cursor was issued.",
+        "Repeat Schedule list with the same effective limit, complete status set, and exact Label used when the cursor was issued.",
       ),
       undefined,
     );
@@ -1208,6 +1229,7 @@ function assertScheduleListCursor(
     operation: "schedule list",
     limit,
     ...(statuses === undefined ? {} : { statuses }),
+    ...(labelHash === undefined ? {} : { labelHash }),
     afterScheduleId: cursor.afterScheduleId,
   };
 }
@@ -1784,18 +1806,45 @@ export function normalizeScheduleStatusFilter(
   );
 }
 
+export function normalizeScheduleLabelFilter(value: unknown): string {
+  const failure = labelValidationFailure(value);
+  if (failure !== undefined) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_REQUEST_INVALID",
+        "Queue Schedule Label filter is invalid.",
+        { path: "/label", reason: failure.reason },
+        "Set '/label' to one exact nonblank well-formed Unicode Label without null bytes and at most 256 UTF-8 bytes.",
+      ),
+      undefined,
+    );
+  }
+  return value as string;
+}
+
 function parseScheduleListRequest(
   parsed: Record<string, unknown>,
   requestId: string | undefined,
 ): ProtocolScheduleListRequest {
   strictUnknownRootFields(
     parsed,
-    ["protocolVersion", "requestId", "operation", "limit", "cursor", "status"],
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "limit",
+      "cursor",
+      "status",
+      "label",
+    ],
     requestId,
   );
   const limit = parseLimit(parsed.limit, "/limit");
   const statuses = Object.hasOwn(parsed, "status")
     ? normalizeScheduleStatusFilter(parsed.status)
+    : undefined;
+  const label = Object.hasOwn(parsed, "label")
+    ? normalizeScheduleLabelFilter(parsed.label)
     : undefined;
   let cursor: string | undefined;
   if (Object.hasOwn(parsed, "cursor")) {
@@ -1811,7 +1860,7 @@ function parseScheduleListRequest(
       );
     }
     cursor = encodeScheduleListCursor(
-      assertScheduleListCursor(parsed.cursor, limit, statuses),
+      assertScheduleListCursor(parsed.cursor, limit, statuses, label),
     );
   }
   return {
@@ -1820,6 +1869,7 @@ function parseScheduleListRequest(
     limit,
     ...(cursor === undefined ? {} : { cursor }),
     ...(statuses === undefined ? {} : { statuses }),
+    ...(label === undefined ? {} : { label }),
     ...(requestId === undefined ? {} : { requestId }),
   };
 }
@@ -3533,9 +3583,13 @@ function scheduleListContinuationAction(
   nextCursor: string | undefined,
   scheduleId?: string,
   statuses?: readonly ScheduleListStatus[],
+  label?: string,
 ): string {
   if (nextCursor === undefined) {
     return `No further '${operation}' page is available; this result is complete.`;
+  }
+  if (label !== undefined) {
+    return `Repeat the same Schedule list query with unchanged complete status set, exact Label, and effective limit ${limit}, adding cursor ${JSON.stringify(nextCursor)}, to fetch the next page.`;
   }
   return `Send ${JSON.stringify({
     protocolVersion: PROTOCOL_MAJOR,
@@ -4298,6 +4352,7 @@ async function dispatchOrdinaryRequest(
       limit,
       cursor?.afterScheduleId,
       request.statuses,
+      request.label,
     );
     const schedules = [...page.schedules];
     for (;;) {
@@ -4312,6 +4367,9 @@ async function dispatchOrdinaryRequest(
               ...(request.statuses === undefined
                 ? {}
                 : { statuses: request.statuses }),
+              ...(request.label === undefined
+                ? {}
+                : { labelHash: hashUtf8(request.label) }),
               afterScheduleId: last.scheduleId,
             })
           : undefined;
@@ -4325,6 +4383,7 @@ async function dispatchOrdinaryRequest(
           nextCursor,
           undefined,
           request.statuses,
+          request.label,
         ),
       };
       const responseBytes = Buffer.byteLength(
@@ -7144,6 +7203,7 @@ export async function requestQueueScheduleList(
   limit?: number,
   cursor?: string,
   status?: string,
+  label?: string,
 ): Promise<ScheduleListResponse> {
   return requestWithShape<ScheduleListResponse>(
     env,
@@ -7153,6 +7213,7 @@ export async function requestQueueScheduleList(
       ...(limit === undefined ? {} : { limit }),
       ...(cursor === undefined ? {} : { cursor }),
       ...(status === undefined ? {} : { status }),
+      ...(label === undefined ? {} : { label }),
     },
     isScheduleListResponse,
   );
