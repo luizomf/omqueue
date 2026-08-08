@@ -4060,6 +4060,12 @@ test("schema version 25 preserves legacy unlabeled Jobs and Idempotency replay",
     Object.hasOwn(state.inspectJob(accepted.job.jobId).job, "label"),
     false,
   );
+  const legacyListRow = state
+    .listJobs(50)
+    .jobs.find((job) => job.jobId === accepted.job.jobId);
+  assert.ok(legacyListRow !== undefined);
+  assert.equal(Object.hasOwn(legacyListRow, "label"), false);
+  assert.equal(legacyListRow.latestAttempt, null);
   assert.deepEqual(
     state.triggerJob(definition.definitionId, "legacy-unlabeled-binding", {
       legacy: true,

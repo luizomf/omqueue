@@ -5717,6 +5717,59 @@ function isQueueEventWatchHeartbeatFrame(
   );
 }
 
+function isJobListLatestAttempt(value: unknown): boolean {
+  if (
+    !isRecord(value) ||
+    typeof value.attemptId !== "string" ||
+    value.attemptId.length === 0 ||
+    !isPositiveSafeInteger(value.attemptNumber) ||
+    (value.state !== "running" &&
+      value.state !== "succeeded" &&
+      value.state !== "failed" &&
+      value.state !== "timed_out" &&
+      value.state !== "cancelled" &&
+      value.state !== "unknown") ||
+    !isExactUtcInstant(value.claimedAt) ||
+    typeof value.stdoutArtifactId !== "string" ||
+    value.stdoutArtifactId.length === 0 ||
+    Buffer.byteLength(value.stdoutArtifactId, "utf8") > 256 ||
+    typeof value.stderrArtifactId !== "string" ||
+    value.stderrArtifactId.length === 0 ||
+    Buffer.byteLength(value.stderrArtifactId, "utf8") > 256 ||
+    value.stdoutArtifactId === value.stderrArtifactId ||
+    (value.resultArtifactId !== undefined &&
+      (typeof value.resultArtifactId !== "string" ||
+        value.resultArtifactId.length === 0 ||
+        Buffer.byteLength(value.resultArtifactId, "utf8") > 256))
+  ) {
+    return false;
+  }
+  if (value.state === "running") {
+    return value.finishedAt === undefined && value.outcomeCode === undefined;
+  }
+  if (!isExactUtcInstant(value.finishedAt)) return false;
+  if (value.state === "succeeded") {
+    return value.outcomeCode === "COMMAND_SUCCEEDED";
+  }
+  if (value.state === "timed_out") {
+    return value.outcomeCode === "EXECUTION_TIMED_OUT";
+  }
+  if (value.state === "cancelled") {
+    return value.outcomeCode === "CANCELLATION_CONFIRMED";
+  }
+  if (value.state === "unknown") {
+    return value.outcomeCode === "EXECUTION_OUTCOME_UNKNOWN";
+  }
+  return (
+    value.outcomeCode === "COMMAND_EXITED_NONZERO" ||
+    value.outcomeCode === "COMMAND_TERMINATED_BY_SIGNAL" ||
+    value.outcomeCode === "COMMAND_START_FAILED" ||
+    value.outcomeCode === "OUTPUT_LIMIT_EXCEEDED" ||
+    value.outcomeCode === "RESULT_LIMIT_EXCEEDED" ||
+    value.outcomeCode === "RESULT_PUBLICATION_INVALID"
+  );
+}
+
 function isJobListResponse(value: unknown): value is JobListResponse {
   return (
     isRecord(value) &&
@@ -5732,11 +5785,15 @@ function isJobListResponse(value: unknown): value is JobListResponse {
         typeof job.definitionId === "string" &&
         job.definitionId.length > 0 &&
         isPositiveSafeInteger(job.definitionRevision) &&
+        (job.label === undefined ||
+          labelValidationFailure(job.label) === undefined) &&
         (job.concurrencyKey === null ||
           (typeof job.concurrencyKey === "string" &&
             job.concurrencyKey.length > 0)) &&
         isRecord(job.origin) &&
-        (job.origin.kind === "manual" || job.origin.kind === "schedule"),
+        (job.origin.kind === "manual" || job.origin.kind === "schedule") &&
+        (job.latestAttempt === null ||
+          isJobListLatestAttempt(job.latestAttempt)),
     ) &&
     hasValidContinuation(value)
   );

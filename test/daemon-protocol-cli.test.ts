@@ -1341,6 +1341,7 @@ test("Job list exposes compact current state through protocol and real CLI with 
     "definitionId",
     "definitionRevision",
     "jobId",
+    "latestAttempt",
     "origin",
     "queuedAt",
     "state",
@@ -1467,7 +1468,9 @@ test("Job list exposes compact current state through protocol and real CLI with 
       origin: { ...job.origin, futureOriginField: "preserved-compatible" },
     })),
   };
+  let fakeServerRequestCount = 0;
   const server = createServer((socket) => {
+    fakeServerRequestCount += 1;
     socket.resume();
     socket.once("end", () => {
       socket.end(
@@ -1490,9 +1493,206 @@ test("Job list exposes compact current state through protocol and real CLI with 
     const additivePage = await requestQueueJobList(installation.env);
     assert.equal(additivePage.jobs.length, defaultPage.jobs.length);
     assert.equal(additivePage.jobs[0]?.jobId, defaultPage.jobs[0]?.jobId);
+    const beforeCli = fakeServerRequestCount;
+    const additiveCli = await runCommand(
+      ["job", "list", "--json"],
+      installation.env,
+    );
+    assert.equal(additiveCli.code, 0, additiveCli.stderr);
+    assert.equal(
+      fakeServerRequestCount,
+      beforeCli + 1,
+      "Job list CLI must not issue per-row Job inspection requests",
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("Job list exposes Labels and latest Attempt artifact identities through protocol and real CLI", async (t) => {
+  const configuration = cloneConfiguration();
+  Object.assign(configuration.dispatcher, { capacity: 1 });
+  const installation = await createInstallation(configuration);
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+
+  const fixture = join(installation.root, "fixtures", "job-list.mjs");
+  await mkdir(dirname(fixture), { recursive: true, mode: 0o700 });
+  await writeFile(
+    fixture,
+    `
+      import { rename, writeFile } from "node:fs/promises";
+      if (process.argv[2] === "hold") {
+        process.once("SIGTERM", () => process.exit(0));
+        setInterval(() => undefined, 1_000);
+      } else {
+        process.stdout.write("stdout excluded from Job list");
+        process.stderr.write("stderr excluded from Job list");
+        await writeFile(process.env.OMQUEUE_RESULT_PATH + ".atomic", "result excluded from Job list");
+        await rename(process.env.OMQUEUE_RESULT_PATH + ".atomic", process.env.OMQUEUE_RESULT_PATH);
+      }
+    `,
+    { mode: 0o755 },
+  );
+  await chmod(fixture, 0o755);
+  const applyFixture = async (mode: "hold" | "result") => {
+    const definition = await requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument({
+        command: {
+          executable: process.execPath,
+          arguments: [fixture, mode],
+          workingDirectory: installation.root,
+        },
+        retryPolicy: { maxAttempts: 1 },
+      }),
+    );
+    await requestQueueDefinitionEnable(
+      installation.env,
+      definition.definitionId,
+    );
+    return definition;
+  };
+  const waitForListedState = async (jobId: string, state: string) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const row = (await requestQueueJobList(installation.env, 50)).jobs.find(
+        (job) => job.jobId === jobId,
+      );
+      if (row?.state === state) return row;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.fail(`Job ${jobId} did not reach ${state}`);
+  };
+
+  const holdDefinition = await applyFixture("hold");
+  const activeJob = await requestQueueTrigger(
+    installation.env,
+    holdDefinition.definitionId,
+    "job-list-active",
+    {},
+    undefined,
+    undefined,
+    "Active Job",
+  );
+  const active = await waitForListedState(activeJob.jobId, "running");
+  assert.equal(active.label, "Active Job");
+  assert.equal(active.latestAttempt?.state, "running");
+  assert.equal(active.latestAttempt?.attemptNumber, 1);
+  assert.ok(active.latestAttempt?.stdoutArtifactId.length !== 0);
+  assert.ok(active.latestAttempt?.stderrArtifactId.length !== 0);
+  assert.equal("finishedAt" in (active.latestAttempt ?? {}), false);
+  assert.equal("outcomeCode" in (active.latestAttempt ?? {}), false);
+  assert.equal("resultArtifactId" in (active.latestAttempt ?? {}), false);
+
+  const legacyUnlabeled = await requestQueueTrigger(
+    installation.env,
+    holdDefinition.definitionId,
+    "job-list-unlabeled",
+    { privateInput: "excluded" },
+  );
+  const suppliedUnnamed = await requestQueueTrigger(
+    installation.env,
+    holdDefinition.definitionId,
+    "job-list-supplied-unnamed",
+    {},
+    undefined,
+    undefined,
+    "(unnamed)",
+  );
+  const waitingRows = await requestQueueJobList(
+    installation.env,
+    50,
+    undefined,
+    "queued",
+  );
+  const unlabeledRow = waitingRows.jobs.find(
+    (job) => job.jobId === legacyUnlabeled.jobId,
+  );
+  const suppliedRow = waitingRows.jobs.find(
+    (job) => job.jobId === suppliedUnnamed.jobId,
+  );
+  assert.equal(unlabeledRow?.latestAttempt, null);
+  assert.equal("label" in (unlabeledRow ?? {}), false);
+  assert.equal(suppliedRow?.label, "(unnamed)");
+  assert.equal(suppliedRow.latestAttempt, null);
+
+  const human = await runCommand(
+    ["job", "list", "--state", "queued", "--limit", "50"],
+    installation.env,
+  );
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /label=\(unnamed\)/u);
+  assert.match(human.stdout, /label="\(unnamed\)"/u);
+  assert.match(human.stdout, /Latest Attempt: none/u);
+
+  await requestQueueJobCancel(installation.env, legacyUnlabeled.jobId);
+  await requestQueueJobCancel(installation.env, suppliedUnnamed.jobId);
+  await requestQueueJobCancel(installation.env, activeJob.jobId);
+  const cancelled = await waitForListedState(activeJob.jobId, "cancelled");
+  assert.equal(cancelled.latestAttempt?.state, "cancelled");
+  assert.equal(cancelled.latestAttempt?.outcomeCode, "CANCELLATION_CONFIRMED");
+  assert.ok(cancelled.latestAttempt?.finishedAt !== undefined);
+  assert.equal("resultArtifactId" in (cancelled.latestAttempt ?? {}), false);
+
+  const resultDefinition = await applyFixture("result");
+  const resultJob = await requestQueueTrigger(
+    installation.env,
+    resultDefinition.definitionId,
+    "job-list-result",
+    {},
+    undefined,
+    undefined,
+    "Result Job",
+  );
+  const succeeded = await waitForListedState(resultJob.jobId, "succeeded");
+  assert.equal(succeeded.latestAttempt?.state, "succeeded");
+  assert.equal(succeeded.latestAttempt?.outcomeCode, "COMMAND_SUCCEEDED");
+  assert.ok(succeeded.latestAttempt?.finishedAt !== undefined);
+  assert.ok(
+    succeeded.latestAttempt?.resultArtifactId !== undefined &&
+      succeeded.latestAttempt.resultArtifactId.length !== 0,
+  );
+  const structured = JSON.stringify(succeeded);
+  for (const excluded of [
+    "stdout excluded",
+    "stderr excluded",
+    "result excluded",
+    "privateInput",
+    "preview",
+    "diagnostic",
+    "sha256",
+    "path",
+    "attempts",
+  ]) {
+    assert.equal(structured.includes(excluded), false);
+  }
+
+  const json = await runCommand(
+    ["job", "list", "--state", "succeeded", "--json"],
+    installation.env,
+  );
+  assert.equal(json.code, 0, json.stderr);
+  const jsonBody = JSON.parse(json.stdout) as {
+    readonly jobs: readonly {
+      readonly jobId: string;
+      readonly label?: string;
+      readonly latestAttempt: {
+        readonly stdoutArtifactId: string;
+        readonly stderrArtifactId: string;
+        readonly resultArtifactId?: string;
+      } | null;
+    }[];
+  };
+  const jsonRow = jsonBody.jobs.find((job) => job.jobId === resultJob.jobId);
+  assert.equal(jsonRow?.label, "Result Job");
+  assert.equal(
+    jsonRow?.latestAttempt?.resultArtifactId,
+    succeeded.latestAttempt?.resultArtifactId,
+  );
 });
 
 test("Job list answers the 117-Job serialized playback benchmark through protocol and real CLI", async (t) => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,6 +15,10 @@ import {
   ensureOutputArtifactDirectory,
   outputArtifactPath,
 } from "../src/output.js";
+import {
+  prepareResultArtifactPath,
+  validateResultPublication,
+} from "../src/result.js";
 import { parseScheduleApplyPayload } from "../src/schedule.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 
@@ -82,6 +86,7 @@ async function finalizeAttempt(
   claimed: ClaimedAttempt,
   finishedAt: string,
   outcome: "success" | "failure",
+  resultBytes?: Buffer,
 ): Promise<void> {
   await ensureOutputArtifactDirectory(stateRoot);
   await Promise.all([
@@ -96,6 +101,21 @@ async function finalizeAttempt(
       { mode: 0o600 },
     ),
   ]);
+  let result: TerminalAttemptPacket["result"] = null;
+  if (resultBytes !== undefined) {
+    const publication = await prepareResultArtifactPath(
+      stateRoot,
+      claimed.resultArtifact,
+    );
+    await writeFile(publication.stagingPath, resultBytes, { mode: 0o600 });
+    await rename(publication.stagingPath, publication.path);
+    const validation = await validateResultPublication(
+      publication,
+      claimed.resultArtifactByteLimit,
+    );
+    assert.ok(validation.valid && validation.result !== null);
+    result = validation.result;
+  }
   const packet: TerminalAttemptPacket = {
     formatVersion: 1,
     attemptId: claimed.attemptId,
@@ -114,7 +134,7 @@ async function finalizeAttempt(
       stdout: { artifactId: claimed.outputArtifacts.stdout, totalBytes: 0 },
       stderr: { artifactId: claimed.outputArtifacts.stderr, totalBytes: 0 },
     },
-    result: null,
+    result,
   };
   assert.equal(state.finalizeAttempt(packet), "finalized");
 }
@@ -403,6 +423,142 @@ test("SQLite Job list covers every public state and reevaluates membership betwe
   );
 });
 
+test("SQLite Job list exposes only the highest persisted Attempt and compact artifact identities", async (t) => {
+  const clock = new ControlledClock(new Date("2026-07-29T12:00:00.000Z"));
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const definition = domain.state.applyDefinition(definitionDocument());
+  domain.state.enableDefinition(definition.definitionId);
+  const noAttemptId = acceptedJobId(
+    domain.state.triggerJob(definition.definitionId, "no-attempt", {
+      privateInput: "excluded",
+    }),
+  );
+  domain.state.requestCancellation(noAttemptId);
+  const noAttempt = domain.state
+    .listJobs(20)
+    .jobs.find((job) => job.jobId === noAttemptId);
+  assert.equal(noAttempt?.latestAttempt, null);
+  assert.equal("label" in (noAttempt ?? {}), false);
+
+  clock.set("2026-07-29T12:01:00.000Z");
+  const jobId = acceptedJobId(
+    domain.state.triggerJob(
+      definition.definitionId,
+      "attempt-summary",
+      { privateInput: "excluded" },
+      "Observed Job",
+    ),
+  );
+  const firstClaim = domain.state.claimNextQueuedJob();
+  assert.ok(firstClaim !== undefined);
+  assert.equal(firstClaim.jobId, jobId);
+  const active = domain.state
+    .listJobs(20)
+    .jobs.find((job) => job.jobId === jobId);
+  assert.equal(active?.label, "Observed Job");
+  assert.deepEqual(active?.latestAttempt, {
+    attemptId: firstClaim.attemptId,
+    attemptNumber: 1,
+    state: "running",
+    claimedAt: "2026-07-29T12:01:00.000Z",
+    stdoutArtifactId: firstClaim.outputArtifacts.stdout,
+    stderrArtifactId: firstClaim.outputArtifacts.stderr,
+  });
+
+  await finalizeAttempt(
+    domain.stateRoot,
+    domain.state,
+    firstClaim,
+    "2026-07-29T12:01:01.000Z",
+    "failure",
+  );
+  const failed = domain.state
+    .listJobs(20)
+    .jobs.find((job) => job.jobId === jobId);
+  assert.deepEqual(failed?.latestAttempt, {
+    attemptId: firstClaim.attemptId,
+    attemptNumber: 1,
+    state: "failed",
+    claimedAt: "2026-07-29T12:01:00.000Z",
+    finishedAt: "2026-07-29T12:01:01.000Z",
+    outcomeCode: "COMMAND_EXITED_NONZERO",
+    stdoutArtifactId: firstClaim.outputArtifacts.stdout,
+    stderrArtifactId: firstClaim.outputArtifacts.stderr,
+  });
+
+  clock.set("2026-07-29T12:02:00.000Z");
+  const reserved = domain.state.retryJob(jobId, "reserved-recovery", false);
+  assert.equal(reserved.manualRetry.attemptNumber, 2);
+  assert.equal(reserved.manualRetry.claimedAt, null);
+  assert.equal(
+    domain.state.listJobs(20).jobs.find((job) => job.jobId === jobId)
+      ?.latestAttempt?.attemptId,
+    firstClaim.attemptId,
+  );
+
+  const secondClaim = domain.state.claimNextQueuedJob();
+  assert.ok(secondClaim !== undefined);
+  assert.equal(secondClaim.attemptId, reserved.manualRetry.attemptId);
+  assert.equal(
+    domain.state.listJobs(20).jobs.find((job) => job.jobId === jobId)
+      ?.latestAttempt?.attemptNumber,
+    2,
+  );
+  await finalizeAttempt(
+    domain.stateRoot,
+    domain.state,
+    secondClaim,
+    "2026-07-29T12:02:01.000Z",
+    "success",
+    Buffer.from("opaque result"),
+  );
+  const terminal = domain.state
+    .listJobs(20)
+    .jobs.find((job) => job.jobId === jobId);
+  assert.deepEqual(terminal?.latestAttempt, {
+    attemptId: secondClaim.attemptId,
+    attemptNumber: 2,
+    state: "succeeded",
+    claimedAt: "2026-07-29T12:02:00.000Z",
+    finishedAt: "2026-07-29T12:02:01.000Z",
+    outcomeCode: "COMMAND_SUCCEEDED",
+    stdoutArtifactId: secondClaim.outputArtifacts.stdout,
+    stderrArtifactId: secondClaim.outputArtifacts.stderr,
+    resultArtifactId: secondClaim.resultArtifact,
+  });
+  assert.deepEqual(Object.keys(terminal?.latestAttempt ?? {}).sort(), [
+    "attemptId",
+    "attemptNumber",
+    "claimedAt",
+    "finishedAt",
+    "outcomeCode",
+    "resultArtifactId",
+    "state",
+    "stderrArtifactId",
+    "stdoutArtifactId",
+  ]);
+  const serialized = JSON.stringify(terminal);
+  for (const excluded of [
+    "privateInput",
+    "attempts",
+    "output",
+    "preview",
+    "diagnostic",
+    "sha256",
+    "path",
+  ]) {
+    assert.equal(
+      serialized.toLowerCase().includes(excluded.toLowerCase()),
+      false,
+    );
+  }
+});
+
 test("SQLite Job list is compact, newest-first, capped, and keyset-stable across newer inserts", async (t) => {
   const clock = new ControlledClock(new Date("2026-07-29T12:00:00.000Z"));
   const domain = await createDomain(clock);
@@ -420,9 +576,12 @@ test("SQLite Job list is compact, newest-first, capped, and keyset-stable across
 
   const tiedIds = [
     acceptedJobId(
-      domain.state.triggerJob(withoutKey.definitionId, "same-time-1", {
-        secret: "excluded",
-      }),
+      domain.state.triggerJob(
+        withoutKey.definitionId,
+        "same-time-1",
+        { secret: "excluded" },
+        'Daily\n"work"',
+      ),
     ),
     acceptedJobId(
       domain.state.triggerJob(withKey.definitionId, "same-time-2", {
@@ -446,12 +605,20 @@ test("SQLite Job list is compact, newest-first, capped, and keyset-stable across
     createdAt: "2026-07-29T12:00:00.000Z",
     jobId: expectedTies[1],
   });
-  assert.deepEqual(Object.keys(first.jobs[0] ?? {}).sort(), [
+  const allRows = domain.state.listJobs(20).jobs;
+  const labeledRow = allRows.find((job) => job.jobId === tiedIds[0]);
+  const unlabeledRow = allRows.find((job) => job.jobId === tiedIds[2]);
+  assert.equal(labeledRow?.label, 'Daily\n"work"');
+  assert.equal("label" in (unlabeledRow ?? {}), false);
+  assert.ok(allRows.every((job) => job.latestAttempt === null));
+  assert.deepEqual(Object.keys(labeledRow ?? {}).sort(), [
     "concurrencyKey",
     "createdAt",
     "definitionId",
     "definitionRevision",
     "jobId",
+    "label",
+    "latestAttempt",
     "origin",
     "queuedAt",
     "state",
@@ -493,6 +660,7 @@ test("SQLite Job list is compact, newest-first, capped, and keyset-stable across
 
   const schedule = domain.state.applySchedule(
     parseScheduleApplyPayload({
+      label: "Scheduled Job",
       definitionId: withoutKey.definitionId,
       triggerInput: { privateScheduleInput: "excluded" },
       timeZone: "UTC",
@@ -508,6 +676,7 @@ test("SQLite Job list is compact, newest-first, capped, and keyset-stable across
     .listJobs(20)
     .jobs.find((job) => job.jobId === accounted[0]?.job?.jobId);
   assert.deepEqual(scheduledRow?.origin, { kind: "schedule" });
+  assert.equal(scheduledRow?.label, "Scheduled Job");
   assert.equal(
     JSON.stringify(scheduledRow).includes("privateScheduleInput"),
     false,

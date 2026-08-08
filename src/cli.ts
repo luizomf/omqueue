@@ -784,7 +784,10 @@ Multiple states use OR; state and Concurrency-key filters use AND. Ordering is b
 immutable creation time and identity, newest first. The cursor is bound to this
 operation, normalized filters, and effective limit. Each page reevaluates
 current-state membership, so a Job may enter or leave the filter between pages.
-Use 'omqueue job inspect <job-id>' for full Attempt, Output, and Result details.
+Each row includes the optional immutable Label and either no latest Attempt or
+the highest persisted Attempt's compact state, timestamps, outcome, stdout,
+stderr, and optional Result artifact identities. Use 'omqueue job inspect
+<job-id>' for full Attempt history and bounded Output views.
 `,
   "job inspect": `Show structured Job history and artifact references.
 
@@ -2331,8 +2334,16 @@ async function runJobList(
   }
   for (const job of response.jobs) {
     context.io.stdout.write(
-      `Job ${job.jobId}: state=${job.state} createdAt=${job.createdAt} queuedAt=${job.queuedAt} definition=${job.definitionId}@${job.definitionRevision} concurrencyKey=${job.concurrencyKey === null ? "null" : JSON.stringify(job.concurrencyKey)} origin=${job.origin.kind}\n`,
+      `Job ${job.jobId}: label=${job.label === undefined ? "(unnamed)" : terminalSafeJson(job.label)} state=${job.state} createdAt=${job.createdAt} queuedAt=${job.queuedAt} definition=${job.definitionId}@${job.definitionRevision} concurrencyKey=${job.concurrencyKey === null ? "null" : JSON.stringify(job.concurrencyKey)} origin=${job.origin.kind}\n`,
     );
+    if (job.latestAttempt === null) {
+      context.io.stdout.write("  Latest Attempt: none\n");
+    } else {
+      const attempt = job.latestAttempt;
+      context.io.stdout.write(
+        `  Latest Attempt ${attempt.attemptNumber} ${attempt.attemptId}: state=${attempt.state} claimedAt=${attempt.claimedAt} finishedAt=${attempt.finishedAt ?? "none"} outcome=${attempt.outcomeCode ?? "none"} stdout=${attempt.stdoutArtifactId} stderr=${attempt.stderrArtifactId} result=${attempt.resultArtifactId ?? "none"}\n`,
+      );
+    }
     context.io.stdout.write(`  Inspect: omqueue job inspect ${job.jobId}\n`);
   }
   context.io.stdout.write(`Has more: ${response.hasMore}\n`);
