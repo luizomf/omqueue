@@ -724,13 +724,26 @@ Definition snapshot. It must be a non-empty, well-formed Unicode string without
 null bytes. A valid key with no matches succeeds with an empty complete page.
 Concurrency-key and state filters use AND semantics; multiple states retain OR
 semantics. An empty matching result is a successful complete page. The limit
-defaults to 50 and is capped at 200. Each compact row contains exactly `jobId`, current public `state`, immutable
+defaults to 50 and is capped at 200. Each compact row contains `jobId`, current public `state`, immutable
 `createdAt`, `queuedAt`, captured `definitionId`, captured
 `definitionRevision`, captured `concurrencyKey` (including explicit `null`), and
-`origin: { "kind": "manual" | "schedule" }`. Trigger input, command
-environment, private paths, Attempt history, artifacts, and Output are omitted.
-Use `job inspect` for those structured details and the direct stdout/stderr
-artifact read commands.
+`origin: { "kind": "manual" | "schedule" }`. A present immutable Job Label is
+returned as `label`; an absent Label is omitted.
+
+Every row also contains `latestAttempt`. It is `null` when the Job has no
+persisted Attempt. Otherwise it is the Attempt with the highest persisted
+`attemptNumber` and contains `attemptId`, `attemptNumber`, Attempt `state`,
+`claimedAt`, required separate `stdoutArtifactId` and `stderrArtifactId`, plus
+`finishedAt` and `outcomeCode` when terminal and `resultArtifactId` only when a
+Result is attached. A Manual Retry identity reserved before Dispatcher claim is
+not an Attempt and therefore neither replaces nor creates `latestAttempt` until
+claim persists it in Attempt history.
+
+The row excludes Trigger input, command environment, Output bytes and previews,
+diagnostics, hashes, private paths, and complete Attempt history. Use `job
+inspect` for complete structured Attempt history and bounded Output views; use
+the stdout and stderr artifact identities from either operation with `output
+read`.
 
 Rows use keyset continuation after the last `(createdAt, jobId)` pair returned.
 Each page reevaluates the requested current states at request time; filtered
@@ -753,9 +766,12 @@ matching Job without gaps or duplicates.
 omqueue job list [--state <state[,state...]>] [--concurrency-key <key>] [--limit <count>] [--cursor <cursor>] [--json]
 ```
 
-Human output gives `omqueue job inspect <job-id>` for every row. Explicit
-`--json` emits the stable compact fields and continuation metadata. Neither form
-uses TTY-dependent presentation or opens a pager. For example,
+Human output safely renders an absent Label as `(unnamed)` and JSON-quotes a
+supplied Label, then shows the compact latest-Attempt state and artifact
+identities or `none`; it still gives `omqueue job inspect <job-id>` for complete
+history. Explicit `--json` emits the stable compact fields and continuation
+metadata. Neither form uses TTY-dependent presentation or opens a pager. For
+example,
 `omqueue job list --state running --concurrency-key omnews-tts-playback --json`
 identifies the current playback Job without Queue-event replay or per-candidate
 inspection.

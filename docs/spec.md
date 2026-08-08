@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#112](https://github.com/luizomf/omqueue/issues/112) enriches bounded
+  current-state Job discovery with optional immutable Labels and each Job's
+  highest persisted Attempt plus direct stdout, stderr, and optional Result
+  artifact identities, without per-row inspection or dense history.
 - [#118](https://github.com/luizomf/omqueue/issues/118) copies each fired
   Occurrence's exact immutable Schedule revision Label or absence into its Job,
   preserving Job immutability and all Queue mechanics across later revisions and

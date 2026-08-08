@@ -175,6 +175,18 @@ export interface DefinitionListCursor {
   readonly lastDefinitionId: string;
 }
 
+export interface JobListLatestAttempt {
+  readonly attemptId: string;
+  readonly attemptNumber: number;
+  readonly state: AttemptState;
+  readonly claimedAt: string;
+  readonly finishedAt?: string;
+  readonly outcomeCode?: AttemptOutcomeCode;
+  readonly stdoutArtifactId: string;
+  readonly stderrArtifactId: string;
+  readonly resultArtifactId?: string;
+}
+
 export interface JobListItem {
   readonly jobId: string;
   readonly state: JobState;
@@ -182,8 +194,10 @@ export interface JobListItem {
   readonly queuedAt: string;
   readonly definitionId: string;
   readonly definitionRevision: number;
+  readonly label?: string;
   readonly concurrencyKey: string | null;
   readonly origin: { readonly kind: "manual" | "schedule" };
+  readonly latestAttempt: JobListLatestAttempt | null;
 }
 
 export interface JobListCursor {
@@ -524,11 +538,25 @@ interface JobListRow {
   readonly job_id: string;
   readonly definition_id: string;
   readonly definition_revision: number;
+  readonly label: string | null;
   readonly schedule_id: string | null;
   readonly state: string;
   readonly created_at: string;
   readonly queued_at: string;
   readonly definition_snapshot_json: string;
+  readonly attempt_id: string | null;
+  readonly attempt_number: number | null;
+  readonly attempt_state: string | null;
+  readonly attempt_claimed_at: string | null;
+  readonly attempt_finished_at: string | null;
+  readonly attempt_outcome_code: string | null;
+  readonly stdout_artifact_id: string | null;
+  readonly stderr_artifact_id: string | null;
+  readonly result_artifact_id: string | null;
+  readonly result_present: number | null;
+  readonly unknown_at: string | null;
+  readonly cancellation_disposition: string | null;
+  readonly timeout_disposition: string | null;
 }
 
 interface TriggerIdempotencyRow extends JobRow {
@@ -1676,6 +1704,118 @@ function parseOutputArtifactId(value: unknown, path: string): string {
     throw malformedDefinitionState(path, "expected bounded artifact identity");
   }
   return value;
+}
+
+function durableJobListLatestAttempt(
+  row: JobListRow,
+): JobListLatestAttempt | null {
+  if (row.attempt_id === null) {
+    if (
+      row.attempt_number !== null ||
+      row.attempt_state !== null ||
+      row.attempt_claimed_at !== null ||
+      row.attempt_finished_at !== null ||
+      row.attempt_outcome_code !== null ||
+      row.stdout_artifact_id !== null ||
+      row.stderr_artifact_id !== null ||
+      row.result_artifact_id !== null ||
+      row.result_present !== null ||
+      row.unknown_at !== null ||
+      row.cancellation_disposition !== null ||
+      row.timeout_disposition !== null
+    ) {
+      throw malformedDefinitionState(
+        "jobList/latestAttempt",
+        "Attempt evidence exists without an Attempt identity",
+      );
+    }
+    return null;
+  }
+
+  const attemptNumber = parsePositiveSafeInteger(
+    row.attempt_number,
+    "jobList/latestAttempt/attemptNumber",
+  );
+  const persistedState = parseAttemptState(row.attempt_state);
+  const claimedAt = parseExactUtcInstant(
+    row.attempt_claimed_at as string,
+    "jobList/latestAttempt/claimedAt",
+  );
+  const stdoutArtifactId = parseOutputArtifactId(
+    row.stdout_artifact_id,
+    "jobList/latestAttempt/stdoutArtifactId",
+  );
+  const stderrArtifactId = parseOutputArtifactId(
+    row.stderr_artifact_id,
+    "jobList/latestAttempt/stderrArtifactId",
+  );
+  if (stdoutArtifactId === stderrArtifactId) {
+    throw malformedDefinitionState(
+      "jobList/latestAttempt",
+      "stdout and stderr must use separate artifacts",
+    );
+  }
+
+  let state: AttemptState = persistedState;
+  let finishedAt: string | undefined;
+  let outcomeCode: AttemptOutcomeCode | undefined;
+  if (row.unknown_at !== null) {
+    state = "unknown";
+    finishedAt = parseExactUtcInstant(
+      row.unknown_at,
+      "jobList/latestAttempt/finishedAt",
+    );
+    outcomeCode = "EXECUTION_OUTCOME_UNKNOWN";
+  } else if (persistedState !== "running") {
+    finishedAt = parseExactUtcInstant(
+      row.attempt_finished_at as string,
+      "jobList/latestAttempt/finishedAt",
+    );
+    if (row.timeout_disposition === "timed_out") {
+      state = "timed_out";
+      outcomeCode = "EXECUTION_TIMED_OUT";
+    } else if (row.cancellation_disposition === "cancelled") {
+      state = "cancelled";
+      outcomeCode = "CANCELLATION_CONFIRMED";
+    } else {
+      outcomeCode = parseAttemptOutcomeCode(row.attempt_outcome_code);
+    }
+  } else if (
+    row.attempt_finished_at !== null ||
+    row.attempt_outcome_code !== null ||
+    row.result_present !== null
+  ) {
+    throw malformedDefinitionState(
+      "jobList/latestAttempt",
+      "running Attempt contains terminal evidence",
+    );
+  }
+
+  let resultArtifactId: string | undefined;
+  if (persistedState !== "running") {
+    const resultPresent = parseCaptureMarker(
+      row.result_present,
+      "jobList/latestAttempt/resultPresent",
+    );
+    if (resultPresent === 1) {
+      resultArtifactId = parseOutputArtifactId(
+        row.result_artifact_id,
+        "jobList/latestAttempt/resultArtifactId",
+      );
+    }
+  }
+
+  return {
+    attemptId: row.attempt_id,
+    attemptNumber,
+    state,
+    claimedAt,
+    ...(finishedAt === undefined ? {} : { finishedAt }),
+    ...(outcomeCode === undefined ? {} : { outcomeCode }),
+    stdoutArtifactId,
+    stderrArtifactId,
+    ...(resultArtifactId === undefined ? {} : { resultArtifactId }),
+  };
 }
 
 function parseOutputBytes(value: unknown, path: string): number {
@@ -4035,27 +4175,54 @@ export function openQueueState(
 
   const listJobsSql = database.prepare(`
     SELECT
-      job_id,
-      definition_id,
-      definition_revision,
-      schedule_id,
-      state,
-      created_at,
-      queued_at,
-      definition_snapshot_json
-    FROM jobs
+      j.job_id,
+      j.definition_id,
+      j.definition_revision,
+      j.label,
+      j.schedule_id,
+      j.state,
+      j.created_at,
+      j.queued_at,
+      j.definition_snapshot_json,
+      a.attempt_id,
+      a.attempt_number,
+      a.state AS attempt_state,
+      a.claimed_at AS attempt_claimed_at,
+      a.finished_at AS attempt_finished_at,
+      a.outcome_code AS attempt_outcome_code,
+      a.stdout_artifact_id,
+      a.stderr_artifact_id,
+      a.result_artifact_id,
+      a.result_present,
+      unknown_outcome.unknown_at,
+      cancellation.disposition AS cancellation_disposition,
+      timeout.disposition AS timeout_disposition
+    FROM jobs AS j
+    LEFT JOIN attempts AS a
+      ON a.job_id = j.job_id
+     AND a.attempt_number = (
+       SELECT max(latest_attempt.attempt_number)
+         FROM attempts AS latest_attempt
+        WHERE latest_attempt.job_id = j.job_id
+     )
+    LEFT JOIN attempt_unknown_outcomes AS unknown_outcome
+      ON unknown_outcome.attempt_id = a.attempt_id
+    LEFT JOIN attempt_cancellations AS cancellation
+      ON cancellation.attempt_id = a.attempt_id
+    LEFT JOIN attempt_execution_timeouts AS timeout
+      ON timeout.attempt_id = a.attempt_id
     WHERE (
       :state0 IS NULL OR
-      state IN (:state0, :state1, :state2, :state3, :state4, :state5, :state6, :state7)
+      j.state IN (:state0, :state1, :state2, :state3, :state4, :state5, :state6, :state7)
     ) AND (
       :concurrencyKey IS NULL OR
-      json_extract(definition_snapshot_json, '$.concurrencyKey') = :concurrencyKey
+      json_extract(j.definition_snapshot_json, '$.concurrencyKey') = :concurrencyKey
     ) AND (
       :createdAt IS NULL OR
-      created_at < :createdAt OR
-      (created_at = :createdAt AND job_id < :jobId)
+      j.created_at < :createdAt OR
+      (j.created_at = :createdAt AND j.job_id < :jobId)
     )
-    ORDER BY created_at DESC, job_id DESC
+    ORDER BY j.created_at DESC, j.job_id DESC
     LIMIT :limit
   `);
 
@@ -7044,6 +7211,15 @@ export function openQueueState(
       const hasMore = rows.length > safeLimit;
       if (hasMore) rows.pop();
       const jobs = rows.map((row): JobListItem => {
+        if (
+          row.label !== null &&
+          labelValidationFailure(row.label) !== undefined
+        ) {
+          throw malformedDefinitionState(
+            "jobList/label",
+            "invalid persisted Job Label",
+          );
+        }
         const snapshot = parseDefinitionApplyPayload(
           parseJsonText(row.definition_snapshot_json, "job/definitionSnapshot"),
         );
@@ -7054,8 +7230,10 @@ export function openQueueState(
           queuedAt: parseExactUtcInstant(row.queued_at, "job/queuedAt"),
           definitionId: row.definition_id,
           definitionRevision: row.definition_revision,
+          ...(row.label === null ? {} : { label: row.label }),
           concurrencyKey: snapshot.concurrencyKey ?? null,
           origin: { kind: row.schedule_id === null ? "manual" : "schedule" },
+          latestAttempt: durableJobListLatestAttempt(row),
         };
       });
       const last = jobs.at(-1);
