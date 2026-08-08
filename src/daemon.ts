@@ -94,7 +94,7 @@ export interface ForegroundDaemonOptions {
   readonly attemptRunnerOptions?: AttemptRunnerOptions;
   /** Narrow deterministic seam for a storage-status partial failure. */
   readonly statusStorageProbe?: (databasePath: string) => number;
-  /** Narrow deterministic seam for a Scheduler heartbeat failure. */
+  /** Narrow deterministic seam for Scheduler accounting and heartbeat behavior. */
   readonly schedulerTick?: (state: QueueState) => void;
   /** Identifies an OMQueue-owned platform launch for restart guidance only. */
   readonly startupAdapter?: "launchd" | "systemd";
@@ -584,8 +584,12 @@ interface PrivateSocketListener {
   readonly connections: ReadonlySet<Socket>;
 }
 
-interface SchedulerRunner {
+interface IntervalRunner {
   stop(): void;
+}
+
+interface SchedulerRunner extends IntervalRunner {
+  requestAccounting(): void;
 }
 
 interface SchedulerStatusTracker {
@@ -597,7 +601,7 @@ interface SchedulerStatusTracker {
 function startArtifactCollector(
   state: QueueState,
   intervalMs: number,
-): SchedulerRunner {
+): IntervalRunner {
   let collecting = false;
   const timer = setInterval(() => {
     if (collecting) return;
@@ -617,9 +621,15 @@ function startScheduler(
   tracker: SchedulerStatusTracker,
   tick: (state: QueueState) => void,
 ): SchedulerRunner {
+  let lastSuccessfullyAccountedMinute: number | null = null;
   const runTick = (): void => {
     try {
-      tick(state);
+      const accountingInstant = clock?.now() ?? new Date();
+      const currentUtcMinute = Math.floor(accountingInstant.getTime() / 60_000);
+      if (currentUtcMinute !== lastSuccessfullyAccountedMinute) {
+        tick(state);
+        lastSuccessfullyAccountedMinute = currentUtcMinute;
+      }
       const instant = clock?.now() ?? new Date();
       tracker.heartbeatAt = instant.toISOString();
       tracker.heartbeatMonotonicAt =
@@ -634,7 +644,12 @@ function startScheduler(
   };
   runTick();
   const timer = setInterval(runTick, 1_000);
-  return { stop: () => clearInterval(timer) };
+  return {
+    requestAccounting: () => {
+      lastSuccessfullyAccountedMinute = null;
+    },
+    stop: () => clearInterval(timer),
+  };
 }
 
 async function closePrivateSocketListener(
@@ -653,6 +668,7 @@ async function listenOnPrivateSocket(
   definitionState: QueueState,
   prepareStartupRemoval: () => void,
   cancelStartupRemoval: () => void,
+  requestScheduleAccounting: () => void,
   clock?: QueueClock,
 ): Promise<PrivateSocketListener> {
   const server = createQueueProtocolServer(
@@ -664,6 +680,7 @@ async function listenOnPrivateSocket(
       readCheck,
       prepareStartupRemoval,
       cancelStartupRemoval,
+      requestScheduleAccounting,
     },
   );
   const connections = new Set<Socket>();
@@ -1298,7 +1315,7 @@ export async function runForegroundDaemon(
   let listener: Awaited<ReturnType<typeof listenOnPrivateSocket>> | undefined;
   let definitionState: ReturnType<typeof openQueueState> | undefined;
   let scheduler: SchedulerRunner | undefined;
-  let artifactCollector: SchedulerRunner | undefined;
+  let artifactCollector: IntervalRunner | undefined;
   let attemptRunner: AttemptRunner | undefined;
   let startupRemovalPauseTimer: NodeJS.Timeout | undefined;
 
@@ -1412,6 +1429,7 @@ export async function runForegroundDaemon(
       definitionState,
       prepareStartupRemoval,
       cancelStartupRemoval,
+      () => scheduler?.requestAccounting(),
       options.clock,
     );
     const recoveryMonotonicNow = options.clock?.monotonicNow?.bind(
