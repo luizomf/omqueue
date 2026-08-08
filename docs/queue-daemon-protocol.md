@@ -516,11 +516,14 @@ and records `definition_disabled`. An enabled Definition is resolved at its
 current revision and the stored Trigger input is revalidated against that
 revision and the loaded effective input-byte ceiling. Revalidation records
 `trigger_input_invalid` or `trigger_input_too_large` without a Job. Every fired
-Job snapshots that current Definition revision and Trigger input, and directly
-identifies its Schedule revision, Occurrence, scheduled instant, and lateness.
-Schedule-originated Jobs do not use the manual Trigger Idempotency-key namespace
-and remain unlabeled in this delivery; copying a Schedule revision Label into its
-Job is a separate delivery.
+Job snapshots that current Definition revision and Trigger input, copies the
+exact Label or absence from the immutable Schedule revision recorded by its
+Occurrence, and directly identifies that Schedule revision, Occurrence,
+scheduled instant, and lateness. The copied Label remains immutable through
+later Schedule or Definition revisions, Retry, Cancellation, recovery, and
+daemon restart. Existing unlabeled Schedule revisions and Jobs remain unlabeled
+without backfill. Schedule-originated Jobs do not use the manual Trigger
+Idempotency-key namespace.
 
 `schedule inspect` and `schedule list` expose `status: "completed"` plus a
 `completion` object containing the exact completion instant and direct

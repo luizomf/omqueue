@@ -725,6 +725,7 @@ interface DueOneTimeScheduleRow {
   readonly schedule_id: string;
   readonly schedule_revision: number;
   readonly accounting_frontier_at: string | null;
+  readonly label: string | null;
   readonly definition_id: string;
   readonly trigger_input_json: string;
   readonly time_zone: string;
@@ -736,6 +737,7 @@ interface DueRecurringScheduleRow {
   readonly schedule_id: string;
   readonly schedule_revision: number;
   readonly accounting_frontier_at: string | null;
+  readonly label: string | null;
   readonly definition_id: string;
   readonly trigger_input_json: string;
   readonly time_zone: string;
@@ -746,6 +748,7 @@ interface DueRecurringScheduleRow {
 interface DueScheduleDecisionRow {
   readonly scheduleId: string;
   readonly scheduleRevision: number;
+  readonly label: string | null;
   readonly definitionId: string;
   readonly triggerInputJson: string;
   readonly timeZone: string;
@@ -3852,6 +3855,7 @@ export function openQueueState(
       s.schedule_id,
       s.current_revision AS schedule_revision,
       s.accounting_frontier_at,
+      r.label,
       r.definition_id,
       r.trigger_input_json,
       r.time_zone,
@@ -3873,6 +3877,7 @@ export function openQueueState(
       s.schedule_id,
       s.current_revision AS schedule_revision,
       s.accounting_frontier_at,
+      r.label,
       r.definition_id,
       r.trigger_input_json,
       r.time_zone,
@@ -6328,6 +6333,7 @@ export function openQueueState(
             dueSchedules.push({
               scheduleId: due.schedule_id,
               scheduleRevision: due.schedule_revision,
+              label: due.label,
               definitionId: due.definition_id,
               triggerInputJson: due.trigger_input_json,
               timeZone: due.time_zone,
@@ -6382,6 +6388,7 @@ export function openQueueState(
             scheduleDecisions.push({
               scheduleId: due.schedule_id,
               scheduleRevision: due.schedule_revision,
+              label: due.label,
               definitionId: due.definition_id,
               triggerInputJson: due.trigger_input_json,
               timeZone: due.time_zone,
@@ -6420,6 +6427,7 @@ export function openQueueState(
             localMinute,
             scheduleId,
             scheduleRevision,
+            label,
             definitionId,
             triggerInputJson,
             timeZone,
@@ -6548,7 +6556,7 @@ export function openQueueState(
               jobId,
               definitionId,
               definitionRevision: selectedDefinition.revision,
-              label: null,
+              label,
               scheduleId,
               scheduleRevision,
               occurrenceId,
@@ -6561,7 +6569,7 @@ export function openQueueState(
               job_id: jobId,
               definition_id: definitionId,
               definition_revision: selectedDefinition.revision,
-              label: null,
+              label,
               schedule_id: scheduleId,
               schedule_revision: scheduleRevision,
               occurrence_id: occurrenceId,

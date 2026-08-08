@@ -4231,7 +4231,9 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
     }),
   );
   await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const scheduleLabel = '  On-time "Schedule" e\u0301  ';
   const schedule = await requestQueueScheduleApply(installation.env, {
+    label: scheduleLabel,
     definitionId: definition.definitionId,
     triggerInput: { count: 7 },
     timeZone: "UTC",
@@ -4307,6 +4309,7 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   assert.equal(missed.completion?.occurrence.latenessMs, 0);
 
   const inspection = await requestQueueJobInspect(installation.env, jobId);
+  assert.equal(inspection.job.label, scheduleLabel);
   assert.deepEqual(inspection.job.origin, {
     kind: "schedule",
     scheduleId: schedule.scheduleId,
@@ -4394,6 +4397,7 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
     installation.env,
   );
   assert.equal(jobHuman.code, 0, jobHuman.stderr);
+  assert.match(jobHuman.stdout, /  Label: "  On-time \\"Schedule\\" é  "/u);
   assert.match(
     jobHuman.stdout,
     new RegExp(
@@ -4417,7 +4421,8 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
       (event) =>
         event.scheduleId === schedule.scheduleId &&
         event.scheduleRevision === 1 &&
-        event.jobId === jobId,
+        event.jobId === jobId &&
+        !Object.hasOwn(event.details, "label"),
     ),
   );
   const missedOccurrenceEvents = events.events.filter(
@@ -4501,6 +4506,19 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   assert.equal(afterRecovery.status, "completed");
   assert.equal(afterRecovery.completion?.occurrence.status, "fired");
   assert.equal(afterRecovery.completion?.occurrence.latenessMs, 0);
+  const recoveryJobId = afterRecovery.completion?.occurrence.jobId;
+  assert.ok(recoveryJobId !== null && recoveryJobId !== undefined);
+  const recoveryJob = await requestQueueJobInspect(
+    installation.env,
+    recoveryJobId,
+  );
+  assert.equal(Object.hasOwn(recoveryJob.job, "label"), false);
+  const recoveryJobHuman = await runCommand(
+    ["job", "inspect", recoveryJobId],
+    installation.env,
+  );
+  assert.equal(recoveryJobHuman.code, 0, recoveryJobHuman.stderr);
+  assert.match(recoveryJobHuman.stdout, /  Label: \(unnamed\)/u);
 
   const afterRestart = await requestQueueScheduleInspect(
     installation.env,
@@ -4509,6 +4527,10 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
   assert.equal(
     afterRestart.completion?.occurrence.occurrenceId,
     completed.completion?.occurrence.occurrenceId,
+  );
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, jobId)).job.label,
+    scheduleLabel,
   );
   const missedAfterRestart = await requestQueueScheduleInspect(
     installation.env,
@@ -5101,7 +5123,9 @@ test("startup catch-up stays behind recovery and fire_once exposes one late Job 
     }),
   );
   await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const historicalLabel = "Historical catch-up Label";
   const schedule = await requestQueueScheduleApply(installation.env, {
+    label: historicalLabel,
     definitionId: definition.definitionId,
     triggerInput: {},
     timeZone: "UTC",
@@ -5109,6 +5133,28 @@ test("startup catch-up stays behind recovery and fire_once exposes one late Job 
     latePolicy: "fire_once",
   });
   await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  const label = '(unnamed)\n"late"\u202e';
+  const revised = await requestQueueScheduleApply(installation.env, {
+    scheduleId: schedule.scheduleId,
+    baseRevision: 1,
+    label,
+    definitionId: definition.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "1-3 12 * * *",
+    latePolicy: "fire_once",
+  });
+  assert.equal(revised.revision, 2);
+  assert.equal(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        schedule.scheduleId,
+        1,
+      )
+    ).label,
+    historicalLabel,
+  );
   controller.abort();
   await daemon;
 
@@ -5176,10 +5222,15 @@ test("startup catch-up stays behind recovery and fire_once exposes one late Job 
   );
   assert.equal(queuedEvents.length, 1);
   assert.ok(queuedEvents[0]?.jobId !== undefined);
+  assert.equal(queuedEvents[0]?.scheduleRevision, 2);
+  assert.ok(
+    scheduleEvents.every((event) => !Object.hasOwn(event.details, "label")),
+  );
   let lateJob = await requestQueueJobInspect(
     installation.env,
     queuedEvents[0].jobId,
   );
+  assert.equal(lateJob.job.label, label);
   assert.equal(lateJob.job.origin.kind, "schedule");
   if (lateJob.job.origin.kind === "schedule") {
     assert.equal(lateJob.job.origin.latenessMs, 90_000);
@@ -5198,6 +5249,63 @@ test("startup catch-up stays behind recovery and fire_once exposes one late Job 
     );
   }
   assert.equal(lateJob.job.state, "succeeded");
+  assert.equal(lateJob.job.label, label);
+  const inspectJson = await runCommand(
+    ["job", "inspect", lateJob.job.jobId, "--json"],
+    installation.env,
+  );
+  assert.equal(inspectJson.code, 0, inspectJson.stderr);
+  assert.equal(
+    (
+      JSON.parse(inspectJson.stdout) as {
+        readonly job: { readonly job: { readonly label: string } };
+      }
+    ).job.job.label,
+    label,
+  );
+  const inspectHuman = await runCommand(
+    ["job", "inspect", lateJob.job.jobId],
+    installation.env,
+  );
+  assert.equal(inspectHuman.code, 0, inspectHuman.stderr);
+  assert.match(
+    inspectHuman.stdout,
+    /  Label: "\(unnamed\)\\n\\"late\\"\\u202e"/u,
+  );
+
+  const removed = await requestQueueScheduleApply(installation.env, {
+    scheduleId: schedule.scheduleId,
+    baseRevision: 2,
+    definitionId: definition.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "1-3 12 * * *",
+    latePolicy: "fire_once",
+  });
+  assert.equal(removed.revision, 3);
+  assert.equal(
+    Object.hasOwn(
+      await requestQueueScheduleInspect(installation.env, schedule.scheduleId),
+      "label",
+    ),
+    false,
+  );
+  assert.equal(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        schedule.scheduleId,
+        2,
+      )
+    ).label,
+    label,
+  );
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, lateJob.job.jobId)).job
+      .label,
+    label,
+  );
+
   const database = new DatabaseSync(installation.databasePath, {
     readOnly: true,
   });

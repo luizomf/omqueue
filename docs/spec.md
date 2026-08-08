@@ -16,6 +16,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#118](https://github.com/luizomf/omqueue/issues/118) copies each fired
+  Occurrence's exact immutable Schedule revision Label or absence into its Job,
+  preserving Job immutability and all Queue mechanics across later revisions and
+  restart.
 - [#115](https://github.com/luizomf/omqueue/issues/115) retains optional bounded
   Labels on manually Triggered Jobs, including exact Idempotency and
   validation-cursor identity, migration compatibility, immutable inspection,
