@@ -359,6 +359,26 @@ export async function submitQuickRun(
     definition.currentRevision,
     READINESS_FINDING_LIMIT,
   );
+  if (!readiness.ready) {
+    throw new QueueDiagnosticError({
+      code: "DEFINITION_NOT_READY",
+      message: "Managed Quick Run Definition is not ready on this host.",
+      evidence: {
+        operation: "quick run",
+        definitionId: readiness.definitionId,
+        revision: readiness.revision,
+        currentRevision: readiness.currentRevision,
+        status: readiness.status,
+        findingCount: readiness.summary.reduce(
+          (count, finding) => count + finding.count,
+          0,
+        ),
+      },
+      nextAction:
+        "Correct the reported readiness findings, then retry the same unchanged Quick Run interaction.",
+      readiness,
+    });
+  }
   let enable: DefinitionEnableResult | undefined;
   if (definition.status === "disabled") {
     enable = await requestQueueDefinitionEnable(env, definition.definitionId);

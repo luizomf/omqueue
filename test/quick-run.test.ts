@@ -27,12 +27,16 @@ import {
   requestQueueDefinitionArchive,
   requestQueueDefinitionInspect,
   requestQueueJobInspect,
+  requestQueueJobList,
 } from "../src/protocol.js";
 import { QueueDiagnosticError } from "../src/diagnostic.js";
 
 type Installation = {
   readonly root: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly restart: (
+    configure?: (configuration: typeof DEFAULT_HOST_CONFIGURATION) => void,
+  ) => Promise<void>;
   readonly stop: () => Promise<void>;
 };
 
@@ -55,18 +59,31 @@ async function installation(
   const host = structuredClone(DEFAULT_HOST_CONFIGURATION);
   configure?.(host);
   await applyHostConfiguration(JSON.stringify(host), env);
-  const controller = new AbortController();
-  let ready!: () => void;
-  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
-  const daemon = runForegroundDaemon({
-    env,
-    stopSignal: controller.signal,
-    onReady: ready,
-  });
-  await readyPromise;
+  let controller: AbortController;
+  let daemon: Promise<void>;
+  const start = async (): Promise<void> => {
+    controller = new AbortController();
+    let ready!: () => void;
+    const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+    daemon = runForegroundDaemon({
+      env,
+      stopSignal: controller.signal,
+      onReady: ready,
+    });
+    await readyPromise;
+  };
+  await start();
   return {
     root,
     env,
+    restart: async (configureRestart) => {
+      controller.abort();
+      await daemon;
+      const restartedHost = structuredClone(DEFAULT_HOST_CONFIGURATION);
+      configureRestart?.(restartedHost);
+      await applyHostConfiguration(JSON.stringify(restartedHost), env);
+      await start();
+    },
     stop: async () => {
       controller.abort();
       await daemon;
@@ -191,8 +208,10 @@ test("packaged Quick Run launcher rejects unsupported fields and forwards direct
 test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, keys, limits, Labels, and Idempotency", async (t) => {
   const current = await installation();
   t.after(current.stop);
+  const acceptedJobIds = new Set<string>();
   const firstIntent = intent(current.root, { label: "First Quick Run" });
   const first = await submitQuickRun(current.env, firstIntent);
+  acceptedJobIds.add(first.job.jobId);
   assert.equal(first.provisioning.created, true);
   assert.equal(first.provisioning.enabled, true);
   assert.equal(first.definition.status, "enabled");
@@ -207,7 +226,9 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
   assert.equal(replay.job.jobId, first.job.jobId);
   assert.equal(replay.definition.definitionId, first.definition.definitionId);
 
+  await current.restart();
   const restart = await submitQuickRun(current.env, intent(current.root));
+  acceptedJobIds.add(restart.job.jobId);
   assert.equal(restart.definition.definitionId, first.definition.definitionId);
   assert.notEqual(restart.job.jobId, first.job.jobId);
 
@@ -225,6 +246,7 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
     },
   });
   const reconciled = await submitQuickRun(current.env, intent(current.root));
+  acceptedJobIds.add(reconciled.job.jobId);
   assert.equal(
     reconciled.definition.definitionId,
     first.definition.definitionId,
@@ -239,6 +261,7 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
     current.env,
     intent(current.root, { concurrencyKey: "database" }),
   );
+  acceptedJobIds.add(keyed.job.jobId);
   assert.notEqual(keyed.definition.definitionId, first.definition.definitionId);
   assert.equal(keyed.definition.concurrencyKey, "database");
 
@@ -259,6 +282,7 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
     },
   });
   const replacement = await submitQuickRun(current.env, intent(current.root));
+  acceptedJobIds.add(replacement.job.jobId);
   assert.notEqual(
     replacement.definition.definitionId,
     first.definition.definitionId,
@@ -278,6 +302,7 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
     replacement.definition.definitionId,
   );
   const afterArchive = await submitQuickRun(current.env, intent(current.root));
+  acceptedJobIds.add(afterArchive.job.jobId);
   assert.notEqual(
     afterArchive.definition.definitionId,
     replacement.definition.definitionId,
@@ -291,7 +316,9 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
     ).status,
     "archived",
   );
-  await waitForTerminal(current.env, first.job.jobId);
+  for (const jobId of acceptedJobIds) {
+    await waitForTerminal(current.env, jobId);
+  }
 });
 
 test("Quick Run fails closed for observed duplicates and permits one selected late-race interaction before later refusal", async (t) => {
@@ -342,6 +369,30 @@ test("Quick Run fails closed for observed duplicates and permits one selected la
       error.diagnostic.code === "QUICK_RUN_MANAGED_DEFINITION_AMBIGUOUS" &&
       /archive all but one/u.test(error.diagnostic.nextAction),
   );
+});
+
+test("Quick Run refuses enabled managed Definitions after loaded Host ceilings drift lower", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  const accepted = await submitQuickRun(current.env, intent(current.root));
+  await waitForTerminal(current.env, accepted.job.jobId);
+  const before = await requestQueueJobList(current.env, 100);
+
+  await current.restart((configuration) => {
+    (
+      configuration.resources as { attemptOutputBytes: number }
+    ).attemptOutputBytes = 1024;
+  });
+  await assert.rejects(
+    submitQuickRun(current.env, intent(current.root)),
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "DEFINITION_NOT_READY" &&
+      error.diagnostic.readiness?.ready === false &&
+      error.diagnostic.evidence.status === "enabled",
+  );
+  const after = await requestQueueJobList(current.env, 100);
+  assert.equal(after.jobs.length, before.jobs.length);
 });
 
 test("Quick Run preserves existing readiness failure and creates no Job under lower Host ceilings", async (t) => {
