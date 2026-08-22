@@ -255,6 +255,7 @@ ${marker}`,
   const interactionIds = [
     "d8f783af-2f3c-4ddf-975c-8d18402ea377",
     "e9f783af-2f3c-4ddf-975c-8d18402ea388",
+    "f9f783af-2f3c-4ddf-975c-8d18402ea399",
   ];
   const context: Record<string, unknown> = {
     document: {
@@ -1328,6 +1329,17 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     "true",
   );
   assert.equal(
+    definitionBrowser.elements
+      .get("definition-editor-executable")
+      ?.attributes.get("aria-errormessage"),
+    "definition-editor-executable-error",
+  );
+  assert.match(
+    definitionBrowser.elements.get("definition-editor-executable-error")
+      ?.textContent ?? "",
+    /\/command\/executable.*Executable is missing/u,
+  );
+  assert.equal(
     definitionBrowser.elements.get("definition-apply-result")?.hidden,
     false,
   );
@@ -1345,6 +1357,54 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.equal(
     definitionBrowser.api.pendingApply()?.interactionId,
     "e9f783af-2f3c-4ddf-975c-8d18402ea388",
+  );
+
+  definitionBrowser.api.fillDefinitionEditor(editorDefinition);
+  let compatibilityPage = 0;
+  definitionBrowser.setFetch(async () => {
+    compatibilityPage += 1;
+    const first = compatibilityPage === 1;
+    return {
+      ok: false,
+      diagnostic: {
+        code: "SCHEDULE_INPUT_INCOMPATIBLE",
+        message: "Enabled Schedules are incompatible.",
+        evidence: {},
+        nextAction: "Correct every Trigger input path.",
+        protection: {
+          findings: [
+            {
+              code: first ? "FIRST_BLOCKER" : "SECOND_BLOCKER",
+              severity: "error",
+              message: first
+                ? "Recipient is required."
+                : "Subject is required.",
+              evidence: { path: first ? "/recipient" : "/subject" },
+              nextAction: "Revise the Trigger schema.",
+            },
+          ],
+          hasMore: first,
+          ...(first ? { nextCursor: "compatibility-page-2" } : {}),
+        },
+      },
+    };
+  });
+  await definitionBrowser.api.applyDefinition();
+  await definitionBrowser.api.applyDefinition("compatibility-page-2");
+  assert.equal(
+    definitionBrowser.elements.get("definition-apply-findings")?.children
+      .length,
+    2,
+  );
+  assert.match(
+    definitionBrowser.elements.get("definition-apply-evidence")?.textContent ??
+      "",
+    /FIRST_BLOCKER[\s\S]*SECOND_BLOCKER/u,
+  );
+  assert.match(
+    definitionBrowser.elements.get("definition-editor-schema-error")
+      ?.textContent ?? "",
+    /\/recipient[\s\S]*\/subject/u,
   );
 
   stream = await openDashboardStream(pageUrl, cookie);
@@ -3884,6 +3944,26 @@ test("Advanced Definition editor preserves apply convergence, immutable conflict
   assert.match(page.body, /role="alert"/u);
   assert.match(page.body, /aria-describedby/u);
   assert.doesNotMatch(page.body, /<label[^>]*>\s*Shell|name="environment"/iu);
+
+  const concurrentInteraction = "10101010-1010-4010-8010-101010101010";
+  const [concurrentFirst, concurrentSecond] = await Promise.all([
+    apply(concurrentInteraction, completeDocument),
+    apply(concurrentInteraction, completeDocument),
+  ]);
+  assert.equal(concurrentFirst.statusCode, 200, concurrentFirst.body);
+  assert.equal(concurrentSecond.statusCode, 200, concurrentSecond.body);
+  assert.equal(
+    (
+      JSON.parse(concurrentFirst.body) as {
+        apply: { definitionId: string };
+      }
+    ).apply.definitionId,
+    (
+      JSON.parse(concurrentSecond.body) as {
+        apply: { definitionId: string };
+      }
+    ).apply.definitionId,
+  );
 
   const createInteraction = "11111111-1111-4111-8111-111111111111";
   const createdResponse = await apply(createInteraction, completeDocument);

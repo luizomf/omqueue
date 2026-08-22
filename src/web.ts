@@ -1151,18 +1151,18 @@ const BROWSER_SCRIPT = `(() => {
   let selectedDefinitionInspection;
   let pendingDefinitionApply;
   const definitionFieldPaths = new Map([
-    ["/definitionId", "definition-editor-id"],
-    ["/baseRevision", "definition-editor-base"],
-    ["/command/executable", "definition-editor-executable"],
-    ["/command/arguments", "definition-editor-arguments"],
-    ["/command/workingDirectory", "definition-editor-working-directory"],
-    ["/triggerInputSchema", "definition-editor-schema"],
-    ["/resourceLimits/triggerInputBytes", "definition-editor-trigger-limit"],
-    ["/resourceLimits/attemptOutputBytes", "definition-editor-output-limit"],
-    ["/resourceLimits/resultArtifactBytes", "definition-editor-result-limit"],
-    ["/retryPolicy/maxAttempts", "definition-editor-max-attempts"],
-    ["/executionTimeoutMs", "definition-editor-timeout"],
-    ["/concurrencyKey", "definition-editor-concurrency"]
+    ["/definitionId", { fieldId: "definition-editor-id", errorId: "definition-editor-id-error" }],
+    ["/baseRevision", { fieldId: "definition-editor-base", errorId: "definition-editor-base-error" }],
+    ["/command/executable", { fieldId: "definition-editor-executable", errorId: "definition-editor-executable-error" }],
+    ["/command/arguments", { fieldId: "definition-editor-arguments", errorId: "definition-editor-arguments-error" }],
+    ["/command/workingDirectory", { fieldId: "definition-editor-working-directory", errorId: "definition-editor-working-directory-error" }],
+    ["/triggerInputSchema", { fieldId: "definition-editor-schema", errorId: "definition-editor-schema-error" }],
+    ["/resourceLimits/triggerInputBytes", { fieldId: "definition-editor-trigger-limit", errorId: "definition-editor-trigger-limit-error" }],
+    ["/resourceLimits/attemptOutputBytes", { fieldId: "definition-editor-output-limit", errorId: "definition-editor-output-limit-error" }],
+    ["/resourceLimits/resultArtifactBytes", { fieldId: "definition-editor-result-limit", errorId: "definition-editor-result-limit-error" }],
+    ["/retryPolicy/maxAttempts", { fieldId: "definition-editor-max-attempts", errorId: "definition-editor-max-attempts-error" }],
+    ["/executionTimeoutMs", { fieldId: "definition-editor-timeout", errorId: "definition-editor-timeout-error" }],
+    ["/concurrencyKey", { fieldId: "definition-editor-concurrency", errorId: "definition-editor-concurrency-error" }]
   ]);
   function definitionRow(definition) {
     const item = document.createElement("li");
@@ -1364,10 +1364,13 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
   function clearDefinitionFieldDiagnostics() {
-    for (const id of definitionFieldPaths.values()) {
-      const field = byId(id);
+    for (const mapping of definitionFieldPaths.values()) {
+      const field = byId(mapping.fieldId);
       field.removeAttribute("aria-invalid");
       field.removeAttribute("aria-errormessage");
+      const message = byId(mapping.errorId);
+      message.hidden = true;
+      message.textContent = "";
     }
   }
   function localDefinitionError(path, message) {
@@ -1418,28 +1421,48 @@ const BROWSER_SCRIPT = `(() => {
     if (diagnostic.evidence?.path) findings.unshift(diagnostic);
     return findings;
   }
-  function renderDefinitionApplyDiagnostic(error) {
+  function renderDefinitionApplyDiagnostic(error, requestedCursor) {
     clearDefinitionFieldDiagnostics();
     const diagnostic = error.diagnostic || localDefinitionError("/", "Definition apply is unavailable.").diagnostic;
-    const findings = diagnosticPaths(diagnostic);
-    for (const finding of findings) {
+    if (pendingDefinitionApply) {
+      pendingDefinitionApply.diagnosticPages.set(requestedCursor || "first", error);
+    }
+    const diagnosticPages = pendingDefinitionApply
+      ? [...pendingDefinitionApply.diagnosticPages.values()]
+      : [error];
+    const findingEntries = diagnosticPages.flatMap((page) => {
+      const sourceDiagnostic = page.diagnostic || localDefinitionError("/", "Definition apply is unavailable.").diagnostic;
+      return diagnosticPaths(sourceDiagnostic).map((finding) => ({ finding, sourceDiagnostic }));
+    });
+    const findings = findingEntries.map(({ finding }) => finding);
+    const fieldMessages = new Map();
+    for (const { finding, sourceDiagnostic } of findingEntries) {
       const path = String(finding.evidence?.path || "");
-      const mapping = [...definitionFieldPaths.entries()].find(([prefix]) => path === prefix || path.startsWith(prefix + "/")) ??
-        (diagnostic.protection?.findings.includes(finding)
-          ? ["/triggerInputSchema", "definition-editor-schema"]
-          : diagnostic.code === "DEFINITION_UPDATE_REJECTED"
-            ? ["/baseRevision", "definition-editor-base"]
+      const mappingEntry = [...definitionFieldPaths.entries()].find(([prefix]) => path === prefix || path.startsWith(prefix + "/")) ??
+        (sourceDiagnostic.protection?.findings.includes(finding)
+          ? ["/triggerInputSchema", definitionFieldPaths.get("/triggerInputSchema")]
+          : sourceDiagnostic.code === "DEFINITION_UPDATE_REJECTED"
+            ? ["/baseRevision", definitionFieldPaths.get("/baseRevision")]
             : undefined);
+      const mapping = mappingEntry?.[1];
       if (mapping) {
-        const field = byId(mapping[1]);
+        const field = byId(mapping.fieldId);
         field.setAttribute("aria-invalid", "true");
-        field.setAttribute("aria-errormessage", "definition-apply-error");
+        field.setAttribute("aria-errormessage", mapping.errorId);
+        const messages = fieldMessages.get(mapping.errorId) || [];
+        messages.push((path || mappingEntry[0]) + ": " + finding.message + " " + finding.nextAction);
+        fieldMessages.set(mapping.errorId, messages);
       }
+    }
+    for (const [errorId, messages] of fieldMessages) {
+      const message = byId(errorId);
+      message.hidden = false;
+      message.textContent = messages.join(" ");
     }
     byId("definition-apply-error").hidden = false;
     byId("definition-apply-error").textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction;
     byId("definition-apply-findings").replaceChildren(...findings.map(findingRow));
-    byId("definition-apply-evidence").textContent = JSON.stringify(error, null, 2);
+    byId("definition-apply-evidence").textContent = JSON.stringify({ current: error, pages: diagnosticPages }, null, 2);
     const cursor = diagnostic.protection?.nextCursor;
     byId("definition-apply-next").hidden = !cursor;
     byId("definition-apply-next").disabled = !cursor;
@@ -1460,7 +1483,7 @@ const BROWSER_SCRIPT = `(() => {
     catch (error) { renderDefinitionApplyDiagnostic(error); return; }
     const serialized = JSON.stringify(definition);
     if (!pendingDefinitionApply || pendingDefinitionApply.serialized !== serialized) {
-      pendingDefinitionApply = { serialized, interactionId: crypto.randomUUID(), cursor: undefined };
+      pendingDefinitionApply = { serialized, interactionId: crypto.randomUUID(), cursor: undefined, diagnosticPages: new Map() };
     }
     form.setAttribute("aria-busy", "true");
     submit.disabled = true;
@@ -1494,7 +1517,7 @@ const BROWSER_SCRIPT = `(() => {
       await loadDefinitions();
       await loadDefinition(body.apply.definitionId, body.apply.revision);
     } catch (error) {
-      renderDefinitionApplyDiagnostic(error);
+      renderDefinitionApplyDiagnostic(error, cursor);
     } finally {
       form.removeAttribute("aria-busy");
       submit.disabled = false;
@@ -1787,6 +1810,7 @@ class RecoveryInteractions {
 interface DefinitionApplyInteraction {
   readonly documentHash: string;
   result?: DefinitionApplyResult;
+  pending?: Promise<DefinitionApplyResult>;
 }
 
 class DefinitionApplyInteractions {
@@ -2510,26 +2534,26 @@ function pageDocument(
         <form id="definition-editor" class="panel definition-editor" aria-labelledby="definition-editor-heading" novalidate hidden>
           <header class="detail-heading"><div><p class="eyebrow">Definition editor</p><h2 id="definition-editor-heading">Fixed execution contract</h2><p>Every supported apply field is explicit. This form never evaluates shell text, adds environment variables, or fetches external schemas.</p></div></header>
           <fieldset class="editor-section"><legend>Immutable revision target</legend><div class="editor-fields">
-            <div class="field"><label for="definition-editor-id">Stable Definition identity <span aria-hidden="true">(optional for creation)</span></label><input id="definition-editor-id" autocomplete="off" aria-describedby="definition-editor-id-help"><p id="definition-editor-id-help" class="field-help">Leave both identity fields empty to create one disabled identity. Existing Definitions require the complete identity.</p></div>
-            <div class="field"><label for="definition-editor-base">Base revision <span aria-hidden="true">(required for revision)</span></label><input id="definition-editor-base" type="number" min="1" step="1" inputmode="numeric" aria-describedby="definition-editor-base-help"><p id="definition-editor-base-help" class="field-help">Use the current immutable revision. A stale different update is rejected without automatic rebase.</p></div>
+            <div class="field"><label for="definition-editor-id">Stable Definition identity <span aria-hidden="true">(optional for creation)</span></label><input id="definition-editor-id" autocomplete="off" aria-describedby="definition-editor-id-help"><p id="definition-editor-id-help" class="field-help">Leave both identity fields empty to create one disabled identity. Existing Definitions require the complete identity.</p><p id="definition-editor-id-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-base">Base revision <span aria-hidden="true">(required for revision)</span></label><input id="definition-editor-base" type="number" min="1" step="1" inputmode="numeric" aria-describedby="definition-editor-base-help"><p id="definition-editor-base-help" class="field-help">Use the current immutable revision. A stale different update is rejected without automatic rebase.</p><p id="definition-editor-base-error" class="field-help" data-tone="danger" hidden></p></div>
           </div></fieldset>
           <fieldset class="editor-section"><legend>Executable purpose</legend><div class="editor-fields">
-            <div class="field field--wide"><label for="definition-editor-executable">Executable</label><input id="definition-editor-executable" autocomplete="off" spellcheck="false" placeholder="/usr/bin/example or @tools/bin/example" aria-describedby="definition-editor-executable-help"><p id="definition-editor-executable-help" class="field-help">One executable path or Path-root reference—not shell command text.</p></div>
-            <div class="field field--wide"><label for="definition-editor-arguments">Literal argument vector</label><textarea id="definition-editor-arguments" spellcheck="false" aria-describedby="definition-editor-arguments-help">[]</textarea><p id="definition-editor-arguments-help" class="field-help">JSON array syntax, for example <code>["--mode", "batch"]</code>. Each item is passed literally.</p></div>
-            <div class="field field--wide"><label for="definition-editor-working-directory">Working directory</label><input id="definition-editor-working-directory" autocomplete="off" spellcheck="false" placeholder="/srv/example or @work/example" aria-describedby="definition-editor-working-directory-help"><p id="definition-editor-working-directory-help" class="field-help">A direct path or Path-root reference. It is a portability alias, not containment.</p></div>
+            <div class="field field--wide"><label for="definition-editor-executable">Executable</label><input id="definition-editor-executable" autocomplete="off" spellcheck="false" placeholder="/usr/bin/example or @tools/bin/example" aria-describedby="definition-editor-executable-help"><p id="definition-editor-executable-help" class="field-help">One executable path or Path-root reference—not shell command text.</p><p id="definition-editor-executable-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field field--wide"><label for="definition-editor-arguments">Literal argument vector</label><textarea id="definition-editor-arguments" spellcheck="false" aria-describedby="definition-editor-arguments-help">[]</textarea><p id="definition-editor-arguments-help" class="field-help">JSON array syntax, for example <code>["--mode", "batch"]</code>. Each item is passed literally.</p><p id="definition-editor-arguments-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field field--wide"><label for="definition-editor-working-directory">Working directory</label><input id="definition-editor-working-directory" autocomplete="off" spellcheck="false" placeholder="/srv/example or @work/example" aria-describedby="definition-editor-working-directory-help"><p id="definition-editor-working-directory-help" class="field-help">A direct path or Path-root reference. It is a portability alias, not containment.</p><p id="definition-editor-working-directory-error" class="field-help" data-tone="danger" hidden></p></div>
           </div></fieldset>
           <fieldset class="editor-section"><legend>Trigger input contract</legend><div class="editor-fields">
-            <div class="field field--wide"><label for="definition-editor-schema">Self-contained Trigger input schema</label><textarea id="definition-editor-schema" spellcheck="false" aria-describedby="definition-editor-schema-help">true</textarea><p id="definition-editor-schema-help" class="field-help">JSON Schema Draft 2020-12. Only internal references beginning with <code>#</code> are supported; input is never coerced or defaulted.</p></div>
+            <div class="field field--wide"><label for="definition-editor-schema">Self-contained Trigger input schema</label><textarea id="definition-editor-schema" spellcheck="false" aria-describedby="definition-editor-schema-help">true</textarea><p id="definition-editor-schema-help" class="field-help">JSON Schema Draft 2020-12. Only internal references beginning with <code>#</code> are supported; input is never coerced or defaulted.</p><p id="definition-editor-schema-error" class="field-help" data-tone="danger" hidden></p></div>
           </div></fieldset>
           <fieldset class="editor-section"><legend>Resource limits</legend><div class="editor-fields">
-            <div class="field"><label for="definition-editor-trigger-limit">Trigger input bytes</label><input id="definition-editor-trigger-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Must not exceed the loaded Host ceiling.</p></div>
-            <div class="field"><label for="definition-editor-output-limit">Combined Attempt Output bytes</label><input id="definition-editor-output-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Combined stdout and stderr ceiling per Attempt.</p></div>
-            <div class="field"><label for="definition-editor-result-limit">Result artifact bytes</label><input id="definition-editor-result-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Maximum optional opaque Result artifact size.</p></div>
+            <div class="field"><label for="definition-editor-trigger-limit">Trigger input bytes</label><input id="definition-editor-trigger-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Must not exceed the loaded Host ceiling.</p><p id="definition-editor-trigger-limit-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-output-limit">Combined Attempt Output bytes</label><input id="definition-editor-output-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Combined stdout and stderr ceiling per Attempt.</p><p id="definition-editor-output-limit-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-result-limit">Result artifact bytes</label><input id="definition-editor-result-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Maximum optional opaque Result artifact size.</p><p id="definition-editor-result-limit-error" class="field-help" data-tone="danger" hidden></p></div>
           </div></fieldset>
           <fieldset class="editor-section"><legend>Retry and execution controls</legend><div class="editor-fields">
-            <div class="field"><label for="definition-editor-max-attempts">Maximum automatic Attempts</label><input id="definition-editor-max-attempts" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Use <code>1</code> to disable automatic Retry.</p></div>
-            <div class="field"><label for="definition-editor-timeout">Execution timeout milliseconds <span aria-hidden="true">(optional)</span></label><input id="definition-editor-timeout" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Leave empty for no Execution timeout.</p></div>
-            <div class="field field--wide"><label for="definition-editor-concurrency">Literal Concurrency key <span aria-hidden="true">(optional)</span></label><input id="definition-editor-concurrency" autocomplete="off" aria-describedby="definition-editor-concurrency-help"><p id="definition-editor-concurrency-help" class="field-help">One fixed resource identity. Leave empty for no Concurrency key.</p></div>
+            <div class="field"><label for="definition-editor-max-attempts">Maximum automatic Attempts</label><input id="definition-editor-max-attempts" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Use <code>1</code> to disable automatic Retry.</p><p id="definition-editor-max-attempts-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-timeout">Execution timeout milliseconds <span aria-hidden="true">(optional)</span></label><input id="definition-editor-timeout" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Leave empty for no Execution timeout.</p><p id="definition-editor-timeout-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field field--wide"><label for="definition-editor-concurrency">Literal Concurrency key <span aria-hidden="true">(optional)</span></label><input id="definition-editor-concurrency" autocomplete="off" aria-describedby="definition-editor-concurrency-help"><p id="definition-editor-concurrency-help" class="field-help">One fixed resource identity. Leave empty for no Concurrency key.</p><p id="definition-editor-concurrency-error" class="field-help" data-tone="danger" hidden></p></div>
           </div></fieldset>
           <p><strong>Apply never executes work or changes Definition lifecycle.</strong> A host-unready new or disabled revision may be staged, except above-ceiling limits. Enabled updates must remain ready and compatible with every enabled Schedule before mutation.</p>
           <div class="actions"><button id="definition-apply-submit" class="button" type="submit">Apply Definition</button><button id="definition-apply-next" class="button button--quiet" type="button" hidden>Next compatibility blockers</button></div>
@@ -3502,20 +3526,32 @@ async function handleDefinitionApplyIntent(
   }
 
   try {
-    const cachedCreation =
-      intent.definition.definitionId === undefined
-        ? interaction.result
-        : undefined;
-    const apply =
-      cachedCreation ??
-      (await requestQueueDefinitionApply(
+    let apply: DefinitionApplyResult;
+    if (intent.definition.definitionId === undefined) {
+      if (interaction.result !== undefined) {
+        apply = interaction.result;
+      } else {
+        interaction.pending ??= requestQueueDefinitionApply(
+          env,
+          intent.definition,
+          DEFINITION_APPLY_DIAGNOSTIC_LIMIT,
+          intent.cursor,
+        );
+        try {
+          apply = await interaction.pending;
+          interaction.result = apply;
+        } finally {
+          delete interaction.pending;
+        }
+      }
+    } else {
+      apply = await requestQueueDefinitionApply(
         env,
         intent.definition,
         DEFINITION_APPLY_DIAGNOSTIC_LIMIT,
         intent.cursor,
-      ));
-    if (intent.definition.definitionId === undefined)
-      interaction.result = apply;
+      );
+    }
     send(
       request,
       response,
