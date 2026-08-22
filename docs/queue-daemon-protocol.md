@@ -426,8 +426,11 @@ refresh diagnostic is reported honestly.
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule lifecycle route beyond the editor's explicit post-apply enable sequence, Quick Run, standalone Output, or Startup-action route or form.
-The selected-Job Cancellation, recovery, and Output resources are narrowed task
+entries, locks, logs, or processes to reconstruct Queue state. It exposes only
+the selected identity-bound Schedule lifecycle route and the editor's explicit
+post-apply enable sequence described above; it has no Quick Run, standalone
+Output, or Startup-action route or form. The selected-Job Cancellation,
+recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
 observations use request-scoped disconnect handling and do not install another

@@ -1410,7 +1410,21 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-lifecycle-confirm").className = action === "archive" ? "button button--danger" : "button";
     byId("schedule-lifecycle-dialog").showModal();
   }
+  function clearScheduleLifecycleOutcome(message) {
+    const notice = byId("schedule-lifecycle-result");
+    notice.hidden = true;
+    notice.textContent = "";
+    byId("schedule-lifecycle-findings").replaceChildren();
+    byId("schedule-lifecycle-evidence").textContent = message;
+  }
   function renderScheduleLifecycleResult(result) {
+    if (!result.schedule) {
+      clearScheduleDetailEvidence("No authoritative selected Schedule evidence is available.");
+      const diagnostic = result.refreshDiagnostic || result.diagnostic;
+      byId("schedule-detail-title").textContent = "Selected Schedule evidence is unavailable";
+      byId("schedule-detail-summary").textContent = diagnostic.message;
+      byId("schedule-detail-action").textContent = diagnostic.nextAction;
+    }
     const findings = result.diagnostic?.validation?.findings || [];
     byId("schedule-lifecycle-findings").replaceChildren(...findings.map(findingRow));
     byId("schedule-lifecycle-evidence").textContent = JSON.stringify(result, null, 2);
@@ -1447,9 +1461,7 @@ const BROWSER_SCRIPT = `(() => {
       const result = await response.json();
       byId("schedule-lifecycle-dialog").close();
       renderScheduleLifecycleResult(result);
-      if (result.ok) {
-        void loadSchedules().then(() => loadSchedule(intent.scheduleId));
-      }
+      if (result.ok) void loadSchedules(undefined, true);
     } catch {
       byId("schedule-lifecycle-dialog").close();
       renderScheduleLifecycleResult({
@@ -1480,6 +1492,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-occurrence-empty").hidden = true;
     byId("schedule-occurrence-evidence").textContent = message;
     byId("schedule-detail-evidence").textContent = message;
+    clearScheduleLifecycleOutcome(message);
   }
   async function loadSchedule(scheduleId, button) {
     const requestSequence = ++scheduleInspectionRequestSequence;
@@ -1511,9 +1524,9 @@ const BROWSER_SCRIPT = `(() => {
       detail.removeAttribute("aria-busy");
     }
   }
-  async function loadSchedules(cursor) {
+  async function loadSchedules(cursor, preserveSelectedDetail = false) {
     const requestSequence = ++scheduleListRequestSequence;
-    scheduleInspectionRequestSequence += 1;
+    if (!preserveSelectedDetail) scheduleInspectionRequestSequence += 1;
     schedulesView.setAttribute("aria-busy", "true");
     byId("schedules-loading").hidden = false;
     byId("schedules-error").hidden = true;
@@ -1523,7 +1536,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedules-page-status").textContent = "Loading a bounded Schedule page";
     byId("schedules-page-evidence").textContent = "Loading current bounded Schedule evidence.";
     setTime("schedules-observed-at", "");
-    byId("schedule-detail").hidden = true;
+    if (!preserveSelectedDetail) byId("schedule-detail").hidden = true;
     const parameters = new URLSearchParams({ limit: "25" });
     const statuses = [...document.querySelectorAll('input[name="schedule-status"]:checked')].map((input) => input.value);
     const label = byId("schedule-label-filter").value;
