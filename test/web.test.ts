@@ -2268,7 +2268,16 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
   );
   assert.match(
     scheduleScript.body,
-    /schedule-edit-current["']\)\.hidden = schedule\.status === ["']completed["']/u,
+    /schedule\.status === ["']completed["'] \|\| schedule\.status === ["']archived["']/u,
+  );
+  assert.match(
+    scheduleScript.body,
+    /diagnostic\.code === ["']SCHEDULE_UPDATE_REJECTED["'][\s\S]*schedule\/baseRevision/u,
+  );
+  assert.match(scheduleScript.body, /scheduleDefinitionRequestSequence/u);
+  assert.match(
+    scheduleScript.body,
+    /definition\.commandExecutable \+ ["'] · revision /u,
   );
 
   const definition = await requestQueueDefinitionApply(
@@ -2388,6 +2397,15 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
   const cronBody = JSON.parse((await post(cronIntent)).body) as {
     apply: { scheduleId: string; revision: number };
   };
+  const inspectedCron = await requestQueueScheduleInspect(
+    installation.env,
+    cronBody.apply.scheduleId,
+  );
+  assert.equal(
+    inspectedCron.cron,
+    "0,30 9,10,11,12,13,14,15,16,17 * * 1,2,3,4,5",
+  );
+  assert.equal(inspectedCron.timeZone, "America/New_York");
   const convergedIntent = {
     ...cronIntent,
     interactionId: "a0000000-0000-4000-8000-000000000104",
@@ -2415,6 +2433,19 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
     apply: { revision: number };
   };
   assert.equal(revised.apply.revision, 2);
+  const newer = await post({
+    ...revisionIntent,
+    interactionId: "a0000000-0000-4000-8000-000000000110",
+    schedule: {
+      ...revisionIntent.schedule,
+      baseRevision: revised.apply.revision,
+      label: "newer revision",
+    },
+  });
+  assert.equal(newer.statusCode, 200, newer.body);
+  const identifiedReplay = await post(revisionIntent);
+  assert.equal(identifiedReplay.statusCode, 409);
+  assert.match(identifiedReplay.body, /SCHEDULE_UPDATE_REJECTED/u);
   const stale = await post({
     ...convergedIntent,
     interactionId: "a0000000-0000-4000-8000-000000000106",
@@ -2429,7 +2460,7 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
         cronBody.apply.scheduleId,
       )
     ).revision,
-    2,
+    3,
   );
 
   const partialIntent = {
@@ -2459,6 +2490,27 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
       )
     ).revision,
     1,
+  );
+
+  const oversized = JSON.parse(
+    (
+      await post({
+        ...partialIntent,
+        interactionId: "a0000000-0000-4000-8000-000000000111",
+        schedule: schedule(
+          { mode: "cron", cron: "20 8 * * *" },
+          JSON.stringify({ subject: "x".repeat(1_100) }),
+        ),
+      })
+    ).body,
+  ) as {
+    outcome: string;
+    enableDiagnostic: { code: string };
+  };
+  assert.equal(oversized.outcome, "partial_success");
+  assert.equal(
+    oversized.enableDiagnostic.code,
+    "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
   );
 
   const changedReplay = await post({ ...partialIntent, enable: false });

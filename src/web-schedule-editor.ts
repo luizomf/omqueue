@@ -236,7 +236,11 @@ function resolveIntent(
         "Use a smaller positive relative delay.",
       );
     }
-    at = new Date(Math.ceil(target / 60_000) * 60_000).toISOString();
+    const nextWholeMinute =
+      Math.floor(now.getTime() / 60_000) * 60_000 + 60_000;
+    at = new Date(
+      Math.max(Math.ceil(target / 60_000) * 60_000, nextWholeMinute),
+    ).toISOString();
     relativeConversion = {
       delay: timing.delay,
       unit: timing.unit,

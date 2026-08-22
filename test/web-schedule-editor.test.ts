@@ -38,6 +38,27 @@ test("Schedule editor converts a strict relative delay upward once and preserves
   assert.equal(first.document.timeZone, "America/New_York");
 });
 
+test("Schedule editor keeps every accepted positive delay in a future whole minute", () => {
+  const interaction = new WebScheduleInteractions(
+    10,
+    () => new Date("2028-03-12T07:00:00.000Z"),
+  ).bind(
+    parseWebScheduleApplyIntent({
+      ...relativeIntent(),
+      schedule: {
+        ...relativeIntent().schedule,
+        timing: {
+          mode: "relative",
+          delay: "0.000000000000000000001",
+          unit: "minutes",
+        },
+      },
+    }),
+  );
+
+  assert.equal(interaction.document.at, "2028-03-12T07:01:00.000Z");
+});
+
 test("Schedule editor rejects unknown shapes, natural language, invalid zones, and changed interaction replay", () => {
   assert.throws(
     () =>

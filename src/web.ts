@@ -22,6 +22,7 @@ import type {
   DefinitionDisableResult,
   DefinitionEnableResult,
   DefinitionRestoreResult,
+  ScheduleApplyResult,
 } from "./definition-store.js";
 import {
   openQueueEventWatch,
@@ -1333,7 +1334,8 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-occurrence-empty").hidden = schedule.completion !== null;
     byId("schedule-occurrence-evidence").textContent = JSON.stringify(schedule.completion, null, 2);
     byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
-    byId("schedule-edit-current").hidden = schedule.status === "completed";
+    byId("schedule-edit-current").hidden =
+      schedule.status === "completed" || schedule.status === "archived";
   }
   function clearScheduleDetailEvidence(message) {
     selectedScheduleInspection = undefined;
@@ -1444,6 +1446,7 @@ const BROWSER_SCRIPT = `(() => {
   function clearScheduleEditorErrors() {
     for (const id of ["schedule-editor-id", "schedule-editor-base", "schedule-editor-label", "schedule-editor-definition", "schedule-editor-input", "schedule-editor-zone", "schedule-editor-at", "schedule-editor-delay", "schedule-editor-cron"]) {
       byId(id).removeAttribute("aria-invalid");
+      byId(id).removeAttribute("aria-errormessage");
     }
     document.querySelectorAll("[data-schedule-editor-error]").forEach((element) => { element.hidden = true; element.textContent = ""; });
   }
@@ -1466,10 +1469,13 @@ const BROWSER_SCRIPT = `(() => {
     const findings = diagnostic.validation?.findings || [];
     const paths = findings.length
       ? findings.map((finding) => String(finding.evidence?.path || "/triggerInput"))
-      : [String(diagnostic.evidence?.path || "/")];
+      : [diagnostic.code === "SCHEDULE_UPDATE_REJECTED" || diagnostic.evidence?.baseRevision !== undefined
+          ? "/schedule/baseRevision"
+          : String(diagnostic.evidence?.path || "/")];
     for (const path of paths) {
       const field = scheduleEditorErrorField(path);
       byId("schedule-editor-" + field).setAttribute("aria-invalid", "true");
+      byId("schedule-editor-" + field).setAttribute("aria-errormessage", "schedule-editor-" + field + "-error");
       const error = byId("schedule-editor-" + field + "-error");
       error.hidden = false;
       error.textContent = path + ": " + diagnostic.message + " " + diagnostic.nextAction;
@@ -1483,18 +1489,27 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-editor-cron-fields").hidden = mode !== "cron";
   }
   let scheduleDefinitionCursor;
+  let scheduleDefinitionRequestSequence = 0;
   async function loadScheduleEditorDefinitions(preferredDefinitionId, cursor) {
+    const requestSequence = ++scheduleDefinitionRequestSequence;
+    const select = byId("schedule-editor-definition");
+    const current = preferredDefinitionId || select.value;
+    select.disabled = true;
+    if (!cursor) {
+      select.replaceChildren();
+      byId("schedule-editor-definition-empty").hidden = false;
+      byId("schedule-editor-definition-empty").textContent = "Loading enabled Definitions.";
+      byId("schedule-editor-definitions-next").hidden = true;
+    }
     try {
       const parameters = new URLSearchParams({ limit: "100" });
       if (cursor) parameters.set("cursor", cursor);
       const body = await fetchJson("run-definitions-data?" + parameters.toString());
-      const select = byId("schedule-editor-definition");
-      const current = preferredDefinitionId || select.value;
-      if (!cursor) select.replaceChildren();
+      if (requestSequence !== scheduleDefinitionRequestSequence) return;
       for (const definition of body.page.definitions) {
         const option = document.createElement("option");
         option.value = definition.definitionId;
-        option.textContent = definition.executable + " · revision " + definition.currentRevision + " · " + definition.definitionId;
+        option.textContent = definition.commandExecutable + " · revision " + definition.currentRevision + " · " + definition.definitionId;
         select.append(option);
       }
       if (current && ![...select.children].some((option) => option.value === current)) {
@@ -1509,6 +1524,11 @@ const BROWSER_SCRIPT = `(() => {
       byId("schedule-editor-definitions-next").hidden = !body.page.hasMore;
       byId("schedule-editor-definition-empty").hidden = select.children.length !== 0;
     } catch (error) {
+      if (requestSequence !== scheduleDefinitionRequestSequence) return;
+      select.replaceChildren();
+      select.disabled = true;
+      scheduleDefinitionCursor = undefined;
+      byId("schedule-editor-definitions-next").hidden = true;
       byId("schedule-editor-definition-empty").hidden = false;
       byId("schedule-editor-definition-empty").textContent = "Enabled Definitions are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Retry this page.");
     }
@@ -1566,6 +1586,8 @@ const BROWSER_SCRIPT = `(() => {
         showScheduleEditorDiagnostic(body);
         byId("schedule-editor-result").dataset.tone = "warning";
         byId("schedule-editor-result").textContent = "Schedule was durably applied but could not be enabled. It remains " + body.durableSchedule.status + " as " + body.durableSchedule.scheduleId + " at revision " + body.durableSchedule.revision + ". " + body.enableDiagnostic.nextAction;
+        void loadSchedules();
+        void loadSchedule(body.apply.scheduleId);
       } else {
         byId("schedule-editor-result").dataset.tone = "success";
         const conversion = body.relativeConversion ? " Relative delay rounded upward to " + body.relativeConversion.convertedAt + "." : "";
@@ -1573,6 +1595,7 @@ const BROWSER_SCRIPT = `(() => {
           ? "Schedule applied and separately enabled for future Occurrences." + conversion
           : "Schedule applied durably and is " + body.apply.status + "." + (body.apply.status === "disabled" ? " Enable future Occurrences separately when ready." : "") + conversion;
         void loadSchedules();
+        void loadSchedule(body.apply.scheduleId);
       }
       byId("schedule-editor-result").hidden = false;
       byId("schedule-editor-result").focus();
@@ -5276,18 +5299,31 @@ async function handleScheduleApplyIntent(
   }
 
   try {
-    if (interaction.apply === undefined) {
+    let apply: ScheduleApplyResult;
+    if (interaction.document.scheduleId === undefined) {
+      if (interaction.apply === undefined) {
+        interaction.applyPending ??= requestQueueScheduleApply(
+          env,
+          interaction.document,
+        );
+        try {
+          interaction.apply = await interaction.applyPending;
+        } finally {
+          delete interaction.applyPending;
+        }
+      }
+      apply = interaction.apply;
+    } else {
       interaction.applyPending ??= requestQueueScheduleApply(
         env,
         interaction.document,
       );
       try {
-        interaction.apply = await interaction.applyPending;
+        apply = await interaction.applyPending;
       } finally {
         delete interaction.applyPending;
       }
     }
-    const apply = interaction.apply;
     if (!interaction.enable) {
       send(
         request,
