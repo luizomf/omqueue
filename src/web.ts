@@ -22,6 +22,7 @@ import type {
   DefinitionDisableResult,
   DefinitionEnableResult,
   DefinitionRestoreResult,
+  ScheduleApplyResult,
 } from "./definition-store.js";
 import {
   openQueueEventWatch,
@@ -42,6 +43,8 @@ import {
   requestQueueJobInspect,
   requestQueueJobList,
   requestQueueJobRetry,
+  requestQueueScheduleApply,
+  requestQueueScheduleEnable,
   requestQueueScheduleInspect,
   requestQueueScheduleList,
   requestQueueStatus,
@@ -62,6 +65,10 @@ import {
   type JobInspection,
   type JobState,
 } from "./trigger.js";
+import {
+  parseWebScheduleApplyIntent,
+  WebScheduleInteractions,
+} from "./web-schedule-editor.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
@@ -81,6 +88,7 @@ const MAX_RECOVERY_INTERACTIONS = 1_024;
 const MAX_DEFINITION_APPLY_INTERACTIONS = 1_024;
 const MAX_DEFINITION_LIFECYCLE_INTERACTIONS = 1_024;
 const MAX_TRIGGER_INTERACTIONS = 1_024;
+const MAX_SCHEDULE_APPLY_INTERACTIONS = 1_024;
 const TRIGGER_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
@@ -254,12 +262,15 @@ p { max-width: 68ch; }
 .field { display: grid; gap: 0.35rem; min-width: 0; }
 .field label, .filter-legend { font-size: 0.85rem; font-weight: 750; color: #dce6f7; }
 .field input,
-.field textarea {
+.field textarea,
+.field select {
   width: 100%; min-height: 2.65rem; padding: 0.55rem 0.65rem;
   border: 1px solid #53627d; border-radius: 0.45rem; background: #090e1a; color: #f4f7fc;
   font: inherit;
 }
 .field textarea { min-height: 7rem; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.field .actions > input { flex: 1 1 10rem; width: auto; }
+.field .actions > select { flex: 0 1 9rem; }
 .field-help { margin: 0; color: #aab7cc; font-size: 0.82rem; }
 .field [aria-invalid="true"] { border-color: #ff7b72; box-shadow: 0 0 0 1px #ff7b72; }
 .definition-editor { margin-block: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
@@ -1300,6 +1311,7 @@ const BROWSER_SCRIPT = `(() => {
   let scheduleInspectionRequestSequence = 0;
   function renderScheduleDetail(body) {
     const schedule = body.inspection;
+    selectedScheduleInspection = schedule;
     byId("schedule-detail-title").textContent = schedule.label === undefined ? "(unnamed)" : schedule.label;
     byId("schedule-detail-summary").textContent = schedule.status + " · " + scheduleTiming(schedule) + " · " + schedule.timeZone;
     byId("schedule-detail-action").textContent = scheduleAction(schedule);
@@ -1322,8 +1334,12 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-occurrence-empty").hidden = schedule.completion !== null;
     byId("schedule-occurrence-evidence").textContent = JSON.stringify(schedule.completion, null, 2);
     byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
+    byId("schedule-edit-current").hidden =
+      schedule.status === "completed" || schedule.status === "archived";
   }
   function clearScheduleDetailEvidence(message) {
+    selectedScheduleInspection = undefined;
+    byId("schedule-edit-current").hidden = true;
     setTime("schedule-detail-observed-at", "");
     byId("schedule-overview").replaceChildren();
     byId("schedule-trigger-input").textContent = message;
@@ -1404,6 +1420,192 @@ const BROWSER_SCRIPT = `(() => {
         byId("schedules-loading").hidden = true;
         schedulesView.removeAttribute("aria-busy");
       }
+    }
+  }
+
+  let pendingScheduleApply;
+  let selectedScheduleInspection;
+  function scheduleEditorValues() {
+    const mode = byId("schedule-editor-mode").value;
+    const schedule = {
+      ...(byId("schedule-editor-id").value === "" ? {} : { scheduleId: byId("schedule-editor-id").value }),
+      ...(byId("schedule-editor-base").value === "" ? {} : { baseRevision: Number(byId("schedule-editor-base").value) }),
+      ...(byId("schedule-editor-label").value === "" ? {} : { label: byId("schedule-editor-label").value }),
+      definitionId: byId("schedule-editor-definition").value,
+      inputDocument: byId("schedule-editor-input").value,
+      timeZone: byId("schedule-editor-zone").value,
+      latePolicy: byId("schedule-editor-late-policy").value,
+      timing: mode === "at"
+        ? { mode, at: byId("schedule-editor-at").value }
+        : mode === "relative"
+          ? { mode, delay: byId("schedule-editor-delay").value, unit: byId("schedule-editor-delay-unit").value }
+          : { mode, cron: byId("schedule-editor-cron").value }
+    };
+    return { enable: byId("schedule-editor-enable").checked, schedule };
+  }
+  function clearScheduleEditorErrors() {
+    for (const id of ["schedule-editor-id", "schedule-editor-base", "schedule-editor-label", "schedule-editor-definition", "schedule-editor-input", "schedule-editor-zone", "schedule-editor-at", "schedule-editor-delay", "schedule-editor-cron"]) {
+      byId(id).removeAttribute("aria-invalid");
+      byId(id).removeAttribute("aria-errormessage");
+    }
+    document.querySelectorAll("[data-schedule-editor-error]").forEach((element) => { element.hidden = true; element.textContent = ""; });
+  }
+  function scheduleEditorErrorField(path) {
+    if (path.includes("label")) return "label";
+    if (path.includes("definitionId")) return "definition";
+    if (path.includes("triggerInput") || path.includes("inputDocument")) return "input";
+    if (path.includes("timeZone")) return "zone";
+    if (path.includes("baseRevision")) return "base";
+    if (path.includes("scheduleId")) return "id";
+    if (path.includes("cron")) return "cron";
+    if (path.includes("delay")) return "delay";
+    if (path.includes("at")) return "at";
+    return "input";
+  }
+  function showScheduleEditorDiagnostic(body) {
+    clearScheduleEditorErrors();
+    const diagnostic = body.diagnostic || body.enableDiagnostic;
+    if (!diagnostic) return;
+    const findings = diagnostic.validation?.findings || [];
+    const paths = findings.length
+      ? findings.map((finding) => String(finding.evidence?.path || "/triggerInput"))
+      : [diagnostic.code === "SCHEDULE_UPDATE_REJECTED" || diagnostic.evidence?.baseRevision !== undefined
+          ? "/schedule/baseRevision"
+          : String(diagnostic.evidence?.path || "/")];
+    for (const path of paths) {
+      const field = scheduleEditorErrorField(path);
+      byId("schedule-editor-" + field).setAttribute("aria-invalid", "true");
+      byId("schedule-editor-" + field).setAttribute("aria-errormessage", "schedule-editor-" + field + "-error");
+      const error = byId("schedule-editor-" + field + "-error");
+      error.hidden = false;
+      error.textContent = path + ": " + diagnostic.message + " " + diagnostic.nextAction;
+    }
+    byId("schedule-editor-findings").replaceChildren(...findings.map(findingRow));
+  }
+  function updateScheduleTimingFields() {
+    const mode = byId("schedule-editor-mode").value;
+    byId("schedule-editor-at-fields").hidden = mode !== "at";
+    byId("schedule-editor-relative-fields").hidden = mode !== "relative";
+    byId("schedule-editor-cron-fields").hidden = mode !== "cron";
+  }
+  let scheduleDefinitionCursor;
+  let scheduleDefinitionRequestSequence = 0;
+  async function loadScheduleEditorDefinitions(preferredDefinitionId, cursor) {
+    const requestSequence = ++scheduleDefinitionRequestSequence;
+    const select = byId("schedule-editor-definition");
+    const current = preferredDefinitionId || select.value;
+    select.disabled = true;
+    if (!cursor) {
+      select.replaceChildren();
+      byId("schedule-editor-definition-empty").hidden = false;
+      byId("schedule-editor-definition-empty").textContent = "Loading enabled Definitions.";
+      byId("schedule-editor-definitions-next").hidden = true;
+    }
+    try {
+      const parameters = new URLSearchParams({ limit: "100" });
+      if (cursor) parameters.set("cursor", cursor);
+      const body = await fetchJson("run-definitions-data?" + parameters.toString());
+      if (requestSequence !== scheduleDefinitionRequestSequence) return;
+      for (const definition of body.page.definitions) {
+        const option = document.createElement("option");
+        option.value = definition.definitionId;
+        option.textContent = definition.commandExecutable + " · revision " + definition.currentRevision + " · " + definition.definitionId;
+        select.append(option);
+      }
+      if (current && ![...select.children].some((option) => option.value === current)) {
+        const option = document.createElement("option");
+        option.value = current;
+        option.textContent = "Current Definition · " + current;
+        select.append(option);
+      }
+      if (current) select.value = current;
+      select.disabled = select.children.length === 0;
+      scheduleDefinitionCursor = body.page.nextCursor;
+      byId("schedule-editor-definitions-next").hidden = !body.page.hasMore;
+      byId("schedule-editor-definition-empty").hidden = select.children.length !== 0;
+    } catch (error) {
+      if (requestSequence !== scheduleDefinitionRequestSequence) return;
+      select.replaceChildren();
+      select.disabled = true;
+      scheduleDefinitionCursor = undefined;
+      byId("schedule-editor-definitions-next").hidden = true;
+      byId("schedule-editor-definition-empty").hidden = false;
+      byId("schedule-editor-definition-empty").textContent = "Enabled Definitions are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Retry this page.");
+    }
+  }
+  function openScheduleEditor(schedule) {
+    const editor = byId("schedule-editor");
+    editor.hidden = false;
+    byId("schedule-editor-heading").textContent = schedule ? "Revise this Schedule" : "Create a Schedule";
+    byId("schedule-editor-id").value = schedule?.scheduleId || "";
+    byId("schedule-editor-base").value = schedule ? String(schedule.currentRevision) : "";
+    byId("schedule-editor-label").value = schedule?.label || "";
+    byId("schedule-editor-definition").value = schedule?.definitionId || "";
+    byId("schedule-editor-input").value = schedule ? JSON.stringify(schedule.triggerInput, null, 2) : "{}";
+    byId("schedule-editor-zone").value = schedule?.timeZone || "UTC";
+    byId("schedule-editor-late-policy").value = schedule?.latePolicy || "skip";
+    byId("schedule-editor-mode").value = schedule?.cron ? "cron" : "at";
+    byId("schedule-editor-at").value = schedule?.at || "";
+    byId("schedule-editor-delay").value = "";
+    byId("schedule-editor-cron").value = schedule?.cron || "0 9 * * 1-5";
+    byId("schedule-editor-enable").checked = false;
+    pendingScheduleApply = undefined;
+    clearScheduleEditorErrors();
+    byId("schedule-editor-findings").replaceChildren();
+    byId("schedule-editor-result").hidden = true;
+    byId("schedule-editor-evidence").textContent = "No Schedule apply submitted yet.";
+    updateScheduleTimingFields();
+    void loadScheduleEditorDefinitions(schedule?.definitionId);
+    editor.scrollIntoView({ behavior: "smooth", block: "start" });
+    byId("schedule-editor-heading").focus?.();
+  }
+  async function applyScheduleFromEditor() {
+    clearScheduleEditorErrors();
+    const values = scheduleEditorValues();
+    const fingerprint = JSON.stringify(values);
+    if (!pendingScheduleApply || pendingScheduleApply.fingerprint !== fingerprint) {
+      pendingScheduleApply = { interactionId: crypto.randomUUID(), fingerprint };
+    }
+    const intent = { interactionId: pendingScheduleApply.interactionId, ...values };
+    const submit = byId("schedule-editor-submit");
+    submit.disabled = true;
+    submit.textContent = "Applying…";
+    try {
+      const response = await fetch("schedule-apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify(intent)
+      });
+      const body = await response.json();
+      byId("schedule-editor-evidence").textContent = JSON.stringify(body, null, 2);
+      if (!response.ok || body.ok !== true) {
+        showScheduleEditorDiagnostic(body);
+        byId("schedule-editor-result").dataset.tone = "danger";
+        byId("schedule-editor-result").textContent = body.diagnostic ? body.diagnostic.message + " " + body.diagnostic.nextAction : "Schedule apply was rejected; your input is preserved.";
+      } else if (body.outcome === "partial_success") {
+        showScheduleEditorDiagnostic(body);
+        byId("schedule-editor-result").dataset.tone = "warning";
+        byId("schedule-editor-result").textContent = "Schedule was durably applied but could not be enabled. It remains " + body.durableSchedule.status + " as " + body.durableSchedule.scheduleId + " at revision " + body.durableSchedule.revision + ". " + body.enableDiagnostic.nextAction;
+        void loadSchedules();
+        void loadSchedule(body.apply.scheduleId);
+      } else {
+        byId("schedule-editor-result").dataset.tone = "success";
+        const conversion = body.relativeConversion ? " Relative delay rounded upward to " + body.relativeConversion.convertedAt + "." : "";
+        byId("schedule-editor-result").textContent = body.outcome === "applied_and_enabled"
+          ? "Schedule applied and separately enabled for future Occurrences." + conversion
+          : "Schedule applied durably and is " + body.apply.status + "." + (body.apply.status === "disabled" ? " Enable future Occurrences separately when ready." : "") + conversion;
+        void loadSchedules();
+        void loadSchedule(body.apply.scheduleId);
+      }
+      byId("schedule-editor-result").hidden = false;
+      byId("schedule-editor-result").focus();
+    } catch {
+      byId("schedule-editor-result").hidden = false;
+      byId("schedule-editor-result").dataset.tone = "danger";
+      byId("schedule-editor-result").textContent = "Browser transport was interrupted. Retry unchanged to preserve this interaction and avoid duplicate Schedules or revisions.";
+    } finally {
+      submit.disabled = false;
+      submit.textContent = "Apply Schedule";
     }
   }
 
@@ -2263,6 +2465,18 @@ const BROWSER_SCRIPT = `(() => {
     const directJobId = new URLSearchParams(location.search).get("jobId");
     if (directJobId) void loadJob(directJobId);
   } else if (currentRoute === "schedules") {
+    byId("schedule-create").addEventListener("click", () => openScheduleEditor());
+    byId("schedule-edit-current").addEventListener("click", () => {
+      if (selectedScheduleInspection) openScheduleEditor(selectedScheduleInspection);
+    });
+    byId("schedule-editor-mode").addEventListener("change", updateScheduleTimingFields);
+    byId("schedule-editor-definitions-next").addEventListener("click", () => {
+      if (scheduleDefinitionCursor) void loadScheduleEditorDefinitions(undefined, scheduleDefinitionCursor);
+    });
+    byId("schedule-editor").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void applyScheduleFromEditor();
+    });
     byId("schedule-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadSchedules(); });
     byId("schedules-next").addEventListener("click", () => void loadSchedules(scheduleListCursor));
     byId("schedules-restart").addEventListener("click", () => void loadSchedules());
@@ -3325,11 +3539,37 @@ function pageDocument(
           <p class="freshness">Observed <time id="schedules-observed-at">No observation available</time></p>
         </header>
         <section class="status-panel" data-state="current" aria-labelledby="schedule-purpose">
-          <p class="status-label">Read-only Schedule administration</p>
-          <h2 id="schedule-purpose">Understand future work and completed one-time runs</h2>
-          <p class="summary">Schedule status controls future Occurrences only. A Job already accepted by the Queue keeps its immutable execution and requires separate Job administration.</p>
-          <p class="next-action"><strong>Next:</strong> Filter canonical summaries or inspect one complete stable identity.</p>
+          <p class="status-label">Schedule workbench</p>
+          <h2 id="schedule-purpose">Plan future work with exact timing</h2>
+          <p class="summary">Create or revise immutable Schedule content, then choose explicitly whether a separate enable action should allow future Occurrences. A Job already accepted by the Queue remains unchanged.</p>
+          <p class="next-action"><strong>Next:</strong> Create a Schedule, or inspect a current identity before revising it.</p>
+          <p><button id="schedule-create" class="button" type="button">Create a Schedule</button></p>
         </section>
+        <form id="schedule-editor" class="panel definition-editor" aria-labelledby="schedule-editor-heading" novalidate hidden>
+          <header class="detail-heading"><div><p class="eyebrow">Guided Schedule editor</p><h2 id="schedule-editor-heading" tabindex="-1">Create a Schedule</h2><p>Compose canonical timing and exact Definition Trigger input. Applying stores an immutable revision; it never runs work immediately.</p></div></header>
+          <fieldset class="editor-section"><legend>Immutable revision target</legend><div class="editor-fields">
+            <div class="field"><label for="schedule-editor-id">Stable Schedule identity <span aria-hidden="true">(optional for creation)</span></label><input id="schedule-editor-id" autocomplete="off" aria-describedby="schedule-editor-id-help"><p id="schedule-editor-id-help" class="field-help">Leave identity and base empty to create. Revision uses the complete selected identity.</p><p id="schedule-editor-id-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field"><label for="schedule-editor-base">Base revision <span aria-hidden="true">(required for revision)</span></label><input id="schedule-editor-base" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">A stale different revision is rejected without automatic rebase; your input remains here.</p><p id="schedule-editor-base-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+          </div></fieldset>
+          <fieldset class="editor-section"><legend>What should run</legend><div class="editor-fields">
+            <div class="field field--wide"><label for="schedule-editor-definition">Enabled Job Definition</label><select id="schedule-editor-definition" required disabled></select><p class="field-help">The complete stable Definition identity selects future work. Its fixed command is not editable here.</p><p id="schedule-editor-definition-empty" class="empty-state">Loading enabled Definitions.</p><p><button id="schedule-editor-definitions-next" class="button button--quiet" type="button" hidden>Load more enabled Definitions</button></p><p id="schedule-editor-definition-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field field--wide"><label for="schedule-editor-input">Trigger input (exact JSON)</label><textarea id="schedule-editor-input" required spellcheck="false">{}</textarea><p class="field-help">One exact JSON value, retained without wrapper interpretation, coercion, defaults, or field removal and subject to Queue resource limits.</p><p id="schedule-editor-input-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field field--wide"><label for="schedule-editor-label">Schedule Label <span aria-hidden="true">(optional)</span></label><input id="schedule-editor-label" autocomplete="off"><p class="field-help">Up to 256 UTF-8 bytes of nonblank presentation text, preserved exactly; never used as identity.</p><p id="schedule-editor-label-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+          </div></fieldset>
+          <fieldset class="editor-section"><legend>When it should run</legend><div class="editor-fields">
+            <div class="field"><label for="schedule-editor-mode">Timing mode</label><select id="schedule-editor-mode"><option value="at">Exact one-time instant</option><option value="relative">Relative delay</option><option value="cron">Recurring numeric cron</option></select><p class="field-help">Relative convenience is converted once and visibly rounded upward; the Queue receives only an exact instant.</p></div>
+            <div class="field"><label for="schedule-editor-zone">IANA time zone</label><input id="schedule-editor-zone" value="UTC" autocomplete="off" spellcheck="false" placeholder="America/Sao_Paulo"><p class="field-help">Required explicitly. Cron daylight-saving behavior remains Queue-owned.</p><p id="schedule-editor-zone-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div id="schedule-editor-at-fields" class="field field--wide"><label for="schedule-editor-at">Exact one-time instant</label><input id="schedule-editor-at" autocomplete="off" spellcheck="false" placeholder="2030-06-15T09:30:00-03:00"><p class="field-help">ISO 8601 with <code>Z</code> or a numeric offset, aligned to a whole minute.</p><p id="schedule-editor-at-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div id="schedule-editor-relative-fields" class="field field--wide" hidden><label for="schedule-editor-delay">Positive relative delay</label><div class="actions"><input id="schedule-editor-delay" inputmode="decimal" autocomplete="off" placeholder="90"><select id="schedule-editor-delay-unit" aria-label="Relative delay unit"><option value="minutes">minutes</option><option value="hours">hours</option><option value="days">days</option></select></div><p class="field-help">Strict positive decimal plus unit. Natural-language dates are rejected; conversion rounds upward so it never runs early.</p><p id="schedule-editor-delay-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div id="schedule-editor-cron-fields" class="field field--wide" hidden><label for="schedule-editor-cron">Five-field numeric cron</label><input id="schedule-editor-cron" value="0 9 * * 1-5" autocomplete="off" spellcheck="false"><p class="field-help">Minute, hour, day of month, month, day of week. Numeric wildcards, lists, ranges, and steps only; no seconds or names.</p><p id="schedule-editor-cron-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field"><label for="schedule-editor-late-policy">Late policy</label><select id="schedule-editor-late-policy"><option value="skip">Skip missed times</option><option value="fire_once">Fire once for newest missed time</option></select><p class="field-help">Late behavior is explicit and does not change the calendar cadence.</p></div>
+          </div></fieldset>
+          <section class="notice" data-tone="warning"><label class="acknowledgement"><input id="schedule-editor-enable" type="checkbox"> <span><strong>After apply succeeds, separately enable future Occurrences.</strong> Enablement freshly checks the Definition and Trigger input. Failure leaves the applied Schedule durably disabled; it is never rolled back.</span></label></section>
+          <div class="actions"><button id="schedule-editor-submit" class="button" type="submit">Apply Schedule</button></div>
+          <p id="schedule-editor-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <ul id="schedule-editor-findings" class="finding-list editor-diagnostics" aria-label="Schedule editor diagnostics"></ul>
+          <details class="evidence"><summary>Interaction, conversion, revision, diagnostics, and partial outcome evidence</summary><div class="evidence__body"><p>Complete stable identities, revisions, exact converted instant, diagnostic codes, paths, timestamps, and repair actions remain escaped and copyable.</p><pre id="schedule-editor-evidence" class="technical-evidence" tabindex="0">No Schedule apply submitted yet.</pre></div></details>
+        </form>
         <form id="schedule-filters" class="panel schedules-toolbar">
           <div class="field"><label for="schedule-label-filter">Exact Label</label><input id="schedule-label-filter" autocomplete="off" placeholder="Morning report"><p class="field-help">Exact and case-sensitive; duplicate Labels keep distinct identities.</p></div>
           <fieldset class="state-filters"><legend class="filter-legend">Status (any selected status matches)</legend><div class="state-filter-options">
@@ -3352,6 +3592,7 @@ function pageDocument(
         <article id="schedule-detail" class="panel schedule-detail" tabindex="-1" hidden aria-labelledby="schedule-detail-title">
           <header class="detail-heading"><div><p class="eyebrow">Selected Schedule</p><h2 id="schedule-detail-title">Select a Schedule</h2><p id="schedule-detail-summary"></p></div><p class="freshness">Observed <time id="schedule-detail-observed-at">No observation available</time></p></header>
           <p class="next-action"><strong>Next:</strong> <span id="schedule-detail-action">Select one stable Schedule identity.</span></p>
+          <p><button id="schedule-edit-current" class="button" type="button" hidden>Revise this current Schedule</button></p>
           <p id="schedule-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
           <div id="schedule-overview" class="detail-grid"></div>
           <div class="detail-grid">
@@ -4134,7 +4375,8 @@ function sendJobDiagnostic(
       : diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
           diagnostic.code === "QUEUE_RECOVERING"
         ? 503
-        : diagnostic.code === "IDEMPOTENCY_CONFLICT"
+        : diagnostic.code === "IDEMPOTENCY_CONFLICT" ||
+            diagnostic.code === "WEB_SCHEDULE_APPLY_INTENT_CONFLICT"
           ? 409
           : 400;
   send(
@@ -4997,6 +5239,193 @@ async function handleDefinitionApplyIntent(
   }
 }
 
+async function readScheduleApplyIntent(
+  request: IncomingMessage,
+): Promise<ReturnType<typeof parseWebScheduleApplyIntent>> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > PROTOCOL_FRAME_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_SCHEDULE_APPLY_INTENT_INVALID",
+        message: "Schedule editor intent exceeds the browser request limit.",
+        evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
+        nextAction:
+          "Shorten the exact Trigger JSON or Label to fit one bounded request.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_APPLY_INTENT_INVALID",
+      message: "Schedule editor intent is not valid JSON.",
+      evidence: { path: "/" },
+      nextAction: "Submit the guided Schedule editor fields again.",
+    });
+  }
+  return parseWebScheduleApplyIntent(value);
+}
+
+async function handleScheduleApplyIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: WebScheduleInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: ReturnType<typeof parseWebScheduleApplyIntent>;
+  let interaction: ReturnType<WebScheduleInteractions["bind"]>;
+  try {
+    intent = await readScheduleApplyIntent(request);
+    interaction = interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    let apply: ScheduleApplyResult;
+    if (interaction.document.scheduleId === undefined) {
+      if (interaction.apply === undefined) {
+        interaction.applyPending ??= requestQueueScheduleApply(
+          env,
+          interaction.document,
+        );
+        try {
+          interaction.apply = await interaction.applyPending;
+        } finally {
+          delete interaction.applyPending;
+        }
+      }
+      apply = interaction.apply;
+    } else {
+      interaction.applyPending ??= requestQueueScheduleApply(
+        env,
+        interaction.document,
+      );
+      try {
+        apply = await interaction.applyPending;
+      } finally {
+        delete interaction.applyPending;
+      }
+    }
+    if (!interaction.enable) {
+      send(
+        request,
+        response,
+        200,
+        JSON.stringify({
+          ok: true,
+          outcome: apply.status === "disabled" ? "applied_disabled" : "applied",
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          apply,
+          ...(interaction.relativeConversion === undefined
+            ? {}
+            : { relativeConversion: interaction.relativeConversion }),
+        }),
+        "application/json; charset=utf-8",
+      );
+      return;
+    }
+
+    try {
+      if (interaction.enableResult === undefined) {
+        interaction.enablePending ??= requestQueueScheduleEnable(
+          env,
+          apply.scheduleId,
+        );
+        try {
+          interaction.enableResult = await interaction.enablePending;
+        } finally {
+          delete interaction.enablePending;
+        }
+      }
+      send(
+        request,
+        response,
+        200,
+        JSON.stringify({
+          ok: true,
+          outcome: "applied_and_enabled",
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          apply,
+          enable: interaction.enableResult,
+          ...(interaction.relativeConversion === undefined
+            ? {}
+            : { relativeConversion: interaction.relativeConversion }),
+        }),
+        "application/json; charset=utf-8",
+      );
+    } catch (error) {
+      const enableDiagnostic = asDiagnostic(error);
+      send(
+        request,
+        response,
+        200,
+        JSON.stringify({
+          ok: true,
+          outcome: "partial_success",
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          apply,
+          durableSchedule: {
+            scheduleId: apply.scheduleId,
+            revision: apply.revision,
+            status: apply.status,
+          },
+          enableDiagnostic,
+          ...(interaction.relativeConversion === undefined
+            ? {}
+            : { relativeConversion: interaction.relativeConversion }),
+        }),
+        "application/json; charset=utf-8",
+      );
+    }
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+      diagnostic.code === "QUEUE_RECOVERING"
+        ? 503
+        : diagnostic.code === "SCHEDULE_APPLY_INVALID" ||
+            diagnostic.code === "TRIGGER_INPUT_MALFORMED" ||
+            diagnostic.code === "WEB_SCHEDULE_APPLY_INTENT_INVALID"
+          ? 400
+          : diagnostic.code === "SCHEDULE_DEFINITION_NOT_FOUND"
+            ? 404
+            : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        diagnostic,
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
 function createRequestHandler(
   expectedHost: string,
   origin: string,
@@ -5007,6 +5436,7 @@ function createRequestHandler(
   definitionApplyInteractions: DefinitionApplyInteractions,
   definitionLifecycleInteractions: DefinitionLifecycleInteractions,
   triggerInteractions: TriggerInteractions,
+  scheduleInteractions: WebScheduleInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -5020,6 +5450,7 @@ function createRequestHandler(
   const schedulesPath = `${basePath}/schedules`;
   const schedulesDataPath = `${basePath}/schedules-data`;
   const scheduleDataPath = `${basePath}/schedule-data`;
+  const scheduleApplyPath = `${basePath}/schedule-apply`;
   const runPath = `${basePath}/run`;
   const runDefinitionsDataPath = `${basePath}/run-definitions-data`;
   const triggerDefinitionPath = `${basePath}/trigger-definition`;
@@ -5142,6 +5573,27 @@ function createRequestHandler(
         origin,
         env,
         triggerInteractions,
+      );
+      return;
+    }
+    if (target.pathname === scheduleApplyPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleScheduleApplyIntent(
+        request,
+        response,
+        origin,
+        env,
+        scheduleInteractions,
       );
       return;
     }
@@ -5585,6 +6037,9 @@ export async function runLocalWebConsole(
   const definitionApplyInteractions = new DefinitionApplyInteractions();
   const definitionLifecycleInteractions = new DefinitionLifecycleInteractions();
   const triggerInteractions = new TriggerInteractions();
+  const scheduleInteractions = new WebScheduleInteractions(
+    MAX_SCHEDULE_APPLY_INTERACTIONS,
+  );
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -5606,6 +6061,7 @@ export async function runLocalWebConsole(
       definitionApplyInteractions,
       definitionLifecycleInteractions,
       triggerInteractions,
+      scheduleInteractions,
       observer,
       options.env,
     );

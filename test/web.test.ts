@@ -2218,6 +2218,326 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 });
 
+test("Schedule editor applies exact, relative, and cron timing with convergence, stale protection, partial enablement, and retry safety", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+
+  const schedulePage = await httpRequest(
+    new URL("schedules", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(schedulePage.statusCode, 200);
+  assert.match(
+    schedulePage.body,
+    /<h2 id="schedule-editor-heading" tabindex="-1">Create a Schedule/u,
+  );
+  assert.match(
+    schedulePage.body,
+    /<form id="schedule-editor"[^>]+novalidate hidden>/u,
+  );
+  assert.match(schedulePage.body, /Enabled Job Definition/u);
+  assert.match(schedulePage.body, /Trigger input \(exact JSON\)/u);
+  assert.match(schedulePage.body, /Exact one-time instant/u);
+  assert.match(schedulePage.body, /Relative delay/u);
+  assert.match(schedulePage.body, /Five-field numeric cron/u);
+  assert.match(
+    schedulePage.body,
+    /After apply succeeds, separately enable future Occurrences/u,
+  );
+  assert.match(schedulePage.body, /role="status" tabindex="-1" hidden/u);
+  assert.match(
+    schedulePage.body,
+    /data-schedule-editor-error[^>]+role="alert"/u,
+  );
+  const scheduleScript = await httpRequest(
+    new URL("app.js", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.match(
+    scheduleScript.body,
+    /selectedScheduleInspection = undefined;[\s\S]*schedule-edit-current["']\)\.hidden = true/u,
+  );
+  assert.match(
+    scheduleScript.body,
+    /schedule\.status === ["']completed["'] \|\| schedule\.status === ["']archived["']/u,
+  );
+  assert.match(
+    scheduleScript.body,
+    /diagnostic\.code === ["']SCHEDULE_UPDATE_REJECTED["'][\s\S]*schedule\/baseRevision/u,
+  );
+  assert.match(scheduleScript.body, /scheduleDefinitionRequestSequence/u);
+  assert.match(
+    scheduleScript.body,
+    /definition\.commandExecutable \+ ["'] · revision /u,
+  );
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { subject: { type: "string" } },
+        required: ["subject"],
+        additionalProperties: false,
+      },
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const post = async (body: unknown, headers = authorized.headers) =>
+    await httpRequest(new URL("schedule-apply", authorized.pageUrl), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+  const schedule = (
+    timing: unknown,
+    inputDocument = '{"subject":"accepted"}',
+  ) => ({
+    definitionId: definition.definitionId,
+    inputDocument,
+    timeZone: "America/New_York",
+    latePolicy: "skip",
+    timing,
+  });
+
+  const exactIntent = {
+    interactionId: "a0000000-0000-4000-8000-000000000101",
+    enable: true,
+    schedule: {
+      ...schedule({ mode: "at", at: "2035-11-04T01:30:00-04:00" }),
+      label: "DST first instant",
+    },
+  };
+  const exactResponse = await post(exactIntent);
+  assert.equal(exactResponse.statusCode, 200, exactResponse.body);
+  const exactBody = JSON.parse(exactResponse.body) as {
+    outcome: string;
+    apply: { scheduleId: string; revision: number };
+    enable: { status: string };
+  };
+  assert.equal(exactBody.outcome, "applied_and_enabled");
+  assert.equal(exactBody.enable.status, "enabled");
+  const exactReplay = JSON.parse((await post(exactIntent)).body) as {
+    apply: { scheduleId: string; revision: number };
+  };
+  assert.deepEqual(exactReplay.apply, exactBody.apply);
+
+  const enabledRevision = JSON.parse(
+    (
+      await post({
+        ...exactIntent,
+        interactionId: "a0000000-0000-4000-8000-000000000109",
+        enable: false,
+        schedule: {
+          ...exactIntent.schedule,
+          scheduleId: exactBody.apply.scheduleId,
+          baseRevision: exactBody.apply.revision,
+          label: "DST first instant revised",
+        },
+      })
+    ).body,
+  ) as {
+    outcome: string;
+    apply: { revision: number; status: string };
+  };
+  assert.equal(enabledRevision.outcome, "applied");
+  assert.equal(enabledRevision.apply.revision, 2);
+  assert.equal(enabledRevision.apply.status, "enabled");
+
+  const relativeIntent = {
+    interactionId: "a0000000-0000-4000-8000-000000000102",
+    enable: false,
+    schedule: schedule({ mode: "relative", delay: "1.25", unit: "minutes" }),
+  };
+  const relativeBody = JSON.parse((await post(relativeIntent)).body) as {
+    outcome: string;
+    apply: { scheduleId: string };
+    relativeConversion: { convertedAt: string; rounding: string };
+  };
+  assert.equal(relativeBody.outcome, "applied_disabled");
+  assert.equal(relativeBody.relativeConversion.rounding, "up_to_whole_minute");
+  assert.match(relativeBody.relativeConversion.convertedAt, /:00\.000Z$/u);
+  assert.equal(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        relativeBody.apply.scheduleId,
+      )
+    ).at,
+    relativeBody.relativeConversion.convertedAt,
+  );
+
+  const cronIntent = {
+    interactionId: "a0000000-0000-4000-8000-000000000103",
+    enable: false,
+    schedule: schedule({ mode: "cron", cron: "0,30 9-17 * * 1-5" }),
+  };
+  const cronBody = JSON.parse((await post(cronIntent)).body) as {
+    apply: { scheduleId: string; revision: number };
+  };
+  const inspectedCron = await requestQueueScheduleInspect(
+    installation.env,
+    cronBody.apply.scheduleId,
+  );
+  assert.equal(
+    inspectedCron.cron,
+    "0,30 9,10,11,12,13,14,15,16,17 * * 1,2,3,4,5",
+  );
+  assert.equal(inspectedCron.timeZone, "America/New_York");
+  const convergedIntent = {
+    ...cronIntent,
+    interactionId: "a0000000-0000-4000-8000-000000000104",
+    schedule: {
+      ...cronIntent.schedule,
+      scheduleId: cronBody.apply.scheduleId,
+      baseRevision: cronBody.apply.revision,
+    },
+  };
+  const converged = JSON.parse((await post(convergedIntent)).body) as {
+    apply: { changed: boolean; revision: number };
+  };
+  assert.equal(converged.apply.changed, false);
+  assert.equal(converged.apply.revision, 1);
+
+  const revisionIntent = {
+    ...convergedIntent,
+    interactionId: "a0000000-0000-4000-8000-000000000105",
+    schedule: {
+      ...convergedIntent.schedule,
+      label: "revised",
+    },
+  };
+  const revised = JSON.parse((await post(revisionIntent)).body) as {
+    apply: { revision: number };
+  };
+  assert.equal(revised.apply.revision, 2);
+  const newer = await post({
+    ...revisionIntent,
+    interactionId: "a0000000-0000-4000-8000-000000000110",
+    schedule: {
+      ...revisionIntent.schedule,
+      baseRevision: revised.apply.revision,
+      label: "newer revision",
+    },
+  });
+  assert.equal(newer.statusCode, 200, newer.body);
+  const identifiedReplay = await post(revisionIntent);
+  assert.equal(identifiedReplay.statusCode, 409);
+  assert.match(identifiedReplay.body, /SCHEDULE_UPDATE_REJECTED/u);
+  const stale = await post({
+    ...convergedIntent,
+    interactionId: "a0000000-0000-4000-8000-000000000106",
+    schedule: { ...convergedIntent.schedule, label: "stale different" },
+  });
+  assert.equal(stale.statusCode, 409);
+  assert.match(stale.body, /SCHEDULE_UPDATE_REJECTED/u);
+  assert.equal(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        cronBody.apply.scheduleId,
+      )
+    ).revision,
+    3,
+  );
+
+  const partialIntent = {
+    interactionId: "a0000000-0000-4000-8000-000000000107",
+    enable: true,
+    schedule: schedule({ mode: "cron", cron: "15 8 * * *" }, '{"subject":42}'),
+  };
+  const partial = JSON.parse((await post(partialIntent)).body) as {
+    outcome: string;
+    durableSchedule: { scheduleId: string; revision: number; status: string };
+    enableDiagnostic: { code: string; nextAction: string };
+  };
+  assert.equal(partial.outcome, "partial_success");
+  assert.equal(partial.durableSchedule.revision, 1);
+  assert.equal(partial.durableSchedule.status, "disabled");
+  assert.equal(partial.enableDiagnostic.code, "SCHEDULE_TRIGGER_INPUT_INVALID");
+  assert.ok(partial.enableDiagnostic.nextAction.length > 0);
+  const partialReplay = JSON.parse(
+    (await post(partialIntent)).body,
+  ) as typeof partial;
+  assert.deepEqual(partialReplay.durableSchedule, partial.durableSchedule);
+  assert.equal(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        partial.durableSchedule.scheduleId,
+      )
+    ).revision,
+    1,
+  );
+
+  const oversized = JSON.parse(
+    (
+      await post({
+        ...partialIntent,
+        interactionId: "a0000000-0000-4000-8000-000000000111",
+        schedule: schedule(
+          { mode: "cron", cron: "20 8 * * *" },
+          JSON.stringify({ subject: "x".repeat(1_100) }),
+        ),
+      })
+    ).body,
+  ) as {
+    outcome: string;
+    enableDiagnostic: { code: string };
+  };
+  assert.equal(oversized.outcome, "partial_success");
+  assert.equal(
+    oversized.enableDiagnostic.code,
+    "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
+  );
+
+  const changedReplay = await post({ ...partialIntent, enable: false });
+  assert.equal(changedReplay.statusCode, 409);
+  assert.match(changedReplay.body, /WEB_SCHEDULE_APPLY_INTENT_CONFLICT/u);
+  const invalidZone = await post({
+    ...cronIntent,
+    interactionId: "a0000000-0000-4000-8000-000000000108",
+    schedule: { ...cronIntent.schedule, timeZone: "Not/A_Zone" },
+  });
+  assert.equal(invalidZone.statusCode, 400);
+  assert.match(invalidZone.body, /SCHEDULE_APPLY_INVALID.*timeZone/u);
+
+  const unauthorized = await post(exactIntent, {
+    Origin: authorized.pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  });
+  assert.equal(unauthorized.statusCode, 403);
+  const closedShape = await post({
+    ...exactIntent,
+    operation: "schedule enable",
+  });
+  assert.equal(closedShape.statusCode, 400);
+  assert.match(closedShape.body, /WEB_SCHEDULE_APPLY_INTENT_INVALID/u);
+});
+
 test("Schedules Dashboard discovery uses exactly one bounded Queue list request", async (t) => {
   const installation = await createInstallation("oq-");
   const runtimeRoot = join(
