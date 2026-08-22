@@ -116,7 +116,26 @@ latest outcome, and a lifecycle-valid next-action description. Complete Job,
 Definition, Schedule-origin, Attempt, artifact, revision, timestamp, diagnostic,
 and pagination evidence remains escaped, inspectable, and copyable under native
 progressive disclosure. The gateway adds no per-row inspection or raw protocol
-proxy. Manual Retry and Execution-hold release remain unavailable.
+proxy.
+
+For a selected terminal `failed` Job with no automatic progress, **Retry this
+execution** opens a guarded Manual Retry confirmation. For a selected terminal
+`unknown` Job, the same choice explains possible duplicate effects and requires
+the Queue's exact acknowledgement. It adds one Attempt from the immutable Job
+snapshot without resetting automatic Retry, Triggering the current Definition,
+or rewriting prior outcomes. One browser interaction identity is used as the
+Recovery key and retained across transport replay; a deliberate new recovery
+creates a new identity.
+
+An `unknown` Job with an active Execution hold separately offers **Release the
+hold**. Confirmation requires the same exact duplicate-effect acknowledgement,
+starts no Attempt, and leaves the Job and prior Attempt permanently `unknown`.
+After either effect, the selected detail refreshes complete supported Attempt,
+Manual Retry, and hold evidence. Active, automatically progressing, succeeded,
+and cancelled Jobs show their lifecycle-valid alternative instead of impossible
+recovery controls. Schedule overlap, active Attempt, automatic progress, prior
+Recovery conflict, and invalid-state rejection preserve the Queue's exact code,
+evidence, and next action under progressive disclosure.
 
 For a selected Job in `queued`, `retry_wait`, or `running`, **Cancel Job** opens
 one guarded confirmation bound to the complete stable Job identity. The action
@@ -191,10 +210,10 @@ web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It has no
-Schedule, Definition, Run, standalone Output, Manual Retry, Execution-hold
-release, or Startup-action route or form. The selected-Job Cancellation and
-Output resources are narrowed task presentations, not raw protocol proxies or
-new Queue operations. Browser
+Schedule, Definition, Run, standalone Output, or Startup-action route or form.
+The selected-Job Cancellation, recovery, and Output resources are narrowed task
+presentations over existing production Queue operations, not raw protocol
+proxies or new Queue operations. Browser
 observations use request-scoped disconnect handling and do not install another
 set of process-wide signal handlers per tab.
 

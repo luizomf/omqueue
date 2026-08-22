@@ -21,8 +21,11 @@ import {
 import {
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
+  requestQueueEventCatchUp,
   requestQueueJobInspect,
   requestQueueJobRetry,
+  requestQueueScheduleApply,
+  requestQueueScheduleEnable,
   requestQueueStatus,
   requestQueueTrigger,
   requestStartupRemovalPreflight,
@@ -34,6 +37,24 @@ const cliPath = join(
   "src",
   "bin.js",
 );
+
+class ControlledClock {
+  #utc = Date.now();
+  #monotonic = 0;
+
+  now(): Date {
+    return new Date(this.#utc);
+  }
+
+  monotonicNow(): number {
+    return this.#monotonic;
+  }
+
+  advance(milliseconds: number): void {
+    this.#utc += milliseconds;
+    this.#monotonic += milliseconds;
+  }
+}
 
 interface Installation {
   readonly root: string;
@@ -585,6 +606,36 @@ function sessionCookie(headers: IncomingHttpHeaders): string {
   return cookie.split(";", 1)[0] as string;
 }
 
+async function startAuthorizedWeb(env: NodeJS.ProcessEnv): Promise<{
+  readonly web: RunningCommand;
+  readonly pageUrl: URL;
+  readonly headers: Readonly<Record<string, string>>;
+}> {
+  const web = startCommand(["web"], env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  return {
+    web,
+    pageUrl,
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+  };
+}
+
 test("web rejects explicit port, remote binding, and auto-open options", async () => {
   for (const args of [
     ["web", "--port", "4321", "--json"],
@@ -684,7 +735,9 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(page.body, /Stop this Job/u);
   assert.match(page.body, /Cancel this Job\?/u);
   assert.match(page.body, /does not roll back completed or external effects/u);
-  assert.doesNotMatch(page.body, /job retry|execution-hold release/iu);
+  assert.match(page.body, /Retry the same execution/u);
+  assert.match(page.body, /Release uncertainty without retrying/u);
+  assert.match(page.body, /external effects may be duplicated/u);
   assert.equal(page.body.includes("https://"), false);
   assert.equal(page.headers["access-control-allow-origin"], undefined);
 
@@ -704,7 +757,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /\.output-pane__content[^}]*overflow: auto/su);
   assert.match(
     stylesheet.body,
-    /\.output-panes \{ grid-template-columns: 1fr/u,
+    /\.output-panes, \.recovery-choices \{ grid-template-columns: 1fr/u,
   );
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
@@ -739,6 +792,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(script.body, /refreshObservedLifecycle/u);
   assert.match(script.body, /crypto\.randomUUID\(\)/u);
   assert.match(script.body, /pendingCancellationIntent/u);
+  assert.match(script.body, /pendingRecoveryIntent/u);
   assert.match(script.body, /refreshCancellation/u);
   assert.match(script.body, /\.\.\.cancellationEvidence,\s+terminalRefresh:/u);
   assert.match(
@@ -1415,6 +1469,518 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 });
 
+test("web Manual Retry preserves one Recovery identity, immutable Job evidence, and lifecycle diagnostics", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(23)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const failedJob = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-recovery-failed",
+    { accepted: "immutable" },
+    undefined,
+    undefined,
+    "Failed recovery",
+  );
+  const before = await waitForJobState(
+    installation.env,
+    failedJob.jobId,
+    "failed",
+  );
+  const interactionId = "a5f783af-2f3c-4ddf-975c-8d18402ea344";
+  const retryUrl = new URL("job-recovery", authorized.pageUrl);
+  const retryBody = JSON.stringify({
+    action: "retry",
+    interactionId,
+    jobId: failedJob.jobId,
+  });
+  const accepted = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: retryBody,
+  });
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  const acceptedBody = JSON.parse(accepted.body) as {
+    readonly recovery: {
+      readonly changed: boolean;
+      readonly manualRetry: { readonly attemptId: string };
+    };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(acceptedBody.recovery.changed, true);
+  assert.equal(acceptedBody.inspection.job.jobId, failedJob.jobId);
+  assert.equal(
+    acceptedBody.inspection.job.definitionSnapshotSha256,
+    before.job.definitionSnapshotSha256,
+  );
+  assert.deepEqual(acceptedBody.inspection.snapshot, before.snapshot);
+  assert.equal(acceptedBody.inspection.manualRetries.length, 1);
+
+  const replay = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: retryBody,
+  });
+  assert.equal(replay.statusCode, 200, replay.body);
+  const replayBody = JSON.parse(replay.body) as typeof acceptedBody;
+  assert.equal(replayBody.recovery.changed, false);
+  assert.equal(
+    replayBody.recovery.manualRetry.attemptId,
+    acceptedBody.recovery.manualRetry.attemptId,
+  );
+  await waitForJobState(installation.env, failedJob.jobId, "failed");
+
+  const deliberate = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "b6f783af-2f3c-4ddf-975c-8d18402ea355",
+      jobId: failedJob.jobId,
+    }),
+  });
+  assert.equal(deliberate.statusCode, 200, deliberate.body);
+  const deliberateBody = JSON.parse(deliberate.body) as typeof acceptedBody;
+  assert.notEqual(
+    deliberateBody.recovery.manualRetry.attemptId,
+    acceptedBody.recovery.manualRetry.attemptId,
+  );
+  const after = await waitForJobState(
+    installation.env,
+    failedJob.jobId,
+    "failed",
+  );
+  assert.equal(after.attempts.length, 3);
+  assert.equal(after.automaticRetries.length, 0);
+  assert.equal(after.manualRetries.length, 2);
+
+  const conflictSource = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-recovery-prior-binding",
+    null,
+  );
+  await waitForJobState(installation.env, conflictSource.jobId, "failed");
+  const priorRecoveryIdentity = "f7f783af-2f3c-4ddf-975c-8d18402ea369";
+  await requestQueueJobRetry(
+    installation.env,
+    conflictSource.jobId,
+    priorRecoveryIdentity,
+  );
+  const priorConflict = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: priorRecoveryIdentity,
+      jobId: failedJob.jobId,
+    }),
+  });
+  assert.equal(priorConflict.statusCode, 409);
+  const priorConflictBody = JSON.parse(priorConflict.body) as {
+    readonly diagnostic: { readonly code: string; readonly nextAction: string };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(
+    priorConflictBody.diagnostic.code,
+    "RECOVERY_IDEMPOTENCY_CONFLICT",
+  );
+  assert.match(priorConflictBody.diagnostic.nextAction, /Recovery key/u);
+  assert.equal(priorConflictBody.inspection.manualRetries.length, 2);
+  await waitForJobState(installation.env, conflictSource.jobId, "failed");
+
+  const activeDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("setTimeout(() => process.exit(0), 600)"),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    activeDefinition.definitionId,
+  );
+  const activeJob = await requestQueueTrigger(
+    installation.env,
+    activeDefinition.definitionId,
+    "web-recovery-active",
+    null,
+  );
+  await waitForJobState(installation.env, activeJob.jobId, "running");
+  const activeBlocked = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "d7f783af-2f3c-4ddf-975c-8d18402ea367",
+      jobId: activeJob.jobId,
+    }),
+  });
+  assert.equal(activeBlocked.statusCode, 409);
+  assert.match(activeBlocked.body, /MANUAL_RETRY_BLOCKED/u);
+  assert.match(activeBlocked.body, /running/u);
+  await waitForJobState(installation.env, activeJob.jobId, "succeeded");
+
+  const automaticDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(23)", { maxAttempts: 2 }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    automaticDefinition.definitionId,
+  );
+  const automaticJob = await requestQueueTrigger(
+    installation.env,
+    automaticDefinition.definitionId,
+    "web-recovery-automatic",
+    null,
+  );
+  await waitForJobState(installation.env, automaticJob.jobId, "retry_wait");
+  const automaticBlocked = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "e7f783af-2f3c-4ddf-975c-8d18402ea368",
+      jobId: automaticJob.jobId,
+    }),
+  });
+  assert.equal(automaticBlocked.statusCode, 409);
+  assert.match(automaticBlocked.body, /MANUAL_RETRY_BLOCKED/u);
+  assert.match(automaticBlocked.body, /retry_wait/u);
+
+  const succeeded = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(0)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, succeeded.definitionId);
+  const succeededJob = await requestQueueTrigger(
+    installation.env,
+    succeeded.definitionId,
+    "web-recovery-succeeded",
+    null,
+  );
+  await waitForJobState(installation.env, succeededJob.jobId, "succeeded");
+  const invalid = await httpRequest(retryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "c7f783af-2f3c-4ddf-975c-8d18402ea366",
+      jobId: succeededJob.jobId,
+    }),
+  });
+  assert.equal(invalid.statusCode, 409);
+  const invalidBody = JSON.parse(invalid.body) as {
+    readonly diagnostic: { readonly code: string; readonly nextAction: string };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(
+    invalidBody.diagnostic.code,
+    "MANUAL_RETRY_NEW_TRIGGER_REQUIRED",
+  );
+  assert.match(invalidBody.diagnostic.nextAction, /new Trigger/u);
+  assert.equal(invalidBody.inspection.job.state, "succeeded");
+  await waitForJobState(installation.env, automaticJob.jobId, "failed");
+});
+
+test("web guards unknown retry and hold release with exact acknowledgement and refreshed evidence", async (t) => {
+  const installation = await createInstallation(
+    "omq-web-recovery-",
+    undefined,
+    (configuration) => {
+      Object.assign(
+        configuration.supervision as {
+          leaseHeartbeatMs: number;
+          leaseStaleAfterMs: number;
+          reconciliationWindowMs: number;
+        },
+        {
+          leaseHeartbeatMs: 20,
+          leaseStaleAfterMs: 40,
+          reconciliationWindowMs: 40,
+        },
+      );
+    },
+  );
+  const controller = new AbortController();
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    stopSignal: controller.signal,
+    attemptRunnerOptions: {
+      afterClaim: async () => {
+        throw new Error("controlled crash before supervisor launch");
+      },
+    },
+    onReady: ready,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await readyPromise;
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(0)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const releaseJob = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-hold-release",
+    null,
+  );
+  const unknownBeforeRelease = await waitForJobState(
+    installation.env,
+    releaseJob.jobId,
+    "unknown",
+  );
+  assert.equal(unknownBeforeRelease.executionHold?.status, "active");
+  const recoveryUrl = new URL("job-recovery", authorized.pageUrl);
+  const omittedRelease = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "release_hold",
+      interactionId: "d8f783af-2f3c-4ddf-975c-8d18402ea377",
+      jobId: releaseJob.jobId,
+    }),
+  });
+  assert.equal(omittedRelease.statusCode, 409);
+  assert.match(
+    omittedRelease.body,
+    /DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED/u,
+  );
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, releaseJob.jobId))
+      .executionHold?.status,
+    "active",
+  );
+
+  const releaseBody = JSON.stringify({
+    action: "release_hold",
+    interactionId: "e9f783af-2f3c-4ddf-975c-8d18402ea388",
+    jobId: releaseJob.jobId,
+    acknowledgeDuplicateEffects: true,
+  });
+  const released = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: releaseBody,
+  });
+  assert.equal(released.statusCode, 200, released.body);
+  const releasedResult = JSON.parse(released.body) as {
+    readonly recovery: { readonly changed: boolean };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(releasedResult.recovery.changed, true);
+  assert.equal(releasedResult.inspection.job.state, "unknown");
+  assert.equal(releasedResult.inspection.attempts[0]?.state, "unknown");
+  assert.equal(releasedResult.inspection.executionHold?.status, "released");
+  assert.equal(
+    releasedResult.inspection.executionHold?.releaseReason,
+    "duplicate_effects_acknowledged",
+  );
+  const releasedReplay = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: releaseBody,
+  });
+  assert.equal(releasedReplay.statusCode, 200);
+  assert.equal(
+    (JSON.parse(releasedReplay.body) as { recovery: { changed: boolean } })
+      .recovery.changed,
+    false,
+  );
+
+  const retryJob = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-unknown-retry",
+    null,
+  );
+  const unknownBeforeRetry = await waitForJobState(
+    installation.env,
+    retryJob.jobId,
+    "unknown",
+  );
+  const omittedRetry = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "faf783af-2f3c-4ddf-975c-8d18402ea399",
+      jobId: retryJob.jobId,
+    }),
+  });
+  assert.equal(omittedRetry.statusCode, 409);
+  assert.match(
+    omittedRetry.body,
+    /DUPLICATE_EFFECTS_ACKNOWLEDGEMENT_REQUIRED/u,
+  );
+  const acceptedRetry = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "abf783af-2f3c-4ddf-975c-8d18402ea3aa",
+      jobId: retryJob.jobId,
+      acknowledgeDuplicateEffects: true,
+    }),
+  });
+  assert.equal(acceptedRetry.statusCode, 200, acceptedRetry.body);
+  const retryResult = JSON.parse(acceptedRetry.body) as {
+    readonly recovery: {
+      readonly changed: boolean;
+      readonly manualRetry: {
+        readonly duplicateEffectsAcknowledged: boolean;
+      };
+    };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(retryResult.recovery.changed, true);
+  assert.equal(
+    retryResult.recovery.manualRetry.duplicateEffectsAcknowledged,
+    true,
+  );
+  assert.equal(retryResult.inspection.attempts[0]?.state, "unknown");
+  assert.equal(retryResult.inspection.executionHold?.status, "released");
+  assert.equal(
+    retryResult.inspection.executionHold?.attemptId,
+    unknownBeforeRetry.executionHold?.attemptId,
+  );
+});
+
+test("web preserves exact Schedule overlap recovery blockers and accepts the same intent after repair", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock();
+  const controller = new AbortController();
+  let ready!: () => void;
+  const daemonReady = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    onReady: ready,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await daemonReady;
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(23)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "* * * * *",
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  const firedJobs = async (): Promise<readonly string[]> =>
+    (await requestQueueEventCatchUp(installation.env, 200)).events
+      .filter(
+        (event) =>
+          event.scheduleId === schedule.scheduleId &&
+          event.eventCode === "SCHEDULE_OCCURRENCE_FIRED" &&
+          event.jobId !== undefined,
+      )
+      .map((event) => event.jobId as string);
+  let jobs = await firedJobs();
+  for (let attempt = 0; jobs.length < 1 && attempt < 100; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    jobs = await firedJobs();
+  }
+  const sourceJobId = jobs[0];
+  assert.ok(sourceJobId !== undefined);
+  await waitForJobState(installation.env, sourceJobId, "failed");
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      definitionId: definition.definitionId,
+      baseRevision: 1,
+      ...executableDefinitionDocument(
+        "setTimeout(() => process.exit(23), 1500)",
+      ),
+    }),
+  );
+  clock.advance(60_000);
+  jobs = await firedJobs();
+  for (let attempt = 0; jobs.length < 2 && attempt < 100; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    jobs = await firedJobs();
+  }
+  const blockingJobId = jobs[1];
+  assert.ok(blockingJobId !== undefined);
+  await waitForJobState(installation.env, blockingJobId, "running");
+  const interactionId = "bcf783af-2f3c-4ddf-975c-8d18402ea3bb";
+  const intent = JSON.stringify({
+    action: "retry",
+    interactionId,
+    jobId: sourceJobId,
+  });
+  const blocked = await httpRequest(
+    new URL("job-recovery", authorized.pageUrl),
+    { method: "POST", headers: authorized.headers, body: intent },
+  );
+  assert.equal(blocked.statusCode, 409);
+  const blockedBody = JSON.parse(blocked.body) as {
+    readonly diagnostic: {
+      readonly code: string;
+      readonly evidence: Readonly<Record<string, unknown>>;
+      readonly nextAction: string;
+    };
+  };
+  assert.equal(blockedBody.diagnostic.code, "MANUAL_RETRY_BLOCKED");
+  assert.deepEqual(blockedBody.diagnostic.evidence, {
+    jobId: sourceJobId,
+    scheduleId: schedule.scheduleId,
+    blockingJobId,
+    blockingState: "running",
+  });
+  assert.match(blockedBody.diagnostic.nextAction, /blocking Job/u);
+  await waitForJobState(installation.env, blockingJobId, "failed");
+  const accepted = await httpRequest(
+    new URL("job-recovery", authorized.pageUrl),
+    { method: "POST", headers: authorized.headers, body: intent },
+  );
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.equal(
+    (JSON.parse(accepted.body) as { recovery: { changed: boolean } }).recovery
+      .changed,
+    true,
+  );
+});
+
 test("web cancels one waiting Job by stable identity and refreshes exact selected evidence", async (t) => {
   const installation = await createInstallation();
   const daemon = startCommand(["daemon", "run"], installation.env);
@@ -1541,6 +2107,7 @@ test("web cancels one waiting Job by stable identity and refreshes exact selecte
     (await requestQueueJobInspect(installation.env, blocker.jobId)).job.state,
     "running",
   );
+  await waitForJobState(installation.env, blocker.jobId, "succeeded");
 });
 
 test("web requests active Cancellation and preserves confirmed terminal Queue evidence", async (t) => {
@@ -2431,6 +2998,67 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(daemonLossReplay.statusCode, 503);
   assert.match(daemonLossReplay.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 
+  const recoveryUrl = new URL("job-recovery", pageUrl);
+  const recoveryBody = JSON.stringify({
+    action: "retry",
+    interactionId: "c25d5520-ed70-4949-b467-09521916a82f",
+    jobId: "job-with-daemon-down",
+  });
+  const unauthorizedRecovery = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: {
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: recoveryBody,
+  });
+  assert.equal(unauthorizedRecovery.statusCode, 403);
+  const crossOriginRecovery = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: "http://example.invalid",
+      "Sec-Fetch-Site": "cross-site",
+      "Content-Type": "application/json",
+    },
+    body: recoveryBody,
+  });
+  assert.equal(crossOriginRecovery.statusCode, 403);
+  const malformedRecovery = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      action: "retry",
+      interactionId: "c25d5520-ed70-4949-b467-09521916a82f",
+      jobId: "job-with-daemon-down",
+      operation: "job retry",
+    }),
+  });
+  assert.equal(malformedRecovery.statusCode, 400);
+  assert.match(malformedRecovery.body, /WEB_RECOVERY_INTENT_INVALID/u);
+  const recoveryDaemonLoss = await httpRequest(recoveryUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: recoveryBody,
+  });
+  assert.equal(recoveryDaemonLoss.statusCode, 503);
+  assert.match(recoveryDaemonLoss.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+  assert.match(
+    recoveryDaemonLoss.body,
+    /c25d5520-ed70-4949-b467-09521916a82f/u,
+  );
+
   const page = await httpRequest(pageUrl, {
     headers: {
       Cookie: cookie,
@@ -2507,6 +3135,10 @@ test("web security rejects independent and cross-origin requests before daemon-d
     malformedCancellation,
     daemonLoss,
     daemonLossReplay,
+    unauthorizedRecovery,
+    crossOriginRecovery,
+    malformedRecovery,
+    recoveryDaemonLoss,
     page,
     rejectedEventOrigin,
   ]) {
