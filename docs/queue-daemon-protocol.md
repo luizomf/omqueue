@@ -282,6 +282,35 @@ exact enable diagnostic, and repair action. It never deletes the Schedule,
 rewrites the revision, claims rollback, or silently substitutes another request.
 Lifecycle administration after this explicit enable sequence remains separate.
 
+After one stable Schedule identity is inspected, the console exposes only the
+production lifecycle actions admitted by the authoritative current status:
+`enable` and `archive` for disabled, `disable` and `archive` for enabled,
+`restore` for archived, and none for completed. One closed JSON intent carries
+only the complete Schedule identity, action, and browser interaction UUID.
+Labels and list positions never select effects. Strict session, Host, Origin,
+same-site, method, and media-type checks reject unauthorized requests before
+Queue contact.
+
+The gateway binds an interaction to its first identity and action, shares an
+in-flight request, and retains the first successful lifecycle result for exact
+transport replay. A deliberate new interaction receives the Queue's normal
+stable no-op when the target status already applies. After success or rejection,
+it refreshes production `schedule inspect` and the referenced `definition
+inspect`; if replayed lifecycle evidence differs from a concurrent current
+status, both are returned explicitly. Queue unavailability preserves the
+interaction for unchanged retry rather than claiming rollback.
+
+Enablement preserves `SCHEDULE_DEFINITION_NOT_ENABLED`,
+`SCHEDULE_TRIGGER_INPUT_TOO_LARGE`, and
+`SCHEDULE_TRIGGER_INPUT_INVALID` diagnostics with every bounded finding, exact
+path, evidence, and repair action before effects. Disable and archive affect
+only future Occurrences. Confirmation explicitly states that accepted Jobs and
+Execution holds continue unchanged, separate Job Cancellation is required when
+intended, and neither action rolls back completed or external effects. Archive
+preserves stable identity, revisions, Occurrences, Jobs, and direct inspection;
+restore always returns disabled. Completed one-time evidence remains inspectable
+without lifecycle controls.
+
 The Advanced Job Definitions destination composes only production `definition
 list`, `definition inspect`, `definition revisions`, `definition readiness`,
 `definition schedule references`, and `definition export` reads. Discovery requests 25 identities by default and caps

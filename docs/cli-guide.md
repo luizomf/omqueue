@@ -227,18 +227,23 @@ discovery. Complete Schedule and Definition identities, revisions, exact
 timestamps, Trigger input, Occurrence links, command, and raw selected evidence
 remain escaped, copyable, and progressively disclosed.
 
-Schedule discovery and inspection remain read-only. The same page additionally
-provides the guided create and revise editor described below. Schedule status
-controls future Occurrences; disabling or archiving a Schedule elsewhere does
-not Cancel a Job already accepted by the Queue. Use Jobs for accepted execution
-administration. No unrelated Schedule lifecycle control or speculative recurring
-Occurrence history appears in the browser.
+The same page provides the guided create and revise editor described below and,
+for one selected stable Schedule identity, only the lifecycle actions valid for
+its authoritative current status. A disabled Schedule may be enabled or
+archived, an enabled Schedule may be disabled or archived, and an archived
+Schedule may be restored. Completed one-time Schedules remain inspectable with
+no lifecycle action. Every confirmation explains that Schedule status controls
+only future Occurrences: accepted Jobs and Execution holds remain unchanged and
+require separate Job Cancellation when intended. Neither lifecycle
+administration nor Cancellation implies rollback of completed or external
+effects.
 
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule lifecycle action beyond explicit post-apply enablement,
-Quick Run, standalone Output, or Startup-action route or form. Selected-Job Output observation
+and exposes only the selected identity-bound Schedule lifecycle intents described
+above, not a raw Queue operation, Quick Run, standalone Output, or Startup-action
+route or form. Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`
@@ -314,7 +319,16 @@ partial success: the applied Schedule remains disabled and its complete identity
 revision, exact Queue diagnostic, and repair action are shown. Nothing is rolled
 back. Retry unchanged after transport loss to retain the same browser interaction
 and converted instant; deliberately changed content starts another interaction.
-Schedule disable, archive, and restore remain outside this editor.
+Schedule disable, archive, and restore remain outside the content editor and
+appear only after authoritative inspection under **Future Occurrence
+administration**. Before enabling, the Queue requires the current Definition to
+remain enabled and the stored Trigger input to satisfy its current schema and
+byte ceiling; every returned blocker path, diagnostic, and repair action remains
+copyable. Disable and archive stop only future Occurrences. Archive removes
+normal discovery while preserving stable identity, immutable revisions,
+Occurrences, Jobs, Execution holds, and direct inspection. Restore always
+returns disabled. Repeated or replayed actions retain exact changed/no-op results,
+and a concurrent status difference is shown beside refreshed current controls.
 
 ### Inspect Advanced Job Definitions in the browser
 
