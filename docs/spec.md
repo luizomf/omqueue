@@ -535,9 +535,11 @@ instant.
   interaction across a relative-delay preview, ordinary Schedule apply, optional
   explicit enablement, and transport replay. Target the stable managed Definition
   identity rather than pinning its revision; return linked Schedule and managed
-  Definition identities plus immutable/current revision evidence. Failed
-  enablement returns durable disabled partial success and the exact Queue
-  diagnostic without rollback. Warn before submission that standard input is
+  Definition identities plus immutable/current revision evidence. Deterministic
+  enablement rejection returns durable disabled partial success and the exact
+  Queue diagnostic without rollback; unavailable or ambiguous transport never
+  claims disabled state and retains the interaction for idempotent replay. Warn
+  before submission that standard input is
   durable Queue data unsuitable for Secrets, and return immediate Job identity
   and initial state without waiting. Keep managed identity, revision, status,
   readiness, limits, Retry, timeout, and Concurrency key progressively inspectable

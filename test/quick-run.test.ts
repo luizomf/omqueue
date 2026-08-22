@@ -41,6 +41,7 @@ type Installation = {
   readonly restart: (
     configure?: (configuration: typeof DEFAULT_HOST_CONFIGURATION) => void,
   ) => Promise<void>;
+  readonly pause: () => Promise<void>;
   readonly stop: () => Promise<void>;
 };
 
@@ -77,20 +78,23 @@ async function installation(
     await readyPromise;
   };
   await start();
+  const pause = async (): Promise<void> => {
+    controller.abort();
+    await daemon;
+  };
   return {
     root,
     env,
     restart: async (configureRestart) => {
-      controller.abort();
-      await daemon;
+      await pause();
       const restartedHost = structuredClone(DEFAULT_HOST_CONFIGURATION);
       configureRestart?.(restartedHost);
       await applyHostConfiguration(JSON.stringify(restartedHost), env);
       await start();
     },
+    pause,
     stop: async () => {
-      controller.abort();
-      await daemon;
+      await pause();
       await rm(root, { recursive: true, force: true });
     },
   };
@@ -451,6 +455,39 @@ test("Quick Run reports durable disabled Schedule evidence when explicit enablem
   );
   assert.equal(durable.status, "disabled");
   assert.equal(durable.currentRevision, result.schedule.revision);
+});
+
+test("Quick Run keeps ambiguous enable transport unavailable instead of claiming disabled partial success", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  const quickRunIntent = intent(current.root, {
+    timing: { mode: "at", at: "2032-01-02T03:04:00Z" },
+    timeZone: "UTC",
+    latePolicy: "skip",
+    enable: true,
+  });
+  const interaction = new QuickRunInteractions().bind(quickRunIntent);
+  await assert.rejects(
+    submitQuickRunSubmission(
+      current.env,
+      quickRunIntent,
+      undefined,
+      { afterScheduleApply: current.pause },
+      interaction,
+    ),
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE",
+  );
+
+  await current.restart();
+  const apply = interaction.scheduleApply;
+  assert.ok(apply !== undefined);
+  const durable = await requestQueueScheduleInspect(
+    current.env,
+    apply.scheduleId,
+  );
+  assert.equal(durable.status, "disabled");
 });
 
 test("Quick Run rejects unsupported finite repetition and incomplete scheduling before Queue effects", async (t) => {

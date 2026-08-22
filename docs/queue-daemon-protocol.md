@@ -491,11 +491,14 @@ Trigger input unchanged. It then explicitly enables only when requested.
 
 The interaction retains the first Schedule apply and enable result. Exact
 transport replay therefore cannot create another Schedule identity or immutable
-revision. Failed enablement is successful durable apply with a disabled Schedule
-identity/revision plus the exact Queue diagnostic and next action; the gateway
-never rolls it back or replaces it with generic failure. Finite repeated one-time
-batches and unknown scheduling fields are rejected before Queue contact. The
-response keeps complete Schedule and managed Definition identities,
+revision. A deterministic enablement rejection is successful durable apply with
+a disabled Schedule identity/revision plus the exact Queue diagnostic and next
+action; the gateway never rolls it back or replaces it with generic failure. An
+unavailable or otherwise ambiguous enable response remains an unavailable request
+rather than claiming disabled state; exact interaction replay resolves the
+Queue's idempotent current result. Finite repeated one-time batches and unknown
+scheduling fields are rejected before Queue contact. The response keeps complete
+Schedule and managed Definition identities,
 immutable/current revision evidence, status, readiness, fixed limits, Retry,
 timeout, Concurrency key, canonical timing, and diagnostics inspectable.
 

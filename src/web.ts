@@ -1875,8 +1875,9 @@ const BROWSER_SCRIPT = `(() => {
         const notice = byId("quick-run-error");
         notice.hidden = false;
         notice.dataset.tone = "danger";
-        notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged.";
-        submit.textContent = "Retry timing preview";
+        notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged. Use Start another Quick Run before previewing corrected timing.";
+        byId("quick-run-new").hidden = false;
+        submit.textContent = "Retry same timing preview";
         return;
       } finally {
         submit.disabled = false;

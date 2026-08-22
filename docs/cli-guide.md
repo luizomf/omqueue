@@ -307,9 +307,12 @@ Scheduled Quick Run applies one ordinary Schedule targeting the stable managed
 Definition identity, then enables it only when requested. If enablement fails,
 the result is partial success: the disabled Schedule identity and immutable
 revision remain durable alongside the exact Queue diagnostic and repair action;
-nothing is rolled back. Expand evidence to inspect complete Schedule and managed
-Definition identities, immutable/current revisions, fixed limits, Retry,
-timeout absence, Concurrency key, canonical timing, and Trigger input.
+nothing is rolled back. An unavailable or ambiguous enable response does not
+claim that the Schedule stayed disabled; retry the same interaction so the Queue
+can return its authoritative idempotent state. Expand evidence to inspect
+complete Schedule and managed Definition identities, immutable/current revisions,
+fixed limits, Retry, timeout absence, Concurrency key, canonical timing, and
+Trigger input.
 
 One deliberate interaction remains stable through relative preview, apply,
 optional enablement, and exact browser transport retries. Replay creates neither

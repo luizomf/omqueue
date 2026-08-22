@@ -554,6 +554,17 @@ function quickRunInput(intent: QuickRunIntent): QuickRunTriggerInput {
   };
 }
 
+const DETERMINISTIC_SCHEDULE_ENABLE_REJECTIONS = new Set([
+  "SCHEDULE_NOT_FOUND",
+  "SCHEDULE_COMPLETED",
+  "SCHEDULE_ARCHIVED",
+  "SCHEDULE_DEFINITION_NOT_FOUND",
+  "SCHEDULE_DEFINITION_NOT_ENABLED",
+  "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
+  "SCHEDULE_TRIGGER_INPUT_INVALID",
+  "SCHEDULE_STATE_MUTATION_FAILED",
+]);
+
 export async function submitQuickRunSubmission(
   env: NodeJS.ProcessEnv,
   intent: QuickRunIntent,
@@ -632,7 +643,12 @@ export async function submitQuickRunSubmission(
           : { relativeConversion: resolvedTiming.relativeConversion }),
       };
     } catch (error) {
-      if (!isQueueDiagnosticError(error)) throw error;
+      if (
+        !isQueueDiagnosticError(error) ||
+        !DETERMINISTIC_SCHEDULE_ENABLE_REJECTIONS.has(error.diagnostic.code)
+      ) {
+        throw error;
+      }
       return {
         interactionId: intent.interactionId,
         outcome: "partial_success",
