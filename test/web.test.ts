@@ -5,19 +5,27 @@ import { request, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
 import { test } from "node:test";
 import { runForegroundDaemon } from "../src/daemon.js";
+import type { ClaimedAttempt } from "../src/definition-store.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
   DEFAULT_HOST_CONFIGURATION,
   type HostConfiguration,
 } from "../src/host-config.js";
 import {
+  ensureOutputArtifactDirectory,
+  outputArtifactPath,
+} from "../src/output.js";
+import {
   requestQueueDefinitionApply,
   requestQueueDefinitionEnable,
   requestQueueJobInspect,
   requestQueueJobRetry,
+  requestQueueStatus,
   requestQueueTrigger,
+  requestStartupRemovalPreflight,
 } from "../src/protocol.js";
 
 const cliPath = join(
@@ -49,6 +57,13 @@ interface HttpResult {
   readonly statusCode: number;
   readonly headers: IncomingHttpHeaders;
   readonly body: string;
+}
+
+interface PausedHttpStream {
+  readonly response: import("node:http").IncomingMessage;
+  resume(): void;
+  result(): Promise<HttpResult>;
+  close(): Promise<void>;
 }
 
 interface DashboardProjection {
@@ -196,6 +211,7 @@ async function stopCommand(command: RunningCommand): Promise<void> {
 async function createInstallation(
   prefix = "omqueue-web-test-",
   eventCount?: number,
+  mutate?: (configuration: HostConfiguration) => void,
 ): Promise<Installation> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const home = join(root, "home");
@@ -223,6 +239,7 @@ async function createInstallation(
   if (eventCount !== undefined) {
     (configuration.retention as { eventCount: number }).eventCount = eventCount;
   }
+  mutate?.(configuration);
   await writeFile(document, JSON.stringify(configuration), "utf8");
   const applied = await runCommand(
     ["config", "apply", document, "--json"],
@@ -235,6 +252,73 @@ async function createInstallation(
     configFile: join(configHome, "omqueue", "config.json"),
     databasePath: join(stateHome, "omqueue", "queue.sqlite3"),
   };
+}
+
+async function disconnectHttpStream(
+  url: URL,
+  headers: Readonly<Record<string, string>>,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const outbound = request(url, { headers, agent: false }, (response) => {
+      response.once("data", () => {
+        outbound.destroy();
+        response.destroy();
+      });
+      response.once("close", resolve);
+      response.once("error", (error) => {
+        if ((error as NodeJS.ErrnoException).code === "ECONNRESET") resolve();
+        else reject(error);
+      });
+    });
+    outbound.once("error", (error) => {
+      if ((error as NodeJS.ErrnoException).code === "ECONNRESET") resolve();
+      else reject(error);
+    });
+    outbound.end();
+  });
+}
+
+async function openPausedHttpStream(
+  url: URL,
+  headers: Readonly<Record<string, string>>,
+): Promise<PausedHttpStream> {
+  return await new Promise((resolve, reject) => {
+    const outbound = request(url, { headers, agent: false });
+    outbound.once("error", reject);
+    outbound.once("response", (response) => {
+      const chunks: Buffer[] = [];
+      let resultResolve!: (result: HttpResult) => void;
+      let resultReject!: (error: Error) => void;
+      const result = new Promise<HttpResult>((resolveResult, rejectResult) => {
+        resultResolve = resolveResult;
+        resultReject = rejectResult;
+      });
+      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      response.once("error", resultReject);
+      response.once("end", () =>
+        resultResolve({
+          statusCode: response.statusCode ?? 0,
+          headers: response.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }),
+      );
+      response.pause();
+      resolve({
+        response,
+        resume: () => response.resume(),
+        result: async () => await result,
+        close: async () => {
+          if (response.destroyed) return;
+          await new Promise<void>((resolveClose) => {
+            response.once("close", resolveClose);
+            outbound.destroy();
+            response.destroy();
+          });
+        },
+      });
+    });
+    outbound.end();
+  });
 }
 
 async function httpRequest(
@@ -392,6 +476,7 @@ function executableDefinitionDocument(
   options: {
     readonly concurrencyKey?: string;
     readonly attemptOutputBytes?: number;
+    readonly maxAttempts?: number;
   } = {},
 ) {
   return parseDefinitionApplyPayload({
@@ -406,7 +491,7 @@ function executableDefinitionDocument(
       attemptOutputBytes: options.attemptOutputBytes ?? 2048,
       resultArtifactBytes: 4096,
     },
-    retryPolicy: { maxAttempts: 1 },
+    retryPolicy: { maxAttempts: options.maxAttempts ?? 1 },
     ...(options.concurrencyKey === undefined
       ? {}
       : { concurrencyKey: options.concurrencyKey }),
@@ -425,6 +510,65 @@ async function waitForJobState(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Job ${jobId} did not reach ${state}.`);
+}
+
+interface OutputEvent {
+  readonly event: string;
+  readonly data: {
+    readonly state?: string;
+    readonly diagnostic?: { readonly code: string };
+    readonly completion?: {
+      readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+      readonly attempts: ReadonlyArray<{
+        readonly attemptId: string;
+        readonly attemptNumber: number;
+        readonly streams: Readonly<
+          Record<
+            "stdout" | "stderr",
+            {
+              readonly artifactId: string;
+              readonly cursor: number;
+              readonly terminalTotal: number;
+            }
+          >
+        >;
+      }>;
+    };
+    readonly output?: {
+      readonly attemptId: string;
+      readonly attemptNumber: number;
+      readonly artifactId: string;
+      readonly stream: "stdout" | "stderr";
+      readonly startByte: number;
+      readonly endByte: number;
+      readonly endpoint: number;
+      readonly payload:
+        | { readonly encoding: "utf8"; readonly text: string }
+        | { readonly encoding: "base64"; readonly base64: string };
+    };
+  };
+}
+
+function outputEvents(body: string): readonly OutputEvent[] {
+  return body
+    .trim()
+    .split("\n\n")
+    .map((frame) => {
+      const lines = frame.split("\n");
+      const event = lines.find((line) => line.startsWith("event: "))?.slice(7);
+      const data = lines.find((line) => line.startsWith("data: "))?.slice(6);
+      assert.ok(event !== undefined);
+      assert.ok(data !== undefined);
+      return { event, data: JSON.parse(data) as OutputEvent["data"] };
+    });
+}
+
+function outputPayloadBytes(
+  payload: NonNullable<OutputEvent["data"]["output"]>["payload"],
+): Buffer {
+  return payload.encoding === "utf8"
+    ? Buffer.from(payload.text, "utf8")
+    : Buffer.from(payload.base64, "base64");
 }
 
 function sessionCookie(headers: IncomingHttpHeaders): string {
@@ -556,12 +700,18 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /@media \(max-width: 42rem\)/u);
   assert.match(stylesheet.body, /grid-template-columns: 1fr/u);
   assert.match(stylesheet.body, /\.technical-evidence[^}]*overflow-x: auto/su);
+  assert.match(stylesheet.body, /\.output-pane__content[^}]*overflow: auto/su);
+  assert.match(
+    stylesheet.body,
+    /\.output-panes \{ grid-template-columns: 1fr/u,
+  );
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
   const script = await httpRequest(new URL(scriptPath, pageUrl), {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
   assert.equal(script.statusCode, 200);
+  assert.doesNotThrow(() => new Script(script.body));
   assert.match(script.body, /new EventSource\("events"\)/u);
   assert.match(script.body, /textContent/u);
   assert.match(
@@ -579,6 +729,13 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   );
   assert.match(script.body, /requestSequence !== inspectionRequestSequence/u);
   assert.match(script.body, /requestSequence !== listRequestSequence/u);
+  assert.match(script.body, /MAX_OUTPUT_PANE_CHARACTERS = 262144/u);
+  assert.match(script.body, /pane\.textContent = content/u);
+  assert.match(script.body, /Base64 bytes; not decoded as text/u);
+  assert.match(script.body, /source\.close\(\)/u);
+  assert.match(script.body, /outputSource !== source/u);
+  assert.match(script.body, /delete outputEvidence\.terminal/u);
+  assert.match(script.body, /refreshObservedLifecycle/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",
@@ -1246,6 +1403,564 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   });
   assert.equal(unavailable.statusCode, 503);
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+});
+
+test("web Output observation waits before claim, follows Attempts in order, and drains large independent binary streams", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const apiHeaders = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+
+  const rejectedQuery = await httpRequest(
+    new URL("output-events?jobId=first&jobId=second", pageUrl),
+    { headers: apiHeaders },
+  );
+  assert.equal(rejectedQuery.statusCode, 400);
+  assert.match(rejectedQuery.body, /WEB_OUTPUT_QUERY_INVALID/u);
+
+  const concurrencyKey = "web-output-preclaim";
+  const blockerDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("setTimeout(() => {}, 750)", {
+      concurrencyKey,
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    blockerDefinition.definitionId,
+  );
+  const blocker = await requestQueueTrigger(
+    installation.env,
+    blockerDefinition.definitionId,
+    "web-output-blocker",
+    null,
+  );
+  await waitForJobState(installation.env, blocker.jobId, "running");
+
+  const marker = join(installation.root, "web-output-first-attempt");
+  const targetScript = `const fs = require("node:fs");
+const { once } = require("node:events");
+(async () => {
+  let attempt = 2;
+  try { fs.writeFileSync(${JSON.stringify(marker)}, "1", { flag: "wx" }); attempt = 1; } catch {}
+  const stdout = Buffer.concat([Buffer.from([0x3c, 0x6f, 0x75, 0x74, 0x3e, 0x1b, 0xff, attempt]), Buffer.alloc(70000 + attempt, 0x40 + attempt)]);
+  const stderr = Buffer.concat([Buffer.from([0x3c, 0x65, 0x72, 0x72, 0x3e, 0x00, 0xfe, attempt]), Buffer.alloc(68000 + attempt, 0x50 + attempt)]);
+  if (!process.stdout.write(stdout)) await once(process.stdout, "drain");
+  if (!process.stderr.write(stderr)) await once(process.stderr, "drain");
+  if (attempt === 1) process.exit(17);
+})();`;
+  const targetDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(targetScript, {
+      concurrencyKey,
+      attemptOutputBytes: 300_000,
+      maxAttempts: 2,
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    targetDefinition.definitionId,
+  );
+  const target = await requestQueueTrigger(
+    installation.env,
+    targetDefinition.definitionId,
+    "web-output-target",
+    null,
+  );
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, target.jobId)).job.state,
+    "queued",
+  );
+
+  const observationPromise = httpRequest(
+    new URL(`output-events?jobId=${encodeURIComponent(target.jobId)}`, pageUrl),
+    { headers: apiHeaders },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, target.jobId)).attempts
+      .length,
+    0,
+  );
+  const observation = await observationPromise;
+  assert.equal(observation.statusCode, 200);
+  assert.match(
+    String(observation.headers["content-type"] ?? ""),
+    /^text\/event-stream/u,
+  );
+  const events = outputEvents(observation.body);
+  assert.equal(events[0]?.event, "output-start");
+  assert.equal(events.at(-1)?.event, "output-end");
+  assert.equal(events.at(-1)?.data.state, "complete");
+  const completion = events.at(-1)?.data.completion;
+  assert.equal(completion?.inspection.job.state, "succeeded");
+  assert.deepEqual(
+    completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [1, 2],
+  );
+  assert.ok(
+    completion?.attempts.every(
+      (attempt) =>
+        attempt.streams.stdout.cursor ===
+          attempt.streams.stdout.terminalTotal &&
+        attempt.streams.stderr.cursor === attempt.streams.stderr.terminalTotal,
+    ),
+  );
+  const chunks = events.flatMap((event) =>
+    event.event === "output-chunk" && event.data.output !== undefined
+      ? [event.data.output]
+      : [],
+  );
+  assert.deepEqual(
+    [...new Set(chunks.map((chunk) => chunk.attemptNumber))],
+    [1, 2],
+  );
+  assert.ok(chunks.every((chunk) => chunk.endByte - chunk.startByte <= 65_536));
+  assert.ok(chunks.some((chunk) => chunk.payload.encoding === "base64"));
+  assert.ok(chunks.some((chunk) => chunk.payload.encoding === "utf8"));
+  for (const attempt of [1, 2]) {
+    for (const stream of ["stdout", "stderr"] as const) {
+      const selected = chunks.filter(
+        (chunk) => chunk.attemptNumber === attempt && chunk.stream === stream,
+      );
+      assert.ok(selected.length >= 1);
+      let cursor = 0;
+      for (const chunk of selected) {
+        assert.equal(chunk.startByte, cursor);
+        cursor = chunk.endByte;
+      }
+      const bytes = Buffer.concat(
+        selected.map((chunk) => outputPayloadBytes(chunk.payload)),
+      );
+      assert.equal(bytes.at(7), attempt);
+      assert.equal(
+        bytes.length,
+        (stream === "stdout" ? 70_008 : 68_008) + attempt,
+        JSON.stringify(
+          selected.map((chunk) => ({
+            range: [chunk.startByte, chunk.endByte],
+            endpoint: chunk.endpoint,
+            encoding: chunk.payload.encoding,
+          })),
+        ),
+      );
+    }
+  }
+
+  const terminalObservation = await httpRequest(
+    new URL(`output-events?jobId=${encodeURIComponent(target.jobId)}`, pageUrl),
+    { headers: apiHeaders },
+  );
+  const terminalChunks = outputEvents(terminalObservation.body).flatMap(
+    (event) =>
+      event.event === "output-chunk" && event.data.output !== undefined
+        ? [event.data.output]
+        : [],
+  );
+  assert.deepEqual(
+    [...new Set(terminalChunks.map((chunk) => chunk.attemptNumber))],
+    [2],
+  );
+  const terminalEvents = outputEvents(terminalObservation.body);
+  assert.equal(terminalEvents.at(-1)?.data.state, "complete");
+  assert.deepEqual(
+    terminalEvents
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [2],
+  );
+
+  const retryDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(
+      'process.stdout.write("manual-retry-output"); process.exit(17)',
+    ),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    retryDefinition.definitionId,
+  );
+  const retryJob = await requestQueueTrigger(
+    installation.env,
+    retryDefinition.definitionId,
+    "web-output-after-terminal-retry",
+    null,
+  );
+  await waitForJobState(installation.env, retryJob.jobId, "failed");
+  const beforeRetry = outputEvents(
+    (
+      await httpRequest(
+        new URL(
+          `output-events?jobId=${encodeURIComponent(retryJob.jobId)}`,
+          pageUrl,
+        ),
+        { headers: apiHeaders },
+      )
+    ).body,
+  );
+  assert.deepEqual(
+    beforeRetry
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [1],
+  );
+  await requestQueueJobRetry(
+    installation.env,
+    retryJob.jobId,
+    "web-output-after-terminal-retry-key",
+  );
+  await waitForJobState(installation.env, retryJob.jobId, "failed");
+  let retryInspection = await requestQueueJobInspect(
+    installation.env,
+    retryJob.jobId,
+  );
+  while (retryInspection.attempts.length < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    retryInspection = await requestQueueJobInspect(
+      installation.env,
+      retryJob.jobId,
+    );
+  }
+  const afterRetry = outputEvents(
+    (
+      await httpRequest(
+        new URL(
+          `output-events?jobId=${encodeURIComponent(retryJob.jobId)}`,
+          pageUrl,
+        ),
+        { headers: apiHeaders },
+      )
+    ).body,
+  );
+  assert.deepEqual(
+    afterRetry
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [2],
+  );
+});
+
+test("web Output observation stops cursor progress under browser sink backpressure and drains after resume", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  let stream: PausedHttpStream | undefined;
+  t.after(async () => {
+    if (stream !== undefined) await stream.close();
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const apiHeaders = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(
+      'process.stdout.write("x".repeat(2_000_000))',
+      { attemptOutputBytes: 3_000_000 },
+    ),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-output-backpressure",
+    null,
+  );
+  stream = await openPausedHttpStream(
+    new URL(`output-events?jobId=${encodeURIComponent(job.jobId)}`, pageUrl),
+    apiHeaders,
+  );
+  await waitForJobState(installation.env, job.jobId, "succeeded");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(
+    stream.response.complete,
+    false,
+    "paused browser sink accepted the complete observation",
+  );
+  stream.resume();
+  const response = await stream.result();
+  stream = undefined;
+  const events = outputEvents(response.body);
+  const stdout = Buffer.concat(
+    events.flatMap((event) =>
+      event.data.output?.stream === "stdout"
+        ? [outputPayloadBytes(event.data.output.payload)]
+        : [],
+    ),
+  );
+  assert.equal(stdout.length, 2_000_000);
+  assert.equal(events.at(-1)?.data.state, "complete");
+  assert.equal(
+    events.at(-1)?.data.completion?.attempts[0]?.streams.stdout.cursor,
+    2_000_000,
+  );
+});
+
+test("web Output observation drains unknown snapshots and reports explicit incompleteness", async (t) => {
+  const installation = await createInstallation(
+    "omq-wou-",
+    undefined,
+    (configuration) => {
+      Object.assign(
+        configuration.supervision as {
+          leaseHeartbeatMs: number;
+          leaseStaleAfterMs: number;
+          reconciliationWindowMs: number;
+        },
+        {
+          leaseHeartbeatMs: 20,
+          leaseStaleAfterMs: 40,
+          reconciliationWindowMs: 40,
+        },
+      );
+    },
+  );
+  const stateRoot = join(installation.env.XDG_STATE_HOME as string, "omqueue");
+  const stdout = Buffer.from([0x3c, 0x75, 0x6e, 0x6b, 0x3e, 0x1b, 0xff]);
+  const stderr = Buffer.from([0x65, 0x72, 0x72, 0x00, 0xfe]);
+  const daemonController = new AbortController();
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    stopSignal: daemonController.signal,
+    attemptRunnerOptions: {
+      afterClaim: async (attempt: ClaimedAttempt) => {
+        await ensureOutputArtifactDirectory(stateRoot);
+        await Promise.all([
+          writeFile(
+            outputArtifactPath(stateRoot, attempt.outputArtifacts.stdout),
+            stdout,
+            { mode: 0o600 },
+          ),
+          writeFile(
+            outputArtifactPath(stateRoot, attempt.outputArtifacts.stderr),
+            stderr,
+            { mode: 0o600 },
+          ),
+        ]);
+        throw new Error("controlled crash before supervisor launch");
+      },
+    },
+    onReady: ready,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    daemonController.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await readyPromise;
+  web = startCommand(["web"], installation.env);
+  const webReady = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = webReady[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(0)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-output-incomplete",
+    null,
+  );
+  const response = await httpRequest(
+    new URL(`output-events?jobId=${encodeURIComponent(job.jobId)}`, pageUrl),
+    {
+      headers: {
+        Cookie: cookie,
+        Origin: pageUrl.origin,
+        "Sec-Fetch-Site": "same-origin",
+      },
+    },
+  );
+  const events = outputEvents(response.body);
+  const chunks = events.flatMap((event) =>
+    event.data.output === undefined ? [] : [event.data.output],
+  );
+  assert.deepEqual(
+    Buffer.concat(
+      chunks
+        .filter((chunk) => chunk.stream === "stdout")
+        .map((chunk) => outputPayloadBytes(chunk.payload)),
+    ),
+    stdout,
+  );
+  assert.deepEqual(
+    Buffer.concat(
+      chunks
+        .filter((chunk) => chunk.stream === "stderr")
+        .map((chunk) => outputPayloadBytes(chunk.payload)),
+    ),
+    stderr,
+  );
+  assert.equal(events.at(-1)?.data.state, "incomplete");
+  assert.equal(
+    events.at(-1)?.data.diagnostic?.code,
+    "OUTPUT_FOLLOW_INCOMPLETE",
+  );
+  assert.equal(events.at(-1)?.data.completion?.inspection.job.state, "unknown");
+  assert.deepEqual(
+    events
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [1],
+  );
+});
+
+test("web Output observation reports daemon loss without reconnecting and releases disconnected clients", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let daemonRunning = true;
+  let web: RunningCommand | undefined;
+  let concurrentStreams: PausedHttpStream[] = [];
+  t.after(async () => {
+    await Promise.all(concurrentStreams.map(async (stream) => stream.close()));
+    if (web !== undefined) await stopCommand(web);
+    if (daemonRunning) await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const apiHeaders = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("setTimeout(() => {}, 10000)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const status = await requestQueueStatus(installation.env);
+  await requestStartupRemovalPreflight(
+    installation.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+  );
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-output-daemon-loss",
+    null,
+  );
+  await waitForJobState(installation.env, job.jobId, "queued");
+  concurrentStreams = await Promise.all(
+    Array.from(
+      { length: 12 },
+      async () =>
+        await openPausedHttpStream(
+          new URL(
+            `output-events?jobId=${encodeURIComponent(job.jobId)}`,
+            pageUrl,
+          ),
+          apiHeaders,
+        ),
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.ok(concurrentStreams.every((stream) => !stream.response.complete));
+  assert.doesNotMatch(web.output.stderr, /MaxListenersExceededWarning/u);
+  await Promise.all(concurrentStreams.map(async (stream) => stream.close()));
+  concurrentStreams = [];
+  await disconnectHttpStream(
+    new URL(`output-events?jobId=${encodeURIComponent(job.jobId)}`, pageUrl),
+    apiHeaders,
+  );
+  const stillServing = await httpRequest(
+    new URL("jobs-data?limit=1", pageUrl),
+    {
+      headers: apiHeaders,
+    },
+  );
+  assert.equal(stillServing.statusCode, 200);
+  const observation = httpRequest(
+    new URL(`output-events?jobId=${encodeURIComponent(job.jobId)}`, pageUrl),
+    { headers: apiHeaders },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  await stopCommand(daemon);
+  daemonRunning = false;
+  const lost = outputEvents((await observation).body);
+  assert.equal(lost.at(-1)?.event, "output-end");
+  assert.equal(lost.at(-1)?.data.state, "daemon_lost");
+  assert.equal(lost.at(-1)?.data.diagnostic?.code, "QUEUE_DAEMON_UNAVAILABLE");
+
+  const pageAfterLoss = await httpRequest(new URL("jobs", pageUrl), {
+    headers: apiHeaders,
+  });
+  assert.equal(pageAfterLoss.statusCode, 200);
+  assert.match(pageAfterLoss.body, /Start observation/u);
+  assert.match(pageAfterLoss.body, /Stop observation/u);
+  assert.match(pageAfterLoss.body, /Standard output \(stdout\)/u);
+  assert.match(pageAfterLoss.body, /Standard error \(stderr\)/u);
+  assert.match(pageAfterLoss.body, /does not claim cross-stream ordering/u);
 });
 
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {

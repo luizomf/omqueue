@@ -10,6 +10,11 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#134](https://github.com/luizomf/omqueue/issues/134) adds one explicit
+  browser Output observation for a selected Job through supported bounded
+  Queue reads, independent stdout and stderr panes, browser backpressure,
+  terminal draining, byte-safe tagged rendering, and explicit incomplete or
+  lost-daemon evidence.
 - [#133](https://github.com/luizomf/omqueue/issues/133) adds recent Dashboard
   Jobs and a complete read-only Jobs browser journey through canonical bounded
   `job list` and `job inspect` evidence, exact filters, opaque continuation, and
@@ -109,8 +114,12 @@ status refresh to stay live. Disconnect, expired cursor, and changed daemon
 source evidence remains explicit until a complete supported-state
 resynchronization finishes. Recent Dashboard Jobs and one Jobs destination use
 bounded canonical Job summaries, exact existing filters, opaque continuation,
-and on-demand inspection of one stable Job identity. The Queue daemon remains
-Unix-socket-only and never hosts HTTP or browser authority.
+and on-demand inspection of one stable Job identity. A selected Job can start
+one browser Output observation at the latest Attempt then visible, follow later
+eligible Attempts through independent stdout and stderr byte cursors, and stop
+only after proven terminal totals drain or explicit incomplete or daemon-loss
+evidence ends that observation. The Queue daemon remains Unix-socket-only and
+never hosts HTTP or browser authority.
 
 ## User Stories
 
@@ -262,6 +271,8 @@ Unix-socket-only and never hosts HTTP or browser authority.
 146. As an operator, I want the Jobs browser to preserve exact state, Label, and Concurrency-key filters, deterministic newest-first ordering, bounded pages, and opaque continuation, so that it does not create a competing discovery contract.
 147. As an operator, I want selection by stable Job identity to load complete supported `job inspect` evidence on demand, including the captured Definition payload and complete canonical Trigger input plus Definition identity, revision, and snapshot hash, complete Attempt history, outcomes, bounded Output previews, and Result references, so that no per-row inspection or private-state reconstruction is needed.
 148. As an operator, I want every Job identity, Definition revision, Attempt and artifact identity, exact timestamp, diagnostic, and pagination action to remain escaped, inspectable, and copyable under progressive disclosure, so that task-first presentation does not remove canonical evidence.
+149. As an operator, I want one selected Job's latest visible and later eligible Attempt Output followed in separate stdout and stderr panes through bounded reads and browser backpressure, so that live observation preserves Queue byte and Attempt semantics.
+150. As an operator, I want browser Output completion to require drained proven terminal totals while unresolved unknown and daemon loss remain explicit, so that an endpoint is never mistaken for complete evidence and a later Manual Retry starts a new observation.
 
 ## Implementation Decisions
 
@@ -328,9 +339,12 @@ Unix-socket-only and never hosts HTTP or browser authority.
 - Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard and Jobs destinations from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
 - Resolve recent Dashboard Jobs and Jobs discovery through bounded production `job list` requests. Preserve exact state, Label, and Concurrency-key filters, deterministic ordering, live page membership, server-issued opaque continuation, and canonical compact summaries without per-row inspection.
 - Resolve only a selected stable Job identity through production `job inspect`. Present the captured Definition payload and immutable canonical Trigger input, Job and Definition identity, revision, and snapshot-hash evidence, complete supported Attempt history, outcomes and diagnostics, bounded stdout and stderr previews, and optional Result references. Add no effectful Job operation or raw Queue-protocol proxy.
+- Compose one selected-Job browser Output observation from production `job inspect` and bounded `output read` requests. Start at byte zero of the highest Attempt visible at invocation, skip older Attempts, and follow later eligible Attempts in Attempt order with independent stdout and stderr cursors and no cross-stream ordering claim.
+- Carry each browser Output chunk under HTTP sink backpressure with its Job, Attempt, artifact, stream, byte range, observed endpoint, and lossless UTF-8 or Base64 tag. Render bytes only as bounded text, keep panes independently scrollable, and progressively disclose current cursor, artifact, encoding, and terminal evidence.
+- Report completion only after proven terminal Output totals drain, carrying the frozen final Job inspection and each observed Attempt's independent cursor and terminal total so selected lifecycle and progressive evidence refresh together. End unresolved `unknown` as `OUTPUT_FOLLOW_INCOMPLETE`, end Queue daemon loss explicitly without automatic reconnect, and require a new observation for any Manual Retry accepted after terminal observation. A stopped or disconnected browser observation never changes the Job, and request-scoped observations do not install process-wide signal handlers per browser connection.
 - Lead Job rows with the exact Label or `(unnamed)`, public state, relative age with the exact instant available, concise latest outcome, and a lifecycle-valid read-only next-action description. Keep complete identities, hashes, revisions, timestamps, diagnostics, and continuation evidence escaped and copyable through native progressive disclosure.
 - Keep the shell keyboard accessible with logical headings, visible focus, accessible names, sufficient contrast, reduced-motion support, and a narrow layout without page-level horizontal scrolling. Render arbitrary values only as escaped untrusted text.
-- Render explicit Queue and Jobs unavailability without reading SQLite, artifacts, runtime entries, logs, or process state, and provide no Schedule, Definition, Run, Output-streaming, effectful Job, or Startup-action route or form.
+- Render explicit Queue and Jobs unavailability without reading SQLite, artifacts, runtime entries, logs, or process state, and provide no Schedule, Definition, Run, standalone Output, effectful Job, or Startup-action route or form.
 - Use one UTF-8 NDJSON frame per ordinary request/response, cap frames at 2 MiB, and use a dedicated acknowledged stream for `watch` events and heartbeats.
 - Version the protocol with an integer major on every request; preserve field meaning and evolve additively within one major.
 - Provide deterministic opaque cursor pagination for lists and byte-bounded Diagnostic pages for validation, blockers, and checks.
@@ -394,7 +408,7 @@ Unix-socket-only and never hosts HTTP or browser authority.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk Schedule administration, new effectful lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard and read-only Jobs journey in these amendments.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard and read-only Jobs journey, including its selected-Job Output observation, in these amendments.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes

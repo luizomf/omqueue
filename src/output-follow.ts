@@ -25,6 +25,43 @@ export interface OutputFollowIo {
   readonly stderr: OutputFollowWritable;
 }
 
+export interface OutputFollowOptions {
+  readonly observeProcessSignals?: boolean;
+}
+
+export interface OutputFollowCompletion {
+  readonly inspection: JobInspection;
+  readonly attempts: readonly {
+    readonly attemptId: string;
+    readonly attemptNumber: number;
+    readonly state: DurableAttempt["state"];
+    readonly outcomeCode?: string;
+    readonly streams: Readonly<
+      Record<
+        OutputStream,
+        {
+          readonly artifactId: string;
+          readonly cursor: number;
+          readonly terminalTotal: number;
+        }
+      >
+    >;
+  }[];
+}
+
+export class OutputFollowIncompleteError extends QueueDiagnosticError {
+  readonly completion: OutputFollowCompletion;
+
+  constructor(
+    diagnostic: ConstructorParameters<typeof QueueDiagnosticError>[0],
+    completion: OutputFollowCompletion,
+  ) {
+    super(diagnostic);
+    this.name = "OutputFollowIncompleteError";
+    this.completion = completion;
+  }
+}
+
 interface FollowedAttempt {
   attempt: DurableAttempt;
   readonly cursors: Record<OutputStream, number>;
@@ -384,23 +421,63 @@ async function readAndEmitStream(
   return accepted;
 }
 
+function completedObservation(
+  terminal: TerminalObservation,
+  attempts: ReadonlyMap<number, FollowedAttempt>,
+): OutputFollowCompletion {
+  return {
+    inspection: terminal.inspection,
+    attempts: [...attempts.values()]
+      .sort(
+        (left, right) =>
+          left.attempt.attemptNumber - right.attempt.attemptNumber,
+      )
+      .map((followed) => ({
+        attemptId: followed.attempt.attemptId,
+        attemptNumber: followed.attempt.attemptNumber,
+        state: followed.attempt.state,
+        ...(followed.attempt.outcome === undefined
+          ? {}
+          : { outcomeCode: followed.attempt.outcome.code }),
+        streams: {
+          stdout: {
+            artifactId: followed.attempt.output.stdout.artifactId,
+            cursor: followed.cursors.stdout,
+            terminalTotal: trackedEndpoint(followed, "stdout", terminal)
+              .endpoint,
+          },
+          stderr: {
+            artifactId: followed.attempt.output.stderr.artifactId,
+            cursor: followed.cursors.stderr,
+            terminalTotal: trackedEndpoint(followed, "stderr", terminal)
+              .endpoint,
+          },
+        },
+      })),
+  };
+}
+
 function incompleteDiagnostic(
   jobId: string,
   attempt: DurableAttempt,
-): QueueDiagnosticError {
-  return new QueueDiagnosticError({
-    code: "OUTPUT_FOLLOW_INCOMPLETE",
-    message: "Job Output cannot be proven complete.",
-    evidence: {
-      jobId,
-      state: "unknown",
-      attemptId: attempt.attemptId,
-      attemptNumber: attempt.attemptNumber,
-      stdoutBytes: attempt.output.stdout.totalBytes,
-      stderrBytes: attempt.output.stderr.totalBytes,
+  completion: OutputFollowCompletion,
+): OutputFollowIncompleteError {
+  return new OutputFollowIncompleteError(
+    {
+      code: "OUTPUT_FOLLOW_INCOMPLETE",
+      message: "Job Output cannot be proven complete.",
+      evidence: {
+        jobId,
+        state: "unknown",
+        attemptId: attempt.attemptId,
+        attemptNumber: attempt.attemptNumber,
+        stdoutBytes: attempt.output.stdout.totalBytes,
+        stderrBytes: attempt.output.stderr.totalBytes,
+      },
+      nextAction: `Inspect Job ${jobId} for late terminal evidence, then start a new 'omqueue output follow ${jobId}' invocation to observe the current evidence.`,
     },
-    nextAction: `Inspect Job ${jobId} for late terminal evidence, then start a new 'omqueue output follow ${jobId}' invocation to observe the current evidence.`,
-  });
+    completion,
+  );
 }
 
 export async function followJobOutput(
@@ -408,7 +485,8 @@ export async function followJobOutput(
   io: OutputFollowIo,
   jobId: string,
   mode: OutputFollowMode,
-): Promise<void> {
+  options: OutputFollowOptions = {},
+): Promise<OutputFollowCompletion | undefined> {
   const stopController = new AbortController();
   const stop = (): void => stopController.abort();
   const observedSinks = mode === "raw" ? [io.stdout, io.stderr] : [io.stdout];
@@ -421,8 +499,11 @@ export async function followJobOutput(
     sink.once?.("close", stop);
     sink.once?.("error", onSinkError);
   }
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  const observeProcessSignals = options.observeProcessSignals !== false;
+  if (observeProcessSignals) {
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  }
 
   try {
     let inspection = await requestQueueJobInspect(env, jobId);
@@ -474,10 +555,15 @@ export async function followJobOutput(
 
       if (terminal !== undefined) {
         if (nextUndrainedAttempt(attempts, terminal) === undefined) {
+          const completion = completedObservation(terminal, attempts);
           if (terminal.incompleteAttempt !== undefined) {
-            throw incompleteDiagnostic(jobId, terminal.incompleteAttempt);
+            throw incompleteDiagnostic(
+              jobId,
+              terminal.incompleteAttempt,
+              completion,
+            );
           }
-          return;
+          return completion;
         }
         continue;
       }
@@ -494,8 +580,10 @@ export async function followJobOutput(
       }
     }
   } finally {
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
+    if (observeProcessSignals) {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
     for (const sink of observedSinks) {
       sink.off?.("close", stop);
       sink.off?.("error", onSinkError);
