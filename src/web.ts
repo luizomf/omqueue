@@ -11,24 +11,31 @@ import {
   QueueDiagnosticError,
   type QueueDiagnostic,
 } from "./diagnostic.js";
-import { requestQueueStatus, type QueueStatus } from "./protocol.js";
+import {
+  openQueueEventWatch,
+  requestQueueEventCatchUp,
+  requestQueueStatus,
+  type QueueEventWatchConnection,
+  type QueueStatus,
+} from "./protocol.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
 const CAPABILITY_BYTES = 32;
 const CONSOLE_ID_BYTES = 16;
+const WATCH_RECONNECT_MS = 500;
 
 const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
   "base-uri 'none'",
-  "connect-src 'none'",
+  "connect-src 'self'",
   "font-src 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
   "img-src 'none'",
   "media-src 'none'",
   "object-src 'none'",
-  "script-src 'none'",
+  "script-src 'self'",
   "style-src 'self'",
 ].join("; ");
 
@@ -42,15 +49,9 @@ const STYLESHEET = `:root {
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 0; overflow-wrap: anywhere; background: #0b1020; }
 a { color: inherit; }
-.shell-header {
-  border-bottom: 1px solid #2b3750;
-  background: #10182a;
-}
+.shell-header { border-bottom: 1px solid #2b3750; background: #10182a; }
 .shell-header__inner,
-.page {
-  width: min(72rem, calc(100% - 2rem));
-  margin-inline: auto;
-}
+.page { width: min(72rem, calc(100% - 2rem)); margin-inline: auto; }
 .shell-header__inner {
   display: flex;
   align-items: center;
@@ -80,9 +81,10 @@ a { color: inherit; }
   letter-spacing: 0.11em;
   text-transform: uppercase;
 }
-h1, h2 { line-height: 1.2; }
+h1, h2, h3 { line-height: 1.2; }
 h1 { margin: 0; font-size: clamp(1.8rem, 5vw, 2.6rem); }
 h2 { margin: 0 0 1rem; font-size: 1.15rem; }
+h3 { margin: 0 0 0.8rem; font-size: 1rem; }
 p { max-width: 68ch; }
 .status-panel,
 .panel,
@@ -98,7 +100,8 @@ p { max-width: 68ch; }
 .status-panel[data-state="current"] { border-left-color: #47c990; }
 .status-panel[data-state="recovering"],
 .status-panel[data-state="degraded"],
-.status-panel[data-state="stale"] { border-left-color: #f4bd50; }
+.status-panel[data-state="stale"],
+.status-panel[data-state="loading"] { border-left-color: #f4bd50; }
 .status-panel[data-state="partial"],
 .status-panel[data-state="unavailable"] { border-left-color: #ff7b72; }
 .status-label {
@@ -112,7 +115,8 @@ p { max-width: 68ch; }
   text-transform: uppercase;
 }
 .status-label::before { content: "✓"; }
-.status-panel[data-state="recovering"] .status-label::before { content: "↻"; }
+.status-panel[data-state="recovering"] .status-label::before,
+.status-panel[data-state="loading"] .status-label::before { content: "↻"; }
 .status-panel[data-state="degraded"] .status-label::before,
 .status-panel[data-state="stale"] .status-label::before { content: "!"; }
 .status-panel[data-state="partial"] .status-label::before,
@@ -120,21 +124,23 @@ p { max-width: 68ch; }
 .status-panel h2 { margin-bottom: 0.6rem; font-size: clamp(1.35rem, 4vw, 1.75rem); }
 .summary { margin-block: 0.5rem; color: #d4deed; }
 .freshness { margin-block: 0.75rem 0; color: #aab7cc; font-size: 0.9rem; }
-.next-action {
-  margin: 1.2rem 0 0;
-  padding-top: 1rem;
-  border-top: 1px solid #33415d;
-  font-weight: 650;
-}
+.next-action { margin: 1.2rem 0 0; padding-top: 1rem; border-top: 1px solid #33415d; font-weight: 650; }
+.section-heading { margin: 2rem 0 0.8rem; }
+.section-heading p { margin: 0.35rem 0 0; color: #aab7cc; }
 .grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
-  margin-top: 1.5rem;
+  margin-top: 1rem;
 }
-.panel { min-width: 0; padding: 1.25rem; }
+.panel { min-width: 0; padding: 1.25rem; border-top-width: 0.3rem; }
+.panel[data-tone="success"] { border-top-color: #47c990; }
+.panel[data-tone="warning"] { border-top-color: #f4bd50; }
+.panel[data-tone="danger"] { border-top-color: #ff7b72; }
 .metric { margin: 0; font-size: 1.35rem; font-weight: 750; }
-.metric-detail { margin: 0.35rem 0 0; color: #aab7cc; }
+.metric-detail { margin: 0.35rem 0 0; color: #c5d0e1; }
+.dimension-action { margin: 0.8rem 0 0; font-size: 0.9rem; font-weight: 650; }
+.dimension-freshness { margin: 0.65rem 0 0; color: #aab7cc; font-size: 0.82rem; }
 .state-word { font-weight: 750; }
 .state-word::before { content: "● "; }
 .state-word[data-tone="success"] { color: #72dda9; }
@@ -142,21 +148,13 @@ p { max-width: 68ch; }
 .state-word[data-tone="danger"] { color: #ffaaa4; }
 .empty-state,
 .loading-state,
-.notice {
-  border: 1px dashed #53627d;
-  border-radius: 0.6rem;
-  padding: 0.8rem;
-}
+.notice { border: 1px dashed #53627d; border-radius: 0.6rem; padding: 0.8rem; }
 .loading-state[aria-busy="true"]::before { content: "… "; }
 .notice[data-tone="success"]::before { content: "✓ "; }
 .notice[data-tone="warning"]::before { content: "! "; }
 .notice[data-tone="danger"]::before { content: "× "; }
 .evidence { margin-top: 1.5rem; overflow: hidden; }
-.evidence summary {
-  padding: 1rem 1.25rem;
-  cursor: pointer;
-  font-weight: 750;
-}
+.evidence summary { padding: 1rem 1.25rem; cursor: pointer; font-weight: 750; }
 .evidence[open] summary { border-bottom: 1px solid #33415d; }
 .evidence__body { padding: 0 1.25rem 1.25rem; }
 .technical-evidence {
@@ -170,6 +168,7 @@ p { max-width: 68ch; }
   color: #dce6f7;
   font: 0.82rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
 }
+[hidden] { display: none !important; }
 :focus-visible { outline: 3px solid #8cc8ff; outline-offset: 3px; }
 @media (max-width: 42rem) {
   .shell-header__inner { align-items: flex-start; flex-direction: column; gap: 0.75rem; padding-block: 1rem; }
@@ -181,6 +180,188 @@ p { max-width: 68ch; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
 }
+`;
+
+const BROWSER_SCRIPT = `(() => {
+  "use strict";
+  const byId = (id) => document.getElementById(id);
+  const statusPanel = byId("queue-status");
+  const cards = byId("health-dimensions");
+  const empty = byId("empty-state");
+  const evidence = byId("technical-evidence");
+
+  function setText(id, value) { byId(id).textContent = value; }
+  function timeText(value) { return value || "No observation available"; }
+  function setTime(id, value) {
+    const element = byId(id);
+    element.textContent = timeText(value);
+    if (value) element.setAttribute("datetime", value);
+    else element.removeAttribute("datetime");
+  }
+  function tone(health) {
+    if (health === "healthy") return "success";
+    if (health === "recovering" || health === "degraded") return "warning";
+    return "danger";
+  }
+  function diagnosticAction(dimension, fallback) {
+    return dimension && dimension.diagnostic ? dimension.diagnostic.nextAction : fallback;
+  }
+  function totalDepth(byState) {
+    const values = Object.values(byState);
+    return values.every((value) => value !== null)
+      ? values.reduce((sum, value) => sum + value, 0)
+      : null;
+  }
+  function card(heading, value, detail, dimension, fallback) {
+    const section = document.createElement("section");
+    section.className = "panel";
+    section.dataset.tone = tone(dimension.health);
+    const title = document.createElement("h3");
+    title.textContent = heading;
+    const metric = document.createElement("p");
+    metric.className = "metric state-word";
+    metric.dataset.tone = tone(dimension.health);
+    metric.textContent = value;
+    const description = document.createElement("p");
+    description.className = "metric-detail";
+    description.textContent = detail;
+    const action = document.createElement("p");
+    action.className = "dimension-action";
+    action.textContent = "Next: " + diagnosticAction(dimension, fallback);
+    const freshness = document.createElement("p");
+    freshness.className = "dimension-freshness";
+    freshness.append("Observed ");
+    const time = document.createElement("time");
+    time.dateTime = dimension.observedAt;
+    time.textContent = dimension.observedAt;
+    freshness.append(time);
+    section.append(title, metric, description, action, freshness);
+    return section;
+  }
+  function mainCopy(projection) {
+    if (projection.phase === "loading") return {
+      state: "loading", label: "Loading", heading: "Synchronizing Queue status",
+      summary: "The console is reading supported Queue state and establishing acknowledged event progress.",
+      next: "Wait for initial synchronization to complete."
+    };
+    if (projection.phase === "stale") return {
+      state: "stale", label: "Stale", heading: "Refreshing Queue evidence",
+      summary: "Previously observed dimensions remain visible, but the console will not present them as current until complete resynchronization finishes.",
+      next: projection.synchronization.diagnostic
+        ? projection.synchronization.diagnostic.nextAction
+        : "Keep this console open while it reconnects and resynchronizes."
+    };
+    if (projection.phase === "unavailable") return {
+      state: "unavailable", label: "Unavailable", heading: "Queue is unavailable",
+      summary: "This console is running, but the local Queue protocol did not respond.",
+      next: projection.synchronization.diagnostic
+        ? projection.synchronization.diagnostic.nextAction
+        : "Retry, then inspect 'omqueue status' if this persists."
+    };
+    const status = projection.status;
+    const copies = {
+      healthy: ["current", "Current", "Queue is ready", "OMQueue is reachable and every reported health dimension is current."],
+      recovering: ["recovering", "Recovering", "Queue is recovering", "OMQueue is reachable while Startup recovery reconciles prior Attempts."],
+      degraded: ["degraded", "Needs attention", "Queue needs attention", "OMQueue is reachable, but one or more reported dimensions need attention."],
+      partial: ["partial", "Partial status", "Some Queue evidence is unavailable", "Known dimensions remain visible; unavailable dimensions are identified independently."]
+    };
+    const selected = copies[status.overall.health];
+    const dimensions = [status.recovery, status.scheduler, status.storage, status.migration,
+      status.hostConfiguration.disk, status.durableRecords, status.queueDepth,
+      status.deadLetters, status.capacity];
+    const problem = dimensions.find((dimension) => dimension.diagnostic);
+    return {
+      state: selected[0], label: selected[1], heading: selected[2], summary: selected[3],
+      next: problem ? problem.diagnostic.nextAction : "No action is needed. Keep this Dashboard open for live updates."
+    };
+  }
+  function render(projection) {
+    const copy = mainCopy(projection);
+    statusPanel.dataset.state = copy.state;
+    setText("status-label", copy.label);
+    setText("status-heading", copy.heading);
+    setText("status-summary", copy.summary);
+    setText("status-next", copy.next);
+    setTime("status-observed-at", projection.status
+      ? projection.status.overall.observedAt
+      : projection.synchronization.observedAt);
+    cards.replaceChildren();
+    const status = projection.status;
+    if (status) {
+      const recoveryValue = status.recovery.health === "unavailable"
+        ? "Unavailable" : status.recovery.phase === "complete" ? "Complete" : "Reconciling Attempts";
+      const recoveryDetail = status.recovery.health === "unavailable"
+        ? "Recovery evidence could not be observed."
+        : status.recovery.retryAfterMs === null
+          ? "No recovery wait is active."
+          : "Retry after " + status.recovery.retryAfterMs + " ms.";
+      cards.append(card("Recovery", recoveryValue, recoveryDetail,
+        status.recovery, "No recovery action is needed."));
+      const depth = totalDepth(status.queueDepth.byState);
+      const activeValues = [status.queueDepth.byState.queued, status.queueDepth.byState.running,
+        status.queueDepth.byState.retry_wait, status.queueDepth.byState.cancel_requested];
+      const activeDepth = activeValues.every((value) => value !== null)
+        ? activeValues.reduce((sum, value) => sum + value, 0)
+        : null;
+      cards.append(card("Work waiting or running", activeDepth === null ? "Unavailable" : activeDepth + " active or waiting",
+        status.queueDepth.health === "unavailable" ? "Queue depth could not be observed." :
+          status.queueDepth.byState.queued + " queued · " + status.queueDepth.byState.running + " running · " + status.queueDepth.byState.retry_wait + " waiting to Retry",
+        status.queueDepth, activeDepth === 0 ? "No active work needs review." : "Inspect current Job state with 'omqueue job list'."));
+      const deadLetterDetail = status.deadLetters.count === null
+        ? "Dead Letter evidence could not be observed."
+        : status.deadLetters.count === 0
+          ? "No failed Jobs require an explicit recovery decision."
+          : "Failed Jobs have no automatic progress remaining.";
+      const deadLetterAction = status.deadLetters.count === null
+        ? "Inspect the technical evidence for the exact recovery action."
+        : status.deadLetters.count === 0
+          ? "No recovery decision is needed."
+          : "Run 'omqueue job list --state failed' to choose a recovery decision.";
+      cards.append(card("Dead Letters", status.deadLetters.count === null ? "Unavailable" : String(status.deadLetters.count),
+        deadLetterDetail, status.deadLetters, deadLetterAction));
+      const capacity = status.capacity.used === null || status.capacity.available === null
+        ? "Unavailable" : status.capacity.used + " used · " + status.capacity.available + " available";
+      cards.append(card("Execution capacity", capacity,
+        status.capacity.configured + " execution slots configured; active Attempts and Execution holds consume them.",
+        status.capacity, "No capacity action is needed."));
+      const depthValues = Object.values(status.queueDepth.byState);
+      empty.hidden = !(depthValues.every((value) => value !== null) && totalDepth(status.queueDepth.byState) === 0);
+    } else {
+      empty.hidden = true;
+      const notice = document.createElement("p");
+      notice.className = projection.phase === "loading" ? "loading-state" : "notice";
+      notice.dataset.tone = projection.phase === "loading" ? "warning" : "danger";
+      if (projection.phase === "loading") notice.setAttribute("aria-busy", "true");
+      notice.textContent = projection.phase === "loading"
+        ? "Waiting for the first complete supported-state synchronization."
+        : "No current Queue dimensions are available. Exact diagnostics remain below.";
+      cards.append(notice);
+    }
+    evidence.textContent = JSON.stringify(projection, null, 2);
+  }
+  const events = new EventSource("events");
+  events.addEventListener("dashboard", (event) => {
+    try { render(JSON.parse(event.data)); }
+    catch { setText("status-next", "Reload this Dashboard; live evidence could not be decoded."); }
+  });
+  events.onerror = () => {
+    statusPanel.dataset.state = "stale";
+    setText("status-label", "Stale");
+    setText("status-heading", "Live connection interrupted");
+    setText("status-summary", "Displayed dimensions are no longer presented as current while the browser reconnects.");
+    setText("status-next", "Keep this page open for bounded automatic reconnection, or reload if it persists.");
+    try {
+      const previous = JSON.parse(evidence.textContent);
+      previous.phase = "stale";
+      previous.browserTransport = {
+        state: "reconnecting",
+        observedAt: new Date().toISOString(),
+        nextAction: "Keep this page open for bounded automatic reconnection, or reload if it persists."
+      };
+      evidence.textContent = JSON.stringify(previous, null, 2);
+    } catch {}
+  };
+})();
 `;
 
 interface WebAuthority {
@@ -197,6 +378,43 @@ export interface LocalWebConsoleOptions {
   readonly onReady?: (ready: LocalWebConsoleReady) => void;
   readonly stopSignal?: AbortSignal;
 }
+
+type ProjectionPhase = "loading" | "current" | "stale" | "unavailable";
+type SynchronizationReason =
+  | "initial"
+  | "event"
+  | "status_refresh"
+  | "disconnect"
+  | "cursor_expired"
+  | "cursor_discontinuity"
+  | "source_changed";
+
+interface DashboardProjection {
+  readonly phase: ProjectionPhase;
+  readonly status: QueueStatus | null;
+  readonly synchronization: {
+    readonly reason: SynchronizationReason;
+    readonly observedAt: string;
+    readonly startedAt: string;
+    readonly completedAt?: string;
+    readonly confirmedCursor?: string;
+    readonly pendingCursor?: string;
+    readonly sourceOwnerId?: string;
+    readonly replayedThroughSequence?: number;
+    readonly catchUpLimit?: number;
+    readonly catchUpPages?: number;
+    readonly availableFromSequence?: number;
+    readonly availableThroughSequence?: number;
+    readonly resynchronizedFor?: SynchronizationReason;
+    readonly resynchronizationStartedAt?: string;
+    readonly resynchronizationCompletedAt?: string;
+    readonly previousSourceOwnerId?: string;
+    readonly diagnostic?: QueueDiagnostic;
+    readonly discontinuity?: QueueDiagnostic;
+  };
+}
+
+type ProjectionSubscriber = (projection: DashboardProjection) => Promise<void>;
 
 function capability(): string {
   return randomBytes(CAPABILITY_BYTES).toString("base64url");
@@ -269,179 +487,381 @@ function sendEmpty(
   response.end();
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/gu, (character) => {
-    if (character === "&") return "&amp;";
-    if (character === "<") return "&lt;";
-    if (character === ">") return "&gt;";
-    if (character === '"') return "&quot;";
-    return "&#39;";
+function genericUnavailableDiagnostic(): QueueDiagnostic {
+  return {
+    code: "OMQUEUE_INTERNAL_ERROR",
+    message: "OMQueue status is unavailable.",
+    evidence: {},
+    nextAction:
+      "Retry this page, then inspect 'omqueue status' if it persists.",
+  };
+}
+
+function asDiagnostic(error: unknown): QueueDiagnostic {
+  return isQueueDiagnosticError(error)
+    ? error.diagnostic
+    : genericUnavailableDiagnostic();
+}
+
+function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const aborted = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const elapsed = (): void => {
+      signal.removeEventListener("abort", aborted);
+      resolve();
+    };
+    const timer = setTimeout(elapsed, milliseconds);
+    timer.unref();
+    signal.addEventListener("abort", aborted, { once: true });
   });
 }
 
-type ConsoleState =
-  "current" | "recovering" | "degraded" | "partial" | "unavailable";
+class DashboardObserver {
+  readonly #env: NodeJS.ProcessEnv;
+  readonly #abortController = new AbortController();
+  readonly #subscribers = new Set<ProjectionSubscriber>();
+  #resumeForSubscriber: (() => void) | undefined;
+  #watch: QueueEventWatchConnection | undefined;
+  #running: Promise<void> | undefined;
+  #projection: DashboardProjection;
 
-type ConsoleTone = "success" | "warning" | "danger";
-
-interface StatusPresentation {
-  readonly state: ConsoleState;
-  readonly label: string;
-  readonly heading: string;
-  readonly summary: string;
-  readonly observedAt: string;
-  readonly nextAction: string;
-  readonly evidence: unknown;
-  readonly cards: readonly {
-    readonly heading: string;
-    readonly value: string;
-    readonly detail: string;
-    readonly tone: ConsoleTone;
-  }[];
-  readonly empty: boolean;
-}
-
-function statusTone(health: string): ConsoleTone {
-  if (health === "healthy") return "success";
-  if (health === "recovering" || health === "degraded") return "warning";
-  return "danger";
-}
-
-function firstStatusNextAction(status: QueueStatus): string | undefined {
-  return [
-    status.recovery,
-    status.scheduler,
-    status.storage,
-    status.migration,
-    status.hostConfiguration.disk,
-    status.durableRecords,
-    status.queueDepth,
-    status.deadLetters,
-    status.capacity,
-  ].find((dimension) => dimension.diagnostic !== null)?.diagnostic?.nextAction;
-}
-
-function reachablePresentation(status: QueueStatus): StatusPresentation {
-  const copy = {
-    healthy: {
-      state: "current",
-      label: "Current",
-      heading: "Queue is ready",
-      summary: "OMQueue is reachable and its reported systems are healthy.",
-      nextAction:
-        "No action is needed. Refresh this Dashboard when you want updated status.",
-    },
-    recovering: {
-      state: "recovering",
-      label: "Recovering",
-      heading: "Queue is recovering",
-      summary:
-        "OMQueue is reachable, but Startup recovery is still reconciling prior Attempts.",
-      nextAction:
-        firstStatusNextAction(status) ?? "Wait, then refresh this Dashboard.",
-    },
-    degraded: {
-      state: "degraded",
-      label: "Needs attention",
-      heading: "Queue needs attention",
-      summary:
-        "OMQueue is reachable, but at least one reported system is degraded.",
-      nextAction:
-        firstStatusNextAction(status) ??
-        "Inspect the technical evidence, then refresh this Dashboard.",
-    },
-    partial: {
-      state: "partial",
-      label: "Partial status",
-      heading: "Some Queue status is unavailable",
-      summary:
-        "OMQueue is reachable, but it could not report every status dimension.",
-      nextAction:
-        firstStatusNextAction(status) ??
-        "Inspect the technical evidence, then refresh this Dashboard.",
-    },
-  } as const;
-  const presentation = copy[status.overall.health];
-  const depthValues = Object.values(status.queueDepth.byState);
-  const totalJobs = depthValues.every((value) => value !== null)
-    ? depthValues.reduce<number>((total, value) => total + (value ?? 0), 0)
-    : null;
-  const capacity =
-    status.capacity.used === null || status.capacity.available === null
-      ? "Unavailable"
-      : `${status.capacity.used} used · ${status.capacity.available} available`;
-  return {
-    ...presentation,
-    observedAt: status.overall.observedAt,
-    evidence: status,
-    cards: [
-      {
-        heading: "Queue connection",
-        value: status.queue.state === "ready" ? "Reachable" : "Recovering",
-        detail:
-          status.queue.state === "ready"
-            ? "Production Queue protocol responded."
-            : "Read-only status remains available.",
-        tone: statusTone(status.recovery.health),
+  constructor(env: NodeJS.ProcessEnv) {
+    this.#env = env;
+    const observedAt = new Date().toISOString();
+    this.#projection = {
+      phase: "loading",
+      status: null,
+      synchronization: {
+        reason: "initial",
+        observedAt,
+        startedAt: observedAt,
       },
-      {
-        heading: "Scheduler",
-        value: status.scheduler.health,
-        detail:
-          status.scheduler.heartbeatAt === null
-            ? "No current heartbeat is available."
-            : `Heartbeat ${status.scheduler.heartbeatAt}`,
-        tone: statusTone(status.scheduler.health),
-      },
-      {
-        heading: "Capacity",
-        value: capacity,
-        detail: `${status.capacity.configured} configured execution slots.`,
-        tone: statusTone(status.capacity.health),
-      },
-    ],
-    empty: totalJobs === 0,
-  };
+    };
+  }
+
+  subscribe(subscriber: ProjectionSubscriber): () => void {
+    let delivery = Promise.resolve();
+    const serializedSubscriber: ProjectionSubscriber = (projection) => {
+      delivery = delivery.then(() => subscriber(projection));
+      return delivery;
+    };
+    this.#subscribers.add(serializedSubscriber);
+    this.#resumeForSubscriber?.();
+    this.#resumeForSubscriber = undefined;
+    void serializedSubscriber(this.#projection).catch(() => {
+      this.#subscribers.delete(serializedSubscriber);
+    });
+    this.#running ??= this.#run();
+    return () => this.#subscribers.delete(serializedSubscriber);
+  }
+
+  async stop(): Promise<void> {
+    this.#abortController.abort();
+    this.#resumeForSubscriber?.();
+    this.#resumeForSubscriber = undefined;
+    await this.#watch?.close().catch(() => undefined);
+    await this.#running?.catch(() => undefined);
+  }
+
+  async #waitForSubscriber(): Promise<boolean> {
+    if (this.#subscribers.size > 0) return true;
+    if (this.#abortController.signal.aborted) return false;
+    await new Promise<void>((resolve) => {
+      this.#resumeForSubscriber = resolve;
+      if (this.#subscribers.size > 0 || this.#abortController.signal.aborted) {
+        this.#resumeForSubscriber = undefined;
+        resolve();
+      }
+    });
+    return !this.#abortController.signal.aborted;
+  }
+
+  async #publish(projection: DashboardProjection): Promise<void> {
+    while (await this.#waitForSubscriber()) {
+      this.#projection = projection;
+      const subscribers = [...this.#subscribers];
+      const results = await Promise.allSettled(
+        subscribers.map((subscriber) => subscriber(projection)),
+      );
+      let accepted = false;
+      results.forEach((result, index) => {
+        if (result.status === "rejected") {
+          this.#subscribers.delete(subscribers[index] as ProjectionSubscriber);
+        } else {
+          accepted = true;
+        }
+      });
+      if (accepted) return;
+    }
+  }
+
+  async #run(): Promise<void> {
+    const signal = this.#abortController.signal;
+    let cursor: string | undefined;
+    let cursorKind: "catch_up" | "watch" | undefined;
+    let status: QueueStatus | null = null;
+    let sourceOwnerId: string | undefined;
+    let reason: SynchronizationReason = "initial";
+    let startedAt = this.#projection.synchronization.startedAt;
+    let replayedThroughSequence: number | undefined;
+    let discontinuity: QueueDiagnostic | undefined;
+    let catchUpPages = 0;
+    let availableFromSequence: number | undefined;
+    let availableThroughSequence: number | undefined;
+    let resynchronizedFor: SynchronizationReason | undefined;
+    let resynchronizationStartedAt: string | undefined;
+    let resynchronizationCompletedAt: string | undefined;
+    let previousSourceOwnerId: string | undefined;
+
+    const synchronizationBounds = (): Readonly<Record<string, unknown>> => ({
+      catchUpLimit: 200,
+      catchUpPages,
+      ...(availableFromSequence === undefined ? {} : { availableFromSequence }),
+      ...(availableThroughSequence === undefined
+        ? {}
+        : { availableThroughSequence }),
+      ...(resynchronizedFor === undefined ? {} : { resynchronizedFor }),
+      ...(resynchronizationStartedAt === undefined
+        ? {}
+        : { resynchronizationStartedAt }),
+      ...(resynchronizationCompletedAt === undefined
+        ? {}
+        : { resynchronizationCompletedAt }),
+      ...(previousSourceOwnerId === undefined ? {} : { previousSourceOwnerId }),
+      ...(discontinuity === undefined ? {} : { discontinuity }),
+    });
+
+    while (!signal.aborted) {
+      try {
+        if (cursorKind !== "watch") {
+          let hasMore: boolean;
+          catchUpPages = 0;
+          do {
+            const page = await requestQueueEventCatchUp(this.#env, 200, cursor);
+            catchUpPages += 1;
+            availableFromSequence = page.availableFromSequence;
+            availableThroughSequence = page.availableThroughSequence;
+            cursor = page.nextCursor;
+            cursorKind = "catch_up";
+            hasMore = page.hasMore;
+            const lastEvent = page.events.at(-1);
+            if (lastEvent !== undefined) {
+              replayedThroughSequence = lastEvent.sequence;
+            }
+          } while (hasMore && !signal.aborted);
+          if (signal.aborted) break;
+          this.#watch = await openQueueEventWatch(this.#env, cursor);
+        } else {
+          this.#watch = await openQueueEventWatch(this.#env, cursor);
+          for (;;) {
+            const replayFrame = await this.#watch.nextFrame();
+            if (replayFrame.type === "heartbeat") {
+              cursor = replayFrame.confirmedCursor;
+              cursorKind = "watch";
+              break;
+            }
+            replayedThroughSequence = replayFrame.event.sequence;
+            await this.#publish({
+              phase: "stale",
+              status,
+              synchronization: {
+                reason,
+                observedAt: new Date().toISOString(),
+                startedAt,
+                ...(cursor === undefined ? {} : { confirmedCursor: cursor }),
+                pendingCursor: replayFrame.cursor,
+                ...(sourceOwnerId === undefined ? {} : { sourceOwnerId }),
+                replayedThroughSequence,
+                ...synchronizationBounds(),
+              },
+            });
+            const replayStatus = await requestQueueStatus(this.#env);
+            await this.#publish({
+              phase: "stale",
+              status: replayStatus,
+              synchronization: {
+                reason,
+                observedAt: new Date().toISOString(),
+                startedAt,
+                ...(cursor === undefined ? {} : { confirmedCursor: cursor }),
+                pendingCursor: replayFrame.cursor,
+                sourceOwnerId: replayStatus.daemon.ownerId,
+                replayedThroughSequence,
+                ...synchronizationBounds(),
+              },
+            });
+            await this.#watch.acknowledge(replayFrame.cursor);
+            cursor = replayFrame.cursor;
+            cursorKind = "watch";
+            status = replayStatus;
+          }
+        }
+
+        const refreshed = await requestQueueStatus(this.#env);
+        if (
+          sourceOwnerId !== undefined &&
+          refreshed.daemon.ownerId !== sourceOwnerId
+        ) {
+          reason = "source_changed";
+          previousSourceOwnerId = sourceOwnerId;
+          startedAt = new Date().toISOString();
+        }
+        status = refreshed;
+        sourceOwnerId = refreshed.daemon.ownerId;
+        const synchronizedAt = new Date().toISOString();
+        resynchronizedFor = reason;
+        resynchronizationStartedAt = startedAt;
+        resynchronizationCompletedAt = synchronizedAt;
+        await this.#publish({
+          phase: "current",
+          status,
+          synchronization: {
+            reason,
+            observedAt: synchronizedAt,
+            startedAt,
+            completedAt: synchronizedAt,
+            confirmedCursor: cursor,
+            sourceOwnerId,
+            ...(replayedThroughSequence === undefined
+              ? {}
+              : { replayedThroughSequence }),
+            ...synchronizationBounds(),
+          },
+        });
+        reason = "event";
+        startedAt = synchronizedAt;
+
+        while (!signal.aborted) {
+          const frame = await this.#watch.nextFrame();
+          if (frame.type === "heartbeat") {
+            cursor = frame.confirmedCursor;
+            cursorKind = "watch";
+            const refreshStartedAt = new Date().toISOString();
+            status = await requestQueueStatus(this.#env);
+            sourceOwnerId = status.daemon.ownerId;
+            const refreshCompletedAt = new Date().toISOString();
+            await this.#publish({
+              phase: "current",
+              status,
+              synchronization: {
+                reason: "status_refresh",
+                observedAt: refreshCompletedAt,
+                startedAt: refreshStartedAt,
+                completedAt: refreshCompletedAt,
+                confirmedCursor: cursor,
+                sourceOwnerId,
+                ...(replayedThroughSequence === undefined
+                  ? {}
+                  : { replayedThroughSequence }),
+                ...synchronizationBounds(),
+              },
+            });
+            continue;
+          }
+
+          const eventStartedAt = new Date().toISOString();
+          await this.#publish({
+            phase: "stale",
+            status,
+            synchronization: {
+              reason: "event",
+              observedAt: eventStartedAt,
+              startedAt: eventStartedAt,
+              ...(cursor === undefined ? {} : { confirmedCursor: cursor }),
+              sourceOwnerId,
+              replayedThroughSequence: frame.event.sequence,
+              ...synchronizationBounds(),
+            },
+          });
+          const eventStatus = await requestQueueStatus(this.#env);
+          await this.#publish({
+            phase: "stale",
+            status: eventStatus,
+            synchronization: {
+              reason: "event",
+              observedAt: new Date().toISOString(),
+              startedAt: eventStartedAt,
+              ...(cursor === undefined ? {} : { confirmedCursor: cursor }),
+              pendingCursor: frame.cursor,
+              sourceOwnerId: eventStatus.daemon.ownerId,
+              replayedThroughSequence: frame.event.sequence,
+              ...synchronizationBounds(),
+            },
+          });
+          await this.#watch.acknowledge(frame.cursor);
+          cursor = frame.cursor;
+          cursorKind = "watch";
+          status = eventStatus;
+          sourceOwnerId = eventStatus.daemon.ownerId;
+          const completedAt = new Date().toISOString();
+          await this.#publish({
+            phase: "current",
+            status,
+            synchronization: {
+              reason: "event",
+              observedAt: completedAt,
+              startedAt: eventStartedAt,
+              completedAt,
+              confirmedCursor: cursor,
+              sourceOwnerId,
+              replayedThroughSequence: frame.event.sequence,
+              ...synchronizationBounds(),
+            },
+          });
+        }
+      } catch (error) {
+        if (signal.aborted) break;
+        const diagnostic = asDiagnostic(error);
+        const observedAt = new Date().toISOString();
+        if (
+          diagnostic.code === "EVENT_CURSOR_EXPIRED" ||
+          diagnostic.code === "PROTOCOL_CURSOR_STALE" ||
+          diagnostic.code === "PROTOCOL_CURSOR_INVALID"
+        ) {
+          cursor = undefined;
+          cursorKind = undefined;
+          reason =
+            diagnostic.code === "EVENT_CURSOR_EXPIRED"
+              ? "cursor_expired"
+              : "cursor_discontinuity";
+          discontinuity = diagnostic;
+        } else {
+          reason = "disconnect";
+        }
+        startedAt = observedAt;
+        await this.#publish({
+          phase: status === null ? "unavailable" : "stale",
+          status,
+          synchronization: {
+            reason,
+            observedAt,
+            startedAt,
+            ...(cursor === undefined ? {} : { confirmedCursor: cursor }),
+            ...(sourceOwnerId === undefined ? {} : { sourceOwnerId }),
+            ...(replayedThroughSequence === undefined
+              ? {}
+              : { replayedThroughSequence }),
+            diagnostic,
+            ...synchronizationBounds(),
+          },
+        });
+      } finally {
+        await this.#watch?.close().catch(() => undefined);
+        this.#watch = undefined;
+      }
+      await delay(WATCH_RECONNECT_MS, signal);
+    }
+  }
 }
 
-function unavailablePresentation(
-  diagnostic: QueueDiagnostic,
-): StatusPresentation {
-  return {
-    state: "unavailable",
-    label: "Unavailable",
-    heading: "Queue is unavailable",
-    summary:
-      "This console is running, but the local Queue protocol did not respond.",
-    observedAt: new Date().toISOString(),
-    nextAction: diagnostic.nextAction,
-    evidence: diagnostic,
-    cards: [
-      {
-        heading: "Queue connection",
-        value: "Unavailable",
-        detail: "No current Queue status was received.",
-        tone: "danger",
-      },
-    ],
-    empty: false,
-  };
-}
-
-function pageDocument(
-  basePath: string,
-  presentation: StatusPresentation,
-): string {
-  const cards = presentation.cards
-    .map(
-      (card) => `        <section class="panel">
-          <h2>${escapeHtml(card.heading)}</h2>
-          <p class="metric state-word" data-tone="${card.tone}">${escapeHtml(card.value)}</p>
-          <p class="metric-detail">${escapeHtml(card.detail)}</p>
-        </section>`,
-    )
-    .join("\n");
-  const evidence = escapeHtml(JSON.stringify(presentation.evidence, null, 2));
+function pageDocument(basePath: string): string {
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -449,6 +869,7 @@ function pageDocument(
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Dashboard — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
+    <script src="${basePath}/app.js" defer></script>
   </head>
   <body>
     <header class="shell-header">
@@ -464,48 +885,35 @@ function pageDocument(
         <p class="eyebrow">Dashboard</p>
         <h1>Queue overview</h1>
       </header>
-      <section class="status-panel" data-state="${presentation.state}" aria-labelledby="queue-status-heading">
-        <p class="status-label">${escapeHtml(presentation.label)}</p>
-        <h2 id="queue-status-heading">${escapeHtml(presentation.heading)}</h2>
-        <p class="summary">${escapeHtml(presentation.summary)}</p>
-        <p class="freshness">Observed <time datetime="${escapeHtml(presentation.observedAt)}">${escapeHtml(presentation.observedAt)}</time></p>
-        <p class="next-action"><strong>Next:</strong> ${escapeHtml(presentation.nextAction)}</p>
+      <section id="queue-status" class="status-panel" data-state="loading" aria-labelledby="status-heading" aria-live="polite">
+        <p id="status-label" class="status-label">Loading</p>
+        <h2 id="status-heading">Synchronizing Queue status</h2>
+        <p id="status-summary" class="summary">The console is reading supported Queue state and establishing acknowledged event progress.</p>
+        <p class="freshness">Observed <time id="status-observed-at">No observation available</time></p>
+        <p class="next-action"><strong>Next:</strong> <span id="status-next">Wait for initial synchronization to complete.</span></p>
       </section>
-      <div class="grid" aria-label="Current Queue systems">
-${cards}
+      <header class="section-heading">
+        <h2>What needs attention</h2>
+        <p>Recovery, work depth, Dead Letters, and execution capacity stay independent when one observation fails.</p>
+      </header>
+      <div id="health-dimensions" class="grid" aria-label="Current Queue health dimensions">
+        <p class="loading-state" aria-busy="true">Waiting for the first complete supported-state synchronization.</p>
       </div>
-${presentation.empty ? '      <p class="empty-state"><strong>No Jobs recorded yet.</strong> Queue status is current; there is nothing to review.</p>\n' : ""}      <details class="evidence">
-        <summary>Technical evidence and diagnostics</summary>
+      <p id="empty-state" class="empty-state" hidden><strong>No Jobs recorded yet.</strong> Queue status is current; there is nothing to review.</p>
+      <details class="evidence">
+        <summary>Technical evidence, freshness, and resynchronization</summary>
         <div class="evidence__body">
-          <p>Complete Queue identities, exact timestamps, diagnostic codes, evidence, and next actions are preserved below for inspection and copying.</p>
-          <pre class="technical-evidence" tabindex="0" aria-label="Complete Queue status evidence"><code>${evidence}</code></pre>
+          <p>Complete Queue identities, exact timestamps, diagnostic codes, event cursor evidence, and next actions are preserved below for inspection and copying.</p>
+          <pre id="technical-evidence" class="technical-evidence" tabindex="0" aria-label="Complete Queue Dashboard evidence"><code>{
+  "phase": "loading",
+  "status": null
+}</code></pre>
         </div>
       </details>
     </main>
   </body>
 </html>
 `;
-}
-
-function reachablePage(basePath: string, status: QueueStatus): string {
-  return pageDocument(basePath, reachablePresentation(status));
-}
-
-function unavailablePage(
-  basePath: string,
-  diagnostic: QueueDiagnostic,
-): string {
-  return pageDocument(basePath, unavailablePresentation(diagnostic));
-}
-
-function genericUnavailableDiagnostic(): QueueDiagnostic {
-  return {
-    code: "OMQUEUE_INTERNAL_ERROR",
-    message: "OMQueue status is unavailable.",
-    evidence: {},
-    nextAction:
-      "Retry this page, then inspect 'omqueue status' if it persists.",
-  };
 }
 
 function requestTarget(
@@ -544,16 +952,47 @@ function requestBoundaryAccepted(
   );
 }
 
+function writeWithBackpressure(
+  response: ServerResponse,
+  content: string,
+): Promise<void> {
+  if (response.write(content)) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      response.off("drain", drained);
+      response.off("close", closed);
+      response.off("error", failed);
+    };
+    const drained = (): void => {
+      cleanup();
+      resolve();
+    };
+    const closed = (): void => {
+      cleanup();
+      reject(new Error("Dashboard event stream closed during backpressure."));
+    };
+    const failed = (error: Error): void => {
+      cleanup();
+      reject(error);
+    };
+    response.once("drain", drained);
+    response.once("close", closed);
+    response.once("error", failed);
+  });
+}
+
 function createRequestHandler(
-  env: NodeJS.ProcessEnv,
   expectedHost: string,
   origin: string,
   basePath: string,
   authority: WebAuthority,
+  observer: DashboardObserver,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   const rootPath = `${basePath}/`;
   const bootstrapPrefix = `${basePath}/bootstrap/`;
   const stylesheetPath = `${basePath}/style.css`;
+  const scriptPath = `${basePath}/app.js`;
+  const eventPath = `${basePath}/events`;
 
   return async (request, response) => {
     if (!requestBoundaryAccepted(request, expectedHost, origin)) {
@@ -623,32 +1062,48 @@ function createRequestHandler(
       send(request, response, 200, STYLESHEET, "text/css; charset=utf-8");
       return;
     }
+    if (target.pathname === scriptPath) {
+      send(
+        request,
+        response,
+        200,
+        BROWSER_SCRIPT,
+        "text/javascript; charset=utf-8",
+      );
+      return;
+    }
+    if (target.pathname === eventPath) {
+      if (request.method === "HEAD") {
+        send(request, response, 200, "", "text/event-stream; charset=utf-8");
+        return;
+      }
+      response.writeHead(200, {
+        ...securityHeaders(),
+        Connection: "keep-alive",
+        "Content-Type": "text/event-stream; charset=utf-8",
+      });
+      await writeWithBackpressure(response, "retry: 500\n\n");
+      const unsubscribe = observer.subscribe(async (projection) => {
+        await writeWithBackpressure(
+          response,
+          `event: dashboard\ndata: ${JSON.stringify(projection)}\n\n`,
+        );
+      });
+      response.once("close", unsubscribe);
+      return;
+    }
     if (target.pathname !== rootPath) {
       send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
       return;
     }
 
-    try {
-      const status = await requestQueueStatus(env);
-      send(
-        request,
-        response,
-        200,
-        reachablePage(basePath, status),
-        "text/html; charset=utf-8",
-      );
-    } catch (error) {
-      const diagnostic = isQueueDiagnosticError(error)
-        ? error.diagnostic
-        : genericUnavailableDiagnostic();
-      send(
-        request,
-        response,
-        503,
-        unavailablePage(basePath, diagnostic),
-        "text/html; charset=utf-8",
-      );
-    }
+    send(
+      request,
+      response,
+      200,
+      pageDocument(basePath),
+      "text/html; charset=utf-8",
+    );
   };
 }
 
@@ -732,6 +1187,7 @@ export async function runLocalWebConsole(
     bootstrap: capability(),
     session: undefined,
   };
+  const observer = new DashboardObserver(options.env);
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -744,11 +1200,11 @@ export async function runLocalWebConsole(
     const expectedHost = `${LOOPBACK_HOST}:${address.port}`;
     const origin = `http://${expectedHost}`;
     const handleRequest = createRequestHandler(
-      options.env,
       expectedHost,
       origin,
       basePath,
       authority,
+      observer,
     );
     server.on("request", (request, response) => {
       void handleRequest(request, response).catch(() => {
@@ -766,9 +1222,7 @@ export async function runLocalWebConsole(
       });
     });
     const bootstrap = authority.bootstrap as string;
-    options.onReady?.({
-      url: `${origin}${basePath}/bootstrap/${bootstrap}`,
-    });
+    options.onReady?.({ url: `${origin}${basePath}/bootstrap/${bootstrap}` });
     await waitForTermination(server, options.stopSignal);
   } catch (error) {
     if (isQueueDiagnosticError(error)) throw error;
@@ -777,5 +1231,6 @@ export async function runLocalWebConsole(
     authority.bootstrap = undefined;
     authority.session = undefined;
     if (server !== undefined) await closeServer(server);
+    await observer.stop();
   }
 }

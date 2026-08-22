@@ -82,16 +82,40 @@ accepted future hierarchy is Dashboard, Run, Jobs, Schedules, System, and
 Advanced Definitions, but no undelivered destination, placeholder, or inert
 control is rendered.
 
-The Dashboard reports only Queue `status` through the production owner-private
-Queue protocol. It leads with plain current, recovering, degraded, partial, or
-unavailable state, the exact observation time, and the first useful next action.
-Current Queue connection, Scheduler, capacity, and truthful empty evidence remain
-concise. Expand **Technical evidence and diagnostics** with the keyboard or
-pointer to inspect and copy complete identities, exact timestamps, diagnostic
-codes, evidence, and next actions.
+The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
+acknowledged `watch` through the owner-private Queue protocol. Initial
+synchronization and recovery from a cursor discontinuity read Queue events in
+pages capped at 200. An ordinary reconnect resumes the last acknowledged watch
+position and replays one event at a time under backpressure. Both paths refresh
+complete supported status before the view calls itself current. Live events
+invalidate the view, refresh status, and advance the confirmed cursor only after
+the browser stream accepts the projection under backpressure. Watch heartbeats
+also refresh status dimensions that can change without a durable event.
 
-The semantic shell distinguishes loading, empty, current, stale, partial,
-unavailable, success, warning, and dangerous patterns without color alone. It
+The page leads with plain current, recovering, degraded, partial, stale, or
+unavailable state, the exact observation time, and the first useful next action.
+Recovery, work depth, Dead Letters, and execution capacity each retain their own
+health, exact timestamp, diagnostic, and action; one unavailable read does not
+convert known dimensions into guessed failure or success. Truthful empty
+evidence remains concise.
+
+If the Queue connection drops, prior evidence is labeled stale while the console
+reconnects from its last confirmed cursor. `EVENT_CURSOR_EXPIRED` and a changed
+Queue-daemon owner source are shown explicitly. The console never silently skips
+lost events: it exposes available and lost sequence bounds, restarts bounded
+catch-up without the expired cursor, and retains the discontinuity in the
+completed resynchronization evidence.
+
+Expand **Technical evidence, freshness, and resynchronization** with the keyboard
+or pointer to inspect and copy complete identities, status dimensions, exact
+timestamps, diagnostic codes, available event bounds, the catch-up limit and
+page count, confirmed or pending cursor, source owner, evidence, and next
+actions.
+
+The initial loading state remains visible until complete supported-state
+synchronization succeeds. The semantic shell distinguishes loading, empty,
+current, stale, partial, unavailable, success, warning, and dangerous patterns
+without color alone. It
 provides visible keyboard focus, accessible names, reduced-motion behavior, and
 a narrow-window layout without page-level horizontal scrolling. Only bounded
 technical evidence may scroll horizontally. Browser-visible Queue values are

@@ -46,19 +46,46 @@ later or concurrently attached console.
 
 Before any Queue contact, the HTTP adapter requires the exact loopback Host,
 rejects any present nonmatching Origin and browser request identified as
-cross-site, and permits only safe reads of the status document and bundled
-stylesheet. It exposes no permissive CORS, stores no response in caches, and
-sends a restrictive Content Security Policy that disables scripts, forms,
-connections, objects, frames, media, fonts, and images while allowing only its
-same-origin stylesheet. Browser isolation, no-referrer, no-sniff, and frame
-denial headers apply to successful and rejected responses.
+cross-site, and permits only safe reads of the Dashboard document, bundled stylesheet and
+script, and same-origin live event stream. It exposes no permissive CORS, stores
+no response in caches, and sends a restrictive Content Security Policy that
+allows only its bundled same-origin stylesheet, script, and connection while
+disabling forms, objects, frames, media, fonts, and images. Browser isolation,
+no-referrer, no-sniff, and frame-denial headers apply to successful and rejected
+responses.
 
-An authorized Dashboard request performs the ordinary production version 1
-`status` operation over the owner-private Unix socket described below. It leads
-with plain current, recovering, degraded, partial, or unavailable state, exact
-freshness, and the first useful next action. Complete identities, exact
-timestamps, diagnostic codes, evidence, and actions remain escaped, copyable
-untrusted text inside a native progressive-disclosure control.
+After authorization, the Dashboard gateway performs only production version 1
+`status`, bounded `event catch-up`, and acknowledged `watch` operations over the
+owner-private Unix socket described below. The browser receives same-origin Server-Sent Event projections, not raw Queue-protocol frames or
+event details. Each catch-up request uses limit 200; continuation follows only
+server-issued opaque cursors. Initial synchronization and recovery after an
+expired or stale cursor catch up to the current retained position before reading
+complete supported status and establishing a watch. An ordinary reconnect
+instead resumes the last acknowledged watch cursor, replays retained events one
+at a time under browser backpressure, waits for the live heartbeat boundary, and
+then reads complete status before presenting current state.
+
+A live Queue event first makes the projection stale. The gateway reads complete
+status, writes the refreshed stale projection under HTTP backpressure, then
+acknowledges the event and publishes current evidence with the new confirmed
+cursor. It never keeps an unbounded browser message queue. Watch heartbeats
+perform periodic complete status refreshes without becoming durable events.
+
+A disconnected watch reconnects from the last confirmed cursor. An
+`EVENT_CURSOR_EXPIRED` response remains visible with its lost sequence/time
+bounds and action before catch-up restarts without the cursor. The completed
+projection retains that discontinuity. A changed daemon owner identity is
+reported as a source change and requires the same complete resynchronization;
+neither condition silently resets progress.
+
+The Dashboard leads with plain current, recovering, degraded, partial, stale, or
+unavailable state, exact freshness, and the first useful next action. Recovery,
+Queue depth, Dead Letters, and capacity remain independently timestamped and
+retain their own health and diagnostics. Complete identities, status dimensions,
+exact timestamps, diagnostic codes, catch-up limit and page count, available
+sequence bounds, confirmed and pending cursors, source identity, evidence, and
+actions remain escaped, copyable untrusted text inside a native
+progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
@@ -69,8 +96,10 @@ native keyboard controls, visible focus, accessible names, sufficient contrast,
 reduced-motion behavior, and a single-column narrow layout prevent page-level
 horizontal scrolling; only bounded technical evidence may scroll horizontally.
 
-`QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable evidence while the web
-listener remains attached. The adapter never reads SQLite, artifacts, runtime
+`QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
+web listener and loading shell remain attached. Previously known evidence is
+stale rather than unavailable when a later watch disconnects. The adapter never
+reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It has no Job,
 Schedule, Definition, Run, Output, or Startup-action route or form.
 
