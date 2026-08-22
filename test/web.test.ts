@@ -7,7 +7,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { runForegroundDaemon } from "../src/daemon.js";
-import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
+import { parseDefinitionApplyPayload } from "../src/definition.js";
+import {
+  DEFAULT_HOST_CONFIGURATION,
+  type HostConfiguration,
+} from "../src/host-config.js";
+import { requestQueueDefinitionApply } from "../src/protocol.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -38,6 +43,71 @@ interface HttpResult {
   readonly statusCode: number;
   readonly headers: IncomingHttpHeaders;
   readonly body: string;
+}
+
+interface DashboardProjection {
+  readonly phase: "loading" | "current" | "stale" | "unavailable";
+  readonly status: null | {
+    readonly overall: { readonly health: string; readonly observedAt: string };
+    readonly daemon: { readonly ownerId: string };
+    readonly recovery: { readonly health: string; readonly observedAt: string };
+    readonly storage: { readonly health: string; readonly observedAt: string };
+    readonly queueDepth: {
+      readonly health: string;
+      readonly observedAt: string;
+      readonly byState: Readonly<Record<string, number | null>>;
+    };
+    readonly deadLetters: {
+      readonly health: string;
+      readonly observedAt: string;
+      readonly count: number | null;
+    };
+    readonly capacity: {
+      readonly health: string;
+      readonly observedAt: string;
+      readonly configured: number;
+      readonly used: number | null;
+      readonly available: number | null;
+    };
+    readonly durableRecords: {
+      readonly counts: null | { readonly definitions: number };
+    };
+  };
+  readonly synchronization: {
+    readonly reason: string;
+    readonly observedAt: string;
+    readonly startedAt: string;
+    readonly completedAt?: string;
+    readonly confirmedCursor?: string;
+    readonly sourceOwnerId?: string;
+    readonly replayedThroughSequence?: number;
+    readonly catchUpLimit?: number;
+    readonly catchUpPages?: number;
+    readonly resynchronizedFor?: string;
+    readonly resynchronizationStartedAt?: string;
+    readonly resynchronizationCompletedAt?: string;
+    readonly previousSourceOwnerId?: string;
+    readonly diagnostic?: {
+      readonly code: string;
+      readonly evidence: Readonly<Record<string, unknown>>;
+      readonly nextAction: string;
+    };
+    readonly discontinuity?: {
+      readonly code: string;
+      readonly evidence: Readonly<Record<string, unknown>>;
+      readonly nextAction: string;
+    };
+  };
+}
+
+interface DashboardStream {
+  next(
+    predicate: (projection: DashboardProjection) => boolean,
+    description: string,
+  ): Promise<DashboardProjection>;
+  pause(): void;
+  resume(): void;
+  close(): void;
 }
 
 async function runCommand(
@@ -118,6 +188,7 @@ async function stopCommand(command: RunningCommand): Promise<void> {
 
 async function createInstallation(
   prefix = "omqueue-web-test-",
+  eventCount?: number,
 ): Promise<Installation> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const home = join(root, "home");
@@ -139,7 +210,13 @@ async function createInstallation(
     XDG_RUNTIME_DIR: runtimeHome,
   };
   const document = join(root, "host.json");
-  await writeFile(document, JSON.stringify(DEFAULT_HOST_CONFIGURATION), "utf8");
+  const configuration = structuredClone(
+    DEFAULT_HOST_CONFIGURATION,
+  ) as HostConfiguration;
+  if (eventCount !== undefined) {
+    (configuration.retention as { eventCount: number }).eventCount = eventCount;
+  }
+  await writeFile(document, JSON.stringify(configuration), "utf8");
   const applied = await runCommand(
     ["config", "apply", document, "--json"],
     env,
@@ -186,21 +263,117 @@ async function httpRequest(
   });
 }
 
-async function waitForPage(
+async function openDashboardStream(
   pageUrl: URL,
   cookie: string,
-  pattern: RegExp,
-  description: string,
-): Promise<HttpResult> {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    const response = await httpRequest(pageUrl, {
-      headers: { Cookie: cookie, Origin: pageUrl.origin },
-    });
-    if (pattern.test(response.body)) return response;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(`${description} did not appear`);
+): Promise<DashboardStream> {
+  const streamUrl = new URL("events", pageUrl);
+  return await new Promise((resolve, reject) => {
+    const outbound = request(
+      streamUrl,
+      {
+        headers: {
+          Accept: "text/event-stream",
+          Cookie: cookie,
+          Origin: pageUrl.origin,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        agent: false,
+      },
+      (response) => {
+        assert.equal(response.statusCode, 200);
+        assert.match(
+          String(response.headers["content-type"] ?? ""),
+          /^text\/event-stream/u,
+        );
+        let buffered = "";
+        const projections: DashboardProjection[] = [];
+        const waiters: Array<{
+          readonly predicate: (projection: DashboardProjection) => boolean;
+          readonly resolve: (projection: DashboardProjection) => void;
+        }> = [];
+        const deliver = (projection: DashboardProjection): void => {
+          const waiterIndex = waiters.findIndex(({ predicate }) =>
+            predicate(projection),
+          );
+          if (waiterIndex === -1) {
+            projections.push(projection);
+            return;
+          }
+          waiters.splice(waiterIndex, 1)[0]?.resolve(projection);
+        };
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => {
+          buffered += chunk;
+          for (;;) {
+            const boundary = buffered.indexOf("\n\n");
+            if (boundary === -1) break;
+            const frame = buffered.slice(0, boundary);
+            buffered = buffered.slice(boundary + 2);
+            const data = frame
+              .split("\n")
+              .filter((line) => line.startsWith("data: "))
+              .map((line) => line.slice(6))
+              .join("\n");
+            if (data !== "") {
+              deliver(JSON.parse(data) as DashboardProjection);
+            }
+          }
+        });
+        response.once("error", reject);
+        resolve({
+          next: async (predicate, description) => {
+            const queuedIndex = projections.findIndex(predicate);
+            if (queuedIndex !== -1) {
+              return projections.splice(
+                queuedIndex,
+                1,
+              )[0] as DashboardProjection;
+            }
+            return await new Promise<DashboardProjection>(
+              (resolveProjection, rejectProjection) => {
+                const timer = setTimeout(() => {
+                  rejectProjection(new Error(`${description} did not appear`));
+                }, 8_000);
+                waiters.push({
+                  predicate,
+                  resolve: (projection) => {
+                    clearTimeout(timer);
+                    resolveProjection(projection);
+                  },
+                });
+              },
+            );
+          },
+          pause: () => response.pause(),
+          resume: () => response.resume(),
+          close: () => {
+            outbound.destroy();
+            response.destroy();
+          },
+        });
+      },
+    );
+    outbound.once("error", reject);
+    outbound.end();
+  });
+}
+
+function definitionDocument(label: string) {
+  return parseDefinitionApplyPayload({
+    command: {
+      executable: process.execPath,
+      arguments: [label],
+      workingDirectory: tmpdir(),
+    },
+    triggerInputSchema: true,
+    resourceLimits: {
+      triggerInputBytes: 1024,
+      attemptOutputBytes: 2048,
+      resultArtifactBytes: 4096,
+    },
+    retryPolicy: { maxAttempts: 1 },
+  });
 }
 
 function sessionCookie(headers: IncomingHttpHeaders): string {
@@ -243,7 +416,9 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   const installation = await createInstallation('omqueue-web-<unsafe&"-');
   const daemon = startCommand(["daemon", "run"], installation.env);
   let web: RunningCommand | undefined;
+  let stream: DashboardStream | undefined;
   t.after(async () => {
+    stream?.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
     await rm(installation.root, { recursive: true, force: true });
@@ -289,22 +464,27 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(page.body, /<nav[^>]+aria-label="Primary navigation"/u);
   assert.match(page.body, /aria-current="page">Dashboard</u);
   assert.match(page.body, /<h1>Queue overview<\/h1>/u);
-  assert.match(page.body, /Queue is ready/u);
+  assert.match(page.body, /Synchronizing Queue status/u);
+  assert.match(page.body, /What needs attention/u);
+  assert.match(page.body, /Recovery, work depth, Dead Letters/u);
   assert.match(page.body, /<details class="evidence">/u);
-  assert.match(page.body, /Technical evidence and diagnostics/u);
   assert.match(
     page.body,
-    /tabindex="0" aria-label="Complete Queue status evidence"/u,
+    /Technical evidence, freshness, and resynchronization/u,
+  );
+  assert.match(
+    page.body,
+    /tabindex="0" aria-label="Complete Queue Dashboard evidence"/u,
   );
   assert.match(page.body, /No Jobs recorded yet/u);
-  assert.match(page.body, /&lt;unsafe&amp;\\&quot;/u);
   assert.doesNotMatch(page.body, /<unsafe/u);
   assert.doesNotMatch(
     page.body,
     />\s*(Run|Jobs|Schedules|System|Advanced Definitions)\s*</u,
   );
   assert.equal(page.body.includes(bootstrapToken), false);
-  assert.doesNotMatch(page.body, /<script|<form/iu);
+  assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
+  assert.doesNotMatch(page.body, /<form/iu);
   assert.equal(page.body.includes("https://"), false);
   assert.equal(page.headers["access-control-allow-origin"], undefined);
 
@@ -321,6 +501,15 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /@media \(max-width: 42rem\)/u);
   assert.match(stylesheet.body, /grid-template-columns: 1fr/u);
   assert.match(stylesheet.body, /\.technical-evidence[^}]*overflow-x: auto/su);
+  const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
+  assert.ok(scriptPath !== undefined);
+  const script = await httpRequest(new URL(scriptPath, pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(script.statusCode, 200);
+  assert.match(script.body, /new EventSource\("events"\)/u);
+  assert.match(script.body, /textContent/u);
+  assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",
     "stale",
@@ -335,18 +524,36 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /loading-state\[aria-busy="true"\]/u);
   assert.match(stylesheet.body, /empty-state/u);
 
+  stream = await openDashboardStream(pageUrl, cookie);
+  const current = await stream.next(
+    (projection) => projection.phase === "current",
+    "initial current Dashboard projection",
+  );
+  assert.equal(current.status?.overall.health, "healthy");
+  assert.equal(current.synchronization.reason, "initial");
+  assert.ok(current.synchronization.confirmedCursor !== undefined);
+  assert.equal(current.synchronization.catchUpLimit, 200);
+  assert.equal(current.synchronization.catchUpPages, 1);
+  assert.equal(current.status?.recovery.health, "healthy");
+  assert.equal(current.status?.queueDepth.health, "healthy");
+  assert.equal(current.status?.deadLetters.count, 0);
+  assert.equal(current.status?.capacity.configured, 2);
+  assert.match(current.status?.overall.observedAt ?? "", /^\d{4}-/u);
+
   const sharedTab = await httpRequest(pageUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
   assert.equal(sharedTab.statusCode, 200);
-  assert.match(sharedTab.body, /Queue is ready/u);
+  assert.match(sharedTab.body, /Synchronizing Queue status/u);
 
+  stream.close();
+  stream = undefined;
   await stopCommand(web);
   web = undefined;
   await assert.rejects(httpRequest(pageUrl));
 });
 
-test("Dashboard presents recovering, degraded, partial, and unavailable real Queue evidence without optimistic state", async (t) => {
+test("Dashboard preserves independent loading, recovering, degraded, partial, and unavailable evidence", async (t) => {
   const installation = await createInstallation();
   const web = startCommand(["web"], installation.env);
   const daemonController = new AbortController();
@@ -355,10 +562,13 @@ test("Dashboard presents recovering, degraded, partial, and unavailable real Que
     releaseRecovery = resolve;
   });
   let daemon: Promise<void> | undefined;
+  let stream: DashboardStream | undefined;
   t.after(async () => {
+    stream?.close();
     releaseRecovery();
     daemonController.abort();
     await daemon?.catch(() => undefined);
+    await chmod(installation.databasePath, 0o600).catch(() => undefined);
     await stopCommand(web);
     await rm(installation.root, { recursive: true, force: true });
   });
@@ -375,15 +585,22 @@ test("Dashboard presents recovering, degraded, partial, and unavailable real Que
   });
   const cookie = sessionCookie(bootstrap.headers);
   const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  stream = await openDashboardStream(pageUrl, cookie);
 
-  const unavailable = await httpRequest(pageUrl, {
-    headers: { Cookie: cookie, Origin: pageUrl.origin },
-  });
-  assert.equal(unavailable.statusCode, 503);
-  assert.match(unavailable.body, /Queue is unavailable/u);
-  assert.match(unavailable.body, /This console is running/u);
-  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
-  assert.match(unavailable.body, /<time datetime="[^"]+">[^<]+<\/time>/u);
+  const loading = await stream.next(
+    (projection) => projection.phase === "loading",
+    "loading Dashboard projection",
+  );
+  assert.equal(loading.status, null);
+  const unavailable = await stream.next(
+    (projection) => projection.phase === "unavailable",
+    "unavailable Dashboard projection",
+  );
+  assert.equal(
+    unavailable.synchronization.diagnostic?.code,
+    "QUEUE_DAEMON_UNAVAILABLE",
+  );
+  assert.match(unavailable.synchronization.observedAt, /^\d{4}-/u);
 
   let daemonReady!: () => void;
   const daemonReadyPromise = new Promise<void>((resolve) => {
@@ -395,54 +612,216 @@ test("Dashboard presents recovering, degraded, partial, and unavailable real Que
     recoverAttempts: async () => recoveryBlocked,
     onReady: () => daemonReady(),
   });
-  const recovering = await waitForPage(
-    pageUrl,
-    cookie,
-    /Queue is recovering/u,
-    "recovering Queue presentation",
+  const recovering = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.status?.overall.health === "recovering",
+    "recovering Dashboard projection",
   );
-  assert.equal(recovering.statusCode, 200);
-  assert.match(recovering.body, /Startup recovery is still reconciling/u);
-  assert.match(recovering.body, /QUEUE_RECOVERING/u);
-  assert.match(recovering.body, /data-state="recovering"/u);
+  assert.equal(recovering.status?.recovery.health, "recovering");
+  assert.equal(recovering.status?.queueDepth.health, "healthy");
 
   releaseRecovery();
   await daemonReadyPromise;
-  const current = await waitForPage(
-    pageUrl,
-    cookie,
-    /Queue is ready/u,
-    "current Queue presentation",
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("refresh-after-recovery"),
   );
-  assert.match(current.body, /data-state="current"/u);
+  const current = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.status?.overall.health === "healthy",
+    "healthy Dashboard projection",
+  );
+  assert.equal(current.status?.recovery.health, "healthy");
 
   const changed = structuredClone(DEFAULT_HOST_CONFIGURATION);
   (changed.dispatcher as { capacity: number }).capacity = 3;
   await writeFile(installation.configFile, JSON.stringify(changed), "utf8");
-  const degraded = await waitForPage(
-    pageUrl,
-    cookie,
-    /Queue needs attention/u,
-    "degraded Queue presentation",
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("refresh-after-drift"),
   );
-  assert.match(degraded.body, /HOST_CONFIGURATION_DRIFT/u);
-  assert.match(degraded.body, /data-state="degraded"/u);
-  assert.match(
-    degraded.body,
-    /<strong>Next:<\/strong> Stop the foreground daemon/u,
+  const degraded = await stream.next(
+    (projection) => projection.status?.overall.health === "degraded",
+    "degraded Dashboard projection",
   );
+  assert.equal(degraded.status?.recovery.health, "healthy");
+  assert.equal(degraded.status?.capacity.health, "healthy");
 
   await chmod(installation.databasePath, 0o644);
-  const partial = await waitForPage(
-    pageUrl,
-    cookie,
-    /Some Queue status is unavailable/u,
-    "partial Queue presentation",
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("refresh-after-partial-read"),
   );
-  assert.match(partial.body, /QUEUE_STORAGE_STATUS_UNAVAILABLE/u);
-  assert.match(partial.body, /data-state="partial"/u);
-  assert.match(partial.body, /Complete Queue identities, exact timestamps/u);
-  await chmod(installation.databasePath, 0o600);
+  const partial = await stream.next(
+    (projection) => projection.status?.overall.health === "partial",
+    "partial Dashboard projection",
+  );
+  assert.equal(partial.status?.recovery.health, "healthy");
+  assert.equal(partial.status?.storage.health, "unavailable");
+  assert.equal(partial.status?.queueDepth.health, "healthy");
+  assert.equal(partial.status?.deadLetters.health, "healthy");
+  assert.equal(partial.status?.capacity.health, "healthy");
+  assert.match(partial.status?.recovery.observedAt ?? "", /^\d{4}-/u);
+  assert.match(partial.status?.storage.observedAt ?? "", /^\d{4}-/u);
+});
+
+test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and source change, and bounds browser backpressure", async (t) => {
+  const installation = await createInstallation("omqueue-web-live-test-", 1);
+  let daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  let stream: DashboardStream | undefined;
+  t.after(async () => {
+    stream?.close();
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  stream = await openDashboardStream(pageUrl, cookie);
+  const initial = await stream.next(
+    (projection) => projection.phase === "current",
+    "initial synchronized projection",
+  );
+  const firstOwner = initial.status?.daemon.ownerId;
+  assert.ok(firstOwner !== undefined);
+
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("live-update"),
+  );
+  const live = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.synchronization.reason === "event" &&
+      projection.status?.durableRecords.counts?.definitions === 1,
+    "acknowledged live update",
+  );
+  assert.equal(live.synchronization.replayedThroughSequence, 1);
+  assert.ok(live.synchronization.confirmedCursor !== undefined);
+
+  stream.pause();
+  const backpressureWrites = Array.from({ length: 80 }, (_, index) =>
+    requestQueueDefinitionApply(
+      installation.env,
+      definitionDocument(`backpressure-${index}`),
+    ),
+  );
+  await Promise.all(backpressureWrites);
+  stream.resume();
+  const drained = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.status?.durableRecords.counts?.definitions === 81 &&
+      (projection.synchronization.replayedThroughSequence ?? 0) >= 81,
+    "backpressured Dashboard drain",
+  );
+  assert.ok(drained.synchronization.confirmedCursor !== undefined);
+
+  await stopCommand(daemon);
+  const disconnected = await stream.next(
+    (projection) =>
+      projection.phase === "stale" &&
+      projection.synchronization.reason === "disconnect",
+    "explicit disconnected projection",
+  );
+  assert.ok(
+    ["QUEUE_DAEMON_UNAVAILABLE", "QUEUE_WATCH_CLOSED"].includes(
+      disconnected.synchronization.diagnostic?.code ?? "",
+    ),
+  );
+
+  daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(daemon, /Queue daemon ready:/u, "restarted Queue daemon");
+  const reconnected = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.synchronization.resynchronizedFor === "source_changed",
+    "acknowledged watch reconnect",
+  );
+  const secondOwner = reconnected.status?.daemon.ownerId;
+  assert.ok(secondOwner !== undefined);
+  assert.notEqual(secondOwner, firstOwner);
+  assert.equal(reconnected.synchronization.previousSourceOwnerId, firstOwner);
+
+  await stopCommand(daemon);
+  await stream.next(
+    (projection) =>
+      projection.phase === "stale" &&
+      projection.synchronization.reason === "disconnect",
+    "second explicit disconnected projection",
+  );
+  daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(
+    daemon,
+    /Queue daemon ready:/u,
+    "second restarted Queue daemon",
+  );
+  await Promise.all(
+    Array.from({ length: 8 }, (_, index) =>
+      requestQueueDefinitionApply(
+        installation.env,
+        definitionDocument(`cursor-expiry-${index}`),
+      ),
+    ),
+  );
+  const expired = await stream.next(
+    (projection) =>
+      projection.phase === "stale" &&
+      projection.synchronization.reason === "cursor_expired",
+    "expired cursor projection",
+  );
+  assert.equal(
+    expired.synchronization.diagnostic?.code,
+    "EVENT_CURSOR_EXPIRED",
+  );
+  assert.ok(
+    Number(expired.synchronization.diagnostic?.evidence.firstLostSequence) >= 1,
+  );
+  assert.match(
+    expired.synchronization.diagnostic?.nextAction ?? "",
+    /resynchronize current durable Queue state/u,
+  );
+
+  const resynchronized = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.synchronization.reason === "source_changed",
+    "source-changed complete resynchronization",
+  );
+  assert.notEqual(resynchronized.status?.daemon.ownerId, secondOwner);
+  assert.equal(
+    resynchronized.synchronization.resynchronizedFor,
+    "source_changed",
+  );
+  assert.equal(
+    resynchronized.synchronization.previousSourceOwnerId,
+    secondOwner,
+  );
+  assert.ok(
+    resynchronized.synchronization.resynchronizationCompletedAt !== undefined,
+  );
+  assert.equal(resynchronized.status?.durableRecords.counts?.definitions, 89);
+  assert.ok(resynchronized.synchronization.completedAt !== undefined);
+  assert.ok(resynchronized.synchronization.confirmedCursor !== undefined);
+  assert.equal(
+    resynchronized.synchronization.discontinuity?.code,
+    "EVENT_CURSOR_EXPIRED",
+  );
 });
 
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
@@ -551,25 +930,42 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(mutation.statusCode, 405);
   assert.equal(mutation.headers.allow, "GET, HEAD");
 
-  const unavailable = await httpRequest(pageUrl, {
+  const page = await httpRequest(pageUrl, {
     headers: {
       Cookie: cookie,
       Origin: pageUrl.origin,
       "Sec-Fetch-Site": "same-origin",
     },
   });
-  assert.equal(unavailable.statusCode, 503);
-  assert.match(unavailable.body, /Queue is unavailable/u);
-  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
-  assert.match(unavailable.body, /omqueue daemon run/u);
-  assert.match(unavailable.body, /queue\.sock/u);
-  assert.doesNotMatch(unavailable.body, /<form|<script/iu);
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /Synchronizing Queue status/u);
+  assert.doesNotMatch(page.body, /QUEUE_DAEMON_UNAVAILABLE|queue\.sock/u);
+
+  const eventUrl = new URL("events", pageUrl);
+  const rejectedEventOrigin = await httpRequest(eventUrl, {
+    headers: {
+      Cookie: cookie,
+      Origin: "http://example.invalid",
+      "Sec-Fetch-Site": "cross-site",
+    },
+  });
+  assert.equal(rejectedEventOrigin.statusCode, 403);
+  const stream = await openDashboardStream(pageUrl, cookie);
+  const unavailable = await stream.next(
+    (projection) => projection.phase === "unavailable",
+    "authorized daemon-down projection",
+  );
+  assert.equal(
+    unavailable.synchronization.diagnostic?.code,
+    "QUEUE_DAEMON_UNAVAILABLE",
+  );
+  stream.close();
 
   const sharedTab = await httpRequest(pageUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
-  assert.equal(sharedTab.statusCode, 503);
-  assert.match(sharedTab.body, /Queue is unavailable/u);
+  assert.equal(sharedTab.statusCode, 200);
+  assert.match(sharedTab.body, /Synchronizing Queue status/u);
 
   const sameSessionBootstrap = await httpRequest(authorizedUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
@@ -600,11 +996,12 @@ test("web security rejects independent and cross-origin requests before daemon-d
     crossSiteSession,
     crossOriginSession,
     mutation,
-    unavailable,
+    page,
+    rejectedEventOrigin,
   ]) {
     assert.match(
       String(response.headers["content-security-policy"] ?? ""),
-      /default-src 'none'.*script-src 'none'.*style-src 'self'/u,
+      /default-src 'none'.*connect-src 'self'.*script-src 'self'.*style-src 'self'/u,
     );
     assert.equal(response.headers["access-control-allow-origin"], undefined);
   }
