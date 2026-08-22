@@ -79,6 +79,7 @@ interface DashboardProjection {
     readonly startedAt: string;
     readonly completedAt?: string;
     readonly confirmedCursor?: string;
+    readonly pendingCursor?: string;
     readonly sourceOwnerId?: string;
     readonly replayedThroughSequence?: number;
     readonly catchUpLimit?: number;
@@ -107,7 +108,7 @@ interface DashboardStream {
   ): Promise<DashboardProjection>;
   pause(): void;
   resume(): void;
-  close(): void;
+  close(): Promise<void>;
 }
 
 async function runCommand(
@@ -347,9 +348,13 @@ async function openDashboardStream(
           },
           pause: () => response.pause(),
           resume: () => response.resume(),
-          close: () => {
-            outbound.destroy();
-            response.destroy();
+          close: async () => {
+            if (response.destroyed) return;
+            await new Promise<void>((resolveClose) => {
+              response.once("close", resolveClose);
+              outbound.destroy();
+              response.destroy();
+            });
           },
         });
       },
@@ -418,7 +423,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   let web: RunningCommand | undefined;
   let stream: DashboardStream | undefined;
   t.after(async () => {
-    stream?.close();
+    if (stream !== undefined) await stream.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
     await rm(installation.root, { recursive: true, force: true });
@@ -546,7 +551,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.equal(sharedTab.statusCode, 200);
   assert.match(sharedTab.body, /Synchronizing Queue status/u);
 
-  stream.close();
+  await stream.close();
   stream = undefined;
   await stopCommand(web);
   web = undefined;
@@ -564,7 +569,7 @@ test("Dashboard preserves independent loading, recovering, degraded, partial, an
   let daemon: Promise<void> | undefined;
   let stream: DashboardStream | undefined;
   t.after(async () => {
-    stream?.close();
+    if (stream !== undefined) await stream.close();
     releaseRecovery();
     daemonController.abort();
     await daemon?.catch(() => undefined);
@@ -672,8 +677,12 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
   let daemon = startCommand(["daemon", "run"], installation.env);
   let web: RunningCommand | undefined;
   let stream: DashboardStream | undefined;
+  let backpressureProbe: DashboardStream | undefined;
+  let stationaryProbe: DashboardStream | undefined;
   t.after(async () => {
-    stream?.close();
+    if (stationaryProbe !== undefined) await stationaryProbe.close();
+    if (backpressureProbe !== undefined) await backpressureProbe.close();
+    if (stream !== undefined) await stream.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
     await rm(installation.root, { recursive: true, force: true });
@@ -714,6 +723,47 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
   assert.equal(live.synchronization.replayedThroughSequence, 1);
   assert.ok(live.synchronization.confirmedCursor !== undefined);
 
+  await stream.close();
+  stream = undefined;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("browser-disconnected"),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  stream = await openDashboardStream(pageUrl, cookie);
+  const preservedAcrossBrowserDisconnect = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.status?.durableRecords.counts?.definitions === 1,
+    "last browser-accepted projection after disconnect",
+  );
+  assert.equal(
+    preservedAcrossBrowserDisconnect.synchronization.confirmedCursor,
+    live.synchronization.confirmedCursor,
+  );
+  const refreshedReplayBeforeAcknowledgement = await stream.next(
+    (projection) =>
+      projection.phase === "stale" &&
+      projection.status?.durableRecords.counts?.definitions === 2 &&
+      projection.synchronization.pendingCursor !== undefined,
+    "refreshed replay before acknowledgement",
+  );
+  assert.equal(
+    refreshedReplayBeforeAcknowledgement.synchronization.confirmedCursor,
+    live.synchronization.confirmedCursor,
+  );
+  const caughtUpAfterBrowserReconnect = await stream.next(
+    (projection) =>
+      projection.phase === "current" &&
+      projection.status?.durableRecords.counts?.definitions === 2,
+    "browser reconnect catch-up",
+  );
+  assert.ok(
+    (caughtUpAfterBrowserReconnect.synchronization.replayedThroughSequence ??
+      0) >= 2,
+  );
+
   stream.pause();
   const backpressureWrites = Array.from({ length: 80 }, (_, index) =>
     requestQueueDefinitionApply(
@@ -722,12 +772,39 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
     ),
   );
   await Promise.all(backpressureWrites);
+  backpressureProbe = await openDashboardStream(pageUrl, cookie);
+  const blockedProjection = await backpressureProbe.next(
+    (projection) => projection.phase === "stale",
+    "browser-backpressured stale projection",
+  );
+  await Promise.all(
+    Array.from({ length: 20 }, (_, index) =>
+      requestQueueDefinitionApply(
+        installation.env,
+        definitionDocument(`stationary-backpressure-${index}`),
+      ),
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  stationaryProbe = await openDashboardStream(pageUrl, cookie);
+  const stationaryProjection = await stationaryProbe.next(
+    () => true,
+    "stationary browser-backpressured projection",
+  );
+  assert.deepEqual(
+    stationaryProjection.synchronization,
+    blockedProjection.synchronization,
+  );
+  await stationaryProbe.close();
+  stationaryProbe = undefined;
+  await backpressureProbe.close();
+  backpressureProbe = undefined;
   stream.resume();
   const drained = await stream.next(
     (projection) =>
       projection.phase === "current" &&
-      projection.status?.durableRecords.counts?.definitions === 81 &&
-      (projection.synchronization.replayedThroughSequence ?? 0) >= 81,
+      projection.status?.durableRecords.counts?.definitions === 102 &&
+      (projection.synchronization.replayedThroughSequence ?? 0) >= 102,
     "backpressured Dashboard drain",
   );
   assert.ok(drained.synchronization.confirmedCursor !== undefined);
@@ -815,7 +892,7 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
   assert.ok(
     resynchronized.synchronization.resynchronizationCompletedAt !== undefined,
   );
-  assert.equal(resynchronized.status?.durableRecords.counts?.definitions, 89);
+  assert.equal(resynchronized.status?.durableRecords.counts?.definitions, 110);
   assert.ok(resynchronized.synchronization.completedAt !== undefined);
   assert.ok(resynchronized.synchronization.confirmedCursor !== undefined);
   assert.equal(
@@ -959,7 +1036,7 @@ test("web security rejects independent and cross-origin requests before daemon-d
     unavailable.synchronization.diagnostic?.code,
     "QUEUE_DAEMON_UNAVAILABLE",
   );
-  stream.close();
+  await stream.close();
 
   const sharedTab = await httpRequest(pageUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },

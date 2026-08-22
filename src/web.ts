@@ -290,20 +290,35 @@ const BROWSER_SCRIPT = `(() => {
     if (status) {
       const recoveryValue = status.recovery.health === "unavailable"
         ? "Unavailable" : status.recovery.phase === "complete" ? "Complete" : "Reconciling Attempts";
-      cards.append(card("Recovery", recoveryValue,
-        status.recovery.retryAfterMs === null ? "No recovery wait is active." : "Retry after " + status.recovery.retryAfterMs + " ms.",
+      const recoveryDetail = status.recovery.health === "unavailable"
+        ? "Recovery evidence could not be observed."
+        : status.recovery.retryAfterMs === null
+          ? "No recovery wait is active."
+          : "Retry after " + status.recovery.retryAfterMs + " ms.";
+      cards.append(card("Recovery", recoveryValue, recoveryDetail,
         status.recovery, "No recovery action is needed."));
       const depth = totalDepth(status.queueDepth.byState);
-      const activeDepth = status.queueDepth.health === "unavailable" ? null :
-        status.queueDepth.byState.queued + status.queueDepth.byState.running +
-        status.queueDepth.byState.retry_wait + status.queueDepth.byState.cancel_requested;
+      const activeValues = [status.queueDepth.byState.queued, status.queueDepth.byState.running,
+        status.queueDepth.byState.retry_wait, status.queueDepth.byState.cancel_requested];
+      const activeDepth = activeValues.every((value) => value !== null)
+        ? activeValues.reduce((sum, value) => sum + value, 0)
+        : null;
       cards.append(card("Work waiting or running", activeDepth === null ? "Unavailable" : activeDepth + " active or waiting",
         status.queueDepth.health === "unavailable" ? "Queue depth could not be observed." :
           status.queueDepth.byState.queued + " queued · " + status.queueDepth.byState.running + " running · " + status.queueDepth.byState.retry_wait + " waiting to Retry",
         status.queueDepth, activeDepth === 0 ? "No active work needs review." : "Inspect current Job state with 'omqueue job list'."));
+      const deadLetterDetail = status.deadLetters.count === null
+        ? "Dead Letter evidence could not be observed."
+        : status.deadLetters.count === 0
+          ? "No failed Jobs require an explicit recovery decision."
+          : "Failed Jobs have no automatic progress remaining.";
+      const deadLetterAction = status.deadLetters.count === null
+        ? "Inspect the technical evidence for the exact recovery action."
+        : status.deadLetters.count === 0
+          ? "No recovery decision is needed."
+          : "Run 'omqueue job list --state failed' to choose a recovery decision.";
       cards.append(card("Dead Letters", status.deadLetters.count === null ? "Unavailable" : String(status.deadLetters.count),
-        status.deadLetters.count === 0 ? "No failed Jobs require an explicit recovery decision." : "Failed Jobs have no automatic progress remaining.",
-        status.deadLetters, status.deadLetters.count === 0 ? "No recovery decision is needed." : "Run 'omqueue job list --state failed' to choose a recovery decision."));
+        deadLetterDetail, status.deadLetters, deadLetterAction));
       const capacity = status.capacity.used === null || status.capacity.available === null
         ? "Unavailable" : status.capacity.used + " used · " + status.capacity.available + " available";
       cards.append(card("Execution capacity", capacity,
@@ -512,6 +527,7 @@ class DashboardObserver {
   readonly #env: NodeJS.ProcessEnv;
   readonly #abortController = new AbortController();
   readonly #subscribers = new Set<ProjectionSubscriber>();
+  #resumeForSubscriber: (() => void) | undefined;
   #watch: QueueEventWatchConnection | undefined;
   #running: Promise<void> | undefined;
   #projection: DashboardProjection;
@@ -531,31 +547,59 @@ class DashboardObserver {
   }
 
   subscribe(subscriber: ProjectionSubscriber): () => void {
-    this.#subscribers.add(subscriber);
-    void subscriber(this.#projection).catch(() => {
-      this.#subscribers.delete(subscriber);
+    let delivery = Promise.resolve();
+    const serializedSubscriber: ProjectionSubscriber = (projection) => {
+      delivery = delivery.then(() => subscriber(projection));
+      return delivery;
+    };
+    this.#subscribers.add(serializedSubscriber);
+    this.#resumeForSubscriber?.();
+    this.#resumeForSubscriber = undefined;
+    void serializedSubscriber(this.#projection).catch(() => {
+      this.#subscribers.delete(serializedSubscriber);
     });
     this.#running ??= this.#run();
-    return () => this.#subscribers.delete(subscriber);
+    return () => this.#subscribers.delete(serializedSubscriber);
   }
 
   async stop(): Promise<void> {
     this.#abortController.abort();
+    this.#resumeForSubscriber?.();
+    this.#resumeForSubscriber = undefined;
     await this.#watch?.close().catch(() => undefined);
     await this.#running?.catch(() => undefined);
   }
 
-  async #publish(projection: DashboardProjection): Promise<void> {
-    this.#projection = projection;
-    const subscribers = [...this.#subscribers];
-    const results = await Promise.allSettled(
-      subscribers.map((subscriber) => subscriber(projection)),
-    );
-    results.forEach((result, index) => {
-      if (result.status === "rejected") {
-        this.#subscribers.delete(subscribers[index] as ProjectionSubscriber);
+  async #waitForSubscriber(): Promise<boolean> {
+    if (this.#subscribers.size > 0) return true;
+    if (this.#abortController.signal.aborted) return false;
+    await new Promise<void>((resolve) => {
+      this.#resumeForSubscriber = resolve;
+      if (this.#subscribers.size > 0 || this.#abortController.signal.aborted) {
+        this.#resumeForSubscriber = undefined;
+        resolve();
       }
     });
+    return !this.#abortController.signal.aborted;
+  }
+
+  async #publish(projection: DashboardProjection): Promise<void> {
+    while (await this.#waitForSubscriber()) {
+      this.#projection = projection;
+      const subscribers = [...this.#subscribers];
+      const results = await Promise.allSettled(
+        subscribers.map((subscriber) => subscriber(projection)),
+      );
+      let accepted = false;
+      results.forEach((result, index) => {
+        if (result.status === "rejected") {
+          this.#subscribers.delete(subscribers[index] as ProjectionSubscriber);
+        } else {
+          accepted = true;
+        }
+      });
+      if (accepted) return;
+    }
   }
 
   async #run(): Promise<void> {
@@ -638,9 +682,25 @@ class DashboardObserver {
                 ...synchronizationBounds(),
               },
             });
+            const replayStatus = await requestQueueStatus(this.#env);
+            await this.#publish({
+              phase: "stale",
+              status: replayStatus,
+              synchronization: {
+                reason,
+                observedAt: new Date().toISOString(),
+                startedAt,
+                ...(cursor === undefined ? {} : { confirmedCursor: cursor }),
+                pendingCursor: replayFrame.cursor,
+                sourceOwnerId: replayStatus.daemon.ownerId,
+                replayedThroughSequence,
+                ...synchronizationBounds(),
+              },
+            });
             await this.#watch.acknowledge(replayFrame.cursor);
             cursor = replayFrame.cursor;
             cursorKind = "watch";
+            status = replayStatus;
           }
         }
 
