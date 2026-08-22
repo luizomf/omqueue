@@ -115,8 +115,38 @@ or `(unnamed)`, public state, relative age with exact time available, concise
 latest outcome, and a lifecycle-valid next-action description. Complete Job,
 Definition, Schedule-origin, Attempt, artifact, revision, timestamp, diagnostic,
 and pagination evidence remains escaped, inspectable, and copyable under native
-progressive disclosure. The gateway adds no per-row inspection, raw protocol
-proxy, Cancellation, Manual Retry, or Execution-hold release.
+progressive disclosure. The gateway adds no per-row inspection or raw protocol
+proxy. Manual Retry and Execution-hold release remain unavailable.
+
+For a selected Job in `queued`, `retry_wait`, or `running`, **Cancel Job** opens
+one guarded confirmation bound to the complete stable Job identity. The action
+is absent for other states. Confirmation explains that a waiting Job becomes
+`cancelled` immediately without an Attempt, while active work first records
+`cancel_requested`, asks the matching supervisor for graceful and possibly
+forced process-tree termination, and becomes `cancelled` only after confirmation.
+It warns before submission that Cancellation does not roll back completed,
+filesystem, network, remote, escaped, or other external effects.
+
+The browser sends one JSON-only closed-shape intent containing `jobId` and a
+high-entropy `interactionId` to a same-origin session-authorized mutation
+resource. The gateway binds the first valid use of that interaction identity to
+that Job before Queue contact and rejects reuse for another Job. A lost response
+can therefore retry the same intent; production `job cancel` remains the sole
+Queue effect and repeated accepted Cancellation returns its canonical
+idempotent result. Exact Host, Origin, same-site, session, method, media-type,
+body-shape, and size checks fail before Queue contact. This is a task intent, not
+a raw Queue-protocol proxy.
+
+The mutation response carries the exact Queue Cancellation result and a fresh
+production `job inspect`. Waiting Cancellation refreshes directly to terminal
+evidence. Active Cancellation refreshes the selected detail until canonical
+confirmed Cancellation, natural completion, late request, timeout,
+superseding resource failure, or uncertain termination evidence appears; Queue
+daemon loss ends that refresh explicitly. Rejection and terminal races preserve
+the selected Job and return the exact Queue diagnostic plus refreshed inspection
+when available. Complete interaction, Job, Cancellation request, Attempt,
+diagnostic-code, signal, outcome, and timestamp evidence stays copyable under
+progressive disclosure.
 
 From one selected Job detail, **Start observation** begins one explicit browser
 Output observation. Its first production `job inspect` fixes the journey: the
@@ -161,9 +191,10 @@ web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It has no
-Schedule, Definition, Run, standalone Output, effectful Job, or Startup-action
-route or form. The selected-Job Output resource is a narrowed bounded
-presentation, not a raw protocol proxy or new Queue operation. Browser
+Schedule, Definition, Run, standalone Output, Manual Retry, Execution-hold
+release, or Startup-action route or form. The selected-Job Cancellation and
+Output resources are narrowed task presentations, not raw protocol proxies or
+new Queue operations. Browser
 observations use request-scoped disconnect handling and do not install another
 set of process-wide signal handlers per tab.
 

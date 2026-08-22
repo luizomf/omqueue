@@ -10,6 +10,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#135](https://github.com/luizomf/omqueue/issues/135) adds guarded,
+  identity-selected browser Job Cancellation through one closed-shape intent,
+  with waiting-versus-active confirmation, non-rollback warnings,
+  interaction-stable retries, and exact refreshed Queue evidence.
 - [#134](https://github.com/luizomf/omqueue/issues/134) adds one explicit
   browser Output observation for a selected Job through supported bounded
   Queue reads, independent stdout and stderr panes, browser backpressure,
@@ -118,8 +122,12 @@ and on-demand inspection of one stable Job identity. A selected Job can start
 one browser Output observation at the latest Attempt then visible, follow later
 eligible Attempts through independent stdout and stderr byte cursors, and stop
 only after proven terminal totals drain or explicit incomplete or daemon-loss
-evidence ends that observation. The Queue daemon remains Unix-socket-only and
-never hosts HTTP or browser authority.
+evidence ends that observation. Eligible selected Jobs can request guarded
+Cancellation by complete stable identity. The browser explains immediate
+waiting behavior versus active confirmed termination and the non-rollback
+boundary before submission, preserves one interaction identity across transport
+retries, and refreshes exact Queue Cancellation or race evidence. The Queue
+daemon remains Unix-socket-only and never hosts HTTP or browser authority.
 
 ## User Stories
 
@@ -273,6 +281,9 @@ never hosts HTTP or browser authority.
 148. As an operator, I want every Job identity, Definition revision, Attempt and artifact identity, exact timestamp, diagnostic, and pagination action to remain escaped, inspectable, and copyable under progressive disclosure, so that task-first presentation does not remove canonical evidence.
 149. As an operator, I want one selected Job's latest visible and later eligible Attempt Output followed in separate stdout and stderr panes through bounded reads and browser backpressure, so that live observation preserves Queue byte and Attempt semantics.
 150. As an operator, I want browser Output completion to require drained proven terminal totals while unresolved unknown and daemon loss remain explicit, so that an endpoint is never mistaken for complete evidence and a later Manual Retry starts a new observation.
+151. As an operator, I want Cancellation offered only for a selected `queued`, `retry_wait`, or `running` Job's complete stable identity, so that presentation metadata or row position never selects an effect.
+152. As an operator, I want browser confirmation to distinguish immediate waiting Cancellation from active graceful and possibly forced termination and warn that completed or external effects are not rolled back, so that the action's limit is clear before submission.
+153. As an operator, I want a browser Cancellation transport retry to retain one interaction identity and target Job while exact accepted, rejected, late, terminal, timeout, or uncertain Queue evidence refreshes in place, so that ambiguity cannot silently create another intent or discard the selected Job.
 
 ## Implementation Decisions
 
@@ -338,7 +349,8 @@ never hosts HTTP or browser authority.
   actions copyable in a native progressive-disclosure control.
 - Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard and Jobs destinations from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
 - Resolve recent Dashboard Jobs and Jobs discovery through bounded production `job list` requests. Preserve exact state, Label, and Concurrency-key filters, deterministic ordering, live page membership, server-issued opaque continuation, and canonical compact summaries without per-row inspection.
-- Resolve only a selected stable Job identity through production `job inspect`. Present the captured Definition payload and immutable canonical Trigger input, Job and Definition identity, revision, and snapshot-hash evidence, complete supported Attempt history, outcomes and diagnostics, bounded stdout and stderr previews, and optional Result references. Add no effectful Job operation or raw Queue-protocol proxy.
+- Resolve only a selected stable Job identity through production `job inspect`. Present the captured Definition payload and immutable canonical Trigger input, Job and Definition identity, revision, and snapshot-hash evidence, complete supported Attempt history, outcomes and diagnostics, bounded stdout and stderr previews, and optional Result references. Add no raw Queue-protocol proxy.
+- Offer Cancellation only for a selected `queued`, `retry_wait`, or `running` Job. Submit one same-origin JSON-only closed-shape intent containing the complete Job identity and one browser interaction identity retained across retries. Bind that interaction to its first Job before Queue contact, call production `job cancel`, and return its exact result, diagnostics, and refreshed `job inspect` evidence without reading private state or claiming rollback. Waiting Jobs refresh directly to `cancelled`; accepted active Cancellation refreshes until its canonical terminal race evidence appears or Queue loss ends that refresh explicitly.
 - Compose one selected-Job browser Output observation from production `job inspect` and bounded `output read` requests. Start at byte zero of the highest Attempt visible at invocation, skip older Attempts, and follow later eligible Attempts in Attempt order with independent stdout and stderr cursors and no cross-stream ordering claim.
 - Carry each browser Output chunk under HTTP sink backpressure with its Job, Attempt, artifact, stream, byte range, observed endpoint, and lossless UTF-8 or Base64 tag. Render bytes only as bounded text, keep panes independently scrollable, and progressively disclose current cursor, artifact, encoding, and terminal evidence.
 - Report completion only after proven terminal Output totals drain, carrying the frozen final Job inspection and each observed Attempt's independent cursor and terminal total so selected lifecycle and progressive evidence refresh together. End unresolved `unknown` as `OUTPUT_FOLLOW_INCOMPLETE`, end Queue daemon loss explicitly without automatic reconnect, and require a new observation for any Manual Retry accepted after terminal observation. A stopped or disconnected browser observation never changes the Job, and request-scoped observations do not install process-wide signal handlers per browser connection.
@@ -387,6 +399,7 @@ never hosts HTTP or browser authority.
 - **Operational reads:** verify enriched Job and Schedule rows through temporary SQLite, production protocol, and real CLI; cover no-Attempt Jobs, latest-Attempt selection, exact artifact references, status and Label filter composition, cursor binding, insert/state changes between pages, deterministic ordering, and frame-bounded continuation without client N+1 inspection.
 - **Output follow:** use deterministic binary-producing fixtures and the real protocol/CLI to cover pre-claim waiting, chunks larger than 64 KiB, independent streams, backpressure, automatic and Manual Retry timing, terminal drain, no-Attempt Cancellation, incomplete `unknown`, signal/disconnected-sink handling, and exact successful raw bytes.
 - **Local web status:** invoke the real attached CLI against temporary XDG roots and a real foreground Queue, then exercise its loopback HTTP boundary for bootstrap exchange, one-session cookies, shared tabs, exact Host and Origin enforcement, cross-site and mutation rejection, CSP and CORS policy, bundled assets, current/recovering/degraded/partial/stale/unavailable presentation, independent health dimensions, task hierarchy, progressive exact evidence, keyboard and narrow-layout structure, escaped untrusted values, live updates, bounded browser backpressure, disconnect/reconnect, cursor expiry, daemon-source change, complete resynchronization, absent later-feature routes, ephemeral-port collision avoidance, and authority loss on process exit.
+- **Browser Cancellation:** through the same attached console and real temporary Queue, cover waiting and active Cancellation, complete identity selection, confirmation copy, interaction replay and conflict, invalid terminal races, confirmed terminal evidence, daemon loss, closed request shape, and authorization or cross-origin rejection before Queue effects.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
 ## Out of Scope

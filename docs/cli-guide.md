@@ -124,10 +124,28 @@ The detail shows the complete captured Definition and canonical Trigger input
 plus the Definition identity, immutable revision, and snapshot hash, lifecycle
 next-action description, complete supported Attempt history, outcomes and
 untrusted diagnostics, bounded stdout and stderr previews, and optional Result
-reference. There are no Cancellation, Manual Retry, or Execution-hold release
-controls. Expand the Job evidence to inspect and copy complete Job, Definition,
+reference. Expand the Job evidence to inspect and copy complete Job, Definition,
 Schedule-origin, Attempt, recovery, revision, artifact, timestamp, diagnostic,
-and raw structured evidence.
+and raw structured evidence. Manual Retry and Execution-hold release controls
+are not delivered.
+
+For a selected waiting or active Job, choose **Cancel Job** to review a guarded
+confirmation. A `queued` or `retry_wait` Job becomes `cancelled` immediately and
+will not start another Attempt. A `running` Job first records the request, asks
+its Attempt supervisor for graceful and possibly forced process-tree
+termination, and reports `cancelled` only after termination is confirmed.
+Cancellation does not roll back completed, filesystem, network, remote, escaped,
+or other external effects.
+
+The action always uses the complete stable Job identity shown in the dialog,
+never its Label or row position. If browser transport loses the response,
+**Retry Cancellation** replays the same browser interaction and target instead
+of creating a different intent. Accepted duplicates remain idempotent. The
+selected detail stays visible after rejection, Queue daemon loss, or a terminal
+race; expand **Cancellation intent, diagnostic, and refreshed evidence** for the
+exact interaction and Job identities, Queue diagnostic, timestamps,
+Cancellation request, refreshed Attempt outcome, and next action. Cancellation
+is not offered for lifecycle-ineligible Jobs.
 
 Choose **Start observation** to follow that selected Job's live Output in one
 browser observation. It starts at byte zero of the latest Attempt visible at

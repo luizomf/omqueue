@@ -326,6 +326,7 @@ async function httpRequest(
   options: {
     readonly method?: string;
     readonly headers?: Readonly<Record<string, string>>;
+    readonly body?: string;
   } = {},
 ): Promise<HttpResult> {
   return await new Promise((resolve, reject) => {
@@ -350,7 +351,7 @@ async function httpRequest(
       },
     );
     outbound.once("error", reject);
-    outbound.end();
+    outbound.end(options.body);
   });
 }
 
@@ -680,10 +681,10 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   );
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
-  assert.doesNotMatch(
-    page.body,
-    /job cancel|job retry|execution-hold release/iu,
-  );
+  assert.match(page.body, /Stop this Job/u);
+  assert.match(page.body, /Cancel this Job\?/u);
+  assert.match(page.body, /does not roll back completed or external effects/u);
+  assert.doesNotMatch(page.body, /job retry|execution-hold release/iu);
   assert.equal(page.body.includes("https://"), false);
   assert.equal(page.headers["access-control-allow-origin"], undefined);
 
@@ -736,6 +737,9 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(script.body, /outputSource !== source/u);
   assert.match(script.body, /delete outputEvidence\.terminal/u);
   assert.match(script.body, /refreshObservedLifecycle/u);
+  assert.match(script.body, /crypto\.randomUUID\(\)/u);
+  assert.match(script.body, /pendingCancellationIntent/u);
+  assert.match(script.body, /refreshCancellation/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",
@@ -1405,6 +1409,290 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 });
 
+test("web cancels one waiting Job by stable identity and refreshes exact selected evidence", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("setTimeout(() => {}, 2000)", {
+      concurrencyKey: "web-cancel-waiting",
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const blocker = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-cancel-waiting-blocker",
+    null,
+  );
+  await waitForJobState(installation.env, blocker.jobId, "running");
+  const candidate = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-cancel-waiting-candidate",
+    null,
+    undefined,
+    undefined,
+    "Cancel this waiting Job",
+  );
+  await waitForJobState(installation.env, candidate.jobId, "queued");
+
+  const cancellation = await httpRequest(new URL("job-cancel", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      interactionId: "b5f783af-2f3c-4ddf-975c-8d18402ea344",
+      jobId: candidate.jobId,
+    }),
+  });
+  assert.equal(cancellation.statusCode, 200, cancellation.body);
+  const body = JSON.parse(cancellation.body) as {
+    readonly ok: boolean;
+    readonly cancellation: {
+      readonly changed: boolean;
+      readonly job: { readonly jobId: string };
+      readonly cancellation: {
+        readonly attemptId: null;
+        readonly status: string;
+        readonly requestedAt: string;
+        readonly resolvedAt: string;
+      };
+    };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.cancellation.changed, true);
+  assert.equal(body.cancellation.job.jobId, candidate.jobId);
+  assert.equal(body.cancellation.cancellation.attemptId, null);
+  assert.equal(body.cancellation.cancellation.status, "cancelled");
+  assert.equal(
+    body.cancellation.cancellation.requestedAt,
+    body.cancellation.cancellation.resolvedAt,
+  );
+  assert.equal(body.inspection.job.jobId, candidate.jobId);
+  assert.equal(body.inspection.job.state, "cancelled");
+  assert.equal(body.inspection.attempts.length, 0);
+  assert.equal(body.inspection.cancellation?.status, "cancelled");
+
+  const duplicate = await httpRequest(new URL("job-cancel", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      interactionId: "b5f783af-2f3c-4ddf-975c-8d18402ea344",
+      jobId: candidate.jobId,
+    }),
+  });
+  assert.equal(duplicate.statusCode, 200);
+  const duplicateBody = JSON.parse(duplicate.body) as {
+    readonly cancellation: { readonly changed: boolean };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(duplicateBody.cancellation.changed, false);
+  assert.equal(duplicateBody.inspection.job.state, "cancelled");
+  assert.equal(
+    duplicateBody.inspection.cancellation?.requestId,
+    body.inspection.cancellation?.requestId,
+  );
+
+  const conflictingReplay = await httpRequest(new URL("job-cancel", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      interactionId: "b5f783af-2f3c-4ddf-975c-8d18402ea344",
+      jobId: blocker.jobId,
+    }),
+  });
+  assert.equal(conflictingReplay.statusCode, 400);
+  assert.match(conflictingReplay.body, /WEB_CANCELLATION_INTENT_CONFLICT/u);
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, blocker.jobId)).job.state,
+    "running",
+  );
+});
+
+test("web requests active Cancellation and preserves confirmed terminal Queue evidence", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("setInterval(() => {}, 1000)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-cancel-active",
+    null,
+    undefined,
+    undefined,
+    "Active Cancellation",
+  );
+  await waitForJobState(installation.env, job.jobId, "running");
+
+  const accepted = await httpRequest(new URL("job-cancel", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      interactionId: "b9557e8e-bfee-409e-b47b-70f7806417de",
+      jobId: job.jobId,
+    }),
+  });
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  const acceptedBody = JSON.parse(accepted.body) as {
+    readonly interactionId: string;
+    readonly cancellation: {
+      readonly changed: boolean;
+      readonly cancellation: { readonly requestId: string };
+    };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(
+    acceptedBody.interactionId,
+    "b9557e8e-bfee-409e-b47b-70f7806417de",
+  );
+  assert.equal(acceptedBody.cancellation.changed, true);
+  assert.equal(acceptedBody.inspection.job.jobId, job.jobId);
+  assert.ok(
+    ["cancel_requested", "cancelled"].includes(
+      acceptedBody.inspection.job.state,
+    ),
+  );
+
+  const terminal = await waitForJobState(
+    installation.env,
+    job.jobId,
+    "cancelled",
+  );
+  assert.equal(terminal.attempts[0]?.outcome?.code, "CANCELLATION_CONFIRMED");
+  assert.equal(terminal.cancellation?.status, "cancelled");
+  assert.equal(
+    terminal.cancellation?.requestId,
+    acceptedBody.cancellation.cancellation.requestId,
+  );
+  assert.ok(terminal.cancellation?.signalDeliveredAt !== null);
+  assert.match(terminal.attempts[0]?.outcome?.diagnostic ?? "", /confirmed/u);
+});
+
+test("web preserves terminal-race diagnostics and selected evidence without another effect", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument('process.stdout.write("naturally complete")'),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-cancel-terminal-race",
+    null,
+  );
+  const succeeded = await waitForJobState(
+    installation.env,
+    job.jobId,
+    "succeeded",
+  );
+  const response = await httpRequest(new URL("job-cancel", pageUrl), {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      interactionId: "a2446500-5eb6-40ba-9404-334deee7d438",
+      jobId: job.jobId,
+    }),
+  });
+  assert.equal(response.statusCode, 409);
+  const body = JSON.parse(response.body) as {
+    readonly diagnostic: { readonly code: string; readonly message: string };
+    readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+  };
+  assert.equal(body.diagnostic.code, "JOB_CANCELLATION_NOT_ACTIVE");
+  assert.equal(body.inspection.job.jobId, job.jobId);
+  assert.equal(body.inspection.job.state, "succeeded");
+  assert.equal(
+    body.inspection.attempts[0]?.outcome?.code,
+    succeeded.attempts[0]?.outcome?.code,
+  );
+  assert.equal(body.inspection.cancellation, null);
+});
+
 test("web Output observation waits before claim, follows Attempts in order, and drains large independent binary streams", async (t) => {
   const installation = await createInstallation();
   const daemon = startCommand(["daemon", "run"], installation.env);
@@ -2069,6 +2357,74 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(mutation.statusCode, 405);
   assert.equal(mutation.headers.allow, "GET, HEAD");
 
+  const cancellationUrl = new URL("job-cancel", pageUrl);
+  const cancellationBody = JSON.stringify({
+    interactionId: "b15d5520-ed70-4949-b467-09521916a82e",
+    jobId: "job-with-daemon-down",
+  });
+  const unauthorizedCancellation = await httpRequest(cancellationUrl, {
+    method: "POST",
+    headers: {
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: cancellationBody,
+  });
+  assert.equal(unauthorizedCancellation.statusCode, 403);
+  const crossOriginCancellation = await httpRequest(cancellationUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: "http://example.invalid",
+      "Sec-Fetch-Site": "cross-site",
+      "Content-Type": "application/json",
+    },
+    body: cancellationBody,
+  });
+  assert.equal(crossOriginCancellation.statusCode, 403);
+  const malformedCancellation = await httpRequest(cancellationUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      interactionId: "b15d5520-ed70-4949-b467-09521916a82e",
+      jobId: "job-with-daemon-down",
+      operation: "job retry",
+    }),
+  });
+  assert.equal(malformedCancellation.statusCode, 400);
+  assert.match(malformedCancellation.body, /WEB_CANCELLATION_INTENT_INVALID/u);
+  const daemonLoss = await httpRequest(cancellationUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: cancellationBody,
+  });
+  assert.equal(daemonLoss.statusCode, 503);
+  assert.match(daemonLoss.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+  assert.match(daemonLoss.body, /b15d5520-ed70-4949-b467-09521916a82e/u);
+  const daemonLossReplay = await httpRequest(cancellationUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: cancellationBody,
+  });
+  assert.equal(daemonLossReplay.statusCode, 503);
+  assert.match(daemonLossReplay.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+
   const page = await httpRequest(pageUrl, {
     headers: {
       Cookie: cookie,
@@ -2140,6 +2496,11 @@ test("web security rejects independent and cross-origin requests before daemon-d
     crossSiteSession,
     crossOriginSession,
     mutation,
+    unauthorizedCancellation,
+    crossOriginCancellation,
+    malformedCancellation,
+    daemonLoss,
+    daemonLossReplay,
     page,
     rejectedEventOrigin,
   ]) {
