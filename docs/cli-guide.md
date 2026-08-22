@@ -59,9 +59,9 @@ Configuration changes are not live-reloaded. Restart an installed daemon with
 operation. See [user startup adapters](startup-adapter.md) for installation and
 safe removal details.
 
-## Open the local status console
+## Open the local operator console
 
-Launch the optional browser status view in a separate attached process:
+Launch the optional task-first browser Dashboard in a separate attached process:
 
 ```sh
 omqueue web
@@ -76,15 +76,34 @@ that cookie share the session; a second independent browser session is rejected.
 Stopping the command removes all bootstrap and session authority immediately.
 There is no explicit port, remote-binding, or persistent-startup option.
 
-The self-contained page and stylesheet ship with OMQueue and use no CDN or
-external frontend. The page reports only Queue status through the production
-owner-private Queue protocol. It remains available when the Queue daemon is
-down and explicitly reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite,
-artifacts, runtime files, logs, or process state. The web listener is separate
-from the Queue daemon and provides no Job, Schedule, Definition, Run, Output, or
-Startup-action route or form. Strict Host and Origin checks, cross-site and
-non-read-method rejection, no permissive CORS, a restrictive Content Security
-Policy, and a path-scoped process-session cookie protect its local authority.
+The self-contained application shell and stylesheet ship with OMQueue and use no
+CDN or external frontend. The delivered navigation contains only Dashboard; the
+accepted future hierarchy is Dashboard, Run, Jobs, Schedules, System, and
+Advanced Definitions, but no undelivered destination, placeholder, or inert
+control is rendered.
+
+The Dashboard reports only Queue `status` through the production owner-private
+Queue protocol. It leads with plain current, recovering, degraded, partial, or
+unavailable state, the exact observation time, and the first useful next action.
+Current Queue connection, Scheduler, capacity, and truthful empty evidence remain
+concise. Expand **Technical evidence and diagnostics** with the keyboard or
+pointer to inspect and copy complete identities, exact timestamps, diagnostic
+codes, evidence, and next actions.
+
+The semantic shell distinguishes loading, empty, current, stale, partial,
+unavailable, success, warning, and dangerous patterns without color alone. It
+provides visible keyboard focus, accessible names, reduced-motion behavior, and
+a narrow-window layout without page-level horizontal scrolling. Only bounded
+technical evidence may scroll horizontally. Browser-visible Queue values are
+escaped untrusted text.
+
+The console remains available when the Queue daemon is down and explicitly
+reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
+files, logs, or process state. The web listener is separate from the Queue daemon
+and provides no Job, Schedule, Definition, Run, Output, or Startup-action route
+or form. Strict Host and Origin checks, cross-site and non-read-method rejection,
+no permissive CORS, a restrictive Content Security Policy, and a path-scoped
+process-session cookie protect its local authority.
 
 Use `omqueue web --json` when a launcher needs the same single authorized URL in
 bounded structured startup output. The command still remains attached and does

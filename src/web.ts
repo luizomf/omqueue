@@ -33,45 +33,154 @@ const CONTENT_SECURITY_POLICY = [
 ].join("; ");
 
 const STYLESHEET = `:root {
-  color-scheme: light dark;
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  color-scheme: dark;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
   line-height: 1.5;
+  background: #0b1020;
+  color: #e8edf7;
 }
-body {
-  margin: 0;
-  background: #111827;
-  color: #e5e7eb;
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 0; overflow-wrap: anywhere; background: #0b1020; }
+a { color: inherit; }
+.shell-header {
+  border-bottom: 1px solid #2b3750;
+  background: #10182a;
 }
-main {
-  box-sizing: border-box;
-  width: min(44rem, calc(100% - 2rem));
-  margin: 4rem auto;
-  padding: 2rem;
-  border: 1px solid #374151;
-  border-radius: 0.75rem;
-  background: #1f2937;
+.shell-header__inner,
+.page {
+  width: min(72rem, calc(100% - 2rem));
+  margin-inline: auto;
 }
-h1 { margin-top: 0; }
-.state {
+.shell-header__inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 4.5rem;
+  gap: 2rem;
+}
+.brand { margin: 0; font-size: 1.125rem; font-weight: 750; letter-spacing: 0.01em; }
+.brand span { color: #aab7cc; font-weight: 500; }
+.primary-nav { display: flex; gap: 0.25rem; }
+.primary-nav a {
   display: inline-block;
-  padding: 0.25rem 0.75rem;
-  border-radius: 999px;
-  background: #064e3b;
-  color: #d1fae5;
-  font-weight: 700;
+  padding: 0.55rem 0.8rem;
+  border-radius: 0.45rem;
+  color: #dce6f7;
+  font-weight: 650;
+  text-decoration: none;
 }
-.state.unavailable {
-  background: #7f1d1d;
-  color: #fee2e2;
+.primary-nav a[aria-current="page"] { background: #24324b; }
+.page { padding-block: 2.5rem 4rem; }
+.page-heading { margin-bottom: 1.5rem; }
+.eyebrow {
+  margin: 0 0 0.35rem;
+  color: #aab7cc;
+  font-size: 0.78rem;
+  font-weight: 750;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
 }
-dl {
+h1, h2 { line-height: 1.2; }
+h1 { margin: 0; font-size: clamp(1.8rem, 5vw, 2.6rem); }
+h2 { margin: 0 0 1rem; font-size: 1.15rem; }
+p { max-width: 68ch; }
+.status-panel,
+.panel,
+.evidence {
+  border: 1px solid #33415d;
+  border-radius: 0.8rem;
+  background: #151f34;
+}
+.status-panel {
+  padding: clamp(1.25rem, 4vw, 2rem);
+  border-left-width: 0.45rem;
+}
+.status-panel[data-state="current"] { border-left-color: #47c990; }
+.status-panel[data-state="recovering"],
+.status-panel[data-state="degraded"],
+.status-panel[data-state="stale"] { border-left-color: #f4bd50; }
+.status-panel[data-state="partial"],
+.status-panel[data-state="unavailable"] { border-left-color: #ff7b72; }
+.status-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0 0 0.8rem;
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.status-label::before { content: "✓"; }
+.status-panel[data-state="recovering"] .status-label::before { content: "↻"; }
+.status-panel[data-state="degraded"] .status-label::before,
+.status-panel[data-state="stale"] .status-label::before { content: "!"; }
+.status-panel[data-state="partial"] .status-label::before,
+.status-panel[data-state="unavailable"] .status-label::before { content: "×"; }
+.status-panel h2 { margin-bottom: 0.6rem; font-size: clamp(1.35rem, 4vw, 1.75rem); }
+.summary { margin-block: 0.5rem; color: #d4deed; }
+.freshness { margin-block: 0.75rem 0; color: #aab7cc; font-size: 0.9rem; }
+.next-action {
+  margin: 1.2rem 0 0;
+  padding-top: 1rem;
+  border-top: 1px solid #33415d;
+  font-weight: 650;
+}
+.grid {
   display: grid;
-  grid-template-columns: minmax(9rem, auto) 1fr;
-  gap: 0.5rem 1rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 1.5rem;
 }
-dt { color: #9ca3af; }
-dd { margin: 0; overflow-wrap: anywhere; }
-code { font-family: ui-monospace, monospace; }
+.panel { min-width: 0; padding: 1.25rem; }
+.metric { margin: 0; font-size: 1.35rem; font-weight: 750; }
+.metric-detail { margin: 0.35rem 0 0; color: #aab7cc; }
+.state-word { font-weight: 750; }
+.state-word::before { content: "● "; }
+.state-word[data-tone="success"] { color: #72dda9; }
+.state-word[data-tone="warning"] { color: #ffd479; }
+.state-word[data-tone="danger"] { color: #ffaaa4; }
+.empty-state,
+.loading-state,
+.notice {
+  border: 1px dashed #53627d;
+  border-radius: 0.6rem;
+  padding: 0.8rem;
+}
+.loading-state[aria-busy="true"]::before { content: "… "; }
+.notice[data-tone="success"]::before { content: "✓ "; }
+.notice[data-tone="warning"]::before { content: "! "; }
+.notice[data-tone="danger"]::before { content: "× "; }
+.evidence { margin-top: 1.5rem; overflow: hidden; }
+.evidence summary {
+  padding: 1rem 1.25rem;
+  cursor: pointer;
+  font-weight: 750;
+}
+.evidence[open] summary { border-bottom: 1px solid #33415d; }
+.evidence__body { padding: 0 1.25rem 1.25rem; }
+.technical-evidence {
+  max-width: 100%;
+  margin: 1rem 0 0;
+  padding: 1rem;
+  overflow-x: auto;
+  border: 1px solid #2b3750;
+  border-radius: 0.5rem;
+  background: #090e1a;
+  color: #dce6f7;
+  font: 0.82rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+:focus-visible { outline: 3px solid #8cc8ff; outline-offset: 3px; }
+@media (max-width: 42rem) {
+  .shell-header__inner { align-items: flex-start; flex-direction: column; gap: 0.75rem; padding-block: 1rem; }
+  .primary-nav { width: 100%; }
+  .primary-nav a { width: 100%; text-align: center; }
+  .page { padding-block: 1.5rem 3rem; }
+  .grid { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
+}
 `;
 
 interface WebAuthority {
@@ -170,33 +279,208 @@ function escapeHtml(value: string): string {
   });
 }
 
+type ConsoleState =
+  "current" | "recovering" | "degraded" | "partial" | "unavailable";
+
+type ConsoleTone = "success" | "warning" | "danger";
+
+interface StatusPresentation {
+  readonly state: ConsoleState;
+  readonly label: string;
+  readonly heading: string;
+  readonly summary: string;
+  readonly observedAt: string;
+  readonly nextAction: string;
+  readonly evidence: unknown;
+  readonly cards: readonly {
+    readonly heading: string;
+    readonly value: string;
+    readonly detail: string;
+    readonly tone: ConsoleTone;
+  }[];
+  readonly empty: boolean;
+}
+
+function statusTone(health: string): ConsoleTone {
+  if (health === "healthy") return "success";
+  if (health === "recovering" || health === "degraded") return "warning";
+  return "danger";
+}
+
+function firstStatusNextAction(status: QueueStatus): string | undefined {
+  return [
+    status.recovery,
+    status.scheduler,
+    status.storage,
+    status.migration,
+    status.hostConfiguration.disk,
+    status.durableRecords,
+    status.queueDepth,
+    status.deadLetters,
+    status.capacity,
+  ].find((dimension) => dimension.diagnostic !== null)?.diagnostic?.nextAction;
+}
+
+function reachablePresentation(status: QueueStatus): StatusPresentation {
+  const copy = {
+    healthy: {
+      state: "current",
+      label: "Current",
+      heading: "Queue is ready",
+      summary: "OMQueue is reachable and its reported systems are healthy.",
+      nextAction:
+        "No action is needed. Refresh this Dashboard when you want updated status.",
+    },
+    recovering: {
+      state: "recovering",
+      label: "Recovering",
+      heading: "Queue is recovering",
+      summary:
+        "OMQueue is reachable, but Startup recovery is still reconciling prior Attempts.",
+      nextAction:
+        firstStatusNextAction(status) ?? "Wait, then refresh this Dashboard.",
+    },
+    degraded: {
+      state: "degraded",
+      label: "Needs attention",
+      heading: "Queue needs attention",
+      summary:
+        "OMQueue is reachable, but at least one reported system is degraded.",
+      nextAction:
+        firstStatusNextAction(status) ??
+        "Inspect the technical evidence, then refresh this Dashboard.",
+    },
+    partial: {
+      state: "partial",
+      label: "Partial status",
+      heading: "Some Queue status is unavailable",
+      summary:
+        "OMQueue is reachable, but it could not report every status dimension.",
+      nextAction:
+        firstStatusNextAction(status) ??
+        "Inspect the technical evidence, then refresh this Dashboard.",
+    },
+  } as const;
+  const presentation = copy[status.overall.health];
+  const depthValues = Object.values(status.queueDepth.byState);
+  const totalJobs = depthValues.every((value) => value !== null)
+    ? depthValues.reduce<number>((total, value) => total + (value ?? 0), 0)
+    : null;
+  const capacity =
+    status.capacity.used === null || status.capacity.available === null
+      ? "Unavailable"
+      : `${status.capacity.used} used · ${status.capacity.available} available`;
+  return {
+    ...presentation,
+    observedAt: status.overall.observedAt,
+    evidence: status,
+    cards: [
+      {
+        heading: "Queue connection",
+        value: status.queue.state === "ready" ? "Reachable" : "Recovering",
+        detail:
+          status.queue.state === "ready"
+            ? "Production Queue protocol responded."
+            : "Read-only status remains available.",
+        tone: statusTone(status.recovery.health),
+      },
+      {
+        heading: "Scheduler",
+        value: status.scheduler.health,
+        detail:
+          status.scheduler.heartbeatAt === null
+            ? "No current heartbeat is available."
+            : `Heartbeat ${status.scheduler.heartbeatAt}`,
+        tone: statusTone(status.scheduler.health),
+      },
+      {
+        heading: "Capacity",
+        value: capacity,
+        detail: `${status.capacity.configured} configured execution slots.`,
+        tone: statusTone(status.capacity.health),
+      },
+    ],
+    empty: totalJobs === 0,
+  };
+}
+
+function unavailablePresentation(
+  diagnostic: QueueDiagnostic,
+): StatusPresentation {
+  return {
+    state: "unavailable",
+    label: "Unavailable",
+    heading: "Queue is unavailable",
+    summary:
+      "This console is running, but the local Queue protocol did not respond.",
+    observedAt: new Date().toISOString(),
+    nextAction: diagnostic.nextAction,
+    evidence: diagnostic,
+    cards: [
+      {
+        heading: "Queue connection",
+        value: "Unavailable",
+        detail: "No current Queue status was received.",
+        tone: "danger",
+      },
+    ],
+    empty: false,
+  };
+}
+
 function pageDocument(
   basePath: string,
-  stateClass: "reachable" | "unavailable",
-  state: string,
-  rows: readonly (readonly [string, string])[],
+  presentation: StatusPresentation,
 ): string {
-  const details = rows
+  const cards = presentation.cards
     .map(
-      ([term, description]) =>
-        `      <dt>${escapeHtml(term)}</dt><dd>${escapeHtml(description)}</dd>`,
+      (card) => `        <section class="panel">
+          <h2>${escapeHtml(card.heading)}</h2>
+          <p class="metric state-word" data-tone="${card.tone}">${escapeHtml(card.value)}</p>
+          <p class="metric-detail">${escapeHtml(card.detail)}</p>
+        </section>`,
     )
     .join("\n");
+  const evidence = escapeHtml(JSON.stringify(presentation.evidence, null, 2));
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>OMQueue status</title>
+    <title>Dashboard — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
   </head>
   <body>
-    <main>
-      <h1>OMQueue status</h1>
-      <p class="state${stateClass === "unavailable" ? " unavailable" : ""}">${escapeHtml(state)}</p>
-      <dl>
-${details}
-      </dl>
+    <header class="shell-header">
+      <div class="shell-header__inner">
+        <p class="brand">OMQueue <span>Operator console</span></p>
+        <nav class="primary-nav" aria-label="Primary navigation">
+          <a href="${basePath}/" aria-current="page">Dashboard</a>
+        </nav>
+      </div>
+    </header>
+    <main class="page" id="main-content">
+      <header class="page-heading">
+        <p class="eyebrow">Dashboard</p>
+        <h1>Queue overview</h1>
+      </header>
+      <section class="status-panel" data-state="${presentation.state}" aria-labelledby="queue-status-heading">
+        <p class="status-label">${escapeHtml(presentation.label)}</p>
+        <h2 id="queue-status-heading">${escapeHtml(presentation.heading)}</h2>
+        <p class="summary">${escapeHtml(presentation.summary)}</p>
+        <p class="freshness">Observed <time datetime="${escapeHtml(presentation.observedAt)}">${escapeHtml(presentation.observedAt)}</time></p>
+        <p class="next-action"><strong>Next:</strong> ${escapeHtml(presentation.nextAction)}</p>
+      </section>
+      <div class="grid" aria-label="Current Queue systems">
+${cards}
+      </div>
+${presentation.empty ? '      <p class="empty-state"><strong>No Jobs recorded yet.</strong> Queue status is current; there is nothing to review.</p>\n' : ""}      <details class="evidence">
+        <summary>Technical evidence and diagnostics</summary>
+        <div class="evidence__body">
+          <p>Complete Queue identities, exact timestamps, diagnostic codes, evidence, and next actions are preserved below for inspection and copying.</p>
+          <pre class="technical-evidence" tabindex="0" aria-label="Complete Queue status evidence"><code>${evidence}</code></pre>
+        </div>
+      </details>
     </main>
   </body>
 </html>
@@ -204,31 +488,14 @@ ${details}
 }
 
 function reachablePage(basePath: string, status: QueueStatus): string {
-  return pageDocument(basePath, "reachable", "Queue reachable", [
-    ["Overall health", status.overall.health],
-    ["Queue state", status.queue.state],
-    ["Protocol major", String(status.protocol.major)],
-    ["Daemon version", status.daemon.version],
-    ["Scheduler", status.scheduler.health],
-    [
-      "Capacity",
-      status.capacity.used === null || status.capacity.available === null
-        ? "unavailable"
-        : `${status.capacity.used} used, ${status.capacity.available} available`,
-    ],
-    ["Observed at", status.overall.observedAt],
-  ]);
+  return pageDocument(basePath, reachablePresentation(status));
 }
 
 function unavailablePage(
   basePath: string,
   diagnostic: QueueDiagnostic,
 ): string {
-  return pageDocument(basePath, "unavailable", "Queue unavailable", [
-    ["Queue protocol", "unavailable"],
-    ["Code", diagnostic.code],
-    ["Next action", diagnostic.nextAction],
-  ]);
+  return pageDocument(basePath, unavailablePresentation(diagnostic));
 }
 
 function genericUnavailableDiagnostic(): QueueDiagnostic {

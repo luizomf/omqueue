@@ -152,7 +152,7 @@ test("contextual help describes every command without contacting the Queue daemo
   }
 });
 
-test("web help explains attached local authority and status-only scope", async () => {
+test("web help explains attached local authority and task-first Dashboard scope", async () => {
   const result = await runCommand(["web", "--help", "--json"]);
 
   assert.equal(result.code, 0, result.stderr);
@@ -163,7 +163,10 @@ test("web help explains attached local authority and status-only scope", async (
   assert.match(normalized, /one-time in-memory bootstrap capability/u);
   assert.match(normalized, /HttpOnly SameSite=Strict browser session/u);
   assert.match(normalized, /Tabs sharing that cookie share the session/u);
+  assert.match(normalized, /task-first Dashboard/u);
   assert.match(normalized, /production owner-private Queue protocol/u);
+  assert.match(normalized, /plain status, freshness, and the next action/u);
+  assert.match(normalized, /complete technical evidence inspectable/u);
   assert.match(normalized, /Queue is unavailable/u);
   assert.match(normalized, /no remote binding, port option, auto-open/u);
   assert.match(normalized, /no .*Queue mutation, or later console routes/u);

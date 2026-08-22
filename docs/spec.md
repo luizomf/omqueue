@@ -10,6 +10,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#151](https://github.com/luizomf/omqueue/issues/151) establishes the attached
+  console's task-first application shell, Dashboard status language, progressive
+  exact evidence, accessibility baseline, semantic state patterns, and narrow
+  layout without adding later browser destinations or Queue behavior.
 - [#131](https://github.com/luizomf/omqueue/issues/131) adds an attached,
   secured, status-only local browser console on a collision-free loopback port,
   with one in-memory bootstrap exchange and one process-lifetime browser
@@ -86,12 +90,13 @@ The default durable state location is `${XDG_STATE_HOME:-~/.local/state}/omqueue
 Operator intent may be captured as an optional immutable Label on a Schedule revision or Job without changing Queue identity or mechanics. Existing bounded Job and Schedule discovery grows additively to expose those Labels and the compact current evidence needed for routine observation. Exact Label filters return stable identities even when Labels repeat. One explicit long-lived CLI invocation follows a Job's live Output through supported Queue reads without exposing SQLite, artifacts, runtime files, or processes directly.
 
 An optional attached `omqueue web` presentation adapter serves a bundled,
-status-only page from a collision-free ephemeral IPv4 loopback port. Its first
-valid authorized navigation exchanges one high-entropy in-memory bootstrap
-capability for the process's only HttpOnly SameSite=Strict browser session.
-The page reports reachable Queue status or explicit Queue unavailability through
-the production Queue protocol; the Queue daemon remains Unix-socket-only and
-never hosts HTTP or browser authority.
+task-first Dashboard from a collision-free ephemeral IPv4 loopback port. Its
+first valid authorized navigation exchanges one high-entropy in-memory bootstrap
+capability for the process's only HttpOnly SameSite=Strict browser session. The
+Dashboard leads with plain current, recovering, degraded, partial, or unavailable
+Queue status, freshness, and a useful next action while preserving complete exact
+technical evidence under progressive disclosure. The Queue daemon remains
+Unix-socket-only and never hosts HTTP or browser authority.
 
 ## User Stories
 
@@ -233,6 +238,8 @@ never hosts HTTP or browser authority.
 136. As a local operator, I want `omqueue web` to print one authorized loopback URL and remain attached, so that browser authority is explicit and disappears with the process.
 137. As a local operator, I want the first valid navigation to create exactly one process-lifetime browser session shared only by tabs with its cookie, so that another independent browser session is rejected.
 138. As a local operator, I want the bundled status page to distinguish a reachable Queue from Queue unavailability through the production Queue protocol, so that it never reconstructs status from private Queue state.
+139. As an operator, I want the console to lead with plain status, exact freshness, and the next useful action while keeping complete Queue evidence inspectable and copyable, so that routine observation does not require protocol vocabulary.
+140. As a keyboard or narrow-window user, I want semantic controls, visible focus, non-color-only states, reduced-motion support, and no page-level horizontal scrolling, so that the delivered Dashboard remains usable without a pointer or desktop-width viewport.
 
 ## Implementation Decisions
 
@@ -277,7 +284,10 @@ never hosts HTTP or browser authority.
 - Keep `omqueue web` as a separate attached presentation process. Bind only `127.0.0.1` on an operating-system-selected ephemeral port, print one bounded bootstrap URL, bundle its status page and stylesheet in OMQueue, and add no explicit port, remote-binding, auto-open, or persistent-startup option.
 - Keep one high-entropy bootstrap capability and one high-entropy session capability only in the web process. Exchange the first valid bootstrap navigation into one host-only, path-scoped, process-session HttpOnly SameSite=Strict cookie, invalidate bootstrap authority, accept tabs sharing that cookie as one session, and reject every independent session.
 - Before Queue contact, require the exact loopback Host, reject a present nonmatching Origin and cross-site browser request, allow only safe status-resource methods, expose no permissive CORS, and send a restrictive Content Security Policy plus no-store and browser-isolation headers.
-- Resolve the web page's only operational view with production Queue `status`. Render explicit Queue unavailability without reading SQLite, artifacts, runtime entries, logs, or process state, and provide no Job, Schedule, Definition, Run, Output, or Startup-action route or form.
+- Resolve the web Dashboard's only operational view with production Queue `status`. Lead with plain current, recovering, degraded, partial, or unavailable state, exact freshness, and the first useful next action; keep complete status identities, timestamps, diagnostics, evidence, and actions copyable in a native progressive-disclosure control.
+- Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard destination from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
+- Keep the shell keyboard accessible with logical headings, visible focus, accessible names, sufficient contrast, reduced-motion support, and a narrow layout without page-level horizontal scrolling. Render arbitrary values only as escaped untrusted text.
+- Render explicit Queue unavailability without reading SQLite, artifacts, runtime entries, logs, or process state, and provide no Job, Schedule, Definition, Run, Output, or Startup-action route or form.
 - Use one UTF-8 NDJSON frame per ordinary request/response, cap frames at 2 MiB, and use a dedicated acknowledged stream for `watch` events and heartbeats.
 - Version the protocol with an integer major on every request; preserve field meaning and evolve additively within one major.
 - Provide deterministic opaque cursor pagination for lists and byte-bounded Diagnostic pages for validation, blockers, and checks.
@@ -319,7 +329,7 @@ never hosts HTTP or browser authority.
 - **Label compatibility:** cover legacy Schedule documents, Trigger requests, schema origins, Jobs, and Idempotency bindings that omit Labels; verify Label-only Schedule convergence/conflicts, immutable propagation, exact Idempotency replay, duplicate Labels, absent structured fields, and mechanical neutrality.
 - **Operational reads:** verify enriched Job and Schedule rows through temporary SQLite, production protocol, and real CLI; cover no-Attempt Jobs, latest-Attempt selection, exact artifact references, status and Label filter composition, cursor binding, insert/state changes between pages, deterministic ordering, and frame-bounded continuation without client N+1 inspection.
 - **Output follow:** use deterministic binary-producing fixtures and the real protocol/CLI to cover pre-claim waiting, chunks larger than 64 KiB, independent streams, backpressure, automatic and Manual Retry timing, terminal drain, no-Attempt Cancellation, incomplete `unknown`, signal/disconnected-sink handling, and exact successful raw bytes.
-- **Local web status:** invoke the real attached CLI against temporary XDG roots and a real foreground Queue, then exercise its loopback HTTP boundary for bootstrap exchange, one-session cookies, shared tabs, exact Host and Origin enforcement, cross-site and mutation rejection, CSP and CORS policy, bundled assets, Queue unavailability, absent later-feature routes, ephemeral-port collision avoidance, and authority loss on process exit.
+- **Local web status:** invoke the real attached CLI against temporary XDG roots and a real foreground Queue, then exercise its loopback HTTP boundary for bootstrap exchange, one-session cookies, shared tabs, exact Host and Origin enforcement, cross-site and mutation rejection, CSP and CORS policy, bundled assets, current/recovering/degraded/partial/unavailable presentation, task hierarchy, progressive exact evidence, keyboard and narrow-layout structure, escaped untrusted values, absent later-feature routes, ephemeral-port collision avoidance, and authority loss on process exit.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
 ## Out of Scope
@@ -341,7 +351,7 @@ never hosts HTTP or browser authority.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk Schedule administration, new effectful lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached status-only local console in this amendment.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first status Dashboard in this amendment.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes
