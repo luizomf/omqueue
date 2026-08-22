@@ -22,11 +22,15 @@ import {
   requestQueueEventCatchUp,
   requestQueueExecutionHoldRelease,
   requestQueueDefinitionApply,
+  requestQueueDefinitionArchive,
+  requestQueueDefinitionDisable,
+  requestQueueDefinitionEnable,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
   requestQueueDefinitionRevisions,
+  requestQueueDefinitionRestore,
   requestQueueDefinitionScheduleReferences,
   requestQueueJobCancel,
   requestQueueJobInspect,
@@ -59,7 +63,9 @@ const MAX_CANCELLATION_INTERACTIONS = 1_024;
 const MAX_RECOVERY_INTENT_BYTES = 4 * 1024;
 const MAX_RECOVERY_INTERACTIONS = 1_024;
 const MAX_DEFINITION_APPLY_INTERACTIONS = 1_024;
+const MAX_DEFINITION_LIFECYCLE_INTERACTIONS = 1_024;
 const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
+const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
 const INTERACTION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const PUBLIC_JOB_STATES = new Set<JobState>([
@@ -257,22 +263,26 @@ p { max-width: 68ch; }
 .button--danger:hover { background: #993942; }
 .button:disabled { cursor: not-allowed; opacity: 0.55; }
 .cancel-action,
-.recovery-action { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
-.cancel-action p, .recovery-action p { margin: 0.35rem 0; }
+.recovery-action,
+.definition-lifecycle { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
+.cancel-action p, .recovery-action p, .definition-lifecycle p { margin: 0.35rem 0; }
 .recovery-action { border-left: 0.3rem solid #f4bd50; }
+.definition-lifecycle { border-left: 0.3rem solid #8cc8ff; }
+.definition-lifecycle__actions { margin-top: 1rem; }
 .recovery-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; margin-top: 1rem; }
 .recovery-choice { min-width: 0; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #151f34; }
 .recovery-choice h4 { margin: 0 0 0.4rem; font-size: 1rem; }
 .recovery-choice p { color: #c5d0e1; }
 .cancel-dialog,
-.recovery-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
-.cancel-dialog::backdrop, .recovery-dialog::backdrop { background: rgb(3 7 18 / 78%); }
-.cancel-dialog__body, .recovery-dialog__body { padding: 1.25rem; }
-.cancel-dialog__body h2, .recovery-dialog__body h2 { margin-top: 0; }
-.cancel-warning, .recovery-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
+.recovery-dialog,
+.definition-lifecycle-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
+.cancel-dialog::backdrop, .recovery-dialog::backdrop, .definition-lifecycle-dialog::backdrop { background: rgb(3 7 18 / 78%); }
+.cancel-dialog__body, .recovery-dialog__body, .definition-lifecycle-dialog__body { padding: 1.25rem; }
+.cancel-dialog__body h2, .recovery-dialog__body h2, .definition-lifecycle-dialog__body h2 { margin-top: 0; }
+.cancel-warning, .recovery-warning, .definition-lifecycle-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
 .acknowledgement { display: flex; align-items: flex-start; gap: 0.65rem; margin-top: 1rem; font-weight: 650; }
 .acknowledgement input { flex: 0 0 auto; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; }
-.cancel-dialog .actions, .recovery-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
+.cancel-dialog .actions, .recovery-dialog .actions, .definition-lifecycle-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
 .jobs-list, .definitions-list, .revision-list, .finding-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
 .definition-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
@@ -1150,6 +1160,7 @@ const BROWSER_SCRIPT = `(() => {
   let referenceCursor;
   let selectedDefinitionInspection;
   let pendingDefinitionApply;
+  let pendingDefinitionLifecycle;
   const definitionFieldPaths = new Map([
     ["/definitionId", { fieldId: "definition-editor-id", errorId: "definition-editor-id-error" }],
     ["/baseRevision", { fieldId: "definition-editor-base", errorId: "definition-editor-base-error" }],
@@ -1296,6 +1307,127 @@ const BROWSER_SCRIPT = `(() => {
       byId(id).textContent = "";
     }
   }
+  function renderDefinitionLifecycle(definition) {
+    const status = definition.status;
+    byId("definition-lifecycle").hidden = false;
+    byId("definition-enable").hidden = status !== "disabled";
+    byId("definition-disable").hidden = status !== "enabled";
+    byId("definition-archive").hidden = status !== "enabled" && status !== "disabled";
+    byId("definition-restore").hidden = status !== "archived";
+    byId("definition-lifecycle-summary").textContent = status === "enabled"
+      ? "This Definition can accept future manual or Schedule-produced Triggers. Disabling or archiving affects only future Triggers; every accepted Job remains unchanged."
+      : status === "disabled"
+        ? "This Definition cannot accept future Triggers. Enabling performs a fresh current-revision host readiness check; accepted Jobs remain unchanged."
+        : "This Definition is outside normal discovery. Restoring preserves its identity, revisions, history, and accepted Jobs, and returns it as disabled.";
+  }
+  function lifecycleCopy(action) {
+    if (action === "enable") return {
+      title: "Allow future Triggers?",
+      summary: "OMQueue will freshly check the current revision on this host, then allow future manual and Schedule-produced Triggers only if every readiness requirement passes.",
+      warning: "This does not run a Job now. Jobs already accepted are unchanged.",
+      confirm: "Enable Definition"
+    };
+    if (action === "disable") return {
+      title: "Prevent future Triggers?",
+      summary: "OMQueue will prevent future manual and Schedule-produced Triggers for this Definition.",
+      warning: "Already accepted Jobs keep their immutable snapshots and continue normally. This is not Job Cancellation.",
+      confirm: "Disable Definition"
+    };
+    if (action === "archive") return {
+      title: "Archive this Definition?",
+      summary: "OMQueue will remove this Definition from normal discovery while preserving its identity, revisions, history, direct inspection, and accepted Jobs.",
+      warning: "Future Triggers stop, but accepted Jobs are not Cancelled. Every enabled Schedule reference must be disabled or archived first.",
+      confirm: "Archive Definition"
+    };
+    return {
+      title: "Restore this Definition?",
+      summary: "OMQueue will return this archived Definition to normal discovery as disabled while preserving its identity, revisions, history, and accepted Jobs.",
+      warning: "Restore performs no readiness check and does not allow future Triggers. Enable separately when ready.",
+      confirm: "Restore as disabled"
+    };
+  }
+  function openDefinitionLifecycle(action) {
+    if (!selectedDefinitionInspection) return;
+    const definitionId = selectedDefinitionInspection.definitionId;
+    const valid = (action === "enable" && selectedDefinitionInspection.status === "disabled") ||
+      (action === "disable" && selectedDefinitionInspection.status === "enabled") ||
+      (action === "archive" && (selectedDefinitionInspection.status === "enabled" || selectedDefinitionInspection.status === "disabled")) ||
+      (action === "restore" && selectedDefinitionInspection.status === "archived");
+    if (!valid) return;
+    if (!pendingDefinitionLifecycle || pendingDefinitionLifecycle.definitionId !== definitionId || pendingDefinitionLifecycle.action !== action) {
+      pendingDefinitionLifecycle = { interactionId: crypto.randomUUID(), definitionId, action, cursor: undefined, pages: new Map() };
+    }
+    const copy = lifecycleCopy(action);
+    byId("definition-lifecycle-dialog-title").textContent = copy.title;
+    byId("definition-lifecycle-dialog-summary").textContent = copy.summary;
+    byId("definition-lifecycle-warning").textContent = copy.warning;
+    byId("definition-lifecycle-identity").textContent = definitionId;
+    byId("definition-lifecycle-confirm").textContent = copy.confirm;
+    byId("definition-lifecycle-confirm").className = action === "archive" ? "button button--danger" : "button";
+    byId("definition-lifecycle-dialog").showModal();
+  }
+  function lifecycleFindings(diagnostic) {
+    return [...(diagnostic.readiness?.findings || []), ...(diagnostic.protection?.findings || [])];
+  }
+  function renderDefinitionLifecycleResult(result, requestedCursor) {
+    if (pendingDefinitionLifecycle) pendingDefinitionLifecycle.pages.set(requestedCursor || "first", result);
+    const pages = pendingDefinitionLifecycle ? [...pendingDefinitionLifecycle.pages.values()] : [result];
+    const findings = pages.flatMap((page) => lifecycleFindings(page.diagnostic || {}));
+    byId("definition-lifecycle-findings").replaceChildren(...findings.map(findingRow));
+    byId("definition-lifecycle-evidence").textContent = JSON.stringify({ current: result, pages }, null, 2);
+    const notice = byId("definition-lifecycle-result");
+    notice.hidden = false;
+    notice.dataset.tone = result.ok ? "success" : result.diagnostic?.code === "QUEUE_DAEMON_UNAVAILABLE" ? "warning" : "danger";
+    if (result.ok) {
+      notice.textContent = result.refreshDiagnostic
+        ? "The Definition lifecycle result was accepted, but refreshed evidence is unavailable. " + result.refreshDiagnostic.nextAction
+        : result.lifecycle.changed
+          ? "Definition status is now " + result.lifecycle.status + ". Authoritative Queue evidence is refreshed below."
+          : "Definition was already " + result.lifecycle.status + ". No duplicate lifecycle event was created; authoritative evidence is refreshed below.";
+    } else {
+      notice.textContent = result.diagnostic.code + ": " + result.diagnostic.message + " " + result.diagnostic.nextAction;
+    }
+    const cursor = result.diagnostic?.protection?.nextCursor;
+    byId("definition-lifecycle-next").hidden = !cursor;
+    byId("definition-lifecycle-next").disabled = !cursor;
+    if (pendingDefinitionLifecycle) pendingDefinitionLifecycle.cursor = cursor;
+    if (result.definition) renderDefinition(result.definition);
+    if (result.ok || (!cursor && result.diagnostic?.code !== "QUEUE_DAEMON_UNAVAILABLE" && result.diagnostic?.code !== "WEB_DEFINITION_LIFECYCLE_RESPONSE_LOST")) pendingDefinitionLifecycle = undefined;
+    notice.focus();
+  }
+  async function submitDefinitionLifecycle(cursor) {
+    if (!pendingDefinitionLifecycle) return;
+    const intent = pendingDefinitionLifecycle;
+    const confirm = byId("definition-lifecycle-confirm");
+    confirm.disabled = true;
+    confirm.textContent = "Updating status…";
+    try {
+      const response = await fetch("definition-lifecycle", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ interactionId: intent.interactionId, definitionId: intent.definitionId, action: intent.action, ...(intent.action === "archive" ? { limit: 25, ...(cursor ? { cursor } : {}) } : {}) })
+      });
+      const result = await response.json();
+      byId("definition-lifecycle-dialog").close();
+      renderDefinitionLifecycleResult(result, cursor);
+      if (result.ok) void loadDefinitions();
+    } catch {
+      byId("definition-lifecycle-dialog").close();
+      renderDefinitionLifecycleResult({
+        ok: false,
+        interactionId: intent.interactionId,
+        diagnostic: {
+          code: "WEB_DEFINITION_LIFECYCLE_RESPONSE_LOST",
+          message: "The Definition lifecycle response was lost; no rollback is assumed.",
+          evidence: { action: intent.action, definitionId: intent.definitionId },
+          nextAction: "Retry this same lifecycle request to preserve its interaction identity."
+        }
+      }, cursor);
+    } finally {
+      confirm.disabled = false;
+      confirm.textContent = lifecycleCopy(intent.action).confirm;
+    }
+  }
   function renderDefinition(body) {
     clearDefinitionErrors();
     const definition = body.inspection;
@@ -1323,6 +1455,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("definition-detail-evidence").textContent = JSON.stringify(body, null, 2);
     const editButton = byId("definition-edit-current");
     editButton.hidden = definition.revision !== definition.currentRevision || definition.status === "archived";
+    renderDefinitionLifecycle(definition);
     renderReadiness(body.readiness);
     renderRevisionPage(body.revisions);
     renderReferences(body.references);
@@ -1715,6 +1848,14 @@ const BROWSER_SCRIPT = `(() => {
     byId("definition-apply-next").addEventListener("click", () => {
       if (pendingDefinitionApply?.cursor) void applyDefinition(pendingDefinitionApply.cursor);
     });
+    byId("definition-enable").addEventListener("click", () => openDefinitionLifecycle("enable"));
+    byId("definition-disable").addEventListener("click", () => openDefinitionLifecycle("disable"));
+    byId("definition-archive").addEventListener("click", () => openDefinitionLifecycle("archive"));
+    byId("definition-restore").addEventListener("click", () => openDefinitionLifecycle("restore"));
+    byId("definition-lifecycle-confirm").addEventListener("click", () => void submitDefinitionLifecycle());
+    byId("definition-lifecycle-next").addEventListener("click", () => {
+      if (pendingDefinitionLifecycle?.cursor) void submitDefinitionLifecycle(pendingDefinitionLifecycle.cursor);
+    });
     void loadDefinitions();
   }
 })();
@@ -1811,6 +1952,69 @@ interface DefinitionApplyInteraction {
   readonly documentHash: string;
   result?: DefinitionApplyResult;
   pending?: Promise<DefinitionApplyResult>;
+}
+
+type DefinitionLifecycleAction = "enable" | "disable" | "archive" | "restore";
+
+interface DefinitionLifecycleIntent {
+  readonly interactionId: string;
+  readonly definitionId: string;
+  readonly action: DefinitionLifecycleAction;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+class DefinitionLifecycleInteractions {
+  readonly #intents = new Map<
+    string,
+    {
+      readonly definitionId: string;
+      readonly action: DefinitionLifecycleAction;
+      readonly limit?: number;
+    }
+  >();
+
+  bind(intent: DefinitionLifecycleIntent): void {
+    const existing = this.#intents.get(intent.interactionId);
+    if (existing !== undefined) {
+      if (
+        existing.definitionId !== intent.definitionId ||
+        existing.action !== intent.action ||
+        existing.limit !== intent.limit
+      ) {
+        throw new QueueDiagnosticError({
+          code: "WEB_DEFINITION_LIFECYCLE_INTENT_CONFLICT",
+          message:
+            "Definition lifecycle interaction identity is already bound to another action, identity, or archive limit.",
+          evidence: {
+            interactionId: intent.interactionId,
+            definitionId: intent.definitionId,
+            action: intent.action,
+            boundDefinitionId: existing.definitionId,
+            boundAction: existing.action,
+          },
+          nextAction:
+            "Retry the original unchanged Definition lifecycle request, or deliberately confirm a new action with a new interaction identity.",
+        });
+      }
+      return;
+    }
+    if (this.#intents.size >= MAX_DEFINITION_LIFECYCLE_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_DEFINITION_LIFECYCLE_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Definition lifecycle interaction.",
+        evidence: { maximum: MAX_DEFINITION_LIFECYCLE_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another Definition lifecycle action.",
+      });
+    }
+    this.#intents.set(intent.interactionId, {
+      definitionId: intent.definitionId,
+      action: intent.action,
+      ...(intent.limit === undefined ? {} : { limit: intent.limit }),
+    });
+  }
 }
 
 class DefinitionApplyInteractions {
@@ -2521,7 +2725,7 @@ function pageDocument(
         <header class="page-heading">
           <p class="eyebrow">Advanced</p>
           <h1 id="definitions-heading">Job Definitions</h1>
-          <p>Create or revise a reusable fixed execution contract, then assess its immutable Queue evidence without changing lifecycle.</p>
+          <p>Create or revise a reusable fixed execution contract, assess immutable Queue evidence, and administer future Trigger admission separately.</p>
           <p class="freshness">Observed <time id="definitions-observed-at">No observation available</time></p>
         </header>
         <section class="status-panel" data-state="current" aria-labelledby="definition-library-purpose">
@@ -2577,6 +2781,32 @@ function pageDocument(
         <article id="definition-detail" class="panel definition-detail" tabindex="-1" hidden aria-labelledby="definition-detail-title">
           <header class="detail-heading"><div><p class="eyebrow">Selected execution contract</p><h2 id="definition-detail-title">Select a Job Definition</h2><p id="definition-detail-status"></p></div><p class="freshness">Observed <time id="definition-detail-observed-at">No observation available</time></p></header>
           <p class="next-action"><strong>Next:</strong> <span id="definition-detail-action">Select one stable identity.</span></p>
+          <section id="definition-lifecycle" class="definition-lifecycle" aria-labelledby="definition-lifecycle-heading" hidden>
+            <p class="eyebrow">Future admission</p>
+            <h3 id="definition-lifecycle-heading">Choose what may happen next</h3>
+            <p id="definition-lifecycle-summary"></p>
+            <p><strong>Definition status never Cancels or rewrites an accepted Job.</strong></p>
+            <div class="actions definition-lifecycle__actions">
+              <button id="definition-enable" class="button" type="button" hidden>Allow future Triggers</button>
+              <button id="definition-disable" class="button" type="button" hidden>Prevent future Triggers</button>
+              <button id="definition-archive" class="button button--danger" type="button" hidden>Archive from discovery</button>
+              <button id="definition-restore" class="button" type="button" hidden>Restore as disabled</button>
+            </div>
+          </section>
+          <p id="definition-lifecycle-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <ul id="definition-lifecycle-findings" class="finding-list" aria-label="Definition lifecycle blockers"></ul>
+          <p><button id="definition-lifecycle-next" class="button button--quiet" type="button" hidden>Next archive blockers</button></p>
+          <details class="evidence"><summary>Lifecycle interaction, diagnostic, and refreshed evidence</summary><div class="evidence__body"><p>The complete Definition and browser interaction identities, exact lifecycle result, readiness or Schedule blockers, timestamps, and authoritative refreshed Queue evidence remain copyable.</p><pre id="definition-lifecycle-evidence" class="technical-evidence" tabindex="0">No Definition lifecycle action requested.</pre></div></details>
+          <dialog id="definition-lifecycle-dialog" class="definition-lifecycle-dialog" aria-labelledby="definition-lifecycle-dialog-title">
+            <div class="definition-lifecycle-dialog__body">
+              <p class="eyebrow">Definition admission action</p>
+              <h2 id="definition-lifecycle-dialog-title">Confirm Definition status</h2>
+              <p id="definition-lifecycle-dialog-summary"></p>
+              <p id="definition-lifecycle-warning" class="definition-lifecycle-warning"></p>
+              <p>Complete Definition identity: <code id="definition-lifecycle-identity" class="copyable"></code></p>
+              <div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep current status</button></form><button id="definition-lifecycle-confirm" class="button" type="button">Confirm status change</button></div>
+            </div>
+          </dialog>
           <p><button id="definition-edit-current" class="button" type="button" hidden>Revise this current contract</button></p>
           <p id="definition-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
           <div id="definition-detail-content" hidden>
@@ -2859,32 +3089,26 @@ async function definitionListProjection(env: NodeJS.ProcessEnv, target: URL) {
   return { observedAt: new Date().toISOString(), page };
 }
 
-async function definitionProjection(env: NodeJS.ProcessEnv, target: URL) {
-  const query = parseDefinitionQuery(target, {
-    identity: true,
-    revision: true,
-    cursor: false,
-  });
-  const definitionId = query.definitionId as string;
+async function definitionProjectionForIdentity(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  revision?: number,
+  limit = DEFAULT_WEB_DEFINITION_LIMIT,
+) {
   const inspection = await requestQueueDefinitionInspect(
     env,
     definitionId,
-    query.revision,
+    revision,
   );
   const selectedRevision = inspection.revision;
   const [readiness, revisions, references, exported] = await Promise.all([
-    requestQueueDefinitionReadiness(
-      env,
-      definitionId,
-      selectedRevision,
-      query.limit,
-    ),
-    requestQueueDefinitionRevisions(env, definitionId, query.limit),
+    requestQueueDefinitionReadiness(env, definitionId, selectedRevision, limit),
+    requestQueueDefinitionRevisions(env, definitionId, limit),
     requestQueueDefinitionScheduleReferences(
       env,
       definitionId,
       selectedRevision,
-      query.limit,
+      limit,
     ),
     requestQueueDefinitionExport(env, definitionId, selectedRevision),
   ]);
@@ -2896,6 +3120,20 @@ async function definitionProjection(env: NodeJS.ProcessEnv, target: URL) {
     references,
     export: exported,
   };
+}
+
+async function definitionProjection(env: NodeJS.ProcessEnv, target: URL) {
+  const query = parseDefinitionQuery(target, {
+    identity: true,
+    revision: true,
+    cursor: false,
+  });
+  return await definitionProjectionForIdentity(
+    env,
+    query.definitionId as string,
+    query.revision,
+    query.limit,
+  );
 }
 
 async function definitionReadinessProjection(
@@ -3427,6 +3665,200 @@ async function handleRecoveryIntent(
   }
 }
 
+async function readDefinitionLifecycleIntent(
+  request: IncomingMessage,
+): Promise<DefinitionLifecycleIntent> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_CANCELLATION_INTENT_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_DEFINITION_LIFECYCLE_INTENT_INVALID",
+        message:
+          "Definition lifecycle intent exceeds the browser request limit.",
+        evidence: { maximumBytes: MAX_CANCELLATION_INTENT_BYTES },
+        nextAction:
+          "Select the Definition again and confirm one lifecycle action.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_LIFECYCLE_INTENT_INVALID",
+      message: "Definition lifecycle intent is not valid JSON.",
+      evidence: {},
+      nextAction:
+        "Select the Definition again and confirm one lifecycle action.",
+    });
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_LIFECYCLE_INTENT_INVALID",
+      message: "Definition lifecycle intent must be one structured object.",
+      evidence: {},
+      nextAction:
+        "Select the Definition again and confirm one lifecycle action.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  const actions = new Set<DefinitionLifecycleAction>([
+    "enable",
+    "disable",
+    "archive",
+    "restore",
+  ]);
+  const permitted = new Set([
+    "action",
+    "cursor",
+    "definitionId",
+    "interactionId",
+    "limit",
+  ]);
+  const action = record.action as DefinitionLifecycleAction;
+  const archiveFieldsValid =
+    action === "archive"
+      ? typeof record.limit === "number" &&
+        Number.isSafeInteger(record.limit) &&
+        record.limit === DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT &&
+        (record.cursor === undefined ||
+          (typeof record.cursor === "string" && record.cursor.length > 0))
+      : record.limit === undefined && record.cursor === undefined;
+  if (
+    fields.some((field) => !permitted.has(field)) ||
+    typeof record.action !== "string" ||
+    !actions.has(action) ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    typeof record.definitionId !== "string" ||
+    record.definitionId.length === 0 ||
+    !archiveFieldsValid
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_LIFECYCLE_INTENT_INVALID",
+      message: "Definition lifecycle intent has an invalid or unknown field.",
+      evidence: { fields: fields.join(",") },
+      nextAction:
+        "Submit one complete Definition identity, interaction identity, valid action, and only the fixed archive continuation fields when archiving.",
+    });
+  }
+  return {
+    interactionId: record.interactionId,
+    definitionId: record.definitionId,
+    action,
+    ...(action === "archive"
+      ? {
+          limit: record.limit as number,
+          ...(record.cursor === undefined
+            ? {}
+            : { cursor: record.cursor as string }),
+        }
+      : {}),
+  };
+}
+
+async function handleDefinitionLifecycleIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: DefinitionLifecycleInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: DefinitionLifecycleIntent;
+  try {
+    intent = await readDefinitionLifecycleIntent(request);
+    interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    const lifecycle =
+      intent.action === "enable"
+        ? await requestQueueDefinitionEnable(env, intent.definitionId)
+        : intent.action === "disable"
+          ? await requestQueueDefinitionDisable(env, intent.definitionId)
+          : intent.action === "archive"
+            ? await requestQueueDefinitionArchive(
+                env,
+                intent.definitionId,
+                intent.limit,
+                intent.cursor,
+              )
+            : await requestQueueDefinitionRestore(env, intent.definitionId);
+    let definition;
+    let refreshDiagnostic: QueueDiagnostic | undefined;
+    try {
+      definition = await definitionProjectionForIdentity(
+        env,
+        intent.definitionId,
+      );
+    } catch (error) {
+      refreshDiagnostic = asDiagnostic(error);
+    }
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        action: intent.action,
+        lifecycle,
+        ...(definition === undefined ? {} : { definition }),
+        ...(refreshDiagnostic === undefined ? {} : { refreshDiagnostic }),
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    const definition =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+      diagnostic.code === "DEFINITION_NOT_FOUND"
+        ? undefined
+        : await definitionProjectionForIdentity(env, intent.definitionId).catch(
+            () => undefined,
+          );
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+        ? 503
+        : diagnostic.code === "DEFINITION_NOT_FOUND"
+          ? 404
+          : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        action: intent.action,
+        diagnostic,
+        ...(definition === undefined ? {} : { definition }),
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
 interface DefinitionApplyIntent {
   readonly interactionId: string;
   readonly definition: DefinitionApplyDocument;
@@ -3597,6 +4029,7 @@ function createRequestHandler(
   interactions: CancellationInteractions,
   recoveryInteractions: RecoveryInteractions,
   definitionApplyInteractions: DefinitionApplyInteractions,
+  definitionLifecycleInteractions: DefinitionLifecycleInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -3615,6 +4048,7 @@ function createRequestHandler(
   const definitionReferencesDataPath = `${basePath}/definition-references-data`;
   const definitionExportPath = `${basePath}/definition-export`;
   const definitionApplyPath = `${basePath}/definition-apply`;
+  const definitionLifecyclePath = `${basePath}/definition-lifecycle`;
   const jobDataPath = `${basePath}/job-data`;
   const outputEventsPath = `${basePath}/output-events`;
   const jobCancelPath = `${basePath}/job-cancel`;
@@ -3704,6 +4138,27 @@ function createRequestHandler(
         origin,
         env,
         recoveryInteractions,
+      );
+      return;
+    }
+    if (target.pathname === definitionLifecyclePath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleDefinitionLifecycleIntent(
+        request,
+        response,
+        origin,
+        env,
+        definitionLifecycleInteractions,
       );
       return;
     }
@@ -4048,6 +4503,7 @@ export async function runLocalWebConsole(
   const interactions = new CancellationInteractions();
   const recoveryInteractions = new RecoveryInteractions();
   const definitionApplyInteractions = new DefinitionApplyInteractions();
+  const definitionLifecycleInteractions = new DefinitionLifecycleInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -4067,6 +4523,7 @@ export async function runLocalWebConsole(
       interactions,
       recoveryInteractions,
       definitionApplyInteractions,
+      definitionLifecycleInteractions,
       observer,
       options.env,
     );
