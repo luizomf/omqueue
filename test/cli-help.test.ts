@@ -49,6 +49,7 @@ async function runCommand(
 
 const contextualHelp: Record<string, string> = {
   completion: "omqueue completion <shell>",
+  web: "omqueue web [--json]",
   status: "omqueue status [--json]",
   check: "omqueue check [--limit <count>] [--cursor <cursor>] [--json]",
   watch: "omqueue watch [--cursor <cursor>] [--json]",
@@ -149,6 +150,24 @@ test("contextual help describes every command without contacting the Queue daemo
       command,
     );
   }
+});
+
+test("web help explains attached local authority and status-only scope", async () => {
+  const result = await runCommand(["web", "--help", "--json"]);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const normalized = result.stdout.replace(/\s+/gu, " ");
+  assert.match(normalized, /collision-free ephemeral port on IPv4 loopback/u);
+  assert.match(normalized, /bounded authorized local URL/u);
+  assert.match(normalized, /one-time in-memory bootstrap capability/u);
+  assert.match(normalized, /HttpOnly SameSite=Strict browser session/u);
+  assert.match(normalized, /Tabs sharing that cookie share the session/u);
+  assert.match(normalized, /production owner-private Queue protocol/u);
+  assert.match(normalized, /Queue is unavailable/u);
+  assert.match(normalized, /no remote binding, port option, auto-open/u);
+  assert.match(normalized, /no .*Queue mutation, or later console routes/u);
+  assert.equal(result.stdout.startsWith("{"), false);
 });
 
 test("status help distinguishes its fast bounded observation scope", async () => {
@@ -752,6 +771,7 @@ test("event catch-up help explains retained finite page and cursor semantics", a
 
 const offlineHelpCommands = [
   ["completion"],
+  ["web"],
   ["status"],
   ["check"],
   ["watch"],

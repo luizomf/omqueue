@@ -26,6 +26,41 @@ The daemon loads the strict Host configuration once during startup. Disk changes
 are not live-reloaded. Run `startup restart` for an installed Queue daemon, or
 stop and rerun `daemon run` for attached foreground operation.
 
+## Attached local web status console
+
+`omqueue web [--json]` is a separate attached presentation process, not a Queue
+daemon protocol operation or a daemon-hosted HTTP endpoint. It listens only on
+`127.0.0.1` at an operating-system-selected collision-free ephemeral port and
+prints one bounded authorized URL. It has no explicit port or remote-binding
+option, does not auto-open a browser, and has no Startup adapter. Exiting the
+process closes the listener and destroys all browser authority.
+
+The printed URL carries one high-entropy bootstrap capability held only in the
+web process. The first valid navigation exchanges it for that process's one
+high-entropy, host-only, path-scoped, process-session cookie with `HttpOnly` and
+`SameSite=Strict`, then invalidates bootstrap authority and redirects to the
+capability-free status path. Tabs carrying that cookie are the one session. A
+request without it, with another value, or from a second independent browser
+session is rejected. A prior process's path-scoped cookie cannot authorize a
+later or concurrently attached console.
+
+Before any Queue contact, the HTTP adapter requires the exact loopback Host,
+rejects any present nonmatching Origin and browser request identified as
+cross-site, and permits only safe reads of the status document and bundled
+stylesheet. It exposes no permissive CORS, stores no response in caches, and
+sends a restrictive Content Security Policy that disables scripts, forms,
+connections, objects, frames, media, fonts, and images while allowing only its
+same-origin stylesheet. Browser isolation, no-referrer, no-sniff, and frame
+denial headers apply to successful and rejected responses.
+
+An authorized status-page request performs the ordinary production version 1
+`status` operation over the owner-private Unix socket described below. A valid
+response renders bounded Queue health; `QUEUE_DAEMON_UNAVAILABLE` renders an
+explicit unavailable page while the web listener remains attached. The adapter
+never reads SQLite, artifacts, runtime entries, locks, logs, or processes to
+reconstruct Queue state. This first browser tracer bullet has no Job, Schedule,
+Definition, Run, Output, or Startup-action route or form.
+
 ## Startup database migration gate
 
 After acquiring installation ownership and loading Host configuration, the daemon
