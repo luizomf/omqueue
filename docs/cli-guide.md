@@ -225,9 +225,10 @@ not auto-open a browser.
 
 Open **Advanced → Job Definitions** to browse canonical pages of current enabled
 and disabled Definitions. **Next Definition page** follows only the Queue-issued
-opaque continuation; **Restart discovery** deliberately starts again. Rows retain
-the complete stable identity, current revision, administrative status, and exact
-freshness evidence without inspecting private files.
+opaque continuation; **Restart discovery** deliberately starts again. Rows lead
+with the current executable purpose, administrative status, readiness, freshness,
+and inspection action while retaining the complete stable identity and current
+revision without inspecting private files.
 
 Select a row, or enter a complete identity under **Inspect a stable identity
 directly**. Direct inspection works for archived Definitions omitted from normal
@@ -245,8 +246,11 @@ Revision history is also bounded and each selection requests that exact immutabl
 revision. The Schedule reference panel uses bounded production `definition
 schedule references` pages to show each current Schedule identity and revision,
 its administrative status, whether transition protection is active, compatibility
-with the selected Definition revision, the first exact failing Trigger path, and
-a repair action. It performs no transition and does not predict future host drift.
+with the selected Definition revision, and every exact bounded Trigger finding
+with its path and repair action. Continuation is byte- and count-bounded and fails
+as `PROTOCOL_CURSOR_STALE` if any current Schedule reference, revision, status, or
+input changes between pages. It performs no transition and does not predict future
+host drift.
 
 **Download portable JSON** returns only the selected revision's portable apply
 document. It excludes local Definition identity, base revision, private Queue

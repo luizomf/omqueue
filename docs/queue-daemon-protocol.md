@@ -209,10 +209,13 @@ independent of Job outcome.
 The Advanced Job Definitions destination composes only production `definition
 list`, `definition inspect`, `definition revisions`, `definition readiness`,
 `definition schedule references`, and `definition export` reads. Discovery requests 25 identities by default and caps
-browser-requested pages at 100, below the protocol maximum. It follows opaque
-Queue continuation without client sorting, and direct inspection by complete
-stable identity remains available for archived Definitions omitted from normal
-discovery.
+browser-requested pages at 100, below the protocol maximum. Each summary adds
+the current executable, host-readiness result and finding count, checked instant,
+and repair or inspection action to its stable identity, status, revision, and
+updated instant. Protocol pages shorten before the frame bound and continue from
+the last returned identity. The browser follows opaque Queue continuation without
+client sorting, and direct inspection by complete stable identity remains available
+for archived Definitions omitted from normal discovery.
 
 Selecting the current or one historical immutable revision returns its complete
 fixed command, Trigger input schema, resource limits, Retry policy, optional
@@ -221,14 +224,18 @@ exact identity, and revision. Readiness and revision history remain independentl
 bounded. Readiness continuation preserves exact diagnostic paths and actions and
 forwards Queue-issued source-bound cursors, so changed host or Definition evidence
 fails as `PROTOCOL_CURSOR_STALE`. The additive read-only `definition schedule references` operation selects one
-Definition revision and returns current Schedule references in ascending stable
-Schedule-identity pages. Each row carries the complete Schedule identity, current
-revision and status, whether enabled transition protection is active,
-compatibility with the selected Definition revision, finding count, first exact
-failing Trigger path when present, and a repair action. Its opaque cursor binds
-the Definition identity, selected revision, and effective limit. The gateway
-never probes reference evidence by attempting a mutation or predicts later host
-drift.
+Definition revision and returns current Schedule references in deterministic
+Schedule-identity and finding-path order. A compatible Schedule contributes one
+reference entry; an incompatible Schedule contributes one entry for every exact
+bounded diagnostic finding. Each entry carries the complete Schedule identity,
+current revision and status, whether enabled transition protection is active,
+compatibility and finding counts, and the exact diagnostic code, path, schema
+path, evidence, and repair action when present. Pages are count- and protocol-frame
+bounded. Their opaque cursor binds the Definition identity, selected revision,
+effective limit, offset, and complete Definition/Schedule-source fingerprint;
+changed current Schedule reference, revision, status, or input fails as
+`PROTOCOL_CURSOR_STALE` rather than mixing evaluations. The gateway never probes
+reference evidence by attempting a mutation or predicts later host drift.
 
 Export downloads only the selected revision's portable Definition apply payload,
 without local Definition identity, base revision, SQLite, files, paths discovered
@@ -528,9 +535,12 @@ identity fields; its human CLI form can be passed to `definition apply` in
 another Queue installation.
 
 `definition list` lists non-archived stable identities in ascending identity
-order together with each current revision and status. Archiving therefore
-removes a Definition from normal discovery; direct inspect, revision, readiness,
-and export operations remain available by stable identity. `definition
+order together with each current revision and status, current fixed executable,
+updated instant, and a current host-readiness summary with finding count, checked
+instant, and next action. Pages shorten before the protocol frame bound and
+continue from the last returned identity. Archiving therefore removes a Definition
+from normal discovery; direct inspect, revision, readiness, and export operations
+remain available by stable identity. `definition
 revisions` also requires
 `definitionId` and lists revision numbers in ascending order. Both accept an
 optional `limit` and opaque `cursor`. The limit defaults to 50 and is capped at 200. A cursor is bound to its operation and the complete query, including the

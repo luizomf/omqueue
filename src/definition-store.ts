@@ -95,6 +95,13 @@ export interface DefinitionSummary {
   readonly status: DefinitionStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly commandExecutable: string;
+  readonly readiness: {
+    readonly ready: boolean;
+    readonly findingCount: number;
+    readonly checkedAt: string;
+    readonly nextAction: string;
+  };
 }
 
 export interface DefinitionRevisionSummary {
@@ -178,17 +185,16 @@ export interface DefinitionScheduleReference {
   readonly protectionActive: boolean;
   readonly compatible: boolean;
   readonly findingCount: number;
-  readonly firstFindingPath?: string;
+  readonly finding?: DiagnosticFinding;
   readonly nextAction: string;
 }
 
-export interface DefinitionScheduleReferencePage {
+export interface DefinitionScheduleReferenceEvaluation {
   readonly definitionId: string;
   readonly revision: number;
   readonly checkedAt: string;
   readonly references: readonly DefinitionScheduleReference[];
-  readonly hasMore: boolean;
-  readonly nextAfterScheduleId: string | undefined;
+  readonly fingerprint: string;
 }
 
 export interface DefinitionListCursor {
@@ -495,6 +501,7 @@ interface DefinitionSummaryRow {
   readonly archived_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly command_executable: string;
 }
 
 interface DefinitionRevisionSummaryRow {
@@ -989,12 +996,10 @@ export interface QueueState {
     definitionId: string,
     revision?: number,
   ): DefinitionApplyExport;
-  listDefinitionScheduleReferences(
+  readDefinitionScheduleReferences(
     definitionId: string,
-    revision: number | undefined,
-    limit: number,
-    afterScheduleId?: string,
-  ): DefinitionScheduleReferencePage;
+    revision?: number,
+  ): DefinitionScheduleReferenceEvaluation;
   readDefinitionReadiness(
     definitionId: string,
     revision?: number,
@@ -3417,11 +3422,15 @@ function insertEventStatement(database: DatabaseSync) {
 
 function listDefinitionsStatement(database: DatabaseSync) {
   return database.prepare(`
-    SELECT definition_id, current_revision, status, archived_at, created_at, updated_at
-      FROM definitions
-     WHERE archived_at IS NULL
-       AND (? IS NULL OR definition_id > ?)
-     ORDER BY definition_id ASC
+    SELECT d.definition_id, d.current_revision, d.status, d.archived_at,
+           d.created_at, d.updated_at, r.command_executable
+      FROM definitions AS d
+      JOIN definition_revisions AS r
+        ON r.definition_id = d.definition_id
+       AND r.revision = d.current_revision
+     WHERE d.archived_at IS NULL
+       AND (? IS NULL OR d.definition_id > ?)
+     ORDER BY d.definition_id ASC
      LIMIT ?
   `);
 }
@@ -3848,13 +3857,25 @@ function toScheduleSummary(row: ScheduleListRow): ScheduleSummary {
   );
 }
 
-function toSummary(row: DefinitionSummaryRow): DefinitionSummary {
+function toSummary(
+  row: DefinitionSummaryRow,
+  readiness: DefinitionReadinessEvaluation,
+): DefinitionSummary {
   return {
     definitionId: row.definition_id,
     currentRevision: row.current_revision,
     status: parseDefinitionStatus(row.status, row.archived_at, "status"),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    commandExecutable: row.command_executable,
+    readiness: {
+      ready: readiness.ready,
+      findingCount: readiness.findings.length,
+      checkedAt: readiness.checkedAt,
+      nextAction:
+        readiness.findings[0]?.nextAction ??
+        "No readiness repair is needed for this current revision.",
+    },
   };
 }
 
@@ -4024,10 +4045,8 @@ export function openQueueState(
      AND r.revision = s.current_revision
     LEFT JOIN schedule_occurrences AS o
       ON o.occurrence_id = s.completion_occurrence_id
-    WHERE r.definition_id = :definitionId
-      AND s.schedule_id > :afterScheduleId
+    WHERE r.definition_id = ?
     ORDER BY s.schedule_id ASC
-    LIMIT :limit
   `);
   const enabledScheduleReferencesSql = database.prepare(`
     SELECT
@@ -7100,7 +7119,15 @@ export function openQueueState(
       if (hasMore) rows.pop();
 
       return {
-        definitions: rows.map((entry) => toSummary(entry)),
+        definitions: rows.map((entry) =>
+          toSummary(
+            entry,
+            this.readDefinitionReadiness(
+              entry.definition_id,
+              entry.current_revision,
+            ),
+          ),
+        ),
         hasMore,
         nextAfterDefinitionId: rows.at(-1)?.definition_id,
       };
@@ -7146,76 +7173,128 @@ export function openQueueState(
         definition: definitionPayload(definition),
       };
     },
-    listDefinitionScheduleReferences(
-      definitionId,
-      revision,
-      limit,
-      afterScheduleId = "",
-    ) {
+    readDefinitionScheduleReferences(definitionId, revision) {
       const definition = this.inspectDefinition(definitionId, revision);
-      const safeLimit = Math.min(limit, 200);
-      if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
-        throw new QueueDiagnosticError({
-          code: "DEFINITION_REFERENCE_LIST_INVALID_CURSOR",
-          message: "Invalid Schedule reference page limit.",
-          evidence: { limit },
-          nextAction: "Use a positive page limit no greater than 200.",
-        });
-      }
-      const rows = definitionScheduleReferencesSql.all({
-        definitionId,
-        afterScheduleId,
-        limit: safeLimit + 1,
-      }) as unknown as readonly ScheduleRevisionRow[];
-      const selected = rows.slice(0, safeLimit).map(inspectScheduleRevisionRow);
       const payload = definitionPayload(definition);
-      const references = selected.map(
-        (schedule): DefinitionScheduleReference => {
-          const canonicalInput = canonicalJson(schedule.triggerInput);
-          const inputBytes = Buffer.byteLength(canonicalInput, "utf8");
-          const effectiveLimit = Math.min(
-            payload.resourceLimits.triggerInputBytes,
-            readinessContext.hostConfiguration.resources.triggerInputBytes,
-          );
-          const validation = evaluateTriggerInput(
-            definitionId,
-            definition.revision,
-            payload.triggerInputSchema,
-            schedule.triggerInput,
-            canonicalInput,
-            effectiveLimit,
-          );
-          const tooLarge = inputBytes > effectiveLimit;
-          const findingCount = validation.findings.length + (tooLarge ? 1 : 0);
-          const firstFindingPath = tooLarge
-            ? "/triggerInput"
-            : validation.findings[0] === undefined
-              ? undefined
-              : String(validation.findings[0].evidence.path ?? "/triggerInput");
-          return {
-            scheduleId: schedule.scheduleId,
-            scheduleRevision: schedule.revision,
-            scheduleStatus: schedule.status,
-            protectionActive: schedule.status === "enabled",
-            compatible: findingCount === 0,
-            findingCount,
-            ...(firstFindingPath === undefined ? {} : { firstFindingPath }),
+      const rows = definitionScheduleReferencesSql.all(
+        definitionId,
+      ) as unknown as readonly ScheduleRevisionRow[];
+      const schedules = rows.map((row) => ({
+        ...inspectScheduleRevisionRow(row),
+        snapshotHash: row.schedule_snapshot_hash,
+      }));
+      const references: DefinitionScheduleReference[] = [];
+
+      for (const schedule of schedules) {
+        const canonicalInput = canonicalJson(schedule.triggerInput);
+        const inputBytes = Buffer.byteLength(canonicalInput, "utf8");
+        const definitionLimit = payload.resourceLimits.triggerInputBytes;
+        const hostLimit =
+          readinessContext.hostConfiguration.resources.triggerInputBytes;
+        const effectiveLimit = Math.min(definitionLimit, hostLimit);
+        const findings: DiagnosticFinding[] = [];
+        if (inputBytes > effectiveLimit) {
+          findings.push({
+            code: "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
+            severity: "error",
+            message:
+              "Schedule Trigger input exceeds the selected Definition byte ceiling.",
+            evidence: {
+              path: "/triggerInput",
+              scheduleId: schedule.scheduleId,
+              scheduleRevision: schedule.revision,
+              definitionId,
+              definitionRevision: definition.revision,
+              inputBytes,
+              definitionLimitBytes: definitionLimit,
+              hostLimitBytes: hostLimit,
+              effectiveLimitBytes: effectiveLimit,
+            },
+            nextAction: `Reduce the Trigger input in Schedule ${JSON.stringify(schedule.scheduleId)}, keep that Schedule disabled or archived, or select a compatible Definition revision.`,
+          });
+        }
+        const validation = evaluateTriggerInput(
+          definitionId,
+          definition.revision,
+          payload.triggerInputSchema,
+          schedule.triggerInput,
+          canonicalInput,
+          effectiveLimit,
+        );
+        for (const finding of validation.findings) {
+          findings.push({
+            code: "SCHEDULE_TRIGGER_INPUT_SCHEMA_VIOLATION",
+            severity: "error",
+            message:
+              "Schedule Trigger input violates the selected Definition schema.",
+            evidence: {
+              ...finding.evidence,
+              scheduleId: schedule.scheduleId,
+              scheduleRevision: schedule.revision,
+              definitionId,
+              definitionRevision: definition.revision,
+            },
+            nextAction: `Correct the reported Trigger input path in Schedule ${JSON.stringify(schedule.scheduleId)}, keep that Schedule disabled or archived, or select a compatible Definition revision.`,
+          });
+        }
+        findings.sort((left, right) => {
+          for (const field of ["path", "schemaPath", "code"] as const) {
+            const leftValue =
+              field === "code" ? left.code : String(left.evidence[field] ?? "");
+            const rightValue =
+              field === "code"
+                ? right.code
+                : String(right.evidence[field] ?? "");
+            if (leftValue < rightValue) return -1;
+            if (leftValue > rightValue) return 1;
+          }
+          return 0;
+        });
+        const common = {
+          scheduleId: schedule.scheduleId,
+          scheduleRevision: schedule.revision,
+          scheduleStatus: schedule.status,
+          protectionActive: schedule.status === "enabled",
+          compatible: findings.length === 0,
+          findingCount: findings.length,
+        } as const;
+        if (findings.length === 0) {
+          references.push({
+            ...common,
             nextAction:
-              findingCount === 0
-                ? schedule.status === "enabled"
-                  ? "No compatibility repair is needed for this enabled Schedule reference."
-                  : "Enablement will recheck this Schedule against the then-current Definition revision."
-                : `Inspect Schedule ${JSON.stringify(schedule.scheduleId)} revision ${schedule.revision}, correct its Trigger input beginning at ${JSON.stringify(firstFindingPath)}, or keep it disabled before relying on this Definition revision.`,
-          };
-        },
-      );
+              schedule.status === "enabled"
+                ? "No compatibility repair is needed for this enabled Schedule reference."
+                : "Enablement will recheck this Schedule against the then-current Definition revision.",
+          });
+          continue;
+        }
+        for (const finding of findings) {
+          references.push({
+            ...common,
+            finding,
+            nextAction: finding.nextAction,
+          });
+        }
+      }
+
       return {
         definitionId,
         revision: definition.revision,
         checkedAt: nowIsoString(clock),
         references,
-        hasMore: rows.length > safeLimit,
-        nextAfterScheduleId: selected.at(-1)?.scheduleId,
+        fingerprint: hashUtf8(
+          canonicalJson({
+            definitionId,
+            revision: definition.revision,
+            definition: payload,
+            schedules: schedules.map((schedule) => ({
+              scheduleId: schedule.scheduleId,
+              revision: schedule.revision,
+              status: schedule.status,
+              snapshotHash: schedule.snapshotHash,
+            })),
+          }),
+        ),
       };
     },
     readDefinitionReadiness(definitionId, revision) {

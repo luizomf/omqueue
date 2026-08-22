@@ -20,6 +20,7 @@ import {
   outputArtifactPath,
 } from "../src/output.js";
 import {
+  PROTOCOL_FRAME_BYTES,
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
   requestQueueDefinitionEnable,
@@ -92,16 +93,28 @@ interface PausedHttpStream {
 
 class BrowserTestElement {
   readonly dataset: Record<string, string> = {};
+  readonly children: BrowserTestElement[] = [];
   hidden = false;
   disabled = false;
   checked = false;
   textContent = "";
   modalOpen = false;
+  value = "";
+  dateTime = "";
+  title = "";
+  href = "";
+  className = "";
+  type = "";
 
   setAttribute(): void {}
   removeAttribute(): void {}
-  replaceChildren(): void {}
-  append(): void {}
+  replaceChildren(...children: BrowserTestElement[]): void {
+    this.children.splice(0, this.children.length, ...children);
+  }
+  append(...children: BrowserTestElement[]): void {
+    this.children.push(...children);
+  }
+  addEventListener(): void {}
   focus(): void {}
   showModal(): void {
     this.modalOpen = true;
@@ -180,6 +193,86 @@ ${marker}`,
     elements,
     setFetch(handler): void {
       fetchHandler = handler;
+    },
+  };
+}
+
+interface DefinitionBrowserTestApi {
+  loadDefinition(definitionId: string, revision?: number): Promise<void>;
+  loadMoreReadiness(): Promise<void>;
+  loadMoreReferences(): Promise<void>;
+  loadMoreRevisions(): Promise<void>;
+}
+
+function definitionBrowserFixture(scriptBody: string): {
+  readonly api: DefinitionBrowserTestApi;
+  readonly elements: Map<string, BrowserTestElement>;
+  setFetch(
+    handler: (path: string) => Promise<Readonly<Record<string, unknown>>>,
+  ): void;
+} {
+  const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
+  assert.equal(scriptBody.includes(marker), true);
+  const instrumented = scriptBody.replace(
+    marker,
+    `  globalThis.definitionBrowserTest = {
+    loadDefinition,
+    loadMoreReadiness: loadMoreDefinitionReadiness,
+    loadMoreReferences: loadMoreDefinitionReferences,
+    loadMoreRevisions: loadMoreDefinitionRevisions
+  };
+  return;
+${marker}`,
+  );
+  const elements = new Map<string, BrowserTestElement>();
+  const element = (id: string): BrowserTestElement => {
+    const existing = elements.get(id);
+    if (existing !== undefined) return existing;
+    const created = new BrowserTestElement();
+    elements.set(id, created);
+    return created;
+  };
+  let fetchHandler = async (
+    path: string,
+  ): Promise<Readonly<Record<string, unknown>>> => {
+    throw new Error(`Unexpected browser fetch: ${path}`);
+  };
+  const context: Record<string, unknown> = {
+    document: {
+      getElementById: (id: string) => element(id),
+      createElement: () => new BrowserTestElement(),
+      querySelectorAll: () => [],
+    },
+    location: { pathname: "/console/definitions" },
+    fetch: async (path: string) => ({
+      ok: true,
+      json: async () => fetchHandler(path),
+    }),
+    URLSearchParams,
+  };
+  new Script(instrumented).runInNewContext(context);
+  return {
+    api: context.definitionBrowserTest as DefinitionBrowserTestApi,
+    elements,
+    setFetch(handler): void {
+      fetchHandler = handler;
+    },
+  };
+}
+
+function deferred<T>(): {
+  readonly promise: Promise<T>;
+  resolve(value: T): void;
+} {
+  let resolvePromise: ((value: T) => void) | undefined;
+  const promise = new Promise<T>((resolve) => {
+    resolvePromise = resolve;
+  });
+  return {
+    promise,
+    resolve(value): void {
+      assert.ok(resolvePromise !== undefined);
+      resolvePromise(value);
     },
   };
 }
@@ -1016,6 +1109,153 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   }
   assert.match(stylesheet.body, /loading-state\[aria-busy="true"\]/u);
   assert.match(stylesheet.body, /empty-state/u);
+
+  const definitionBrowser = definitionBrowserFixture(script.body);
+  const definitionBody = (
+    definitionId: string,
+    revision: number,
+    findingCode: string,
+    readinessNextCursor?: string,
+  ): Readonly<Record<string, unknown>> => ({
+    ok: true,
+    observedAt: "2026-08-22T16:00:00.000Z",
+    inspection: {
+      definitionId,
+      revision,
+      currentRevision: revision,
+      status: "disabled",
+      createdAt: "2026-08-22T15:00:00.000Z",
+      command: {
+        executable: `/tmp/${definitionId}`,
+        arguments: [],
+        workingDirectory: "/tmp",
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+      retryPolicy: { maxAttempts: 1 },
+      executionTimeoutMs: null,
+      concurrencyKey: null,
+    },
+    readiness: {
+      definitionId,
+      revision,
+      currentRevision: revision,
+      status: "disabled",
+      checkedAt: "2026-08-22T16:00:00.000Z",
+      ready: false,
+      summary: [{ code: findingCode, severity: "error", count: 1 }],
+      findings: [
+        {
+          code: findingCode,
+          severity: "error",
+          message: `${definitionId} finding`,
+          evidence: { path: `/definitions/${definitionId}` },
+          nextAction: `Repair ${definitionId}.`,
+        },
+      ],
+      hasMore: readinessNextCursor !== undefined,
+      ...(readinessNextCursor === undefined
+        ? {}
+        : { nextCursor: readinessNextCursor }),
+      nextAction: `Continue ${definitionId}.`,
+    },
+    revisions: {
+      definitionId,
+      revisions: [{ revision, createdAt: "2026-08-22T15:00:00.000Z" }],
+      hasMore: false,
+      nextAction: "Revision history is complete.",
+    },
+    references: {
+      definitionId,
+      revision,
+      checkedAt: "2026-08-22T16:00:00.000Z",
+      references: [],
+      hasMore: false,
+      nextAction: "Reference evidence is complete.",
+    },
+    export: {
+      definitionId,
+      revision,
+      definition: {
+        command: {
+          executable: `/tmp/${definitionId}`,
+          arguments: [],
+          workingDirectory: "/tmp",
+        },
+        triggerInputSchema: true,
+        resourceLimits: {
+          triggerInputBytes: 1024,
+          attemptOutputBytes: 2048,
+          resultArtifactBytes: 4096,
+        },
+        retryPolicy: { maxAttempts: 1 },
+      },
+    },
+  });
+  const firstSelection = deferred<Readonly<Record<string, unknown>>>();
+  const secondSelection = deferred<Readonly<Record<string, unknown>>>();
+  definitionBrowser.setFetch((path) => {
+    if (path.includes("definitionId=definition-a"))
+      return firstSelection.promise;
+    if (path.includes("definitionId=definition-b"))
+      return secondSelection.promise;
+    throw new Error(`Unexpected Definition browser path: ${path}`);
+  });
+  const loadingFirst = definitionBrowser.api.loadDefinition("definition-a", 1);
+  const loadingSecond = definitionBrowser.api.loadDefinition("definition-b", 2);
+  secondSelection.resolve(definitionBody("definition-b", 2, "B_FINDING"));
+  await loadingSecond;
+  firstSelection.resolve(definitionBody("definition-a", 1, "A_FINDING"));
+  await loadingFirst;
+  assert.equal(
+    definitionBrowser.elements.get("definition-detail-title")?.textContent,
+    "definition-b execution contract",
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-detail-content")?.hidden,
+    false,
+  );
+
+  definitionBrowser.setFetch(async () =>
+    definitionBody("definition-a", 1, "A_INITIAL", "readiness-a"),
+  );
+  await definitionBrowser.api.loadDefinition("definition-a", 1);
+  const oldContinuation = deferred<Readonly<Record<string, unknown>>>();
+  definitionBrowser.setFetch(() => oldContinuation.promise);
+  const loadingOldContinuation = definitionBrowser.api.loadMoreReadiness();
+  definitionBrowser.setFetch(async () =>
+    definitionBody("definition-b", 2, "B_CURRENT"),
+  );
+  await definitionBrowser.api.loadDefinition("definition-b", 2);
+  oldContinuation.resolve({
+    ok: true,
+    observedAt: "2026-08-22T16:01:00.000Z",
+    readiness: {
+      ...(definitionBody("definition-a", 1, "A_STALE").readiness as object),
+      hasMore: false,
+    },
+  });
+  await loadingOldContinuation;
+  const currentFinding = definitionBrowser.elements.get("definition-findings")
+    ?.children[0]?.children[0]?.textContent;
+  assert.equal(currentFinding, "B_CURRENT");
+
+  definitionBrowser.setFetch(async () => {
+    throw new Error("simulated Definition unavailability");
+  });
+  await definitionBrowser.api.loadDefinition("definition-unavailable");
+  assert.equal(
+    definitionBrowser.elements.get("definition-detail-content")?.hidden,
+    true,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-detail-error")?.hidden,
+    false,
+  );
 
   stream = await openDashboardStream(pageUrl, cookie);
   const current = await stream.next(
@@ -3050,8 +3290,11 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
       triggerInputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
         type: "object",
-        required: ["subject"],
-        properties: { subject: { type: "string" } },
+        required: ["subject", "recipient"],
+        properties: {
+          subject: { type: "string" },
+          recipient: { type: "string" },
+        },
       },
       resourceLimits: {
         triggerInputBytes: 1024,
@@ -3099,21 +3342,30 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   assert.equal(referenceFirstPage.references.length, 1);
   assert.equal(referenceFirstPage.hasMore, true);
   assert.ok(referenceFirstPage.nextCursor !== undefined);
-  const referenceSecondPage = await requestQueueDefinitionScheduleReferences(
-    installation.env,
-    created.definitionId,
-    1,
-    1,
-    referenceFirstPage.nextCursor,
-  );
-  assert.equal(referenceSecondPage.references.length, 1);
-  assert.equal(referenceSecondPage.hasMore, false);
+  const referenceEntries = [...referenceFirstPage.references];
+  let referenceCursor: string | undefined = referenceFirstPage.nextCursor;
+  while (referenceCursor !== undefined) {
+    const page = await requestQueueDefinitionScheduleReferences(
+      installation.env,
+      created.definitionId,
+      1,
+      1,
+      referenceCursor,
+    );
+    assert.equal(page.references.length, 1);
+    referenceEntries.push(...page.references);
+    referenceCursor = page.nextCursor;
+  }
   assert.deepEqual(
-    [
-      referenceFirstPage.references[0]?.scheduleId,
-      referenceSecondPage.references[0]?.scheduleId,
-    ].sort(),
+    [...new Set(referenceEntries.map(({ scheduleId }) => scheduleId))].sort(),
     [referenceSchedule.scheduleId, secondReferenceSchedule.scheduleId].sort(),
+  );
+  assert.deepEqual(
+    referenceEntries
+      .filter(({ scheduleId }) => scheduleId === referenceSchedule.scheduleId)
+      .map((reference) => reference.finding?.evidence.path)
+      .sort(),
+    ["/recipient", "/subject"],
   );
   await assert.rejects(
     requestQueueDefinitionScheduleReferences(
@@ -3126,6 +3378,77 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
     (error) =>
       error instanceof QueueDiagnosticError &&
       error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH",
+  );
+  const staleReferencePage = await requestQueueDefinitionScheduleReferences(
+    installation.env,
+    created.definitionId,
+    1,
+    1,
+  );
+  assert.ok(staleReferencePage.nextCursor !== undefined);
+  await requestQueueScheduleApply(installation.env, {
+    scheduleId: secondReferenceSchedule.scheduleId,
+    baseRevision: 1,
+    definitionId: created.definitionId,
+    triggerInput: { subject: "compatible", recipient: "changed" },
+    timeZone: "UTC",
+    cron: "30 1 * * *",
+    latePolicy: "skip",
+  });
+  await assert.rejects(
+    requestQueueDefinitionScheduleReferences(
+      installation.env,
+      created.definitionId,
+      1,
+      1,
+      staleReferencePage.nextCursor,
+    ),
+    (error) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_STALE",
+  );
+
+  const longRequiredProperties = Array.from(
+    { length: 160 },
+    (_, index) =>
+      `field-${String(index).padStart(3, "0")}-${"x".repeat(12_500)}`,
+  );
+  const byteBoundDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      ...definitionDocument("byte-bounded compatibility"),
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        required: longRequiredProperties,
+      },
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+    }),
+  );
+  await requestQueueScheduleApply(installation.env, {
+    definitionId: byteBoundDefinition.definitionId,
+    triggerInput: {},
+    timeZone: "UTC",
+    cron: "0 2 * * *",
+    latePolicy: "skip",
+  });
+  const byteBoundReferences = await requestQueueDefinitionScheduleReferences(
+    installation.env,
+    byteBoundDefinition.definitionId,
+    1,
+    200,
+  );
+  assert.equal(byteBoundReferences.hasMore, true);
+  assert.ok(
+    byteBoundReferences.references.length < longRequiredProperties.length,
+  );
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(byteBoundReferences), "utf8") <
+      PROTOCOL_FRAME_BYTES,
   );
 
   const page = await httpRequest(new URL("definitions", authorized.pageUrl), {
@@ -3141,7 +3464,7 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   );
 
   const list = await httpRequest(
-    new URL("definitions-data?limit=1", authorized.pageUrl),
+    new URL("definitions-data?limit=25", authorized.pageUrl),
     { headers: authorized.headers },
   );
   assert.equal(list.statusCode, 200, list.body);
@@ -3151,16 +3474,22 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
         readonly definitionId: string;
         readonly currentRevision: number;
         readonly status: string;
+        readonly commandExecutable: string;
+        readonly readiness: {
+          readonly ready: boolean;
+          readonly findingCount: number;
+        };
       }>;
     };
   };
-  assert.equal(listBody.page.definitions.length, 1);
-  assert.equal(
-    listBody.page.definitions[0]?.definitionId,
-    created.definitionId,
+  const listedDefinition = listBody.page.definitions.find(
+    ({ definitionId }) => definitionId === created.definitionId,
   );
-  assert.equal(listBody.page.definitions[0]?.currentRevision, 2);
-  assert.equal(listBody.page.definitions[0]?.status, "disabled");
+  assert.ok(listedDefinition !== undefined);
+  assert.equal(listedDefinition.currentRevision, 2);
+  assert.equal(listedDefinition.status, "disabled");
+  assert.equal(listedDefinition.commandExecutable, process.execPath);
+  assert.equal(listedDefinition.readiness.ready, true);
 
   const current = await httpRequest(
     new URL(
@@ -3243,7 +3572,10 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
       readonly references: ReadonlyArray<{
         readonly scheduleId: string;
         readonly compatible: boolean;
-        readonly firstFindingPath?: string;
+        readonly finding?: {
+          readonly evidence: { readonly path?: string };
+          readonly nextAction: string;
+        };
         readonly nextAction: string;
       }>;
     };
@@ -3262,12 +3594,25 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
     historicalBody.readiness.findings[0]?.nextAction ?? "",
     /Create or install/u,
   );
-  const incompatibleReference = historicalBody.references.references.find(
+  const incompatibleReferences = historicalBody.references.references.filter(
     ({ scheduleId }) => scheduleId === referenceSchedule.scheduleId,
   );
-  assert.equal(incompatibleReference?.compatible, false);
-  assert.equal(incompatibleReference?.firstFindingPath, "/subject");
-  assert.match(incompatibleReference?.nextAction ?? "", /Inspect Schedule/u);
+  assert.equal(
+    incompatibleReferences.every(({ compatible }) => !compatible),
+    true,
+  );
+  assert.deepEqual(
+    incompatibleReferences
+      .map((reference) => reference.finding?.evidence.path)
+      .sort(),
+    ["/recipient", "/subject"],
+  );
+  assert.equal(
+    incompatibleReferences.every(({ nextAction }) =>
+      /Correct the reported Trigger input path/u.test(nextAction),
+    ),
+    true,
+  );
   assert.equal(
     historicalBody.references.references.find(
       ({ scheduleId }) => scheduleId === secondReferenceSchedule.scheduleId,
@@ -3349,6 +3694,10 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   await requestQueueDefinitionArchive(
     installation.env,
     changedSource.definitionId,
+  );
+  await requestQueueDefinitionArchive(
+    installation.env,
+    byteBoundDefinition.definitionId,
   );
   const archivedList = await httpRequest(
     new URL("definitions-data?limit=25", authorized.pageUrl),

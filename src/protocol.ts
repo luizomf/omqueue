@@ -49,7 +49,7 @@ import type {
   DefinitionInspectResult,
   DefinitionListPage,
   DefinitionRevisionListPage,
-  DefinitionScheduleReferencePage,
+  DefinitionScheduleReferenceEvaluation,
   DefinitionListCursor,
   JobListPage,
   DefinitionRevisionsCursor,
@@ -510,7 +510,7 @@ export interface DefinitionScheduleReferencesResponse {
   readonly definitionId: string;
   readonly revision: number;
   readonly checkedAt: string;
-  readonly references: DefinitionScheduleReferencePage["references"];
+  readonly references: DefinitionScheduleReferenceEvaluation["references"];
   readonly hasMore: boolean;
   readonly nextCursor?: string;
   readonly nextAction: string;
@@ -653,7 +653,8 @@ interface DefinitionScheduleReferencesCursorPayload {
   readonly definitionId: string;
   readonly revision: number;
   readonly limit: number;
-  readonly afterScheduleId: string;
+  readonly offset: number;
+  readonly fingerprint: string;
 }
 
 interface ScheduleListCursorPayload {
@@ -1194,8 +1195,10 @@ function assertDefinitionScheduleReferencesCursor(
   if (
     !Number.isSafeInteger(cursor.revision) ||
     (cursor.revision as number) < 1 ||
-    typeof cursor.afterScheduleId !== "string" ||
-    cursor.afterScheduleId.length === 0
+    !Number.isSafeInteger(cursor.offset) ||
+    (cursor.offset as number) < 1 ||
+    typeof cursor.fingerprint !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(cursor.fingerprint)
   ) {
     throw requestError(
       protocolError(
@@ -4351,21 +4354,50 @@ async function dispatchOrdinaryRequest(
             return parsed.afterDefinitionId;
           })(),
     );
-    const nextCursor =
-      page.hasMore && page.nextAfterDefinitionId !== undefined
-        ? encodeDefinitionListCursor({
-            schema: 1,
-            operation: "definition list",
-            limit,
-            afterDefinitionId: page.nextAfterDefinitionId,
-          })
-        : undefined;
-    result = {
-      definitions: page.definitions,
-      hasMore: page.hasMore,
-      ...(nextCursor === undefined ? {} : { nextCursor }),
-      nextAction: listContinuationAction("definition list", limit, nextCursor),
-    } as DefinitionListResponse;
+    const definitions = [...page.definitions];
+    for (;;) {
+      const last = definitions.at(-1);
+      const hasMore =
+        page.hasMore || definitions.length < page.definitions.length;
+      const nextCursor =
+        hasMore && last !== undefined
+          ? encodeDefinitionListCursor({
+              schema: 1,
+              operation: "definition list",
+              limit,
+              afterDefinitionId: last.definitionId,
+            })
+          : undefined;
+      const candidate: DefinitionListResponse = {
+        definitions,
+        hasMore,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+        nextAction: listContinuationAction(
+          "definition list",
+          limit,
+          nextCursor,
+        ),
+      };
+      const responseBytes = Buffer.byteLength(
+        responseLine({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          result: candidate,
+        }),
+        "utf8",
+      );
+      if (
+        responseBytes <= PROTOCOL_FRAME_BYTES + 1 ||
+        definitions.length <= 1
+      ) {
+        result = candidate;
+        break;
+      }
+      definitions.pop();
+    }
   } else if (request.operation === "definition revisions") {
     const limit = request.limit ?? DEFAULT_LIST_LIMIT;
     const page = definitionState.listDefinitionRevisions(
@@ -4410,35 +4442,71 @@ async function dispatchOrdinaryRequest(
         : (decodeCursor(
             request.cursor,
           ) as DefinitionScheduleReferencesCursorPayload);
-    const page = definitionState.listDefinitionScheduleReferences(
+    const evaluation = definitionState.readDefinitionScheduleReferences(
       request.definitionId,
       cursorPayload?.revision ?? request.revision,
-      limit,
-      cursorPayload?.afterScheduleId,
     );
-    const nextCursor =
-      page.hasMore && page.nextAfterScheduleId !== undefined
-        ? encodeDefinitionScheduleReferencesCursor({
-            schema: 1,
-            operation: "definition schedule references",
-            definitionId: request.definitionId,
-            revision: page.revision,
-            limit,
-            afterScheduleId: page.nextAfterScheduleId,
-          })
-        : undefined;
-    result = {
-      definitionId: page.definitionId,
-      revision: page.revision,
-      checkedAt: page.checkedAt,
-      references: page.references,
-      hasMore: page.hasMore,
-      ...(nextCursor === undefined ? {} : { nextCursor }),
-      nextAction:
-        nextCursor === undefined
-          ? "No further 'definition schedule references' page is available; this result is complete."
-          : `Send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "definition schedule references", definitionId: page.definitionId, revision: page.revision, limit, cursor: nextCursor })} on a new connection to fetch the next Schedule-reference page.`,
-    } as DefinitionScheduleReferencesResponse;
+    if (
+      cursorPayload !== undefined &&
+      cursorPayload.fingerprint !== evaluation.fingerprint
+    ) {
+      throw protocolError(
+        "PROTOCOL_CURSOR_STALE",
+        "Queue cursor refers to changed Definition Schedule-reference evidence.",
+        {
+          path: "/cursor",
+          definitionId: evaluation.definitionId,
+          revision: evaluation.revision,
+        },
+        "Restart Definition Schedule references without the stale cursor to evaluate one current source.",
+      );
+    }
+    const offset = cursorPayload?.offset ?? 0;
+    const references = evaluation.references.slice(offset, offset + limit);
+    for (;;) {
+      const nextOffset = offset + references.length;
+      const hasMore = nextOffset < evaluation.references.length;
+      const nextCursor =
+        hasMore && references.length > 0
+          ? encodeDefinitionScheduleReferencesCursor({
+              schema: 1,
+              operation: "definition schedule references",
+              definitionId: evaluation.definitionId,
+              revision: evaluation.revision,
+              limit,
+              offset: nextOffset,
+              fingerprint: evaluation.fingerprint,
+            })
+          : undefined;
+      const candidate: DefinitionScheduleReferencesResponse = {
+        definitionId: evaluation.definitionId,
+        revision: evaluation.revision,
+        checkedAt: evaluation.checkedAt,
+        references,
+        hasMore,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
+        nextAction:
+          nextCursor === undefined
+            ? "No further 'definition schedule references' page is available; this result is complete."
+            : `Send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "definition schedule references", definitionId: evaluation.definitionId, revision: evaluation.revision, limit, cursor: nextCursor })} on a new connection to fetch the next Schedule-reference page.`,
+      };
+      const responseBytes = Buffer.byteLength(
+        responseLine({
+          ok: true,
+          protocolVersion: PROTOCOL_MAJOR,
+          ...(request.requestId === undefined
+            ? {}
+            : { requestId: request.requestId }),
+          result: candidate,
+        }),
+        "utf8",
+      );
+      if (responseBytes <= PROTOCOL_FRAME_BYTES + 1 || references.length <= 1) {
+        result = candidate;
+        break;
+      }
+      references.pop();
+    }
   } else if (request.operation === "definition readiness") {
     const evaluation = definitionState.readDefinitionReadiness(
       request.definitionId,
@@ -5767,7 +5835,16 @@ function isDefinitionSummary(value: unknown): boolean {
     isPositiveSafeInteger(value.currentRevision) &&
     isDefinitionStatus(value.status) &&
     isExactUtcInstant(value.createdAt) &&
-    isExactUtcInstant(value.updatedAt)
+    isExactUtcInstant(value.updatedAt) &&
+    typeof value.commandExecutable === "string" &&
+    value.commandExecutable.length > 0 &&
+    isRecord(value.readiness) &&
+    typeof value.readiness.ready === "boolean" &&
+    Number.isSafeInteger(value.readiness.findingCount) &&
+    (value.readiness.findingCount as number) >= 0 &&
+    isExactUtcInstant(value.readiness.checkedAt) &&
+    typeof value.readiness.nextAction === "string" &&
+    value.readiness.nextAction.length > 0
   );
 }
 
@@ -5845,8 +5922,12 @@ function isDefinitionScheduleReferencesResponse(
         typeof reference.compatible === "boolean" &&
         Number.isSafeInteger(reference.findingCount) &&
         (reference.findingCount as number) >= 0 &&
-        (reference.firstFindingPath === undefined ||
-          typeof reference.firstFindingPath === "string") &&
+        (reference.finding === undefined ||
+          isDiagnosticFinding(reference.finding)) &&
+        (reference.compatible
+          ? reference.findingCount === 0 && reference.finding === undefined
+          : (reference.findingCount as number) > 0 &&
+            reference.finding !== undefined) &&
         typeof reference.nextAction === "string" &&
         reference.nextAction.length > 0,
     ) &&
