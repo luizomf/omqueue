@@ -144,7 +144,7 @@ _omqueue() {
       ;;
     startup)
       if (( position == 1 )); then
-        _omqueue_words "start restart remove --help"
+        _omqueue_words "status start restart remove --help"
         return
       fi
       ;;
@@ -203,7 +203,7 @@ _omqueue() {
   fi
 
   case "$command $operation" in
-    "status "|"web "*|"daemon run"|"startup start"|"startup restart")
+    "status "|"web "*|"daemon run"|"startup status"|"startup start"|"startup restart")
       _omqueue_options "--json --help"
       ;;
     "check "|"event catch-up"|"definition list"|"startup remove")

@@ -107,6 +107,46 @@ export interface StartupIntegrationObservation {
   readonly serviceDiagnostic: QueueDiagnostic | null;
 }
 
+export interface StartupStatusResult {
+  readonly observedAt: string;
+  readonly adapter: {
+    readonly platform: "launchd" | "systemd";
+    readonly label: string;
+    readonly target: string;
+    readonly manifestPath: string;
+  };
+  readonly installation: {
+    readonly state: "not_installed" | "installed" | "manifest_drift";
+    readonly expectedSha256: string;
+    readonly observedSha256: string | null;
+    readonly nextAction: string;
+  };
+  readonly platformService: {
+    readonly state:
+      "not_observed" | "stopped" | "running" | "observation_failed";
+    readonly evidence: PlatformServiceState | null;
+    readonly diagnostic: QueueDiagnostic | null;
+    readonly nextAction: string;
+  };
+  readonly queue: {
+    readonly state: "available" | "unavailable";
+    readonly queueState: "ready" | "recovering" | null;
+    readonly ownerId: string | null;
+    readonly pid: number | null;
+    readonly startedAt: string | null;
+    readonly processStartEvidence: string | null;
+    readonly diagnostic: QueueDiagnostic | null;
+    readonly nextAction: string;
+  };
+  readonly ownership: {
+    readonly state: "service" | "foreground" | "mismatch" | "unavailable";
+    readonly servicePid: number | null;
+    readonly queuePid: number | null;
+    readonly diagnostic: QueueDiagnostic | null;
+    readonly nextAction: string;
+  };
+}
+
 export interface StartupStartOptions {
   readonly env: NodeJS.ProcessEnv;
   /** Narrow deterministic seam for atomic-manifest replacement failures. */
@@ -1427,6 +1467,14 @@ export async function startInstalledQueue(
 
 export interface StartupRestartOptions extends StartupStartOptions {}
 
+export interface StartupStatusOptions extends Pick<
+  StartupStartOptions,
+  "env" | "platform" | "service" | "installationUser" | "command" | "status"
+> {
+  readonly observationTimeoutMs?: number;
+  readonly now?: () => Date;
+}
+
 export interface StartupRemoveResult {
   readonly platform: "launchd" | "systemd";
   readonly label: string;
@@ -1551,9 +1599,13 @@ export async function observeStartupIntegration(
   options: Pick<
     StartupStartOptions,
     "env" | "platform" | "service" | "installationUser" | "command"
-  >,
+  > & {
+    readonly observationTimeoutMs?: number;
+    readonly observationCommand?: "check" | "startup status";
+  },
 ): Promise<StartupIntegrationObservation> {
   const context = installedAdapterContext(options, "check");
+  const observationCommand = options.observationCommand ?? "check";
   const command = options.command ?? {
     executable: process.execPath,
     arguments: [
@@ -1587,7 +1639,32 @@ export async function observeStartupIntegration(
   let service: PlatformServiceState | null = null;
   let serviceDiagnostic: QueueDiagnostic | null = null;
   try {
-    service = await context.service.inspect();
+    const timeoutMs = positiveDuration(
+      options.observationTimeoutMs ?? PLATFORM_CONTROL_TIMEOUT_MS,
+      "observationTimeoutMs",
+    );
+    const inspected = await beforeDeadline(
+      context.service.inspect(),
+      performance.now() + timeoutMs,
+      () => performance.now(),
+    );
+    if (!inspected.completed) {
+      serviceDiagnostic = {
+        code: "STARTUP_SERVICE_INSPECTION_TIMEOUT",
+        message: "Startup adapter service metadata observation timed out.",
+        evidence: {
+          platform: context.adapter,
+          target: context.service.target,
+          timeoutMs,
+        },
+        nextAction:
+          context.adapter === "launchd"
+            ? `Run '/bin/launchctl print ${context.service.target}' as the installation user, resolve the reported launchd error, then retry 'omqueue ${observationCommand}'.`
+            : `Run '/usr/bin/systemctl --user status ${context.service.target} --no-pager' as the installation user, resolve the reported systemd error, then retry 'omqueue ${observationCommand}'.`,
+      };
+    } else {
+      service = inspected.value;
+    }
   } catch (error) {
     const diagnostic = isQueueDiagnosticError(error)
       ? error.diagnostic
@@ -1604,8 +1681,8 @@ export async function observeStartupIntegration(
       },
       nextAction:
         context.adapter === "launchd"
-          ? `Run '/bin/launchctl print ${context.service.target}' as the installation user, resolve the reported launchd error, then retry 'omqueue check'.`
-          : `Run '/usr/bin/systemctl --user status ${context.service.target} --no-pager' as the installation user, resolve the reported systemd error, then retry 'omqueue check'.`,
+          ? `Run '/bin/launchctl print ${context.service.target}' as the installation user, resolve the reported launchd error, then retry 'omqueue ${observationCommand}'.`
+          : `Run '/usr/bin/systemctl --user status ${context.service.target} --no-pager' as the installation user, resolve the reported systemd error, then retry 'omqueue ${observationCommand}'.`,
     };
   }
   return {
@@ -1619,6 +1696,171 @@ export async function observeStartupIntegration(
     observedSha256: manifestSha256(actual),
     service,
     serviceDiagnostic,
+  };
+}
+
+function startupStatusDiagnostic(
+  code: string,
+  message: string,
+  evidence: Readonly<Record<string, string | number | boolean>>,
+  nextAction: string,
+): QueueDiagnostic {
+  return { code, message, evidence, nextAction };
+}
+
+/** Compose daemon-independent adapter evidence with optional Queue-protocol ownership evidence. */
+export async function observeStartupStatus(
+  options: StartupStatusOptions,
+): Promise<StartupStatusResult> {
+  const observedAt = (options.now ?? (() => new Date()))().toISOString();
+  const observation = await observeStartupIntegration({
+    ...options,
+    observationCommand: "startup status",
+  });
+  const installationState = !observation.installed
+    ? "not_installed"
+    : observation.manifestMatchesExpected
+      ? "installed"
+      : "manifest_drift";
+  const service = observation.service;
+  const serviceRunning =
+    service?.loaded === true &&
+    service.state === "running" &&
+    service.pid !== undefined;
+  const platformState = observation.serviceDiagnostic
+    ? "observation_failed"
+    : !observation.installed
+      ? "not_observed"
+      : serviceRunning
+        ? "running"
+        : "stopped";
+
+  let queueStatus: StartupQueueStatus | undefined;
+  let queueDiagnostic: QueueDiagnostic | null = null;
+  try {
+    queueStatus = await (options.status ?? requestQueueStatus)(options.env);
+  } catch (error) {
+    queueDiagnostic = isQueueDiagnosticError(error)
+      ? error.diagnostic
+      : startupStatusDiagnostic(
+          "QUEUE_DAEMON_UNAVAILABLE",
+          "Queue daemon availability could not be observed.",
+          {
+            errorCode: isNodeError(error)
+              ? (error.code ?? "UNKNOWN")
+              : "UNKNOWN",
+          },
+          "Start the Queue or repair its owner-private protocol socket, then retry 'omqueue startup status'.",
+        );
+  }
+
+  let ownershipState: StartupStatusResult["ownership"]["state"];
+  let ownershipDiagnostic: QueueDiagnostic | null = null;
+  if (queueStatus === undefined) {
+    ownershipState = "unavailable";
+  } else if (observation.serviceDiagnostic !== null) {
+    ownershipState = "unavailable";
+    ownershipDiagnostic = startupStatusDiagnostic(
+      "STARTUP_OWNERSHIP_UNAVAILABLE",
+      "Queue ownership cannot be correlated while platform service observation is unavailable.",
+      {
+        queuePid: queueStatus.daemon.pid,
+        platform: observation.platform,
+        target: observation.target,
+      },
+      observation.serviceDiagnostic.nextAction,
+    );
+  } else if (!serviceRunning) {
+    ownershipState = "foreground";
+    ownershipDiagnostic = startupStatusDiagnostic(
+      "STARTUP_FOREGROUND_DAEMON_RUNNING",
+      `A Queue daemon not owned by the ${observation.platform} service owns this installation.`,
+      {
+        queueOwnerId: queueStatus.daemon.ownerId,
+        queuePid: queueStatus.daemon.pid,
+        servicePid: "none",
+        target: observation.target,
+      },
+      `Keep foreground operation attached, or stop Queue daemon PID ${queueStatus.daemon.pid} safely before running 'omqueue startup start'.`,
+    );
+  } else if (service.pid === queueStatus.daemon.pid) {
+    ownershipState = "service";
+  } else {
+    ownershipState = "mismatch";
+    ownershipDiagnostic = startupStatusDiagnostic(
+      "STARTUP_SERVICE_OWNER_MISMATCH",
+      "The responding Queue daemon does not match the observed platform service PID.",
+      {
+        queueOwnerId: queueStatus.daemon.ownerId,
+        queuePid: queueStatus.daemon.pid,
+        servicePid: service.pid as number,
+        target: observation.target,
+      },
+      "Inspect both exact PIDs, stop the unintended Queue owner safely, then retry 'omqueue startup status'.",
+    );
+  }
+
+  const installationNextAction =
+    installationState === "not_installed"
+      ? "Run 'omqueue startup start' to install and verify background operation, or continue using attached 'omqueue daemon run'."
+      : installationState === "manifest_drift"
+        ? "Inspect the manifest digests, then run 'omqueue startup start' to converge and verify the adapter."
+        : "No manifest action is needed.";
+  const platformNextAction =
+    observation.serviceDiagnostic?.nextAction ??
+    (platformState === "running"
+      ? "No platform service action is needed."
+      : platformState === "not_observed"
+        ? installationNextAction
+        : "Inspect the stopped user service, then run 'omqueue startup start' to converge and verify it.");
+  const queueNextAction =
+    queueDiagnostic?.nextAction ??
+    (queueStatus?.queue.state === "recovering"
+      ? "Wait for Startup recovery to complete, then retry 'omqueue startup status'."
+      : "No Queue availability action is needed.");
+  const ownershipNextAction =
+    ownershipDiagnostic?.nextAction ??
+    (ownershipState === "service"
+      ? "No ownership action is needed; service and Queue PIDs match."
+      : queueNextAction);
+
+  return {
+    observedAt,
+    adapter: {
+      platform: observation.platform,
+      label: observation.label,
+      target: observation.target,
+      manifestPath: observation.manifestPath,
+    },
+    installation: {
+      state: installationState,
+      expectedSha256: observation.expectedSha256,
+      observedSha256: observation.observedSha256,
+      nextAction: installationNextAction,
+    },
+    platformService: {
+      state: platformState,
+      evidence: service,
+      diagnostic: observation.serviceDiagnostic,
+      nextAction: platformNextAction,
+    },
+    queue: {
+      state: queueStatus === undefined ? "unavailable" : "available",
+      queueState: queueStatus?.queue.state ?? null,
+      ownerId: queueStatus?.daemon.ownerId ?? null,
+      pid: queueStatus?.daemon.pid ?? null,
+      startedAt: queueStatus?.daemon.startedAt ?? null,
+      processStartEvidence: queueStatus?.daemon.processStartEvidence ?? null,
+      diagnostic: queueDiagnostic,
+      nextAction: queueNextAction,
+    },
+    ownership: {
+      state: ownershipState,
+      servicePid: service?.pid ?? null,
+      queuePid: queueStatus?.daemon.pid ?? null,
+      diagnostic: ownershipDiagnostic,
+      nextAction: ownershipNextAction,
+    },
   };
 }
 

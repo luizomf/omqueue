@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { after, test } from "node:test";
 import { runCli, type CliContext } from "../src/cli.js";
@@ -26,6 +33,7 @@ import {
   generateSystemdUnit,
   LAUNCHD_LABEL,
   LAUNCHD_MANIFEST_NAME,
+  observeStartupStatus,
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
@@ -34,6 +42,7 @@ import {
   type PlatformServiceState,
   type StartupRemoveResult,
   type StartupStartResult,
+  type StartupStatusResult,
   type SystemdStartupService,
 } from "../src/startup.js";
 
@@ -1260,6 +1269,394 @@ test("systemd control and readiness failures preserve inspectable unit evidence"
       return true;
     },
   );
+});
+
+test("daemon-independent Startup status keeps installation, platform, Queue, and ownership states independent", async () => {
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/absolute/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const owner = { uid: process.getuid?.() ?? 1000, username: "operator" };
+
+  const writeExpected = async (
+    install: Awaited<ReturnType<typeof installation>>,
+    platform: "darwin" | "linux",
+    drift = false,
+  ): Promise<void> => {
+    const path =
+      platform === "darwin"
+        ? install.manifestPath
+        : systemdManifestPath(install);
+    const environment = {
+      HOME: install.home,
+      LOGNAME: owner.username,
+      OMQUEUE_STARTUP_ADAPTER: platform === "darwin" ? "launchd" : "systemd",
+      PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      USER: owner.username,
+      XDG_CONFIG_HOME: install.env.XDG_CONFIG_HOME as string,
+      XDG_STATE_HOME: install.env.XDG_STATE_HOME as string,
+    };
+    const content =
+      platform === "darwin"
+        ? generateLaunchdManifest(command, environment)
+        : generateSystemdUnit(command, environment);
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, drift ? `${content}# drift\n` : content, {
+      mode: 0o600,
+    });
+  };
+
+  for (const platform of ["darwin", "linux"] as const) {
+    const install = await installation();
+    const ready = platform === "darwin" ? READY_STATUS : SYSTEMD_READY_STATUS;
+    const service =
+      platform === "darwin"
+        ? new ControlledLaunchdService({
+            loaded: true,
+            state: "running",
+            pid: ready.daemon.pid,
+          })
+        : new ControlledSystemdService({
+            loaded: true,
+            enabled: true,
+            reloadNeeded: false,
+            state: "running",
+            pid: ready.daemon.pid,
+          });
+
+    const absent = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => {
+        throw unavailable();
+      },
+    });
+    assert.equal(absent.installation.state, "not_installed");
+    assert.equal(absent.platformService.state, "not_observed");
+    assert.equal(absent.queue.state, "unavailable");
+    assert.equal(absent.ownership.state, "unavailable");
+    assert.deepEqual(service.calls, []);
+
+    await writeExpected(install, platform);
+    service.current = {
+      loaded: platform === "linux",
+      ...(platform === "linux" ? { enabled: false } : {}),
+      state: platform === "linux" ? "dead" : "not_loaded",
+    };
+    const stopped = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => {
+        throw unavailable();
+      },
+    });
+    assert.equal(stopped.installation.state, "installed");
+    assert.equal(stopped.platformService.state, "stopped");
+    assert.equal(stopped.queue.state, "unavailable");
+
+    const foreground = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => ready,
+    });
+    assert.equal(foreground.ownership.state, "foreground");
+    assert.equal(
+      foreground.ownership.diagnostic?.code,
+      "STARTUP_FOREGROUND_DAEMON_RUNNING",
+    );
+
+    service.current = {
+      loaded: true,
+      ...(platform === "linux" ? { enabled: true, reloadNeeded: false } : {}),
+      state: "running",
+      pid: ready.daemon.pid,
+    };
+    const matching = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => ready,
+    });
+    assert.equal(matching.platformService.state, "running");
+    assert.equal(matching.queue.state, "available");
+    assert.equal(matching.ownership.state, "service");
+    assert.equal(matching.ownership.servicePid, ready.daemon.pid);
+    assert.equal(matching.ownership.queuePid, ready.daemon.pid);
+
+    service.current = { ...service.current, pid: ready.daemon.pid + 1 };
+    const mismatch = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => ready,
+    });
+    assert.equal(mismatch.ownership.state, "mismatch");
+    assert.equal(
+      mismatch.ownership.diagnostic?.code,
+      "STARTUP_SERVICE_OWNER_MISMATCH",
+    );
+
+    await writeExpected(install, platform, true);
+    const drift = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => ready,
+    });
+    assert.equal(drift.installation.state, "manifest_drift");
+    assert.ok(drift.installation.observedSha256 !== null);
+    assert.notEqual(
+      drift.installation.observedSha256,
+      drift.installation.expectedSha256,
+    );
+  }
+});
+
+test("Startup status bounds failed platform observation without copying raw output", async () => {
+  const install = await installation();
+  const service = new ControlledSystemdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/absolute/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const environment = {
+    HOME: install.home,
+    LOGNAME: "operator",
+    OMQUEUE_STARTUP_ADAPTER: "systemd",
+    PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    USER: "operator",
+    XDG_CONFIG_HOME: install.env.XDG_CONFIG_HOME as string,
+    XDG_STATE_HOME: install.env.XDG_STATE_HOME as string,
+  };
+  const path = systemdManifestPath(install);
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, generateSystemdUnit(command, environment), {
+    mode: 0o600,
+  });
+  service.inspect = async () => {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_SERVICE_CONTROL_FAILED",
+      message: "controlled platform failure",
+      evidence: { output: "RAW_MANAGER_OUTPUT_MUST_NOT_APPEAR" },
+      nextAction: "controlled action",
+    });
+  };
+  const failed = await observeStartupStatus({
+    env: install.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser: {
+      uid: process.getuid?.() ?? 1000,
+      username: "operator",
+    },
+    status: async () => SYSTEMD_READY_STATUS,
+  });
+  assert.equal(failed.platformService.state, "observation_failed");
+  assert.equal(
+    failed.platformService.diagnostic?.code,
+    "STARTUP_SERVICE_INSPECTION_FAILED",
+  );
+  assert.equal(failed.ownership.state, "unavailable");
+  assert.doesNotMatch(JSON.stringify(failed), /RAW_MANAGER_OUTPUT/u);
+
+  service.inspect = async () => await new Promise(() => undefined);
+  const started = performance.now();
+  const status = await observeStartupStatus({
+    env: install.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser: {
+      uid: process.getuid?.() ?? 1000,
+      username: "operator",
+    },
+    observationTimeoutMs: 5,
+    status: async () => SYSTEMD_READY_STATUS,
+  });
+  assert.ok(performance.now() - started < 250);
+  assert.equal(status.platformService.state, "observation_failed");
+  assert.equal(
+    status.platformService.diagnostic?.code,
+    "STARTUP_SERVICE_INSPECTION_TIMEOUT",
+  );
+  assert.equal(status.ownership.state, "unavailable");
+  assert.doesNotMatch(JSON.stringify(status), /RAW|stdout|stderr|SECRET/u);
+});
+
+test(
+  "real platform Startup observation is opt-in, read-only, and uses temporary roots",
+  { skip: process.env.OMQUEUE_REAL_PLATFORM_SMOKE !== "1" },
+  async (t) => {
+    if (process.platform !== "darwin" && process.platform !== "linux") {
+      t.skip("launchd/systemd smoke supports macOS and Linux only");
+      return;
+    }
+    const install = await installation();
+    const platform = process.platform;
+    const adapter = platform === "darwin" ? "launchd" : "systemd";
+    const owner = {
+      uid: process.getuid?.() ?? -1,
+      username: process.env.USER ?? "operator",
+    };
+    const command = {
+      executable: "/absolute/node",
+      arguments: ["/absolute/omqueue.js", "daemon", "run", "--json"],
+    } as const;
+    const environment = {
+      HOME: install.home,
+      LOGNAME: owner.username,
+      OMQUEUE_STARTUP_ADAPTER: adapter,
+      PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      USER: owner.username,
+      XDG_CONFIG_HOME: install.env.XDG_CONFIG_HOME as string,
+      XDG_STATE_HOME: install.env.XDG_STATE_HOME as string,
+    };
+    const path =
+      platform === "darwin"
+        ? install.manifestPath
+        : systemdManifestPath(install);
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path,
+      platform === "darwin"
+        ? generateLaunchdManifest(command, environment)
+        : generateSystemdUnit(command, environment),
+      { mode: 0o600 },
+    );
+
+    const observation = await observeStartupStatus({
+      env: install.env,
+      platform,
+      command,
+      installationUser: owner,
+      observationTimeoutMs: 5_000,
+      status: async () => {
+        throw unavailable();
+      },
+    });
+    assert.equal(observation.installation.state, "installed");
+    assert.equal(observation.queue.state, "unavailable");
+    assert.ok(
+      observation.platformService.state === "running" ||
+        observation.platformService.state === "stopped" ||
+        observation.platformService.state === "observation_failed",
+    );
+    assert.doesNotMatch(JSON.stringify(observation), /stdout|stderr/u);
+  },
+);
+
+test("real CLI startup status human and JSON modes carry equivalent independent evidence", async () => {
+  const install = await installation();
+  const result: StartupStatusResult = {
+    observedAt: "2026-08-22T12:00:00.000Z",
+    adapter: {
+      platform: "systemd",
+      label: SYSTEMD_UNIT_NAME,
+      target: SYSTEMD_UNIT_NAME,
+      manifestPath: systemdManifestPath(install),
+    },
+    installation: {
+      state: "manifest_drift",
+      expectedSha256: "expected-digest",
+      observedSha256: "observed-digest",
+      nextAction: "Converge the manifest.",
+    },
+    platformService: {
+      state: "running",
+      evidence: {
+        loaded: true,
+        enabled: true,
+        reloadNeeded: false,
+        state: "running",
+        pid: 5200,
+      },
+      diagnostic: null,
+      nextAction: "No platform action.",
+    },
+    queue: {
+      state: "available",
+      queueState: "ready",
+      ownerId: "owner-systemd",
+      pid: 5201,
+      startedAt: "2026-08-22T11:00:00.000Z",
+      processStartEvidence: "linux:queue-owner",
+      diagnostic: null,
+      nextAction: "No Queue action.",
+    },
+    ownership: {
+      state: "mismatch",
+      servicePid: 5200,
+      queuePid: 5201,
+      diagnostic: {
+        code: "STARTUP_SERVICE_OWNER_MISMATCH",
+        message: "PIDs disagree.",
+        evidence: { servicePid: 5200, queuePid: 5201 },
+        nextAction: "Inspect both PIDs.",
+      },
+      nextAction: "Inspect both PIDs.",
+    },
+  };
+  const run = async (json: boolean) => {
+    let stdout = "";
+    let stderr = "";
+    const context: CliContext = {
+      env: install.env,
+      io: {
+        stdout: { write: (chunk) => (stdout += chunk.toString()) },
+        stderr: { write: (chunk) => (stderr += chunk.toString()) },
+      },
+      readDocument: async () => new Uint8Array(),
+      validate: () => {
+        throw new Error("not used");
+      },
+      apply: async () => {
+        throw new Error("not used");
+      },
+      startupStatus: async () => result,
+    };
+    const code = await runCli(
+      ["startup", "status", ...(json ? ["--json"] : [])],
+      context,
+    );
+    return { code, stdout, stderr };
+  };
+  const human = await run(false);
+  const json = await run(true);
+  assert.equal(human.code, 0);
+  assert.equal(human.stderr, "");
+  for (const evidence of [
+    result.adapter.manifestPath,
+    result.installation.expectedSha256,
+    result.installation.observedSha256 as string,
+    result.queue.ownerId as string,
+    String(result.ownership.servicePid),
+    String(result.ownership.queuePid),
+    "STARTUP_SERVICE_OWNER_MISMATCH",
+    result.ownership.nextAction,
+  ]) {
+    assert.match(human.stdout, new RegExp(evidence, "u"));
+  }
+  assert.deepEqual(JSON.parse(json.stdout), {
+    ok: true,
+    operation: "startup status",
+    result,
+  });
 });
 
 test("real CLI startup start human and JSON modes present equivalent evidence", async () => {

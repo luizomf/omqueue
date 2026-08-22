@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { test } from "node:test";
+import type { StartupStatusResult } from "../src/startup.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import type { ClaimedAttempt } from "../src/definition-store.js";
 import { QueueDiagnosticError } from "../src/diagnostic.js";
@@ -1153,7 +1154,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(page.body, />Jobs<\/a>/u);
   assert.match(page.body, />Run<\/a>/u);
   assert.match(page.body, />Schedules<\/a>/u);
-  assert.doesNotMatch(page.body, />\s*System\s*</u);
+  assert.match(page.body, />System<\/a>/u);
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
   assert.match(page.body, /Stop this Job/u);
@@ -6958,6 +6959,67 @@ test("Run Trigger Definition preserves its interaction while Queue Startup recov
   assert.match(accepted.body, /"state":"queued"/u);
 });
 
+test("read-only System composes Queue health and daemon-independent Startup ownership through real boundaries", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+
+  const page = await httpRequest(new URL("system", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  assert.equal(page.statusCode, 200, page.body);
+  for (const copy of [
+    "Queue response",
+    "Host configuration",
+    "storage",
+    "Startup integration",
+    "platform service",
+    "ownership",
+    "No combined red or green verdict",
+  ]) {
+    assert.match(page.body, new RegExp(copy, "iu"));
+  }
+  const systemMarkup = page.body.match(
+    /<section id="system-view"[\s\S]*?<section id="definitions-view"/u,
+  )?.[0];
+  assert.ok(systemMarkup !== undefined);
+  assert.doesNotMatch(systemMarkup, /<button/u);
+
+  const response = await httpRequest(
+    new URL("system-data", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(response.statusCode, 200, response.body);
+  const projection = JSON.parse(response.body) as {
+    readonly ok: boolean;
+    readonly queueStatus: Awaited<ReturnType<typeof requestQueueStatus>>;
+    readonly queueDiagnostic: null;
+    readonly startup: StartupStatusResult;
+    readonly startupDiagnostic: null;
+  };
+  assert.equal(projection.ok, true);
+  assert.equal(projection.queueStatus.queue.state, "ready");
+  assert.equal(projection.queueStatus.hostConfiguration.disk.health, "healthy");
+  assert.equal(projection.queueStatus.storage.health, "healthy");
+  assert.equal(projection.queueStatus.migration.health, "healthy");
+  assert.equal(projection.queueDiagnostic, null);
+  assert.equal(projection.startup.installation.state, "not_installed");
+  assert.equal(projection.startup.platformService.state, "not_observed");
+  assert.equal(projection.startup.queue.state, "available");
+  assert.equal(projection.startup.ownership.state, "foreground");
+  assert.equal(projection.startup.queue.pid, projection.queueStatus.daemon.pid);
+  assert.equal(projection.startupDiagnostic, null);
+  assert.doesNotMatch(response.body, /stdout|stderr|raw manager output/iu);
+});
+
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
   const installation = await createInstallation();
   const first = startCommand(["web"], installation.env);
@@ -7379,12 +7441,43 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(schedulesRoute.statusCode, 200);
   assert.match(schedulesRoute.body, /See what runs later/u);
 
-  for (const route of ["output", "startup"]) {
-    const rejectedRoute = await httpRequest(new URL(route, pageUrl), {
-      headers: { Cookie: cookie, Origin: pageUrl.origin },
-    });
-    assert.equal(rejectedRoute.statusCode, 404, route);
-  }
+  const systemRoute = await httpRequest(new URL("system", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(systemRoute.statusCode, 200);
+  assert.match(systemRoute.body, /Understand why OMQueue is unavailable/u);
+  assert.match(
+    systemRoute.body,
+    /Queue response, Host configuration, storage/u,
+  );
+  assert.match(systemRoute.body, /Complete System identities/u);
+  const systemMarkup = systemRoute.body.match(
+    /<section id="system-view"[\s\S]*?<section id="definitions-view"/u,
+  )?.[0];
+  assert.ok(systemMarkup !== undefined);
+  assert.doesNotMatch(systemMarkup, /<button/u);
+  const systemData = await httpRequest(new URL("system-data", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(systemData.statusCode, 200, systemData.body);
+  const systemProjection = JSON.parse(systemData.body) as {
+    readonly queueStatus: unknown;
+    readonly queueDiagnostic: { readonly code: string };
+    readonly startup: StartupStatusResult;
+  };
+  assert.equal(systemProjection.queueStatus, null);
+  assert.equal(
+    systemProjection.queueDiagnostic.code,
+    "QUEUE_DAEMON_UNAVAILABLE",
+  );
+  assert.equal(systemProjection.startup.installation.state, "not_installed");
+  assert.equal(systemProjection.startup.queue.state, "unavailable");
+  assert.equal(systemProjection.startup.ownership.state, "unavailable");
+
+  const rejectedRoute = await httpRequest(new URL("output", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(rejectedRoute.statusCode, 404);
 
   for (const response of [
     wrongHost,

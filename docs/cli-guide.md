@@ -51,8 +51,15 @@ On macOS or Linux, optional installed background operation uses the user startup
 adapter instead:
 
 ```sh
+omqueue startup status
 omqueue startup start
 ```
+
+`startup status` remains useful before the Queue responds. It independently
+reports manifest installation or drift, bounded launchd/systemd state, Queue
+availability, and exact service-versus-Queue PID ownership without changing
+service or file state. A responding foreground owner or PID disagreement is
+never presented as healthy.
 
 Configuration changes are not live-reloaded. Restart an installed daemon with
 `omqueue startup restart`; stop and rerun `omqueue daemon run` for foreground
@@ -77,11 +84,10 @@ Stopping the command removes all bootstrap and session authority immediately.
 There is no explicit port, remote-binding, or persistent-startup option.
 
 The self-contained application shell and stylesheet ship with OMQueue and use no
-CDN or external frontend. Delivered navigation contains Dashboard, Run, Jobs, Schedules, and an
+CDN or external frontend. Delivered navigation contains Dashboard, Run, Jobs, Schedules, System, and an
 explicitly Advanced Job Definitions destination. Run leads with Quick Run and
-retains Trigger Definition as an explicit Advanced lane. The accepted future
-hierarchy also includes System, but no undelivered destination, placeholder, or
-inert control is rendered.
+retains Trigger Definition as an explicit Advanced lane. No undelivered
+destination, placeholder, or inert control is rendered.
 
 The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
 acknowledged `watch` through the owner-private Queue protocol. Initial
@@ -237,6 +243,21 @@ only future Occurrences: accepted Jobs and Execution holds remain unchanged and
 require separate Job Cancellation when intended. Neither lifecycle
 administration nor Cancellation implies rollback of completed or external
 effects.
+
+Open **System** to diagnose availability without reducing the installation to
+one red or green result. Queue response, disk-versus-loaded Host-configuration
+drift, storage, migration, Startup-manifest integration, bounded platform state,
+and Queue ownership are separate plain-language dimensions with independent
+freshness and next actions. Expand the complete evidence for exact Queue owner
+and service PIDs, manifest digests, manager state, diagnostics, timestamps, and
+actions. The page has no Start, Restart, Stop, Remove, repair, or Host-configuration
+editing control.
+
+System stays available when Queue-dependent dimensions fail because Startup
+status is observed directly through the existing read-only Startup module. A
+responding Queue is correlated with the observed service PID; foreground
+ownership and PID disagreement remain explicit. Failed platform observation is
+bounded and never replaced with raw manager output or guessed current state.
 
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime

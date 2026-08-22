@@ -4,6 +4,7 @@ On macOS and Linux, install, converge, start, and verify optional background
 Queue startup with one command:
 
 ```sh
+omqueue startup status
 omqueue startup start
 omqueue startup restart
 omqueue startup remove
@@ -20,6 +21,30 @@ platform service manager:
 | -------- | ---------------------------------------------------------------- | ------------------------------ |
 | macOS    | `$HOME/Library/LaunchAgents/com.omqueue.daemon.plist`            | `gui/<uid>/com.omqueue.daemon` |
 | Linux    | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omqueue.service` | `omqueue.service`              |
+
+## Read-only Startup status
+
+`omqueue startup status [--json]` observes Startup integration without requiring
+a responding Queue. It validates that an installed manifest is an owner-private
+regular file with mode `0600`, compares its exact generated content by SHA-256,
+and reads only bounded structured launchd or systemd state. It never writes or
+replaces the manifest, invokes service control, or copies raw manager output.
+
+The result keeps four dimensions independent:
+
+- installation is `not_installed`, `installed`, or `manifest_drift`;
+- platform service is `not_observed`, `stopped`, `running`, or
+  `observation_failed` with a five-second bound;
+- Queue protocol evidence is `available` or `unavailable`, retaining exact owner
+  ID, PID, start instant, process-start evidence, diagnostics, and next action;
+- ownership is `service`, `foreground`, `mismatch`, or `unavailable`.
+
+A responding Queue is adapter-owned only when its exact daemon PID matches the
+running platform service PID. A responding Queue with no running service is
+reported as foreground-owned. Different PIDs are `mismatch`, never healthy.
+Unavailable Queue or platform evidence remains explicit rather than being
+inferred from the other dimension. Human and JSON output carry the same states,
+identities, bounded manager evidence, diagnostics, and next actions.
 
 Both manifests directly run the current absolute Node.js executable with the
 current absolute OMQueue CLI entry point and the fixed arguments `daemon run
@@ -153,6 +178,10 @@ prior manifest and identifies a complete generated temporary file when one was
 written. Platform command execution and captured output are bounded; the regular
 test suite uses controlled platform-service boundaries and does not require a
 live launchd or systemd user manager.
+
+The opt-in `OMQUEUE_REAL_PLATFORM_SMOKE=1` test performs only this read-only
+observation against the current user's real platform manager while every normal
+test uses controlled services and temporary XDG roots.
 
 These commands do not automatically restart after Host configuration writes,
 watch configuration, repair drift without an explicit operator command, or
