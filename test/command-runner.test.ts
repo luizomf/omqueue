@@ -568,7 +568,10 @@ test("the Command Runner supervises no-output success and ordinary failure throu
       exitSignal: null,
     });
     assert.equal(inspection.attempts[0]?.result, null);
-    assert.equal(JSON.stringify(inspection).includes(installation.root), false);
+    assert.equal(
+      JSON.stringify(inspection).includes(installation.databasePath),
+      false,
+    );
   }
 
   const events = (await requestQueueEventCatchUp(installation.env, 200)).events;
