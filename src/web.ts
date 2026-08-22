@@ -14,6 +14,7 @@ import {
 import {
   openQueueEventWatch,
   requestQueueEventCatchUp,
+  requestQueueJobCancel,
   requestQueueJobInspect,
   requestQueueJobList,
   requestQueueStatus,
@@ -35,6 +36,10 @@ const CONSOLE_ID_BYTES = 16;
 const WATCH_RECONNECT_MS = 500;
 const DEFAULT_WEB_JOB_LIMIT = 25;
 const MAX_WEB_JOB_LIMIT = 100;
+const MAX_CANCELLATION_INTENT_BYTES = 4 * 1024;
+const MAX_CANCELLATION_INTERACTIONS = 1_024;
+const INTERACTION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const PUBLIC_JOB_STATES = new Set<JobState>([
   "queued",
   "running",
@@ -213,7 +218,17 @@ p { max-width: 68ch; }
 }
 .button:hover { background: #30415f; }
 .button--quiet { background: transparent; }
+.button--danger { border-color: #ff7b72; background: #7f2d35; }
+.button--danger:hover { background: #993942; }
 .button:disabled { cursor: not-allowed; opacity: 0.55; }
+.cancel-action { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
+.cancel-action p { margin: 0.35rem 0; }
+.cancel-dialog { width: min(34rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
+.cancel-dialog::backdrop { background: rgb(3 7 18 / 78%); }
+.cancel-dialog__body { padding: 1.25rem; }
+.cancel-dialog__body h2 { margin-top: 0; }
+.cancel-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
+.cancel-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
 .jobs-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
 .job-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(7rem, 0.7fr));
@@ -724,7 +739,56 @@ const BROWSER_SCRIPT = `(() => {
     return card;
   }
   let inspectionRequestSequence = 0;
+  let selectedInspection;
+  let pendingCancellationIntent;
+  let cancellationEvidence;
+  function cancellationEligible(state) {
+    return state === "queued" || state === "retry_wait" || state === "running";
+  }
+  function renderInspection(body) {
+    const inspection = body.inspection;
+    const job = inspection.job;
+    selectedInspection = inspection;
+    byId("job-detail-title").textContent = job.label === undefined ? "(unnamed)" : job.label;
+    byId("job-detail-summary").textContent = job.state.replace("_", " ") + " · " + relativeAge(job.createdAt);
+    byId("job-detail-action").textContent = jobAction(job, inspection);
+    const snapshot = byId("job-snapshot");
+    const definitionSnapshot = document.createElement("pre");
+    definitionSnapshot.className = "technical-evidence";
+    definitionSnapshot.textContent = JSON.stringify(inspection.snapshot.definition, null, 2);
+    const triggerInput = document.createElement("pre");
+    triggerInput.className = "technical-evidence";
+    triggerInput.textContent = JSON.stringify(inspection.snapshot.triggerInput, null, 2);
+    snapshot.replaceChildren(copyable("Job identity", job.jobId), copyable("Definition identity", job.definitionId), copyable("Definition revision", job.definitionRevision), copyable("Definition snapshot SHA-256", job.definitionSnapshotSha256), copyable("Trigger input bytes", job.triggerInputBytes), copyable("Trigger input SHA-256", job.triggerInputSha256), copyable("Created", job.createdAt), copyable("Queued", job.queuedAt), copyable("Captured Definition", "Escaped JSON follows"), definitionSnapshot, copyable("Canonical Trigger input", "Escaped JSON follows"), triggerInput);
+    const attempts = byId("attempt-history");
+    attempts.replaceChildren(...inspection.attempts.map(attemptCard));
+    byId("no-attempts").hidden = inspection.attempts.length !== 0;
+    byId("job-detail-evidence").textContent = JSON.stringify(body, null, 2);
+    setTime("job-detail-observed-at", body.observedAt);
+    const selectedRow = [...document.querySelectorAll(".job-row[data-job-id]")].find((row) => row.dataset.jobId === job.jobId);
+    if (selectedRow) {
+      const state = selectedRow.querySelector(".job-state");
+      if (state) {
+        state.dataset.state = job.state;
+        state.textContent = job.state.replace("_", " ");
+      }
+      const cells = selectedRow.querySelectorAll(".job-cell");
+      const latestAttempt = inspection.attempts.at(-1);
+      if (cells[1]) cells[1].textContent = latestAttempt && latestAttempt.outcome
+        ? latestAttempt.outcome.code
+        : latestAttempt ? "Attempt " + latestAttempt.state : "No Attempt yet";
+      if (cells[2]) cells[2].textContent = jobAction(job, inspection);
+    }
+    const eligible = cancellationEligible(job.state);
+    byId("cancel-action").hidden = !eligible;
+    byId("cancel-open").hidden = !eligible;
+    byId("cancel-open").textContent = pendingCancellationIntent && pendingCancellationIntent.jobId === job.jobId
+      ? "Retry Cancellation"
+      : "Cancel Job";
+  }
   async function loadJob(jobId, button) {
+    const preserveCancellationEvidence = selectedInspection?.job.jobId === jobId &&
+      (cancellationEvidence !== undefined || pendingCancellationIntent?.jobId === jobId);
     const requestSequence = ++inspectionRequestSequence;
     outputSource?.close();
     outputSource = undefined;
@@ -745,25 +809,13 @@ const BROWSER_SCRIPT = `(() => {
     try {
       const body = await fetchJson("job-data?jobId=" + encodeURIComponent(jobId));
       if (requestSequence !== inspectionRequestSequence) return;
-      const inspection = body.inspection;
-      const job = inspection.job;
-      byId("job-detail-title").textContent = job.label === undefined ? "(unnamed)" : job.label;
-      byId("job-detail-summary").textContent = job.state.replace("_", " ") + " · " + relativeAge(job.createdAt);
-      byId("job-detail-action").textContent = jobAction(job, inspection);
-      const snapshot = byId("job-snapshot");
-      const definitionSnapshot = document.createElement("pre");
-      definitionSnapshot.className = "technical-evidence";
-      definitionSnapshot.textContent = JSON.stringify(inspection.snapshot.definition, null, 2);
-      const triggerInput = document.createElement("pre");
-      triggerInput.className = "technical-evidence";
-      triggerInput.textContent = JSON.stringify(inspection.snapshot.triggerInput, null, 2);
-      snapshot.replaceChildren(copyable("Job identity", job.jobId), copyable("Definition identity", job.definitionId), copyable("Definition revision", job.definitionRevision), copyable("Definition snapshot SHA-256", job.definitionSnapshotSha256), copyable("Trigger input bytes", job.triggerInputBytes), copyable("Trigger input SHA-256", job.triggerInputSha256), copyable("Created", job.createdAt), copyable("Queued", job.queuedAt), copyable("Captured Definition", "Escaped JSON follows"), definitionSnapshot, copyable("Canonical Trigger input", "Escaped JSON follows"), triggerInput);
-      const attempts = byId("attempt-history");
-      attempts.replaceChildren(...inspection.attempts.map(attemptCard));
-      byId("no-attempts").hidden = inspection.attempts.length !== 0;
-      byId("job-detail-evidence").textContent = JSON.stringify(body, null, 2);
-      setTime("job-detail-observed-at", body.observedAt);
-      resetOutput(job.jobId);
+      renderInspection(body);
+      resetOutput(body.inspection.job.jobId);
+      if (!preserveCancellationEvidence) {
+        cancellationEvidence = undefined;
+        byId("cancel-result").hidden = true;
+        byId("cancel-evidence").textContent = "No Cancellation requested from this selected Job view.";
+      }
       detail.removeAttribute("aria-busy");
       detail.focus();
     } catch (error) {
@@ -773,6 +825,92 @@ const BROWSER_SCRIPT = `(() => {
       byId("job-detail-action").textContent = error.diagnostic ? error.diagnostic.nextAction : "Reload the Jobs page.";
       byId("job-detail-evidence").textContent = JSON.stringify(error, null, 2);
       detail.removeAttribute("aria-busy");
+    }
+  }
+  function openCancellation() {
+    if (!selectedInspection || !cancellationEligible(selectedInspection.job.state)) return;
+    const job = selectedInspection.job;
+    if (!pendingCancellationIntent || pendingCancellationIntent.jobId !== job.jobId) {
+      pendingCancellationIntent = { interactionId: crypto.randomUUID(), jobId: job.jobId };
+    }
+    byId("cancel-job-identity").textContent = job.jobId;
+    byId("cancel-behavior").textContent = job.state === "running"
+      ? "This Job is active. OMQueue records the request, asks the Attempt supervisor to terminate its controlled process tree gracefully, forces termination after the configured grace period when needed, and reports Cancellation only after termination is confirmed."
+      : "This Job is waiting. OMQueue cancels it immediately and prevents a new Attempt from starting.";
+    byId("cancel-dialog").showModal();
+  }
+  async function refreshCancellation(jobId) {
+    while (selectedInspection && selectedInspection.job.jobId === jobId && selectedInspection.job.state === "cancel_requested") {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        const body = await fetchJson("job-data?jobId=" + encodeURIComponent(jobId));
+        if (!selectedInspection || selectedInspection.job.jobId !== jobId) return;
+        renderInspection(body);
+        if (body.inspection.job.state !== "cancel_requested") {
+          byId("cancel-result").dataset.tone = body.inspection.job.state === "cancelled" ? "success" : "warning";
+          byId("cancel-result").textContent = body.inspection.job.state === "cancelled"
+            ? "Cancellation was confirmed. Exact terminal evidence is refreshed below."
+            : "The Cancellation race resolved as " + body.inspection.job.state.replace("_", " ") + ". Exact Queue evidence is refreshed below.";
+          cancellationEvidence = {
+            ...cancellationEvidence,
+            terminalRefresh: { observedAt: body.observedAt, inspection: body.inspection }
+          };
+          byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
+          pendingCancellationIntent = undefined;
+          return;
+        }
+      } catch (error) {
+        byId("cancel-result").dataset.tone = "danger";
+        byId("cancel-result").textContent = "Cancellation was accepted, but terminal evidence could not be refreshed. " + (error.diagnostic ? error.diagnostic.nextAction : "Inspect the selected Job again.");
+        cancellationEvidence = { ...cancellationEvidence, terminalRefreshError: error };
+        byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
+        return;
+      }
+    }
+  }
+  async function submitCancellation() {
+    if (!pendingCancellationIntent) return;
+    const intent = pendingCancellationIntent;
+    byId("cancel-confirm").disabled = true;
+    byId("cancel-confirm").textContent = "Requesting Cancellation…";
+    try {
+      const response = await fetch("job-cancel", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(intent)
+      });
+      const body = await response.json();
+      byId("cancel-dialog").close();
+      byId("cancel-result").hidden = false;
+      byId("cancel-result").dataset.tone = body.ok ? "success" : "danger";
+      byId("cancel-result").textContent = body.ok
+        ? body.cancellation.changed
+          ? "Cancellation was accepted. Refreshed durable Job evidence is shown below."
+          : "The same Cancellation was already accepted. Refreshed durable Job evidence is shown below."
+        : body.diagnostic.message + " " + body.diagnostic.nextAction;
+      cancellationEvidence = body;
+      byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
+      if (body.inspection) renderInspection({ observedAt: body.observedAt, inspection: body.inspection });
+      if (body.ok && body.inspection.job.state === "cancel_requested") {
+        void refreshCancellation(body.inspection.job.jobId);
+      } else if (body.ok || (body.inspection && !cancellationEligible(body.inspection.job.state))) {
+        pendingCancellationIntent = undefined;
+      } else {
+        byId("cancel-open").textContent = "Retry Cancellation";
+      }
+      byId("cancel-result").focus();
+    } catch (error) {
+      byId("cancel-dialog").close();
+      byId("cancel-result").hidden = false;
+      byId("cancel-result").dataset.tone = "danger";
+      byId("cancel-result").textContent = "The Cancellation response was lost. No rollback is assumed. Inspect current evidence, then retry this same Cancellation intent.";
+      cancellationEvidence = { state: "transport_lost", interactionId: intent.interactionId, jobId: intent.jobId };
+      byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
+      byId("cancel-open").textContent = "Retry Cancellation";
+      byId("cancel-result").focus();
+    } finally {
+      byId("cancel-confirm").disabled = false;
+      byId("cancel-confirm").textContent = "Request Cancellation";
     }
   }
   let listCursor;
@@ -853,6 +991,8 @@ const BROWSER_SCRIPT = `(() => {
     byId("jobs-restart").addEventListener("click", () => void loadJobs());
     byId("output-start").addEventListener("click", startOutput);
     byId("output-stop").addEventListener("click", stopOutput);
+    byId("cancel-open").addEventListener("click", openCancellation);
+    byId("cancel-confirm").addEventListener("click", () => void submitCancellation());
     void loadJobs();
   }
 })();
@@ -861,6 +1001,38 @@ const BROWSER_SCRIPT = `(() => {
 interface WebAuthority {
   bootstrap: string | undefined;
   session: string | undefined;
+}
+
+class CancellationInteractions {
+  readonly #jobs = new Map<string, string>();
+
+  bind(interactionId: string, jobId: string): void {
+    const existingJobId = this.#jobs.get(interactionId);
+    if (existingJobId !== undefined) {
+      if (existingJobId !== jobId) {
+        throw new QueueDiagnosticError({
+          code: "WEB_CANCELLATION_INTENT_CONFLICT",
+          message:
+            "Cancellation interaction identity is already bound to another Job.",
+          evidence: { interactionId, jobId, boundJobId: existingJobId },
+          nextAction:
+            "Retry the original Job with this interaction identity, or start a new confirmed Cancellation with a new interaction identity.",
+        });
+      }
+      return;
+    }
+    if (this.#jobs.size >= MAX_CANCELLATION_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_CANCELLATION_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Cancellation interaction.",
+        evidence: { maximum: MAX_CANCELLATION_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another Cancellation.",
+      });
+    }
+    this.#jobs.set(interactionId, jobId);
+  }
 }
 
 export interface LocalWebConsoleReady {
@@ -1456,6 +1628,24 @@ function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
         <article id="job-detail" class="panel job-detail" tabindex="-1" hidden aria-labelledby="job-detail-title">
           <header class="detail-heading"><div><p class="eyebrow">Selected Job</p><h2 id="job-detail-title">Select a Job</h2><p id="job-detail-summary"></p></div><p class="freshness">Observed <time id="job-detail-observed-at">No observation available</time></p></header>
           <p class="next-action"><strong>Next:</strong> <span id="job-detail-action">Select one stable Job identity.</span></p>
+          <section id="cancel-action" class="cancel-action" hidden aria-labelledby="cancel-action-heading">
+            <h3 id="cancel-action-heading">Stop this Job</h3>
+            <p>Cancellation is available only while this Job is waiting or active. Waiting work stops immediately; active work requires confirmed process-tree termination.</p>
+            <p><strong>Cancellation does not roll back completed, filesystem, network, remote, escaped, or other external effects.</strong></p>
+            <button id="cancel-open" class="button button--danger" type="button" hidden>Cancel Job</button>
+          </section>
+          <p id="cancel-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <details class="evidence"><summary>Cancellation intent, diagnostic, and refreshed evidence</summary><div class="evidence__body"><p>Complete interaction and stable Job identities, exact Queue diagnostics, timestamps, and refreshed inspection remain copyable here.</p><pre id="cancel-evidence" class="technical-evidence" tabindex="0">No Cancellation requested from this selected Job view.</pre></div></details>
+          <dialog id="cancel-dialog" class="cancel-dialog" aria-labelledby="cancel-dialog-title">
+            <div class="cancel-dialog__body">
+              <p class="eyebrow">Guarded Job action</p>
+              <h2 id="cancel-dialog-title">Cancel this Job?</h2>
+              <p id="cancel-behavior"></p>
+              <p class="cancel-warning"><strong>This does not roll back completed or external effects.</strong> Filesystem, network, remote, escaped, and other effects may remain.</p>
+              <p>Complete Job identity: <code id="cancel-job-identity" class="copyable"></code></p>
+              <div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep Job</button></form><button id="cancel-confirm" class="button button--danger" type="button">Request Cancellation</button></div>
+            </div>
+          </dialog>
           <h3>Immutable snapshot</h3><div id="job-snapshot" class="detail-grid"></div>
           <h3 class="section-heading">Attempt history</h3><p id="no-attempts" class="empty-state" hidden>No Attempts have been persisted for this Job.</p><div id="attempt-history" class="attempt-list"></div>
           <section id="output-observer" class="detail-card output-observer" data-state="idle" aria-labelledby="output-state">
@@ -1797,11 +1987,148 @@ function sendJobDiagnostic(
   );
 }
 
+async function readBoundedJson(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_CANCELLATION_INTENT_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_CANCELLATION_INTENT_INVALID",
+        message: "Cancellation intent exceeds the browser request limit.",
+        evidence: { maximumBytes: MAX_CANCELLATION_INTENT_BYTES },
+        nextAction:
+          "Select the Job again and submit one ordinary confirmed Cancellation.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_CANCELLATION_INTENT_INVALID",
+      message: "Cancellation intent is not valid JSON.",
+      evidence: {},
+      nextAction:
+        "Select the Job again and submit one ordinary confirmed Cancellation.",
+    });
+  }
+}
+
+function parseCancellationIntent(value: unknown): {
+  readonly interactionId: string;
+  readonly jobId: string;
+} {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_CANCELLATION_INTENT_INVALID",
+      message: "Cancellation intent must be one structured object.",
+      evidence: {},
+      nextAction:
+        "Select the Job again and submit one ordinary confirmed Cancellation.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  if (
+    fields.length !== 2 ||
+    fields[0] !== "interactionId" ||
+    fields[1] !== "jobId" ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    typeof record.jobId !== "string" ||
+    record.jobId.length === 0
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_CANCELLATION_INTENT_INVALID",
+      message: "Cancellation intent has an invalid or unknown field.",
+      evidence: { fields: fields.join(",") },
+      nextAction:
+        "Select the Job again and submit one ordinary confirmed Cancellation.",
+    });
+  }
+  return { interactionId: record.interactionId, jobId: record.jobId };
+}
+
+async function handleCancellationIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: CancellationInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: { readonly interactionId: string; readonly jobId: string };
+  try {
+    intent = parseCancellationIntent(await readBoundedJson(request));
+    interactions.bind(intent.interactionId, intent.jobId);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    const cancellation = await requestQueueJobCancel(env, intent.jobId);
+    const inspection = await requestQueueJobInspect(env, intent.jobId);
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        cancellation,
+        inspection,
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    let inspection: JobInspection | undefined;
+    if (diagnostic.code !== "QUEUE_DAEMON_UNAVAILABLE") {
+      inspection = await requestQueueJobInspect(env, intent.jobId).catch(
+        () => undefined,
+      );
+    }
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+        ? 503
+        : diagnostic.code === "JOB_NOT_FOUND"
+          ? 404
+          : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        diagnostic,
+        ...(inspection === undefined ? {} : { inspection }),
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
 function createRequestHandler(
   expectedHost: string,
   origin: string,
   basePath: string,
   authority: WebAuthority,
+  interactions: CancellationInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -1814,21 +2141,11 @@ function createRequestHandler(
   const jobsDataPath = `${basePath}/jobs-data`;
   const jobDataPath = `${basePath}/job-data`;
   const outputEventsPath = `${basePath}/output-events`;
+  const jobCancelPath = `${basePath}/job-cancel`;
 
   return async (request, response) => {
     if (!requestBoundaryAccepted(request, expectedHost, origin)) {
       send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
-      return;
-    }
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      send(
-        request,
-        response,
-        405,
-        "Method not allowed.\n",
-        "text/plain; charset=utf-8",
-        { Allow: "GET, HEAD" },
-      );
       return;
     }
 
@@ -1868,6 +2185,39 @@ function createRequestHandler(
         return;
       }
       send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+      return;
+    }
+
+    if (target.pathname === jobCancelPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleCancellationIntent(
+        request,
+        response,
+        origin,
+        env,
+        interactions,
+      );
+      return;
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      send(
+        request,
+        response,
+        405,
+        "Method not allowed.\n",
+        "text/plain; charset=utf-8",
+        { Allow: "GET, HEAD" },
+      );
       return;
     }
 
@@ -2066,6 +2416,7 @@ export async function runLocalWebConsole(
     session: undefined,
   };
   const observer = new DashboardObserver(options.env);
+  const interactions = new CancellationInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -2082,6 +2433,7 @@ export async function runLocalWebConsole(
       origin,
       basePath,
       authority,
+      interactions,
       observer,
       options.env,
     );
