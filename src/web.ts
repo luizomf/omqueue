@@ -1200,8 +1200,10 @@ const BROWSER_SCRIPT = `(() => {
   }
   function renderTriggerDiagnostic(result, requestedCursor) {
     clearTriggerDiagnostic();
-    if (pendingTriggerIntent) pendingTriggerIntent.pages.set(requestedCursor || "first", result);
-    const pages = pendingTriggerIntent ? [...pendingTriggerIntent.pages.values()] : [result];
+    if (pendingTriggerIntent && result.diagnostic?.validation) {
+      pendingTriggerIntent.pages.set(requestedCursor || "first", result);
+    }
+    const pages = pendingTriggerIntent ? [...pendingTriggerIntent.pages.values()] : [];
     const findings = pages.flatMap((page) => page.diagnostic?.validation?.findings || []);
     const diagnostic = result.diagnostic || {
       code: "WEB_TRIGGER_RESPONSE_INVALID",
@@ -1209,13 +1211,14 @@ const BROWSER_SCRIPT = `(() => {
       evidence: {},
       nextAction: "Retry the same preserved Trigger interaction."
     };
+    const currentFindings = diagnostic.validation?.findings || [];
     const labelFailure = diagnostic.evidence?.path === "/label";
     const inputFailure = !labelFailure;
     if (inputFailure) {
       byId("trigger-input").setAttribute("aria-invalid", "true");
       byId("trigger-input").setAttribute("aria-errormessage", "trigger-input-error");
       byId("trigger-input-error").hidden = false;
-      const paths = findings.map((finding) => String(finding.evidence?.path || "/"));
+      const paths = currentFindings.map((finding) => String(finding.evidence?.path || "/"));
       byId("trigger-input-error").textContent = paths.length
         ? "Rejected paths: " + paths.join(", ")
         : String(diagnostic.evidence?.path || "/") + ": " + diagnostic.message;
@@ -1226,7 +1229,7 @@ const BROWSER_SCRIPT = `(() => {
       byId("trigger-label-error").textContent = "/label: " + diagnostic.message + " " + diagnostic.nextAction;
     }
     byId("trigger-findings").replaceChildren(...findings.map(triggerFindingRow));
-    byId("trigger-evidence").textContent = JSON.stringify({ current: result, pages }, null, 2);
+    byId("trigger-evidence").textContent = JSON.stringify({ current: result, validationPages: pages }, null, 2);
     const cursor = diagnostic.validation?.nextCursor;
     byId("trigger-next").hidden = !cursor;
     byId("trigger-next").disabled = !cursor;
@@ -2159,7 +2162,7 @@ class RecoveryInteractions {
 interface TriggerIntent {
   readonly interactionId: string;
   readonly definitionId: string;
-  readonly input: unknown;
+  readonly inputDocument: string;
   readonly label?: string;
   readonly cursor?: string;
 }
@@ -2167,7 +2170,7 @@ interface TriggerIntent {
 interface TriggerInteraction {
   readonly definitionId: string;
   readonly requestHash: string;
-  readonly inputSha256: string;
+  readonly inputDocumentSha256: string;
   readonly labelSha256: string;
   job?: DurableJob;
 }
@@ -2176,14 +2179,13 @@ class TriggerInteractions {
   readonly #interactions = new Map<string, TriggerInteraction>();
 
   bind(intent: TriggerIntent): TriggerInteraction {
-    const canonicalInput = canonicalJson(intent.input);
-    const inputSha256 = hashUtf8(canonicalInput);
+    const inputDocumentSha256 = hashUtf8(intent.inputDocument);
     const labelSha256 =
       intent.label === undefined ? "absent" : hashUtf8(intent.label);
     const requestHash = hashUtf8(
       canonicalJson({
         definitionId: intent.definitionId,
-        inputSha256,
+        inputDocumentSha256,
         labelSha256,
       }),
     );
@@ -2200,8 +2202,8 @@ class TriggerInteractions {
           evidence: {
             requestedDefinitionId: intent.definitionId,
             originalDefinitionId: existing.definitionId,
-            requestedInputSha256: inputSha256,
-            originalInputSha256: existing.inputSha256,
+            requestedInputDocumentSha256: inputDocumentSha256,
+            originalInputDocumentSha256: existing.inputDocumentSha256,
             requestedLabelSha256: labelSha256,
             originalLabelSha256: existing.labelSha256,
             ...(existing.job === undefined
@@ -2227,7 +2229,7 @@ class TriggerInteractions {
     const interaction = {
       definitionId: intent.definitionId,
       requestHash,
-      inputSha256,
+      inputDocumentSha256,
       labelSha256,
     };
     this.#interactions.set(intent.interactionId, interaction);
@@ -4086,11 +4088,10 @@ async function readTriggerIntent(
         "Submit only one interaction identity, stable enabled Definition identity, exact JSON input document, optional Label, and optional Queue-issued validation cursor.",
     });
   }
-  const input = parseTriggerInputDocument(record.inputDocument);
   return {
     interactionId: record.interactionId,
     definitionId: record.definitionId,
-    input,
+    inputDocument: record.inputDocument,
     ...(record.label === undefined ? {} : { label: record.label as string }),
     ...(record.cursor === undefined ? {} : { cursor: record.cursor as string }),
   };
@@ -4123,11 +4124,12 @@ async function handleTriggerIntent(
   }
 
   try {
+    const input = parseTriggerInputDocument(intent.inputDocument);
     const job = await requestQueueTrigger(
       env,
       intent.definitionId,
       intent.interactionId,
-      intent.input,
+      input,
       TRIGGER_DIAGNOSTIC_LIMIT,
       intent.cursor,
       intent.label,

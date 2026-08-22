@@ -428,8 +428,8 @@ waiting for execution.
   enabled stable Definition identities through bounded canonical Definition
   pages, accept one exact JSON input document and optional exact Label, and
   compose only the production manual `trigger` operation. Bind one browser
-  interaction identity to its first complete Definition, canonical input, and
-  Label request before Queue contact; retain it across exact retries and
+  interaction identity to its first complete Definition, exact JSON document,
+  and Label request before Queue contact; retain it across exact retries and
   validation continuation, reject changed replay as `IDEMPOTENCY_CONFLICT`, and
   require an explicit new interaction for deliberate new work. Preserve editor
   text after every rejection, render every bounded validation path beside the

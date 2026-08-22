@@ -351,7 +351,7 @@ this lane. There is no shell field or arbitrary Queue-protocol forwarding.
 
 One deliberate browser submission creates one random interaction identity. The
 gateway binds that identity, before Queue contact, to the first complete stable
-Definition identity, canonical input, and exact Label absence or value. It uses
+Definition identity, exact JSON document text, and exact Label absence or value. It uses
 the same identity as the production Trigger Idempotency key for every exact
 transport retry and every Queue-issued validation continuation. Exact replay
 therefore returns the original Job even after a later Definition revision. A

@@ -209,6 +209,7 @@ ${marker}`,
 interface TriggerBrowserTestApi {
   submitTrigger(cursor?: string): Promise<void>;
   startNewTrigger(): void;
+  loadRunDefinitions(cursor?: string): Promise<void>;
   pendingIntent():
     | {
         readonly interactionId: string;
@@ -232,6 +233,7 @@ function triggerBrowserFixture(scriptBody: string): {
     `  globalThis.triggerBrowserTest = {
     submitTrigger,
     startNewTrigger,
+    loadRunDefinitions,
     pendingIntent() { return pendingTriggerIntent; }
   };
   return;
@@ -259,8 +261,8 @@ ${marker}`,
     crypto: {
       randomUUID: () => "ca000000-0000-4000-8000-000000000001",
     },
-    fetch: async (path: string, options: { readonly body: string }) => {
-      requests.push({ path, body: options.body });
+    fetch: async (path: string, options?: { readonly body?: string }) => {
+      requests.push({ path, body: options?.body ?? "" });
       const body = await fetchHandler();
       return {
         ok: body.ok === true,
@@ -283,6 +285,12 @@ ${marker}`,
     "trigger-evidence",
     "trigger-input-error",
     "trigger-label-error",
+    "trigger-definition-loading",
+    "trigger-definition-error",
+    "trigger-definition-empty",
+    "trigger-definitions-next",
+    "trigger-definition-evidence",
+    "run-definitions-observed-at",
   ]) {
     element(id);
   }
@@ -4787,6 +4795,10 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
     installation.env,
     definitionDocument("disabled Trigger Definition"),
   );
+  await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("another disabled Trigger Definition"),
+  );
 
   const page = await httpRequest(new URL("run", authorized.pageUrl), {
     headers: authorized.headers,
@@ -4889,10 +4901,72 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
     ).interactionId,
     browserInteraction,
   );
+  assert.equal(browserElement("trigger-findings").children.length, 2);
+  assert.match(browserElement("trigger-evidence").textContent, /\/first/u);
+  assert.match(
+    browserElement("trigger-evidence").textContent,
+    /IDEMPOTENCY_CONFLICT/u,
+  );
+
   browser.api.startNewTrigger();
   assert.equal(browser.api.pendingIntent(), undefined);
   assert.equal(browserElement("trigger-input").value, '{"changed":true}');
   assert.equal(browserElement("trigger-label").value, " Exact Label ");
+  browser.setFetch(async () => ({
+    ok: true,
+    interactionId: "ca000000-0000-4000-8000-000000000001",
+    job: {
+      jobId: "browser-success-job",
+      state: "queued",
+      definitionRevision: 1,
+    },
+  }));
+  await browser.api.submitTrigger();
+  assert.match(
+    browserElement("trigger-result").textContent,
+    /browser-success-job.*queued.*did not wait/iu,
+  );
+  assert.equal(browserElement("trigger-result").dataset.tone, "success");
+  assert.match(
+    browserElement("trigger-evidence").textContent,
+    /browser-success-job/u,
+  );
+
+  browser.setFetch(async () => ({
+    ok: false,
+    diagnostic: {
+      code: "QUEUE_DAEMON_UNAVAILABLE",
+      message: "Queue is unavailable.",
+      evidence: {},
+      nextAction: "Start the Queue.",
+    },
+  }));
+  await browser.api.loadRunDefinitions();
+  assert.equal(browserElement("trigger-definition-error").hidden, false);
+  assert.match(
+    browserElement("trigger-definition-error").textContent,
+    /Queue is unavailable.*Start the Queue/u,
+  );
+  assert.equal(browserElement("trigger-definition").disabled, true);
+  assert.match(
+    browserElement("trigger-definition-evidence").textContent,
+    /QUEUE_DAEMON_UNAVAILABLE/u,
+  );
+
+  browser.setFetch(async () => ({
+    ok: true,
+    observedAt: "2026-08-22T18:00:00.000Z",
+    page: {
+      definitions: [],
+      hasMore: true,
+      nextCursor: "next-enabled-page",
+      nextAction: "Continue canonical Definition discovery.",
+    },
+  }));
+  await browser.api.loadRunDefinitions();
+  assert.equal(browserElement("trigger-definition-empty").hidden, false);
+  assert.equal(browserElement("trigger-definitions-next").disabled, false);
+  assert.equal(browserElement("trigger-definition-loading").hidden, true);
 
   const choices = await httpRequest(
     new URL("run-definitions-data?limit=25", authorized.pageUrl),
@@ -4921,6 +4995,36 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
     ),
     false,
   );
+
+  let discoveryCursor: string | undefined;
+  let foundEmptyContinuablePage = false;
+  for (let pageNumber = 0; pageNumber < 3; pageNumber += 1) {
+    const target = new URL("run-definitions-data?limit=1", authorized.pageUrl);
+    if (discoveryCursor !== undefined) {
+      target.searchParams.set("cursor", discoveryCursor);
+    }
+    const discoveryPage = await httpRequest(target, {
+      headers: authorized.headers,
+    });
+    assert.equal(discoveryPage.statusCode, 200, discoveryPage.body);
+    const discoveryBody = JSON.parse(discoveryPage.body) as {
+      readonly page: {
+        readonly definitions: readonly unknown[];
+        readonly hasMore: boolean;
+        readonly nextCursor?: string;
+      };
+    };
+    if (
+      discoveryBody.page.definitions.length === 0 &&
+      discoveryBody.page.hasMore
+    ) {
+      foundEmptyContinuablePage = true;
+      assert.ok(discoveryBody.page.nextCursor !== undefined);
+      break;
+    }
+    discoveryCursor = discoveryBody.page.nextCursor;
+  }
+  assert.equal(foundEmptyContinuablePage, true);
 
   const triggerUrl = new URL("trigger-definition", authorized.pageUrl);
   const trigger = async (
@@ -5004,6 +5108,14 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   );
   assert.equal(changedLabel.statusCode, 409, changedLabel.body);
   assert.match(changedLabel.body, /IDEMPOTENCY_CONFLICT/u);
+  const changedDefinition = await trigger(
+    interaction,
+    disabled.definitionId,
+    exactSource,
+    exactLabel,
+  );
+  assert.equal(changedDefinition.statusCode, 409, changedDefinition.body);
+  assert.match(changedDefinition.body, /IDEMPOTENCY_CONFLICT/u);
 
   const validationInteraction = "b0000000-0000-4000-8000-000000000002";
   const invalidSource = '{\n  "operator": "input stays here"\n}';
@@ -5077,13 +5189,26 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.equal(oversized.statusCode, 409, oversized.body);
   assert.match(oversized.body, /TRIGGER_INPUT_TOO_LARGE/u);
 
+  const malformedInteraction = "b0000000-0000-4000-8000-000000000004";
   const duplicateFields = await trigger(
-    "b0000000-0000-4000-8000-000000000004",
+    malformedInteraction,
     enabled.definitionId,
     '{"same":1,"same":2}',
   );
   assert.equal(duplicateFields.statusCode, 400, duplicateFields.body);
   assert.match(duplicateFields.body, /TRIGGER_INPUT_MALFORMED/u);
+  assert.match(duplicateFields.body, new RegExp(malformedInteraction, "u"));
+  const changedMalformedReplay = await trigger(
+    malformedInteraction,
+    enabled.definitionId,
+    exactSource,
+  );
+  assert.equal(
+    changedMalformedReplay.statusCode,
+    409,
+    changedMalformedReplay.body,
+  );
+  assert.match(changedMalformedReplay.body, /IDEMPOTENCY_CONFLICT/u);
 
   const invalidLabel = await trigger(
     "b0000000-0000-4000-8000-000000000008",
@@ -5207,6 +5332,29 @@ test("Run Trigger Definition preserves its interaction while Queue Startup recov
   );
   assert.equal(replay.statusCode, 503, replay.body);
   assert.match(replay.body, /QUEUE_RECOVERING/u);
+
+  releaseRecovery();
+  const readyDeadline = Date.now() + 5_000;
+  while (Date.now() < readyDeadline) {
+    const status = await requestQueueStatus(installation.env);
+    if (status.queue.state === "ready") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    (await requestQueueStatus(installation.env)).queue.state,
+    "ready",
+  );
+  const accepted = await httpRequest(
+    new URL("trigger-definition", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body,
+    },
+  );
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.match(accepted.body, new RegExp(interactionId, "u"));
+  assert.match(accepted.body, /"state":"queued"/u);
 });
 
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
