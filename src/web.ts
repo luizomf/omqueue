@@ -83,6 +83,7 @@ import {
   submitQuickRunSubmission,
   type QuickRunIntent,
 } from "./quick-run.js";
+import { observeStartupStatus, type StartupStatusResult } from "./startup.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
@@ -462,13 +463,16 @@ const BROWSER_SCRIPT = `(() => {
   const schedulesView = byId("schedules-view");
   const definitionsView = byId("definitions-view");
   const runView = byId("run-view");
+  const systemView = byId("system-view");
   const currentRoute = location.pathname.endsWith("/jobs")
     ? "jobs"
     : location.pathname.endsWith("/schedules")
       ? "schedules"
       : location.pathname.endsWith("/run")
         ? "run"
-        : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
+        : location.pathname.endsWith("/system")
+          ? "system"
+          : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
 
   function setText(id, value) { byId(id).textContent = value; }
   function timeText(value) { return value || "No observation available"; }
@@ -2739,10 +2743,97 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
 
+  function systemCard(heading, state, detail, toneValue, nextAction, observedAt) {
+    const section = document.createElement("section");
+    section.className = "panel";
+    section.dataset.tone = toneValue;
+    const title = document.createElement("h3");
+    title.textContent = heading;
+    const value = document.createElement("p");
+    value.className = "metric state-word";
+    value.dataset.tone = toneValue;
+    value.textContent = state;
+    const description = document.createElement("p");
+    description.className = "metric-detail";
+    description.textContent = detail;
+    const action = document.createElement("p");
+    action.className = "dimension-action";
+    action.textContent = "Next: " + nextAction;
+    const freshness = document.createElement("p");
+    freshness.className = "dimension-freshness";
+    freshness.textContent = "Observed " + observedAt;
+    section.append(title, value, description, action, freshness);
+    return section;
+  }
+  function queueDimensionCard(projection, name, dimension, detail) {
+    if (!dimension) return systemCard(name, "Unavailable", "A responding Queue is required for this dimension.", "danger",
+      projection.queueDiagnostic ? projection.queueDiagnostic.nextAction : "Start the Queue, then reload this System view.", projection.observedAt);
+    return systemCard(name, dimension.health, detail(dimension), tone(dimension.health),
+      diagnosticAction(dimension, "No action is needed for this dimension."), dimension.observedAt);
+  }
+  async function loadSystem() {
+    const dimensions = byId("system-dimensions");
+    try {
+      const projection = await fetchJson("system-data");
+      setTime("system-observed-at", projection.observedAt);
+      dimensions.replaceChildren();
+      const queue = projection.queueStatus;
+      dimensions.append(systemCard("Queue availability", queue ? "Responding" : "Unavailable",
+        queue ? "The production owner-private Queue protocol responded as " + queue.queue.state + "." : "The console remains available without a Queue response.",
+        queue ? (queue.queue.state === "ready" ? "success" : "warning") : "danger",
+        queue ? (queue.queue.state === "ready" ? "No Queue availability action is needed." : "Wait for Startup recovery to complete.") : projection.queueDiagnostic.nextAction,
+        projection.observedAt));
+      dimensions.append(queueDimensionCard(projection, "Host configuration", queue && queue.hostConfiguration.disk,
+        (dimension) => dimension.matchesLoaded === true ? "Disk and loaded Host configuration match." : dimension.matchesLoaded === false ? "Disk content differs from the configuration loaded at daemon start." : "Disk-versus-loaded comparison is unavailable."));
+      dimensions.append(queueDimensionCard(projection, "Storage", queue && queue.storage,
+        (dimension) => dimension.databaseSizeBytes === null ? "Database size evidence is unavailable." : "Queue database size is " + dimension.databaseSizeBytes + " bytes."));
+      dimensions.append(queueDimensionCard(projection, "Database migration", queue && queue.migration,
+        (dimension) => "Schema " + (dimension.schemaVersion === null ? "unavailable" : dimension.schemaVersion) + "; supported schema " + dimension.supportedSchemaVersion + "."));
+      const startup = projection.startup;
+      if (startup) {
+        const installationTone = startup.installation.state === "installed" ? "success" : startup.installation.state === "not_installed" ? "warning" : "danger";
+        dimensions.append(systemCard("Startup integration", startup.installation.state.replaceAll("_", " "),
+          startup.installation.state === "not_installed" ? "No OMQueue-owned Startup manifest is installed." : startup.installation.state === "manifest_drift" ? "The owner-private manifest differs from expected OMQueue content." : startup.installation.state === "observation_failed" ? "The owner-private manifest could not be validated safely." : "The owner-private manifest matches expected OMQueue content.",
+          installationTone, startup.installation.nextAction, startup.observedAt));
+        const platformTone = startup.platformService.state === "running" ? "success" : startup.platformService.state === "observation_failed" ? "danger" : "warning";
+        dimensions.append(systemCard("Platform service", startup.platformService.state.replaceAll("_", " "),
+          startup.platformService.evidence ? "Bounded " + startup.adapter.platform + " state: " + startup.platformService.evidence.state + (startup.platformService.evidence.pid ? "; PID " + startup.platformService.evidence.pid : "; no service PID") + "." : "No current platform service evidence is available.",
+          platformTone, startup.platformService.nextAction, startup.observedAt));
+        const ownershipTone = startup.ownership.state === "service" ? "success" : startup.ownership.state === "unavailable" ? "warning" : "danger";
+        dimensions.append(systemCard("Queue ownership", startup.ownership.state,
+          startup.ownership.state === "service" ? "The responding Queue PID matches the platform service PID." : startup.ownership.state === "foreground" ? "A foreground daemon owns this Queue installation." : startup.ownership.state === "mismatch" ? "Queue and platform service PIDs disagree; this is not presented as healthy." : "Current Queue ownership cannot be correlated.",
+          ownershipTone, startup.ownership.nextAction, startup.observedAt));
+      } else {
+        const next = projection.startupDiagnostic.nextAction;
+        dimensions.append(systemCard("Startup integration", "Observation failed", "Manifest evidence could not be observed safely.", "danger", next, projection.observedAt));
+        dimensions.append(systemCard("Platform service", "Observation failed", "No platform state is claimed from the failed observation.", "danger", next, projection.observedAt));
+        dimensions.append(systemCard("Queue ownership", "Unavailable", "Queue and service ownership cannot be correlated without platform evidence.", "warning", next, projection.observedAt));
+      }
+      const hasUnavailable = !queue || !startup || startup.platformService.state === "observation_failed" || startup.ownership.state === "unavailable";
+      const hasAttention = hasUnavailable || (startup && (startup.installation.state !== "installed" || startup.ownership.state !== "service")) ||
+        (queue && [queue.hostConfiguration.disk, queue.storage, queue.migration].some((dimension) => dimension.health !== "healthy"));
+      byId("system-summary").dataset.state = hasUnavailable ? "partial" : hasAttention ? "degraded" : "current";
+      setText("system-summary-label", hasUnavailable ? "Partial observation" : hasAttention ? "Needs attention" : "Observation complete");
+      setText("system-summary-heading", "Independent System evidence is available");
+      setText("system-summary-copy", hasUnavailable ? "Known dimensions remain current while unavailable observations stay explicit." : "Review each dimension independently; no combined red or green verdict replaces its evidence.");
+      setText("system-summary-next", "Review any dimension that needs attention, then expand the complete copyable evidence.");
+      byId("system-evidence").textContent = JSON.stringify(projection, null, 2);
+    } catch (error) {
+      byId("system-summary").dataset.state = "unavailable";
+      setText("system-summary-label", "Observation failed");
+      setText("system-summary-heading", "System evidence could not be loaded");
+      setText("system-summary-copy", "The read-only System page remains available, but this request did not produce trustworthy current evidence.");
+      setText("system-summary-next", error.diagnostic ? error.diagnostic.nextAction : "Reload this System view.");
+      dimensions.replaceChildren(systemCard("System observation", "Unavailable", "No stale values are presented as current.", "danger", error.diagnostic ? error.diagnostic.nextAction : "Reload this System view.", new Date().toISOString()));
+      byId("system-evidence").textContent = JSON.stringify(error, null, 2);
+    }
+  }
+
   dashboardView.hidden = currentRoute !== "dashboard";
   runView.hidden = currentRoute !== "run";
   jobsView.hidden = currentRoute !== "jobs";
   schedulesView.hidden = currentRoute !== "schedules";
+  systemView.hidden = currentRoute !== "system";
   definitionsView.hidden = currentRoute !== "definitions";
   document.querySelectorAll(".primary-nav a").forEach((link) => link.removeAttribute("aria-current"));
   byId(currentRoute + "-nav").setAttribute("aria-current", "page");
@@ -2767,6 +2858,8 @@ const BROWSER_SCRIPT = `(() => {
     };
     void loadRecentJobs();
     void loadRecentSchedules();
+  } else if (currentRoute === "system") {
+    void loadSystem();
   } else if (currentRoute === "jobs") {
     byId("job-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadJobs(); });
     byId("jobs-next").addEventListener("click", () => void loadJobs(listCursor));
@@ -3225,6 +3318,12 @@ export interface LocalWebConsoleOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly onReady?: (ready: LocalWebConsoleReady) => void;
   readonly stopSignal?: AbortSignal;
+  readonly observeStartup?: (
+    env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
+  ) => Promise<StartupStatusResult>;
+  readonly readQueueStatus?: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>;
 }
 
 type ProjectionPhase = "loading" | "current" | "stale" | "unavailable";
@@ -3711,18 +3810,19 @@ class DashboardObserver {
 
 function pageDocument(
   basePath: string,
-  route: "dashboard" | "run" | "jobs" | "schedules" | "definitions",
+  route: "dashboard" | "run" | "jobs" | "schedules" | "system" | "definitions",
 ): string {
   const dashboard = route === "dashboard";
   const run = route === "run";
   const schedules = route === "schedules";
+  const system = route === "system";
   const definitions = route === "definitions";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${dashboard ? "Dashboard" : run ? "Run · Quick Run" : schedules ? "Schedules" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
+    <title>${dashboard ? "Dashboard" : run ? "Run · Quick Run" : schedules ? "Schedules" : system ? "System" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
     <script src="${basePath}/app.js" defer></script>
   </head>
@@ -3735,6 +3835,7 @@ function pageDocument(
           <a id="run-nav" href="${basePath}/run"${run ? ' aria-current="page"' : ""}>Run</a>
           <a id="jobs-nav" href="${basePath}/jobs"${route === "jobs" ? ' aria-current="page"' : ""}>Jobs</a>
           <a id="schedules-nav" href="${basePath}/schedules"${schedules ? ' aria-current="page"' : ""}>Schedules</a>
+          <a id="system-nav" href="${basePath}/system"${system ? ' aria-current="page"' : ""}>System</a>
           <span class="advanced-nav"><span>Advanced</span><a id="definitions-nav" href="${basePath}/definitions"${definitions ? ' aria-current="page"' : ""}>Job Definitions</a></span>
         </nav>
       </div>
@@ -4061,6 +4162,26 @@ function pageDocument(
           <section class="detail-card"><h3>Occurrence evidence</h3><p id="schedule-occurrence-empty" class="empty-state">No completed one-time Occurrence is linked by this Schedule inspection. Recurring next-fire timing is not predicted here.</p><pre id="schedule-occurrence-evidence" class="technical-evidence" tabindex="0">No selected Occurrence evidence.</pre></section>
           <details class="evidence"><summary>Complete Schedule, revision, Definition, Trigger, and Occurrence evidence</summary><div class="evidence__body"><p>Complete identities, exact timestamps, immutable revision, Trigger input, command, completion links, diagnostics, and raw selected evidence remain escaped and copyable.</p><pre id="schedule-detail-evidence" class="technical-evidence" tabindex="0">Select one Schedule to load detail.</pre></div></details>
         </article>
+      </section>
+
+      <section id="system-view" class="route-view"${system ? "" : " hidden"} aria-labelledby="system-heading">
+        <header class="page-heading">
+          <p class="eyebrow">System</p>
+          <h1 id="system-heading">Understand why OMQueue is unavailable</h1>
+          <p>Queue response, Host configuration, storage, Startup integration, platform service, and ownership are observed independently. This read-only view offers no service controls.</p>
+          <p class="freshness">Observed <time id="system-observed-at">No observation available</time></p>
+        </header>
+        <section id="system-summary" class="status-panel" data-state="loading" aria-labelledby="system-summary-heading" aria-live="polite">
+          <p id="system-summary-label" class="status-label">Loading</p>
+          <h2 id="system-summary-heading">Observing independent System dimensions</h2>
+          <p id="system-summary-copy" class="summary">The console is reading the production Queue protocol and daemon-independent Startup adapter evidence.</p>
+          <p class="next-action"><strong>Next:</strong> <span id="system-summary-next">Wait for the bounded observation to complete.</span></p>
+        </section>
+        <header class="section-heading"><h2>What is known and what needs attention</h2><p>No combined red or green verdict hides another dimension. Each item keeps its own evidence and next safe diagnostic step.</p></header>
+        <div id="system-dimensions" class="grid" aria-label="Independent System dimensions">
+          <p class="loading-state" aria-busy="true">Reading Queue and Startup observations.</p>
+        </div>
+        <details class="evidence"><summary>Complete System identities, diagnostics, and manager evidence</summary><div class="evidence__body"><p>Exact Queue owner and service PIDs, manifest digests, bounded structured manager state, Host-configuration and migration evidence, diagnostics, timestamps, and next actions remain copyable. Raw manager output is never included.</p><pre id="system-evidence" class="technical-evidence" tabindex="0" aria-label="Complete System evidence">Waiting for System observation.</pre></div></details>
       </section>
 
       <section id="definitions-view" class="route-view"${definitions ? "" : " hidden"} aria-labelledby="definitions-heading">
@@ -6230,6 +6351,46 @@ async function handleScheduleApplyIntent(
   }
 }
 
+interface SystemProjection {
+  readonly observedAt: string;
+  readonly queueStatus: QueueStatus | null;
+  readonly queueDiagnostic: QueueDiagnostic | null;
+  readonly startup: StartupStatusResult | null;
+  readonly startupDiagnostic: QueueDiagnostic | null;
+}
+
+async function systemProjection(
+  env: NodeJS.ProcessEnv,
+  readQueueStatus: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>,
+  readStartupStatus: (
+    env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
+  ) => Promise<StartupStatusResult>,
+): Promise<SystemProjection> {
+  let queueStatus: QueueStatus | null = null;
+  let queueDiagnostic: QueueDiagnostic | null = null;
+  try {
+    queueStatus = await readQueueStatus(env);
+  } catch (error) {
+    queueDiagnostic = asDiagnostic(error);
+  }
+  let startup: StartupStatusResult | null = null;
+  let startupDiagnostic: QueueDiagnostic | null = null;
+  try {
+    startup = await readStartupStatus(env, queueStatus, queueDiagnostic);
+  } catch (error) {
+    startupDiagnostic = asDiagnostic(error);
+  }
+  return {
+    observedAt: new Date().toISOString(),
+    queueStatus,
+    queueDiagnostic,
+    startup,
+    startupDiagnostic,
+  };
+}
+
 function createRequestHandler(
   expectedHost: string,
   origin: string,
@@ -6245,6 +6406,12 @@ function createRequestHandler(
   scheduleLifecycleInteractions: ScheduleLifecycleInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
+  readQueueStatus: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>,
+  readStartupStatus: (
+    env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
+  ) => Promise<StartupStatusResult>,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   const rootPath = `${basePath}/`;
   const bootstrapPrefix = `${basePath}/bootstrap/`;
@@ -6255,6 +6422,8 @@ function createRequestHandler(
   const jobsDataPath = `${basePath}/jobs-data`;
   const schedulesPath = `${basePath}/schedules`;
   const schedulesDataPath = `${basePath}/schedules-data`;
+  const systemPath = `${basePath}/system`;
+  const systemDataPath = `${basePath}/system-data`;
   const scheduleDataPath = `${basePath}/schedule-data`;
   const scheduleApplyPath = `${basePath}/schedule-apply`;
   const scheduleLifecyclePath = `${basePath}/schedule-lifecycle`;
@@ -6522,6 +6691,21 @@ function createRequestHandler(
       return;
     }
 
+    if (target.pathname === systemDataPath) {
+      const projection = await systemProjection(
+        env,
+        readQueueStatus,
+        readStartupStatus,
+      );
+      send(
+        request,
+        response,
+        200,
+        JSON.stringify({ ok: true, ...projection }),
+        "application/json; charset=utf-8",
+      );
+      return;
+    }
     if (target.pathname === runDefinitionsDataPath) {
       try {
         const projection = await runDefinitionListProjection(env, target);
@@ -6795,6 +6979,7 @@ function createRequestHandler(
       target.pathname !== runPath &&
       target.pathname !== jobsPath &&
       target.pathname !== schedulesPath &&
+      target.pathname !== systemPath &&
       target.pathname !== definitionsPath
     ) {
       send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
@@ -6811,11 +6996,13 @@ function createRequestHandler(
           ? "jobs"
           : target.pathname === schedulesPath
             ? "schedules"
-            : target.pathname === runPath
-              ? "run"
-              : target.pathname === definitionsPath
-                ? "definitions"
-                : "dashboard",
+            : target.pathname === systemPath
+              ? "system"
+              : target.pathname === runPath
+                ? "run"
+                : target.pathname === definitionsPath
+                  ? "definitions"
+                  : "dashboard",
       ),
       "text/html; charset=utf-8",
     );
@@ -6939,6 +7126,24 @@ export async function runLocalWebConsole(
       scheduleLifecycleInteractions,
       observer,
       options.env,
+      options.readQueueStatus ?? requestQueueStatus,
+      options.observeStartup ??
+        ((env, queueStatus, queueDiagnostic) =>
+          observeStartupStatus({
+            env,
+            status: async () => {
+              if (queueStatus !== null) return queueStatus;
+              throw new QueueDiagnosticError(
+                queueDiagnostic ?? {
+                  code: "QUEUE_DAEMON_UNAVAILABLE",
+                  message: "Queue daemon availability could not be observed.",
+                  evidence: { source: "system" },
+                  nextAction:
+                    "Start the Queue or repair its owner-private protocol socket, then reload System.",
+                },
+              );
+            },
+          })),
     );
     server.on("request", (request, response) => {
       void handleRequest(request, response).catch(() => {

@@ -136,7 +136,7 @@ _omqueue_zsh() {
       ;;
     startup)
       if (( position == 1 )); then
-        _omqueue_zsh_words "start restart remove --help"
+        _omqueue_zsh_words "status start restart remove --help"
         return
       fi
       ;;
@@ -195,7 +195,7 @@ _omqueue_zsh() {
   fi
 
   case "$command $operation" in
-    "status "|"web "*|"daemon run"|"startup start"|"startup restart")
+    "status "|"web "*|"daemon run"|"startup status"|"startup start"|"startup restart")
       _omqueue_zsh_options "--json --help"
       ;;
     "check "|"event catch-up"|"definition list"|"startup remove")

@@ -46,8 +46,9 @@ later or concurrently attached console.
 
 Before any Queue contact, the HTTP adapter requires the exact loopback Host,
 rejects any present nonmatching Origin and browser request identified as
-cross-site, and permits only safe reads of the Dashboard, Run, Jobs, and Schedules documents,
-bundled stylesheet and script, same-origin live event stream, closed bounded
+cross-site, and permits only safe reads of the Dashboard, Run, Jobs, Schedules,
+and System documents, bundled stylesheet and script, same-origin live event
+stream, closed bounded
 list or selected-inspection resources, and the closed Trigger Definition and
 Schedule apply intents described below. It exposes no permissive CORS, stores
 no response in caches, and sends a restrictive Content Security Policy that
@@ -90,15 +91,33 @@ actions remain escaped, copyable untrusted text inside a native
 progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
-Schedules, System, and Advanced Definitions hierarchy while rendering navigation
-only for the delivered Dashboard, Run, Jobs, Schedules, and Advanced Job
-Definitions destinations. Run contains the primary Quick Run lane and the
+Schedules, System, and Advanced Definitions hierarchy and renders those delivered
+destinations, with Job Definitions explicitly Advanced. Run contains the primary Quick Run lane and the
 explicit Advanced Trigger Definition lane. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
 native keyboard controls, visible focus, accessible names, sufficient contrast,
 reduced-motion behavior, and a single-column narrow layout prevent page-level
 horizontal scrolling; only bounded technical evidence may scroll horizontally.
+
+The read-only System destination composes two independent production boundaries:
+Queue `status` through the owner-private protocol and daemon-independent Startup
+observation through the existing platform module. Queue response,
+disk-versus-loaded Host-configuration drift, storage, migration, Startup manifest,
+bounded manager state, and service-versus-Queue ownership remain separate
+plain-language dimensions rather than one overall red or green status. Queue
+failure does not remove the System document or Startup evidence, and Startup
+failure does not hide known Queue dimensions.
+
+Startup observation validates an owner-private `0600` regular manifest against
+exact generated content and reads bounded structured launchd/systemd state. It
+performs no service control or file rewrite and carries no raw manager output. A
+responding Queue is service-owned only when exact PIDs from one Queue-status
+snapshot match; no running service means foreground ownership, and different
+PIDs are an explicit mismatch. Exact
+owner IDs, PIDs, process-start evidence, manifest digests, manager evidence,
+diagnostics, timestamps, and next actions remain copyable under progressive
+disclosure. System exposes no Startup action or Host-configuration editor.
 
 Recent Dashboard rows come from one `job list` page capped at six and never
 inspect each row. The Jobs destination requests pages of 25 by default and caps

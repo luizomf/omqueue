@@ -8,9 +8,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { test } from "node:test";
+import type { StartupStatusResult } from "../src/startup.js";
+import { runLocalWebConsole } from "../src/web.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import type { ClaimedAttempt } from "../src/definition-store.js";
-import { QueueDiagnosticError } from "../src/diagnostic.js";
+import {
+  QueueDiagnosticError,
+  type QueueDiagnostic,
+} from "../src/diagnostic.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
   DEFAULT_HOST_CONFIGURATION,
@@ -1153,7 +1158,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(page.body, />Jobs<\/a>/u);
   assert.match(page.body, />Run<\/a>/u);
   assert.match(page.body, />Schedules<\/a>/u);
-  assert.doesNotMatch(page.body, />\s*System\s*</u);
+  assert.match(page.body, />System<\/a>/u);
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
   assert.match(page.body, /Stop this Job/u);
@@ -6958,6 +6963,399 @@ test("Run Trigger Definition preserves its interaction while Queue Startup recov
   assert.match(accepted.body, /"state":"queued"/u);
 });
 
+test("read-only System composes real Queue health and controlled daemon-independent Startup ownership", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    observeStartup: async (_env, queueStatus, queueDiagnostic) => {
+      assert.ok(queueStatus !== null);
+      assert.equal(queueDiagnostic, null);
+      return {
+        observedAt: "2026-08-22T12:00:00.000Z",
+        adapter: {
+          platform: "systemd",
+          label: "omqueue.service",
+          target: "omqueue.service",
+          manifestPath: "/tmp/controlled/omqueue.service",
+        },
+        installation: {
+          state: "not_installed",
+          expectedSha256: "expected",
+          observedSha256: null,
+          diagnostic: null,
+          nextAction: "Install integration or keep foreground operation.",
+        },
+        platformService: {
+          state: "stopped",
+          evidence: { loaded: false, state: "not_loaded" },
+          diagnostic: null,
+          nextAction: "Keep foreground operation attached.",
+        },
+        queue: {
+          state: "available",
+          queueState: queueStatus.queue.state,
+          ownerId: queueStatus.daemon.ownerId,
+          pid: queueStatus.daemon.pid,
+          startedAt: queueStatus.daemon.startedAt,
+          processStartEvidence: queueStatus.daemon.processStartEvidence,
+          diagnostic: null,
+          nextAction: "No Queue action.",
+        },
+        ownership: {
+          state: "foreground",
+          servicePid: null,
+          queuePid: queueStatus.daemon.pid,
+          diagnostic: {
+            code: "STARTUP_FOREGROUND_DAEMON_RUNNING",
+            message: "The foreground Queue owns this installation.",
+            evidence: { queuePid: queueStatus.daemon.pid },
+            nextAction: "Keep foreground operation attached.",
+          },
+          nextAction: "Keep foreground operation attached.",
+        },
+      };
+    },
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+
+  const page = await httpRequest(new URL("system", pageUrl), { headers });
+  assert.equal(page.statusCode, 200, page.body);
+  for (const copy of [
+    "Queue response",
+    "Host configuration",
+    "storage",
+    "Startup integration",
+    "platform service",
+    "ownership",
+    "No combined red or green verdict",
+  ]) {
+    assert.match(page.body, new RegExp(copy, "iu"));
+  }
+  const systemMarkup = page.body.match(
+    /<section id="system-view"[\s\S]*?<section id="definitions-view"/u,
+  )?.[0];
+  assert.ok(systemMarkup !== undefined);
+  assert.doesNotMatch(systemMarkup, /<button/u);
+
+  const response = await httpRequest(new URL("system-data", pageUrl), {
+    headers,
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  const projection = JSON.parse(response.body) as {
+    readonly ok: boolean;
+    readonly queueStatus: Awaited<ReturnType<typeof requestQueueStatus>>;
+    readonly queueDiagnostic: null;
+    readonly startup: StartupStatusResult;
+    readonly startupDiagnostic: null;
+  };
+  assert.equal(projection.ok, true);
+  assert.equal(projection.queueStatus.queue.state, "ready");
+  assert.equal(projection.queueStatus.hostConfiguration.disk.health, "healthy");
+  assert.equal(projection.queueStatus.storage.health, "healthy");
+  assert.equal(projection.queueStatus.migration.health, "healthy");
+  assert.equal(projection.queueDiagnostic, null);
+  assert.equal(projection.startup.installation.state, "not_installed");
+  assert.equal(projection.startup.platformService.state, "stopped");
+  assert.equal(projection.startup.queue.state, "available");
+  assert.equal(projection.startup.ownership.state, "foreground");
+  assert.equal(projection.startup.queue.pid, projection.queueStatus.daemon.pid);
+  assert.equal(projection.startupDiagnostic, null);
+  assert.doesNotMatch(response.body, /stdout|stderr|raw manager output/iu);
+});
+
+test("System loopback boundary preserves every Startup state and one Queue snapshot per observation", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const queueStatus = await requestQueueStatus(installation.env);
+  const queueUnavailable: QueueDiagnostic = {
+    code: "QUEUE_DAEMON_UNAVAILABLE",
+    message: "Queue unavailable for controlled System observation.",
+    evidence: { source: "controlled" },
+    nextAction: "Start the Queue.",
+  };
+  const finding = (code: string): QueueDiagnostic => ({
+    code,
+    message: `${code} controlled message`,
+    evidence: { code },
+    nextAction: `Repair ${code}.`,
+  });
+  const base: StartupStatusResult = {
+    observedAt: "2026-08-22T12:00:00.000Z",
+    adapter: {
+      platform: "systemd",
+      label: "omqueue.service",
+      target: "omqueue.service",
+      manifestPath: "/tmp/controlled/omqueue.service",
+    },
+    installation: {
+      state: "installed",
+      expectedSha256: "expected",
+      observedSha256: "expected",
+      diagnostic: null,
+      nextAction: "No manifest action.",
+    },
+    platformService: {
+      state: "running",
+      evidence: {
+        loaded: true,
+        enabled: true,
+        reloadNeeded: false,
+        state: "running",
+        pid: queueStatus.daemon.pid,
+      },
+      diagnostic: null,
+      nextAction: "No platform action.",
+    },
+    queue: {
+      state: "available",
+      queueState: queueStatus.queue.state,
+      ownerId: queueStatus.daemon.ownerId,
+      pid: queueStatus.daemon.pid,
+      startedAt: queueStatus.daemon.startedAt,
+      processStartEvidence: queueStatus.daemon.processStartEvidence,
+      diagnostic: null,
+      nextAction: "No Queue action.",
+    },
+    ownership: {
+      state: "service",
+      servicePid: queueStatus.daemon.pid,
+      queuePid: queueStatus.daemon.pid,
+      diagnostic: null,
+      nextAction: "No ownership action.",
+    },
+  };
+  const stopped = {
+    state: "stopped" as const,
+    evidence: { loaded: true, enabled: false, state: "dead" },
+    diagnostic: null,
+    nextAction: "Start the service.",
+  };
+  const foreground = {
+    state: "foreground" as const,
+    servicePid: null,
+    queuePid: queueStatus.daemon.pid,
+    diagnostic: finding("STARTUP_FOREGROUND_DAEMON_RUNNING"),
+    nextAction: "Keep foreground operation attached.",
+  };
+  const cases: readonly {
+    readonly queueStatus: typeof queueStatus | null;
+    readonly startup: StartupStatusResult;
+  }[] = [
+    {
+      queueStatus,
+      startup: {
+        ...base,
+        installation: {
+          ...base.installation,
+          state: "not_installed",
+          observedSha256: null,
+          nextAction: "Install integration.",
+        },
+        platformService: stopped,
+        ownership: foreground,
+      },
+    },
+    {
+      queueStatus,
+      startup: {
+        ...base,
+        platformService: stopped,
+        ownership: foreground,
+      },
+    },
+    { queueStatus, startup: base },
+    {
+      queueStatus,
+      startup: {
+        ...base,
+        installation: {
+          ...base.installation,
+          state: "manifest_drift",
+          observedSha256: "observed-drift",
+          nextAction: "Converge manifest drift.",
+        },
+        platformService: {
+          state: "running",
+          evidence: {
+            loaded: true,
+            enabled: true,
+            reloadNeeded: false,
+            state: "running",
+            pid: queueStatus.daemon.pid + 1,
+          },
+          diagnostic: null,
+          nextAction: "Inspect the running service.",
+        },
+        ownership: {
+          state: "mismatch",
+          servicePid: queueStatus.daemon.pid + 1,
+          queuePid: queueStatus.daemon.pid,
+          diagnostic: finding("STARTUP_SERVICE_OWNER_MISMATCH"),
+          nextAction: "Inspect both owners.",
+        },
+      },
+    },
+    {
+      queueStatus,
+      startup: {
+        ...base,
+        installation: {
+          ...base.installation,
+          state: "observation_failed",
+          diagnostic: finding("STARTUP_MANIFEST_UNSAFE"),
+          nextAction: "Repair manifest ownership.",
+        },
+      },
+    },
+    ...[
+      "STARTUP_SERVICE_INSPECTION_TIMEOUT",
+      "STARTUP_SERVICE_INSPECTION_FAILED",
+    ].map(
+      (
+        code,
+      ): {
+        readonly queueStatus: typeof queueStatus;
+        readonly startup: StartupStatusResult;
+      } => ({
+        queueStatus,
+        startup: {
+          ...base,
+          platformService: {
+            state: "observation_failed",
+            evidence: null,
+            diagnostic: finding(code),
+            nextAction: `Repair ${code}.`,
+          },
+          ownership: {
+            state: "unavailable",
+            servicePid: null,
+            queuePid: queueStatus.daemon.pid,
+            diagnostic: finding("STARTUP_OWNERSHIP_UNAVAILABLE"),
+            nextAction: `Repair ${code}.`,
+          },
+        },
+      }),
+    ),
+    {
+      queueStatus: null,
+      startup: {
+        ...base,
+        queue: {
+          state: "unavailable",
+          queueState: null,
+          ownerId: null,
+          pid: null,
+          startedAt: null,
+          processStartEvidence: null,
+          diagnostic: queueUnavailable,
+          nextAction: queueUnavailable.nextAction,
+        },
+        ownership: {
+          state: "unavailable",
+          servicePid: queueStatus.daemon.pid,
+          queuePid: null,
+          diagnostic: null,
+          nextAction: queueUnavailable.nextAction,
+        },
+      },
+    },
+  ];
+
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  let caseIndex = 0;
+  let queueReads = 0;
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    readQueueStatus: async () => {
+      queueReads += 1;
+      const selected = cases[caseIndex];
+      assert.ok(selected !== undefined);
+      if (selected.queueStatus === null) {
+        throw new QueueDiagnosticError(queueUnavailable);
+      }
+      return selected.queueStatus;
+    },
+    observeStartup: async (_env, observedQueue, observedDiagnostic) => {
+      const selected = cases[caseIndex];
+      assert.ok(selected !== undefined);
+      assert.equal(observedQueue, selected.queueStatus);
+      assert.equal(
+        observedDiagnostic?.code ?? null,
+        selected.queueStatus === null ? queueUnavailable.code : null,
+      );
+      caseIndex += 1;
+      return selected.startup;
+    },
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+  for (const selected of cases) {
+    const response = await httpRequest(new URL("system-data", pageUrl), {
+      headers,
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    const projection = JSON.parse(response.body) as {
+      readonly queueStatus: typeof queueStatus | null;
+      readonly queueDiagnostic: QueueDiagnostic | null;
+      readonly startup: StartupStatusResult;
+      readonly startupDiagnostic: null;
+    };
+    assert.deepEqual(projection.queueStatus, selected.queueStatus);
+    assert.equal(
+      projection.queueDiagnostic?.code ?? null,
+      selected.queueStatus === null ? queueUnavailable.code : null,
+    );
+    assert.deepEqual(projection.startup, selected.startup);
+    assert.equal(projection.startupDiagnostic, null);
+    assert.doesNotMatch(response.body, /stdout|stderr|RAW_MANAGER_OUTPUT/u);
+  }
+  assert.equal(queueReads, cases.length);
+});
+
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
   const installation = await createInstallation();
   const first = startCommand(["web"], installation.env);
@@ -7379,12 +7777,25 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(schedulesRoute.statusCode, 200);
   assert.match(schedulesRoute.body, /See what runs later/u);
 
-  for (const route of ["output", "startup"]) {
-    const rejectedRoute = await httpRequest(new URL(route, pageUrl), {
-      headers: { Cookie: cookie, Origin: pageUrl.origin },
-    });
-    assert.equal(rejectedRoute.statusCode, 404, route);
-  }
+  const systemRoute = await httpRequest(new URL("system", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(systemRoute.statusCode, 200);
+  assert.match(systemRoute.body, /Understand why OMQueue is unavailable/u);
+  assert.match(
+    systemRoute.body,
+    /Queue response, Host configuration, storage/u,
+  );
+  assert.match(systemRoute.body, /Complete System identities/u);
+  const systemMarkup = systemRoute.body.match(
+    /<section id="system-view"[\s\S]*?<section id="definitions-view"/u,
+  )?.[0];
+  assert.ok(systemMarkup !== undefined);
+  assert.doesNotMatch(systemMarkup, /<button/u);
+  const rejectedRoute = await httpRequest(new URL("output", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(rejectedRoute.statusCode, 404);
 
   for (const response of [
     wrongHost,

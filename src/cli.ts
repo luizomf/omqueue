@@ -19,11 +19,13 @@ import {
 import { parseDefinitionApplyDocument } from "./definition.js";
 import { parseScheduleApplyDocument } from "./schedule.js";
 import {
+  observeStartupStatus,
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
   type StartupRemoveResult,
   type StartupStartResult,
+  type StartupStatusResult,
 } from "./startup.js";
 import {
   requestQueueCheck,
@@ -101,6 +103,9 @@ export interface CliContext {
   ) => Promise<QueueCheckPage>;
   readonly runDaemon?: typeof runForegroundDaemon;
   readonly runWeb?: typeof runLocalWebConsole;
+  readonly startupStatus?: (
+    env: NodeJS.ProcessEnv,
+  ) => Promise<StartupStatusResult>;
   readonly startupStart?: (
     env: NodeJS.ProcessEnv,
   ) => Promise<StartupStartResult>;
@@ -123,6 +128,7 @@ const defaultContext: CliContext = {
   status: requestQueueStatus,
   check: requestQueueCheck,
   runDaemon: runForegroundDaemon,
+  startupStatus: (env) => observeStartupStatus({ env }),
   startupStart: (env) => startInstalledQueue({ env }),
   startupRestart: (env) => restartInstalledQueue({ env }),
   startupRemove: (env, limit, cursor) =>
@@ -1061,6 +1067,7 @@ Usage:
 
 Inputs:
   Required command:
+  status    Observe adapter, platform, Queue, and ownership without mutation.
   start     Install or converge the adapter and start the Queue.
   restart   Explicitly restart the installed Queue daemon.
   remove    Safely remove only the adapter.
@@ -1069,8 +1076,27 @@ Options:
   --json   Operational output is stable JSON; help stays human text.
 
 On macOS launchd or Linux systemd owns background operation. Other platforms use
-'daemon run'. Start, restart, and remove preserve durable Queue state; run each
-operation's help for safety details.
+'daemon run'. Status remains useful without a responding Queue and never changes
+service or manifest state. Start, restart, and remove preserve durable Queue
+state; run each operation's help for safety details.
+`,
+  "startup status": `Observe Startup integration without changing it.
+
+Usage:
+  omqueue startup status [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --json   Operational output is stable JSON; help stays human text.
+
+Validates the owner-private generated manifest and reads bounded structured
+launchd or systemd state without service control, file replacement, or raw
+manager output. Queue availability is observed independently through the
+production Queue protocol. When it responds, the exact Queue owner and PID are
+correlated with the platform service PID; foreground and disagreeing ownership
+remain explicit. Use this command while the Queue is unavailable or recovering.
 `,
   "startup start": `Install or converge the Startup adapter and start the Queue.
 
@@ -3155,6 +3181,60 @@ export async function runCli(
         renderJson(context.io, { ok: true, operation: "check", check });
       } else {
         renderCheck(context.io, check);
+      }
+      return 0;
+    }
+
+    if (
+      positional.length === 2 &&
+      positional[0] === "startup" &&
+      positional[1] === "status"
+    ) {
+      const result = await (
+        context.startupStatus ?? ((env) => observeStartupStatus({ env }))
+      )(context.env);
+      if (json) {
+        renderJson(context.io, {
+          ok: true,
+          operation: "startup status",
+          result,
+        });
+      } else {
+        context.io.stdout.write(
+          `Startup observation: observedAt=${result.observedAt} platform=${result.adapter.platform} label=${result.adapter.label} target=${result.adapter.target}\n`,
+        );
+        context.io.stdout.write(
+          `Installation: state=${result.installation.state} manifestPath=${JSON.stringify(result.adapter.manifestPath)} expectedSha256=${result.installation.expectedSha256} observedSha256=${result.installation.observedSha256 ?? "none"}\nNext: ${result.installation.nextAction}\n`,
+        );
+        if (result.installation.diagnostic !== null) {
+          context.io.stdout.write(
+            `${result.installation.diagnostic.code}: ${result.installation.diagnostic.message} Evidence=${JSON.stringify(result.installation.diagnostic.evidence)} Next=${result.installation.diagnostic.nextAction}\n`,
+          );
+        }
+        context.io.stdout.write(
+          `Platform service: state=${result.platformService.state} evidence=${JSON.stringify(result.platformService.evidence)}\nNext: ${result.platformService.nextAction}\n`,
+        );
+        if (result.platformService.diagnostic !== null) {
+          context.io.stdout.write(
+            `${result.platformService.diagnostic.code}: ${result.platformService.diagnostic.message} Evidence=${JSON.stringify(result.platformService.diagnostic.evidence)} Next=${result.platformService.diagnostic.nextAction}\n`,
+          );
+        }
+        context.io.stdout.write(
+          `Queue: state=${result.queue.state} queueState=${result.queue.queueState ?? "none"} ownerId=${result.queue.ownerId ?? "none"} pid=${result.queue.pid ?? "none"} startedAt=${result.queue.startedAt ?? "none"} processStartEvidence=${JSON.stringify(result.queue.processStartEvidence)}\nNext: ${result.queue.nextAction}\n`,
+        );
+        if (result.queue.diagnostic !== null) {
+          context.io.stdout.write(
+            `${result.queue.diagnostic.code}: ${result.queue.diagnostic.message} Evidence=${JSON.stringify(result.queue.diagnostic.evidence)} Next=${result.queue.diagnostic.nextAction}\n`,
+          );
+        }
+        context.io.stdout.write(
+          `Ownership: state=${result.ownership.state} servicePid=${result.ownership.servicePid ?? "none"} queuePid=${result.ownership.queuePid ?? "none"}\nNext: ${result.ownership.nextAction}\n`,
+        );
+        if (result.ownership.diagnostic !== null) {
+          context.io.stdout.write(
+            `${result.ownership.diagnostic.code}: ${result.ownership.diagnostic.message} Evidence=${JSON.stringify(result.ownership.diagnostic.evidence)} Next=${result.ownership.diagnostic.nextAction}\n`,
+          );
+        }
       }
       return 0;
     }
