@@ -23,6 +23,7 @@ import {
   PROTOCOL_FRAME_BYTES,
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
+  requestQueueDefinitionDisable,
   requestQueueDefinitionEnable,
   requestQueueDefinitionInspect,
   requestQueueDefinitionScheduleReferences,
@@ -199,6 +200,96 @@ ${marker}`,
   return {
     api: context.recoveryBrowserTest as RecoveryBrowserTestApi,
     elements,
+    setFetch(handler): void {
+      fetchHandler = handler;
+    },
+  };
+}
+
+interface TriggerBrowserTestApi {
+  submitTrigger(cursor?: string): Promise<void>;
+  startNewTrigger(): void;
+  pendingIntent():
+    | {
+        readonly interactionId: string;
+        readonly definitionId: string;
+        readonly inputDocument: string;
+        readonly label?: string;
+      }
+    | undefined;
+}
+
+function triggerBrowserFixture(scriptBody: string): {
+  readonly api: TriggerBrowserTestApi;
+  readonly elements: Map<string, BrowserTestElement>;
+  readonly requests: Array<{ readonly path: string; readonly body: string }>;
+  setFetch(handler: () => Promise<Readonly<Record<string, unknown>>>): void;
+} {
+  const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
+  assert.equal(scriptBody.includes(marker), true);
+  const instrumented = scriptBody.replace(
+    marker,
+    `  globalThis.triggerBrowserTest = {
+    submitTrigger,
+    startNewTrigger,
+    pendingIntent() { return pendingTriggerIntent; }
+  };
+  return;
+${marker}`,
+  );
+  const elements = new Map<string, BrowserTestElement>();
+  const element = (id: string): BrowserTestElement => {
+    const existing = elements.get(id);
+    if (existing !== undefined) return existing;
+    const created = new BrowserTestElement();
+    elements.set(id, created);
+    return created;
+  };
+  const requests: Array<{ readonly path: string; readonly body: string }> = [];
+  let fetchHandler = async (): Promise<Readonly<Record<string, unknown>>> => {
+    throw new Error("Unexpected Trigger browser fetch.");
+  };
+  const context: Record<string, unknown> = {
+    document: {
+      getElementById: (id: string) => element(id),
+      createElement: () => new BrowserTestElement(),
+      querySelectorAll: () => [],
+    },
+    location: { pathname: "/console/run" },
+    crypto: {
+      randomUUID: () => "ca000000-0000-4000-8000-000000000001",
+    },
+    fetch: async (path: string, options: { readonly body: string }) => {
+      requests.push({ path, body: options.body });
+      const body = await fetchHandler();
+      return {
+        ok: body.ok === true,
+        json: async () => body,
+      };
+    },
+    URLSearchParams,
+  };
+  new Script(instrumented).runInNewContext(context);
+  for (const id of [
+    "trigger-definition",
+    "trigger-input",
+    "trigger-label",
+    "trigger-form",
+    "trigger-submit",
+    "trigger-next",
+    "trigger-new",
+    "trigger-result",
+    "trigger-findings",
+    "trigger-evidence",
+    "trigger-input-error",
+    "trigger-label-error",
+  ]) {
+    element(id);
+  }
+  return {
+    api: context.triggerBrowserTest as TriggerBrowserTestApi,
+    elements,
+    requests,
     setFetch(handler): void {
       fetchHandler = handler;
     },
@@ -950,7 +1041,8 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(page.body, /No Jobs recorded yet/u);
   assert.doesNotMatch(page.body, /<unsafe/u);
   assert.match(page.body, />Jobs<\/a>/u);
-  assert.doesNotMatch(page.body, />\s*(Run|Schedules|System)\s*</u);
+  assert.match(page.body, />Run<\/a>/u);
+  assert.doesNotMatch(page.body, />\s*(Schedules|System)\s*</u);
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
   assert.match(page.body, /Stop this Job/u);
@@ -4650,6 +4742,473 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
   assert.match(conflict.body, /WEB_DEFINITION_LIFECYCLE_INTENT_CONFLICT/u);
 });
 
+test("Run Trigger Definition preserves exact input, Labels, validation pages, Idempotency, enabled selection, and browser authority", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+
+  const required = Array.from(
+    { length: 30 },
+    (_, index) => `field-${String(index).padStart(2, "0")}`,
+  );
+  const enabled = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      ...definitionDocument("web Trigger Definition"),
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          ...Object.fromEntries(
+            required.map((name) => [name, { type: "string" }]),
+          ),
+          queueDefault: { type: "string", default: "not inserted" },
+        },
+        required,
+        additionalProperties: false,
+      },
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, enabled.definitionId);
+  const disabled = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("disabled Trigger Definition"),
+  );
+
+  const page = await httpRequest(new URL("run", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  assert.equal(page.statusCode, 200, page.body);
+  assert.match(page.body, /aria-current="page">Run/u);
+  assert.match(page.body, /Trigger a reusable Definition/u);
+  assert.match(page.body, /Enabled Job Definition/u);
+  assert.match(page.body, /Trigger input \(JSON\)/u);
+  assert.match(page.body, /Job Label/u);
+  assert.match(page.body, /without waiting for execution/u);
+  assert.match(
+    page.body,
+    /never coerces types, inserts defaults, removes fields, or rewrites/u,
+  );
+  assert.match(
+    page.body,
+    /Trigger Idempotency, revision, validation, and Job evidence/u,
+  );
+  assert.match(page.body, /role="alert"/u);
+  assert.match(page.body, /aria-describedby/u);
+  assert.doesNotMatch(
+    page.body,
+    /<label[^>]*>\s*(Shell|Protocol operation|Command arguments)/iu,
+  );
+
+  const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
+  assert.ok(scriptPath !== undefined);
+  const script = await httpRequest(new URL(scriptPath, authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const browser = triggerBrowserFixture(script.body);
+  const browserElement = (id: string): BrowserTestElement => {
+    const selected = browser.elements.get(id);
+    assert.ok(selected !== undefined, id);
+    return selected;
+  };
+  browserElement("trigger-definition").value = enabled.definitionId;
+  const preservedSource = '{\n  "operator": "exact input"\n}';
+  browserElement("trigger-input").value = preservedSource;
+  browserElement("trigger-label").value = " Exact Label ";
+  browser.setFetch(async () => ({
+    ok: false,
+    diagnostic: {
+      code: "TRIGGER_INPUT_INVALID",
+      message: "Trigger input is invalid.",
+      evidence: {},
+      nextAction: "Correct every path.",
+      validation: {
+        findings: [
+          {
+            code: "TRIGGER_INPUT_SCHEMA_VIOLATION",
+            message: "First path is invalid.",
+            evidence: { path: "/first", schemaPath: "/required" },
+            nextAction: "Add first.",
+          },
+          {
+            code: "TRIGGER_INPUT_SCHEMA_VIOLATION",
+            message: "Second path is invalid.",
+            evidence: { path: "/second", schemaPath: "/required" },
+            nextAction: "Add second.",
+          },
+        ],
+        hasMore: false,
+      },
+    },
+  }));
+  await browser.api.submitTrigger();
+  assert.equal(browserElement("trigger-input").value, preservedSource);
+  assert.equal(browserElement("trigger-label").value, " Exact Label ");
+  assert.equal(
+    browserElement("trigger-input").attributes.get("aria-invalid"),
+    "true",
+  );
+  assert.match(
+    browserElement("trigger-input-error").textContent,
+    /\/first, \/second/u,
+  );
+  assert.equal(browserElement("trigger-findings").children.length, 2);
+  const browserInteraction = browser.api.pendingIntent()?.interactionId;
+  assert.equal(browserInteraction, "ca000000-0000-4000-8000-000000000001");
+  browserElement("trigger-input").value = '{"changed":true}';
+  browser.setFetch(async () => ({
+    ok: false,
+    diagnostic: {
+      code: "IDEMPOTENCY_CONFLICT",
+      message: "Trigger identity is bound.",
+      evidence: {},
+      nextAction: "Start a new Trigger.",
+    },
+  }));
+  await browser.api.submitTrigger();
+  assert.equal(browser.api.pendingIntent()?.interactionId, browserInteraction);
+  assert.equal(browser.requests.length, 2);
+  assert.equal(
+    (
+      JSON.parse(browser.requests[1]?.body ?? "{}") as {
+        interactionId?: string;
+      }
+    ).interactionId,
+    browserInteraction,
+  );
+  browser.api.startNewTrigger();
+  assert.equal(browser.api.pendingIntent(), undefined);
+  assert.equal(browserElement("trigger-input").value, '{"changed":true}');
+  assert.equal(browserElement("trigger-label").value, " Exact Label ");
+
+  const choices = await httpRequest(
+    new URL("run-definitions-data?limit=25", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(choices.statusCode, 200, choices.body);
+  const choiceBody = JSON.parse(choices.body) as {
+    readonly page: {
+      readonly definitions: readonly {
+        readonly definitionId: string;
+        readonly status: string;
+        readonly currentRevision: number;
+      }[];
+    };
+  };
+  assert.equal(
+    choiceBody.page.definitions.some(
+      ({ definitionId, status }) =>
+        definitionId === enabled.definitionId && status === "enabled",
+    ),
+    true,
+  );
+  assert.equal(
+    choiceBody.page.definitions.some(
+      ({ definitionId }) => definitionId === disabled.definitionId,
+    ),
+    false,
+  );
+
+  const triggerUrl = new URL("trigger-definition", authorized.pageUrl);
+  const trigger = async (
+    interactionId: string,
+    definitionId: string,
+    inputDocument: string,
+    label?: string,
+    cursor?: string,
+    headers = authorized.headers,
+  ): Promise<HttpResult> =>
+    await httpRequest(triggerUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        interactionId,
+        definitionId,
+        inputDocument,
+        ...(label === undefined ? {} : { label }),
+        ...(cursor === undefined ? {} : { cursor }),
+      }),
+    });
+
+  const exactInput = Object.fromEntries(
+    required.map((name, index) => [name, `value-${index}`]),
+  );
+  const exactSource = JSON.stringify(exactInput, null, 4);
+  const exactLabel = "  Exact operator Label  ";
+  const interaction = "b0000000-0000-4000-8000-000000000001";
+  const accepted = await trigger(
+    interaction,
+    enabled.definitionId,
+    exactSource,
+    exactLabel,
+  );
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  const acceptedBody = JSON.parse(accepted.body) as {
+    readonly interactionId: string;
+    readonly job: {
+      readonly jobId: string;
+      readonly state: string;
+      readonly label: string;
+      readonly definitionRevision: number;
+    };
+  };
+  assert.equal(acceptedBody.interactionId, interaction);
+  assert.equal(acceptedBody.job.state, "queued");
+  assert.equal(acceptedBody.job.label, exactLabel);
+  assert.equal(acceptedBody.job.definitionRevision, enabled.revision);
+  const inspection = await requestQueueJobInspect(
+    installation.env,
+    acceptedBody.job.jobId,
+  );
+  assert.deepEqual(inspection.snapshot.triggerInput, exactInput);
+  assert.equal(inspection.job.label, exactLabel);
+
+  const duplicate = await trigger(
+    interaction,
+    enabled.definitionId,
+    exactSource,
+    exactLabel,
+  );
+  assert.equal(duplicate.statusCode, 200, duplicate.body);
+  assert.equal(
+    (JSON.parse(duplicate.body) as { job: { jobId: string } }).job.jobId,
+    acceptedBody.job.jobId,
+  );
+
+  const changedReplay = await trigger(
+    interaction,
+    enabled.definitionId,
+    JSON.stringify({ ...exactInput, [required[0] as string]: "changed" }),
+    exactLabel,
+  );
+  assert.equal(changedReplay.statusCode, 409, changedReplay.body);
+  assert.match(changedReplay.body, /IDEMPOTENCY_CONFLICT/u);
+  const changedLabel = await trigger(
+    interaction,
+    enabled.definitionId,
+    exactSource,
+    `${exactLabel}!`,
+  );
+  assert.equal(changedLabel.statusCode, 409, changedLabel.body);
+  assert.match(changedLabel.body, /IDEMPOTENCY_CONFLICT/u);
+
+  const validationInteraction = "b0000000-0000-4000-8000-000000000002";
+  const invalidSource = '{\n  "operator": "input stays here"\n}';
+  const invalid = await trigger(
+    validationInteraction,
+    enabled.definitionId,
+    invalidSource,
+    "Validation example",
+  );
+  assert.equal(invalid.statusCode, 409, invalid.body);
+  const invalidBody = JSON.parse(invalid.body) as {
+    readonly diagnostic: {
+      readonly code: string;
+      readonly validation: {
+        readonly findings: readonly {
+          readonly code: string;
+          readonly evidence: {
+            readonly path: string;
+            readonly schemaPath: string;
+          };
+          readonly nextAction: string;
+        }[];
+        readonly hasMore: boolean;
+        readonly nextCursor?: string;
+        readonly nextAction: string;
+      };
+    };
+  };
+  assert.equal(invalidBody.diagnostic.code, "TRIGGER_INPUT_INVALID");
+  assert.equal(invalidBody.diagnostic.validation.findings.length, 25);
+  assert.equal(invalidBody.diagnostic.validation.hasMore, true);
+  assert.ok(invalidBody.diagnostic.validation.nextCursor !== undefined);
+  assert.equal(
+    invalidBody.diagnostic.validation.findings.every(
+      ({ code, evidence, nextAction }) =>
+        code === "TRIGGER_INPUT_SCHEMA_VIOLATION" &&
+        evidence.path.startsWith("/field-") &&
+        evidence.schemaPath.length > 0 &&
+        nextAction.length > 0,
+    ),
+    true,
+  );
+  const invalidContinuation = await trigger(
+    validationInteraction,
+    enabled.definitionId,
+    invalidSource,
+    "Validation example",
+    invalidBody.diagnostic.validation.nextCursor,
+  );
+  assert.equal(invalidContinuation.statusCode, 409, invalidContinuation.body);
+  const continuationValidation = (
+    JSON.parse(invalidContinuation.body) as {
+      diagnostic: {
+        validation: {
+          findings: readonly { evidence: { path: string } }[];
+          hasMore: boolean;
+          nextAction: string;
+        };
+      };
+    }
+  ).diagnostic.validation;
+  assert.equal(continuationValidation.findings.length, 6);
+  assert.equal(continuationValidation.hasMore, false);
+  assert.match(continuationValidation.nextAction, /complete|No further/iu);
+
+  const oversized = await trigger(
+    "b0000000-0000-4000-8000-000000000003",
+    enabled.definitionId,
+    JSON.stringify({ payload: "x".repeat(1500) }),
+  );
+  assert.equal(oversized.statusCode, 409, oversized.body);
+  assert.match(oversized.body, /TRIGGER_INPUT_TOO_LARGE/u);
+
+  const duplicateFields = await trigger(
+    "b0000000-0000-4000-8000-000000000004",
+    enabled.definitionId,
+    '{"same":1,"same":2}',
+  );
+  assert.equal(duplicateFields.statusCode, 400, duplicateFields.body);
+  assert.match(duplicateFields.body, /TRIGGER_INPUT_MALFORMED/u);
+
+  const invalidLabel = await trigger(
+    "b0000000-0000-4000-8000-000000000008",
+    enabled.definitionId,
+    exactSource,
+    "   ",
+  );
+  assert.equal(invalidLabel.statusCode, 400, invalidLabel.body);
+  assert.match(invalidLabel.body, /TRIGGER_LABEL_INVALID/u);
+  assert.match(invalidLabel.body, /\/label/u);
+
+  await requestQueueDefinitionDisable(installation.env, enabled.definitionId);
+  const disabledRace = await trigger(
+    "b0000000-0000-4000-8000-000000000005",
+    enabled.definitionId,
+    exactSource,
+  );
+  assert.equal(disabledRace.statusCode, 409, disabledRace.body);
+  assert.match(disabledRace.body, /DEFINITION_DISABLED/u);
+
+  const unauthorizedInteraction = "b0000000-0000-4000-8000-000000000006";
+  const unauthorized = await trigger(
+    unauthorizedInteraction,
+    disabled.definitionId,
+    "null",
+    undefined,
+    undefined,
+    {
+      Origin: authorized.pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+  );
+  assert.equal(unauthorized.statusCode, 403);
+  const arbitraryForwarding = await httpRequest(triggerUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      interactionId: unauthorizedInteraction,
+      definitionId: disabled.definitionId,
+      inputDocument: "null",
+      operation: "definition enable",
+    }),
+  });
+  assert.equal(arbitraryForwarding.statusCode, 400);
+  assert.match(arbitraryForwarding.body, /WEB_TRIGGER_INTENT_INVALID/u);
+});
+
+test("Run Trigger Definition preserves its interaction while Queue Startup recovery rejects admission", async (t) => {
+  const installation = await createInstallation();
+  const initialDaemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(
+    initialDaemon,
+    /Queue daemon ready:/u,
+    "initial Queue daemon",
+  );
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("recovery Trigger Definition"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  await stopCommand(initialDaemon);
+
+  let releaseRecovery!: () => void;
+  const recoveryBlocked = new Promise<void>((resolve) => {
+    releaseRecovery = resolve;
+  });
+  const daemonController = new AbortController();
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    stopSignal: daemonController.signal,
+    recoverAttempts: async () => await recoveryBlocked,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    releaseRecovery();
+    if (web !== undefined) await stopCommand(web);
+    daemonController.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      const status = await requestQueueStatus(installation.env);
+      if (status.queue.state === "recovering") break;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    (await requestQueueStatus(installation.env)).queue.state,
+    "recovering",
+  );
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const interactionId = "b0000000-0000-4000-8000-000000000007";
+  const body = JSON.stringify({
+    interactionId,
+    definitionId: definition.definitionId,
+    inputDocument: "null",
+  });
+  const first = await httpRequest(
+    new URL("trigger-definition", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body,
+    },
+  );
+  assert.equal(first.statusCode, 503, first.body);
+  assert.match(first.body, /QUEUE_RECOVERING/u);
+  assert.match(first.body, new RegExp(interactionId, "u"));
+  const replay = await httpRequest(
+    new URL("trigger-definition", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body,
+    },
+  );
+  assert.equal(replay.statusCode, 503, replay.body);
+  assert.match(replay.body, /QUEUE_RECOVERING/u);
+});
+
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
   const installation = await createInstallation();
   const first = startCommand(["web"], installation.env);
@@ -5005,7 +5564,13 @@ test("web security rejects independent and cross-origin requests before daemon-d
     /Advanced Job Definitions|Job Definitions/u,
   );
 
-  for (const route of ["schedules", "run", "output", "startup"]) {
+  const runRoute = await httpRequest(new URL("run", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(runRoute.statusCode, 200);
+  assert.match(runRoute.body, /Trigger a reusable Definition/u);
+
+  for (const route of ["schedules", "output", "startup"]) {
     const rejectedRoute = await httpRequest(new URL(route, pageUrl), {
       headers: { Cookie: cookie, Origin: pageUrl.origin },
     });

@@ -10,6 +10,11 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#140](https://github.com/luizomf/omqueue/issues/140) adds the explicit
+  Advanced Trigger Definition lane within Run, preserving enabled stable
+  identity selection, exact JSON Trigger input and optional Label, bounded
+  validation continuation, interaction-stable Idempotency, asynchronous durable
+  Job acceptance, and browser authority protections.
 - [#139](https://github.com/luizomf/omqueue/issues/139) adds confirmed,
   complete-identity browser Definition enable, disable, archive, and restore
   through existing Queue lifecycle operations, preserving fresh readiness,
@@ -160,7 +165,14 @@ source. A selected Definition exposes only its current-status-valid enable,
 disable, archive, or restore action through guarded complete-identity browser
 intents. The console distinguishes future Trigger admission from accepted Jobs,
 preserves fresh readiness and enabled-Schedule archive blockers with bounded
-continuation, and refreshes canonical Definition evidence after every result.
+continuation, and refreshes canonical Definition evidence after every result. Run adds one
+explicit Advanced Trigger Definition lane over the production manual Trigger
+operation. It discovers enabled Definitions through bounded canonical pages,
+preserves exact JSON editor and optional Job Label input, binds one browser
+interaction to its first complete request, retains that identity across exact
+transport replay and validation continuation, exposes changed replay as an
+Idempotency conflict, and returns durable Job identity and initial state without
+waiting for execution.
 
 ## User Stories
 
@@ -332,6 +344,11 @@ continuation, and refreshes canonical Definition evidence after every result.
 166. As an advanced operator, I want enabling to freshly check every bounded current-revision readiness blocker and archiving to reject every enabled Schedule reference before effects, so that the browser preserves Queue-owned transition safety.
 167. As an advanced operator, I want Definition disable and archive explained as future-Trigger admission changes rather than Job Cancellation, and restore to return disabled without hidden readiness or enablement, so that accepted Jobs and future work are never conflated.
 168. As an advanced operator, I want transport replay and concurrent status changes to return stable lifecycle results plus authoritative refreshed Definition evidence, so that ambiguous responses never fabricate another action or stale success.
+169. As an operator, I want Trigger Definition to remain the explicit Advanced lane within Run, so that reusable execution contracts do not displace the future primary Quick Run journey.
+170. As an operator, I want to select one enabled stable Definition identity and submit exact JSON Trigger input plus an optional immutable Job Label, so that presentation never selects or rewrites execution.
+171. As an operator, I want every Trigger validation path, code, evidence, cursor, and next action preserved while my editor input remains unchanged, so that bounded correction does not hide Queue evidence.
+172. As an operator, I want one browser interaction identity retained across exact Trigger replay and validation continuation, so that ambiguous transport cannot create another Job.
+173. As an operator, I want changed input, Label, or Definition under that interaction to fail as an Idempotency conflict and deliberate new work to require an explicit new Trigger, so that changed replay never silently mints execution identity.
 
 ## Implementation Decisions
 
@@ -407,6 +424,18 @@ continuation, and refreshes canonical Definition evidence after every result.
 - Keep the shell keyboard accessible with logical headings, visible focus, accessible names, sufficient contrast, reduced-motion support, and a narrow layout without page-level horizontal scrolling. Render arbitrary values only as escaped untrusted text.
 - Render explicit Queue, Jobs, and Job Definition unavailability without reading SQLite, artifacts, runtime entries, logs, or process state. Resolve the Advanced Job Definitions library through production `definition list`, `definition inspect`, `definition revisions`, `definition readiness`, `definition schedule references`, `definition export`, and ordinary `definition apply`. Definition discovery adds current executable purpose, readiness, freshness, and next-action evidence to stable identity and status while shortening before the protocol frame bound. Pin every selected current inspection to the revision first observed before composing readiness, reference, and export reads. Preserve bounded opaque continuation, direct archived identity access, exact current or historical revision content, every bounded Schedule-compatibility finding and repair path, changed readiness or reference-source failure, and portable documents without installation identity.
 - Present Definition apply as one semantic, keyboard-accessible Advanced workbench rather than raw protocol JSON. Expose every supported command, Trigger schema, resource-limit, Retry, optional timeout, optional Concurrency-key, stable-identity, and base-revision field explicitly; add no shell, custom environment, external schema, or implicit value. Bind one browser interaction identity to the complete validated apply document before Queue contact. Cache a successful creation result for ambiguous replay and rely on canonical apply convergence for identified content; changed content requires a new interaction. Preserve all form input after local, readiness, Schedule-compatibility, stale-base, or daemon rejection. Continue protection pages with the same interaction, document, limit, and Queue cursor, render exact paths beside their fields, and keep complete evidence copyable. Refresh the canonical library and selected immutable revision only after durable success.
+- Present Trigger Definition as the explicit Advanced lane within Run. Discover
+  enabled stable Definition identities through bounded canonical Definition
+  pages, accept one exact JSON input document and optional exact Label, and
+  compose only the production manual `trigger` operation. Bind one browser
+  interaction identity to its first complete Definition, canonical input, and
+  Label request before Queue contact; retain it across exact retries and
+  validation continuation, reject changed replay as `IDEMPOTENCY_CONFLICT`, and
+  require an explicit new interaction for deliberate new work. Preserve editor
+  text after every rejection, render every bounded validation path beside the
+  editor, keep complete cursor, revision, Idempotency, diagnostic, and Job
+  evidence inspectable, and return asynchronous durable Job acceptance without
+  waiting for execution.
 - Offer Definition enable, disable, archive, and restore only for a selected stable identity whose authoritative current status admits that action. Submit one same-origin JSON-only closed-shape intent containing the complete stable Definition identity, one browser interaction identity, and only archive's fixed diagnostic limit plus optional Queue-issued cursor. Bind the interaction before Queue contact to its first action, identity, and archive limit. Compose only production Definition lifecycle requests, sharing one in-flight request and retaining its first successful result so transport replay cannot perform another transition; a deliberate new interaction may receive the Queue's stable no-op. Retain the same interaction, action, identity, limit, and Queue cursor across bounded archive continuation. Explain before every confirmation that status controls future Triggers without Cancelling accepted Jobs; additionally explain fresh readiness for enable, discovery and enabled-Schedule protection for archive, and disabled restoration without hidden readiness or enablement. Return exact lifecycle no-op, retained result, diagnostic, bounded findings, and authoritative refreshed canonical Definition evidence; when a concurrent later transition makes refreshed status differ from the lifecycle result, present both explicitly and lead with the current controls rather than generic failure, Job Cancellation, or stale success.
 - Use one UTF-8 NDJSON frame per ordinary request/response, cap frames at 2 MiB, and use a dedicated acknowledged stream for `watch` events and heartbeats.
 - Version the protocol with an integer major on every request; preserve field meaning and evolve additively within one major.
@@ -452,6 +481,12 @@ continuation, and refreshes canonical Definition evidence after every result.
 - **Local web status:** invoke the real attached CLI against temporary XDG roots and a real foreground Queue, then exercise its loopback HTTP boundary for bootstrap exchange, one-session cookies, shared tabs, exact Host and Origin enforcement, cross-site and mutation rejection, CSP and CORS policy, bundled assets, current/recovering/degraded/partial/stale/unavailable presentation, independent health dimensions, task hierarchy, progressive exact evidence, keyboard and narrow-layout structure, escaped untrusted values, live updates, bounded browser backpressure, disconnect/reconnect, cursor expiry, daemon-source change, complete resynchronization, absent later-feature routes, ephemeral-port collision avoidance, and authority loss on process exit.
 - **Browser Cancellation:** through the same attached console and real temporary Queue, cover waiting and active Cancellation, complete identity selection, confirmation copy, interaction replay and conflict, invalid terminal races, confirmed terminal evidence, daemon loss, closed request shape, and authorization or cross-origin rejection before Queue effects.
 - **Browser recovery:** through the same attached console and real temporary Queue, cover failed and unknown Manual Retry, Execution-hold release, interaction replay and deliberate new identity, acknowledgement omission, automatic and active blockers, Schedule overlap, invalid states, exact diagnostics, and refreshed immutable Attempt and hold evidence.
+- **Browser Trigger Definition:** through the same attached console and real
+  temporary Queue, cover enabled stable identity discovery, exact valid and
+  invalid JSON schemas, exact optional Labels, oversized input, bounded
+  validation continuation, duplicate transport, changed replay, disabled races,
+  Startup recovery, preserved editor input, asynchronous Job acceptance, closed
+  intent shape, and authorization rejection before Queue effects.
 - **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, complete apply shape, disabled creation, ambiguous creation replay, identified convergence, current-base immutable revision, stale rejection, disabled host-unready staging, enabled readiness rejection, resource ceilings, complete bounded enabled-Schedule incompatibility, preserved input and interaction identity, fresh enablement under readiness drift, future-only disablement with accepted Jobs unchanged, bounded enabled-Schedule archive rejection, archived restoration to disabled, lifecycle no-ops, authorization rejection, and concurrent status races through the real Queue and HTTP boundary.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
@@ -474,7 +509,7 @@ continuation, and refreshes canonical Definition evidence after every result.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk recovery, bulk Schedule administration, bulk Definition lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), and Advanced Job Definitions library, apply editor, and selected lifecycle administration in these amendments.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Advanced Trigger Definition Run lane, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), and Advanced Job Definitions library, apply editor, and selected lifecycle administration in these amendments.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes
