@@ -78,9 +78,9 @@ There is no explicit port, remote-binding, or persistent-startup option.
 
 The self-contained application shell and stylesheet ship with OMQueue and use no
 CDN or external frontend. Delivered navigation contains Dashboard, Run, Jobs,
-and an explicitly Advanced Job Definitions destination. Run currently contains
+Schedules, and an explicitly Advanced Job Definitions destination. Run currently contains
 only the explicit Advanced Trigger Definition lane. The accepted future
-hierarchy also includes Schedules and System, but no undelivered destination,
+hierarchy also includes System, but no undelivered destination,
 placeholder, or inert control is rendered.
 
 The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
@@ -204,10 +204,38 @@ a narrow-window layout without page-level horizontal scrolling. Only bounded
 technical evidence may scroll horizontally. Browser-visible Queue values are
 escaped untrusted text.
 
+The Dashboard includes six Schedules from one bounded canonical `schedule list`
+request. Open **Schedules** to query pages of 25 by exact current status and one
+exact case-sensitive Label. Multiple statuses use the Queue's OR-set semantics;
+Label composes with them using AND. Duplicate Labels retain every stable
+Schedule identity. **Next Schedule page** follows only the server-issued opaque
+continuation, while **Restart discovery** starts from current membership.
+Archived Schedules remain excluded from normal pages.
+
+Rows lead with Label or `(unnamed)`, exact `at` or numeric cron timing, time zone,
+Late policy, status, Definition identity, and the useful future-Occurrence action
+or completed one-time Occurrence and Job link. This evidence comes directly from
+canonical summaries: the browser does not inspect each row, interpret wrapper
+input, or calculate a next-fire instant.
+
+Select one stable Schedule identity to load its immutable revision and Trigger
+input plus available one-time completion Occurrence evidence. The same selected
+journey loads the referenced Definition's observed fixed command and revision
+through production Queue inspection. Enter a complete identity in **Inspect a
+stable identity directly** to inspect an archived Schedule omitted from normal
+discovery. Complete Schedule and Definition identities, revisions, exact
+timestamps, Trigger input, Occurrence links, command, and raw selected evidence
+remain escaped, copyable, and progressively disclosed.
+
+This journey is read-only. Schedule status controls future Occurrences; disabling
+or archiving a Schedule elsewhere does not Cancel a Job already accepted by the
+Queue. Use Jobs for accepted execution administration. No Schedule effectful
+control or speculative recurring Occurrence history appears in the browser.
+
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Quick Run, standalone Output, or Startup-action route
+and provides no Schedule mutation, Quick Run, standalone Output, or Startup-action route
 or form. Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,

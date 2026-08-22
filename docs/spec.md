@@ -10,6 +10,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#141](https://github.com/luizomf/omqueue/issues/141) adds bounded Dashboard
+  Schedule evidence and a read-only Schedules journey through canonical summary
+  filters and continuation, direct archived inspection, and on-demand selected
+  Schedule, Trigger input, Occurrence, and fixed Definition command evidence.
 - [#140](https://github.com/luizomf/omqueue/issues/140) adds the explicit
   Advanced Trigger Definition lane within Run, preserving enabled stable
   identity selection, exact JSON Trigger input and optional Label, bounded
@@ -172,7 +176,14 @@ preserves exact JSON editor and optional Job Label input, binds one browser
 interaction to its first complete request, retains that identity across exact
 transport replay and validation continuation, exposes changed replay as an
 Idempotency conflict, and returns durable Job identity and initial state without
-waiting for execution.
+waiting for execution. Bounded Dashboard Schedule evidence and a Schedules
+journey preserve canonical status and exact Label filtering, opaque
+continuation, archived exclusion, exact timing, time zone, Late policy,
+Definition identity, and one-time completion links without per-row inspection.
+Only one selected stable Schedule identity loads its immutable revision, Trigger
+input, available completion Occurrence evidence, and current fixed Definition
+command through supported Queue reads. The browser does not infer wrapper
+meaning, calculate a next-fire instant, or offer Schedule mutations.
 
 ## User Stories
 
@@ -349,6 +360,9 @@ waiting for execution.
 171. As an operator, I want every Trigger validation path, code, evidence, cursor, and next action preserved while my editor input remains unchanged, so that bounded correction does not hide Queue evidence.
 172. As an operator, I want one browser interaction identity retained across exact Trigger replay and validation continuation, so that ambiguous transport cannot create another Job.
 173. As an operator, I want changed input, Label, or Definition under that interaction to fail as an Idempotency conflict and deliberate new work to require an explicit new Trigger, so that changed replay never silently mints execution identity.
+174. As a Scheduler user, I want bounded browser Schedule discovery with exact status and Label filters, canonical timing summaries, and opaque continuation, so that routine observation requires no per-row inspection.
+175. As a Scheduler user, I want one selected stable Schedule to load immutable revision, Trigger input, available Occurrence completion evidence, and the fixed Definition command on demand, so that rich inspection remains bounded and authoritative.
+176. As a Scheduler user, I want archived Schedules available only through direct stable-identity inspection and no browser next-fire prediction or effectful Schedule control, so that discovery and lifecycle boundaries remain honest.
 
 ## Implementation Decisions
 
@@ -412,7 +426,8 @@ waiting for execution.
   Queue depth, Dead Letters, and capacity as independently timestamped sections;
   keep complete status identities, diagnostics, event-cursor evidence, and
   actions copyable in a native progressive-disclosure control.
-- Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard, Jobs, and Advanced Job Definitions destinations from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
+- Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard, Run, Jobs, Schedules, and Advanced Job Definitions destinations from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
+- Resolve Dashboard Schedules and the Schedules destination through bounded production `schedule list` requests. Preserve exact status and Label filters, server-issued opaque continuation, archived exclusion, canonical exact timing, time zone, Late policy, Definition identity, and one-time completion links without per-row inspection. Resolve only one selected stable identity through `schedule inspect` and one related `definition inspect`; race-fence browser selection, expose Trigger input and available completion Occurrence evidence, and add no wrapper inference, next-fire calculation, or Schedule mutation.
 - Resolve recent Dashboard Jobs and Jobs discovery through bounded production `job list` requests. Preserve exact state, Label, and Concurrency-key filters, deterministic ordering, live page membership, server-issued opaque continuation, and canonical compact summaries without per-row inspection.
 - Resolve only a selected stable Job identity through production `job inspect`. Present the captured Definition payload and immutable canonical Trigger input, Job and Definition identity, revision, and snapshot-hash evidence, complete supported Attempt history, outcomes and diagnostics, bounded stdout and stderr previews, and optional Result references. Add no raw Queue-protocol proxy.
 - Offer Cancellation only for a selected `queued`, `retry_wait`, or `running` Job. Submit one same-origin JSON-only closed-shape intent containing the complete Job identity and one browser interaction identity retained across retries. Bind that interaction to its first Job before Queue contact, call production `job cancel`, and return its exact result, diagnostics, and refreshed `job inspect` evidence without reading private state or claiming rollback. Waiting Jobs refresh directly to `cancelled`; accepted active Cancellation refreshes until its canonical terminal race evidence appears or Queue loss ends that refresh explicitly.
@@ -487,6 +502,7 @@ waiting for execution.
   validation continuation, duplicate transport, changed replay, disabled races,
   Startup recovery, preserved editor input, asynchronous Job acceptance, closed
   intent shape, and authorization rejection before Queue effects.
+- **Browser Schedules:** through the same attached console and real temporary Queue, cover exact status and Label filters, duplicate Labels, bounded continuation and mismatch, recurring and completed one-time canonical summaries, archived direct inspection, selected immutable revision, Trigger input, Occurrence completion evidence, fixed Definition command loading, unavailable and empty states, race-fenced selection, and absence of per-row inspection or next-fire prediction.
 - **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, complete apply shape, disabled creation, ambiguous creation replay, identified convergence, current-base immutable revision, stale rejection, disabled host-unready staging, enabled readiness rejection, resource ceilings, complete bounded enabled-Schedule incompatibility, preserved input and interaction identity, fresh enablement under readiness drift, future-only disablement with accepted Jobs unchanged, bounded enabled-Schedule archive rejection, archived restoration to disabled, lifecycle no-ops, authorization rejection, and concurrent status races through the real Queue and HTTP boundary.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
@@ -509,7 +525,7 @@ waiting for execution.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk recovery, bulk Schedule administration, bulk Definition lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Advanced Trigger Definition Run lane, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), and Advanced Job Definitions library, apply editor, and selected lifecycle administration in these amendments.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Advanced Trigger Definition Run lane, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), read-only Schedules journey, and Advanced Job Definitions library, apply editor, and selected lifecycle administration in these amendments.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes

@@ -91,8 +91,8 @@ progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
-only for the delivered Dashboard, Run, Jobs, and Advanced Job Definitions
-destinations. Run currently contains only the explicit Advanced Trigger
+only for the delivered Dashboard, Run, Jobs, Schedules, and Advanced Job
+Definitions destinations. Run currently contains only the explicit Advanced Trigger
 Definition lane; it does not fabricate the deferred primary Quick Run lane. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
@@ -207,6 +207,36 @@ ends explicitly and is not automatically reconnected. A Manual Retry accepted
 after terminal observation requires **Start new observation**, whose own first
 inspection selects the then-latest Attempt. Observation success remains
 independent of Job outcome.
+
+The Dashboard also requests one canonical Schedule page capped at six. The
+read-only **Schedules** destination requests pages of 25 and caps a
+browser-requested page at 100. Its closed query forwards only exact canonical
+`enabled`, `disabled`, or `completed` status sets, one exact case-sensitive
+Label, the effective limit, and the server-issued opaque cursor to production
+`schedule list`. Archived Schedules remain outside normal discovery, duplicate
+Labels retain every stable identity, and changed filter continuation fails under
+the Queue cursor contract. Rows use the canonical summary's Label, status,
+Definition identity, exact `at` or `cron`, time zone, Late policy, and one-time
+completion Occurrence and Job links. They contain no Trigger input or interpreted
+command and issue no per-row inspection.
+
+Selecting one stable Schedule identity performs one production `schedule
+inspect`, followed by one production `definition inspect` for that Schedule's
+Definition. The browser race-fences list and selected-detail responses. Detail
+shows the selected immutable Schedule revision, complete Trigger input, available
+one-time completion Occurrence evidence, and the Definition's observed fixed
+command and revision. A direct complete identity can inspect an archived
+Schedule omitted from normal discovery. Complete identities, revisions,
+timestamps, Trigger input, Occurrence links, continuation, and raw selected
+evidence remain escaped and copyable under progressive disclosure.
+
+Schedule rows and detail explicitly describe status as future Occurrence
+administration. A Job already accepted by the Queue keeps its immutable snapshot
+and requires separate Job administration. The route has no mutation control,
+wrapper-specific interpretation, speculative next-fire calculation, raw protocol
+proxy, or private-state read. Recurring inspection honestly reports that the
+supported Schedule inspection has no one-time completion link rather than
+inventing Occurrence history.
 
 The Advanced Job Definitions destination composes only production `definition
 list`, `definition inspect`, `definition revisions`, `definition readiness`,
@@ -323,7 +353,7 @@ refresh diagnostic is reported honestly.
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Quick Run, standalone Output, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule mutation, Quick Run, standalone Output, or Startup-action route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
