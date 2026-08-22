@@ -7348,6 +7348,7 @@ export async function requestQueueJobRetry(
 export async function requestQueueExecutionHoldRelease(
   env: NodeJS.ProcessEnv,
   jobId: string,
+  acknowledgeDuplicateEffects = true,
 ): Promise<ExecutionHoldReleaseResult> {
   return requestWithShape<ExecutionHoldReleaseResult>(
     env,
@@ -7355,7 +7356,9 @@ export async function requestQueueExecutionHoldRelease(
       protocolVersion: PROTOCOL_MAJOR,
       operation: "job execution-hold release",
       jobId,
-      acknowledgeDuplicateEffects: true,
+      ...(acknowledgeDuplicateEffects
+        ? { acknowledgeDuplicateEffects: true }
+        : {}),
     },
     isExecutionHoldReleaseResult,
   );

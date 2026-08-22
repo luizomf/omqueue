@@ -14,9 +14,11 @@ import {
 import {
   openQueueEventWatch,
   requestQueueEventCatchUp,
+  requestQueueExecutionHoldRelease,
   requestQueueJobCancel,
   requestQueueJobInspect,
   requestQueueJobList,
+  requestQueueJobRetry,
   requestQueueStatus,
   type JobListResponse,
   type QueueEventWatchConnection,
@@ -38,6 +40,8 @@ const DEFAULT_WEB_JOB_LIMIT = 25;
 const MAX_WEB_JOB_LIMIT = 100;
 const MAX_CANCELLATION_INTENT_BYTES = 4 * 1024;
 const MAX_CANCELLATION_INTERACTIONS = 1_024;
+const MAX_RECOVERY_INTENT_BYTES = 4 * 1024;
+const MAX_RECOVERY_INTERACTIONS = 1_024;
 const INTERACTION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const PUBLIC_JOB_STATES = new Set<JobState>([
@@ -221,14 +225,23 @@ p { max-width: 68ch; }
 .button--danger { border-color: #ff7b72; background: #7f2d35; }
 .button--danger:hover { background: #993942; }
 .button:disabled { cursor: not-allowed; opacity: 0.55; }
-.cancel-action { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
-.cancel-action p { margin: 0.35rem 0; }
-.cancel-dialog { width: min(34rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
-.cancel-dialog::backdrop { background: rgb(3 7 18 / 78%); }
-.cancel-dialog__body { padding: 1.25rem; }
-.cancel-dialog__body h2 { margin-top: 0; }
-.cancel-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
-.cancel-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
+.cancel-action,
+.recovery-action { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
+.cancel-action p, .recovery-action p { margin: 0.35rem 0; }
+.recovery-action { border-left: 0.3rem solid #f4bd50; }
+.recovery-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; margin-top: 1rem; }
+.recovery-choice { min-width: 0; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #151f34; }
+.recovery-choice h4 { margin: 0 0 0.4rem; font-size: 1rem; }
+.recovery-choice p { color: #c5d0e1; }
+.cancel-dialog,
+.recovery-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
+.cancel-dialog::backdrop, .recovery-dialog::backdrop { background: rgb(3 7 18 / 78%); }
+.cancel-dialog__body, .recovery-dialog__body { padding: 1.25rem; }
+.cancel-dialog__body h2, .recovery-dialog__body h2 { margin-top: 0; }
+.cancel-warning, .recovery-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
+.acknowledgement { display: flex; align-items: flex-start; gap: 0.65rem; margin-top: 1rem; font-weight: 650; }
+.acknowledgement input { flex: 0 0 auto; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; }
+.cancel-dialog .actions, .recovery-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
 .jobs-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
 .job-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(7rem, 0.7fr));
@@ -279,7 +292,7 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
   .primary-nav { width: 100%; }
   .primary-nav a { width: 100%; text-align: center; }
   .page { padding-block: 1.5rem 3rem; }
-  .grid, .detail-grid, .output-panes { grid-template-columns: 1fr; }
+  .grid, .detail-grid, .output-panes, .recovery-choices { grid-template-columns: 1fr; }
   .jobs-toolbar { grid-template-columns: 1fr; }
   .state-filters { grid-column: auto; }
   .job-row { grid-template-columns: 1fr 1fr; }
@@ -742,8 +755,33 @@ const BROWSER_SCRIPT = `(() => {
   let selectedInspection;
   let pendingCancellationIntent;
   let cancellationEvidence;
+  let pendingRecoveryIntent;
+  let recoveryEvidence;
   function cancellationEligible(state) {
     return state === "queued" || state === "retry_wait" || state === "running";
+  }
+  function manualRetryEligible(state) {
+    return state === "failed" || state === "unknown";
+  }
+  function activeExecutionHold(inspection) {
+    return inspection.executionHold && inspection.executionHold.status === "active";
+  }
+  function renderRecoveryChoices(inspection) {
+    const job = inspection.job;
+    const retryEligible = manualRetryEligible(job.state);
+    const releaseEligible = job.state === "unknown" && activeExecutionHold(inspection);
+    byId("recovery-action").hidden = !retryEligible && !releaseEligible;
+    byId("recovery-retry-choice").hidden = !retryEligible;
+    byId("recovery-release-choice").hidden = !releaseEligible;
+    byId("recovery-retry-open").textContent = pendingRecoveryIntent &&
+      pendingRecoveryIntent.jobId === job.jobId && pendingRecoveryIntent.action === "retry"
+      ? "Retry this recovery request" : "Retry this execution";
+    byId("recovery-release-open").textContent = pendingRecoveryIntent &&
+      pendingRecoveryIntent.jobId === job.jobId && pendingRecoveryIntent.action === "release_hold"
+      ? "Retry this hold release" : "Release the hold";
+    byId("recovery-introduction").textContent = job.state === "unknown"
+      ? "The previous execution is uncertain. Choose whether to run the same immutable execution again or only free the capacity and overlap fence while preserving the unknown outcome."
+      : "This Job has no automatic progress remaining. You can retry the same immutable execution without changing its automatic Retry budget.";
   }
   function renderInspection(body) {
     const inspection = body.inspection;
@@ -785,10 +823,13 @@ const BROWSER_SCRIPT = `(() => {
     byId("cancel-open").textContent = pendingCancellationIntent && pendingCancellationIntent.jobId === job.jobId
       ? "Retry Cancellation"
       : "Cancel Job";
+    renderRecoveryChoices(inspection);
   }
   async function loadJob(jobId, button) {
     const preserveCancellationEvidence = selectedInspection?.job.jobId === jobId &&
       (cancellationEvidence !== undefined || pendingCancellationIntent?.jobId === jobId);
+    const preserveRecoveryEvidence = selectedInspection?.job.jobId === jobId &&
+      (recoveryEvidence !== undefined || pendingRecoveryIntent?.jobId === jobId);
     const requestSequence = ++inspectionRequestSequence;
     outputSource?.close();
     outputSource = undefined;
@@ -815,6 +856,11 @@ const BROWSER_SCRIPT = `(() => {
         cancellationEvidence = undefined;
         byId("cancel-result").hidden = true;
         byId("cancel-evidence").textContent = "No Cancellation requested from this selected Job view.";
+      }
+      if (!preserveRecoveryEvidence) {
+        recoveryEvidence = undefined;
+        byId("recovery-result").hidden = true;
+        byId("recovery-evidence").textContent = "No recovery requested from this selected Job view.";
       }
       detail.removeAttribute("aria-busy");
       detail.focus();
@@ -913,6 +959,85 @@ const BROWSER_SCRIPT = `(() => {
       byId("cancel-confirm").textContent = "Request Cancellation";
     }
   }
+  function openRecovery(action) {
+    if (!selectedInspection) return;
+    const job = selectedInspection.job;
+    const eligible = action === "retry"
+      ? manualRetryEligible(job.state)
+      : job.state === "unknown" && activeExecutionHold(selectedInspection);
+    if (!eligible) return;
+    if (!pendingRecoveryIntent || pendingRecoveryIntent.jobId !== job.jobId || pendingRecoveryIntent.action !== action) {
+      pendingRecoveryIntent = { interactionId: crypto.randomUUID(), jobId: job.jobId, action };
+    }
+    const acknowledgementRequired = job.state === "unknown" || action === "release_hold";
+    byId("recovery-dialog-title").textContent = action === "retry"
+      ? job.state === "unknown" ? "Retry this uncertain execution?" : "Retry this failed execution?"
+      : "Release uncertainty without retrying?";
+    byId("recovery-dialog-summary").textContent = action === "retry"
+      ? "OMQueue will add one Manual Retry Attempt from this Job's immutable snapshot. It will not reset the automatic Retry budget or use the current Definition."
+      : "OMQueue will release the Execution hold without starting an Attempt. The Job and prior Attempt remain permanently unknown.";
+    byId("recovery-warning").textContent = action === "retry"
+      ? "Running this execution again can repeat filesystem, network, remote, or other external effects from the prior Attempt."
+      : "Releasing the hold allows later execution to overlap effects that may still be active outside OMQueue's evidence.";
+    byId("recovery-job-identity").textContent = job.jobId;
+    byId("recovery-acknowledgement").hidden = !acknowledgementRequired;
+    byId("recovery-ack").checked = false;
+    byId("recovery-confirm").disabled = acknowledgementRequired;
+    byId("recovery-confirm").textContent = action === "retry" ? "Request Manual Retry" : "Release Execution hold";
+    byId("recovery-dialog").showModal();
+  }
+  async function submitRecovery() {
+    if (!pendingRecoveryIntent || !selectedInspection) return;
+    const intent = pendingRecoveryIntent;
+    const acknowledgementRequired = selectedInspection.job.state === "unknown" || intent.action === "release_hold";
+    const body = {
+      ...intent,
+      ...(acknowledgementRequired ? { acknowledgeDuplicateEffects: byId("recovery-ack").checked } : {})
+    };
+    byId("recovery-confirm").disabled = true;
+    byId("recovery-confirm").textContent = "Submitting recovery…";
+    try {
+      const response = await fetch("job-recovery", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const result = await response.json();
+      byId("recovery-dialog").close();
+      byId("recovery-result").hidden = false;
+      byId("recovery-result").dataset.tone = result.ok ? "success" : "danger";
+      byId("recovery-result").textContent = result.ok
+        ? intent.action === "retry"
+          ? result.recovery.changed
+            ? "Manual Retry was accepted. Refreshed Attempt and recovery evidence is shown below."
+            : "This same Manual Retry was already accepted. Refreshed evidence is shown below."
+          : result.recovery.changed
+            ? "The Execution hold was released. The unknown outcome is unchanged."
+            : "The Execution hold was already released. The unknown outcome is unchanged."
+        : result.diagnostic.message + " " + result.diagnostic.nextAction;
+      recoveryEvidence = result;
+      byId("recovery-evidence").textContent = JSON.stringify(recoveryEvidence, null, 2);
+      if (result.ok || result.diagnostic?.code === "RECOVERY_IDEMPOTENCY_CONFLICT") {
+        pendingRecoveryIntent = undefined;
+      }
+      if (result.inspection) renderInspection({ observedAt: result.observedAt, inspection: result.inspection });
+      else if (selectedInspection) renderRecoveryChoices(selectedInspection);
+      byId("recovery-result").focus();
+    } catch {
+      byId("recovery-dialog").close();
+      byId("recovery-result").hidden = false;
+      byId("recovery-result").dataset.tone = "danger";
+      byId("recovery-result").textContent = "The recovery response was lost. No rollback is assumed. Retry this same recovery request to preserve its Recovery identity.";
+      recoveryEvidence = { state: "transport_lost", ...intent };
+      byId("recovery-evidence").textContent = JSON.stringify(recoveryEvidence, null, 2);
+      renderRecoveryChoices(selectedInspection);
+      byId("recovery-result").focus();
+    } finally {
+      const required = selectedInspection?.job.state === "unknown" || intent.action === "release_hold";
+      byId("recovery-confirm").disabled = required && !byId("recovery-ack").checked;
+      byId("recovery-confirm").textContent = intent.action === "retry" ? "Request Manual Retry" : "Release Execution hold";
+    }
+  }
   let listCursor;
   let listRequestSequence = 0;
   async function loadJobs(cursor) {
@@ -993,6 +1118,12 @@ const BROWSER_SCRIPT = `(() => {
     byId("output-stop").addEventListener("click", stopOutput);
     byId("cancel-open").addEventListener("click", openCancellation);
     byId("cancel-confirm").addEventListener("click", () => void submitCancellation());
+    byId("recovery-retry-open").addEventListener("click", () => openRecovery("retry"));
+    byId("recovery-release-open").addEventListener("click", () => openRecovery("release_hold"));
+    byId("recovery-ack").addEventListener("change", () => {
+      byId("recovery-confirm").disabled = !byId("recovery-ack").checked;
+    });
+    byId("recovery-confirm").addEventListener("click", () => void submitRecovery());
     void loadJobs();
   }
 })();
@@ -1032,6 +1163,56 @@ class CancellationInteractions {
       });
     }
     this.#jobs.set(interactionId, jobId);
+  }
+}
+
+type RecoveryAction = "retry" | "release_hold";
+
+interface RecoveryIntent {
+  readonly action: RecoveryAction;
+  readonly interactionId: string;
+  readonly jobId: string;
+  readonly acknowledgeDuplicateEffects: boolean;
+}
+
+class RecoveryInteractions {
+  readonly #intents = new Map<string, RecoveryIntent>();
+
+  bind(intent: RecoveryIntent): void {
+    const existing = this.#intents.get(intent.interactionId);
+    if (existing !== undefined) {
+      if (
+        existing.jobId !== intent.jobId ||
+        existing.action !== intent.action
+      ) {
+        throw new QueueDiagnosticError({
+          code: "WEB_RECOVERY_INTENT_CONFLICT",
+          message:
+            "Recovery interaction identity is already bound to another recovery intent.",
+          evidence: {
+            interactionId: intent.interactionId,
+            jobId: intent.jobId,
+            action: intent.action,
+            boundJobId: existing.jobId,
+            boundAction: existing.action,
+          },
+          nextAction:
+            "Retry the original recovery with this interaction identity, or deliberately start a new recovery with a new identity.",
+        });
+      }
+      return;
+    }
+    if (this.#intents.size >= MAX_RECOVERY_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_RECOVERY_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another recovery interaction.",
+        evidence: { maximum: MAX_RECOVERY_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another recovery.",
+      });
+    }
+    this.#intents.set(intent.interactionId, intent);
   }
 }
 
@@ -1646,6 +1827,38 @@ function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
               <div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep Job</button></form><button id="cancel-confirm" class="button button--danger" type="button">Request Cancellation</button></div>
             </div>
           </dialog>
+          <section id="recovery-action" class="recovery-action" hidden aria-labelledby="recovery-action-heading">
+            <p class="eyebrow">Recovery choices</p>
+            <h3 id="recovery-action-heading">Choose what should happen next</h3>
+            <p id="recovery-introduction"></p>
+            <div class="recovery-choices">
+              <section id="recovery-retry-choice" class="recovery-choice">
+                <h4>Retry the same execution</h4>
+                <p>Add one Attempt from this Job's immutable snapshot. This does not reset automatic Retry or use the current Definition.</p>
+                <p><strong>This can repeat external effects from the previous Attempt.</strong></p>
+                <button id="recovery-retry-open" class="button" type="button">Retry this execution</button>
+              </section>
+              <section id="recovery-release-choice" class="recovery-choice">
+                <h4>Release uncertainty without retrying</h4>
+                <p>Free the Execution hold without starting an Attempt. The Job and prior Attempt stay unknown.</p>
+                <p><strong>This can allow work to overlap effects that may still exist.</strong></p>
+                <button id="recovery-release-open" class="button button--quiet" type="button">Release the hold</button>
+              </section>
+            </div>
+          </section>
+          <p id="recovery-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <details class="evidence"><summary>Recovery identity, diagnostic, and refreshed evidence</summary><div class="evidence__body"><p>Complete Recovery, Job, Attempt, and Execution-hold identities, exact Queue diagnostics, timestamps, and refreshed inspection remain copyable here.</p><pre id="recovery-evidence" class="technical-evidence" tabindex="0">No recovery requested from this selected Job view.</pre></div></details>
+          <dialog id="recovery-dialog" class="recovery-dialog" aria-labelledby="recovery-dialog-title">
+            <div class="recovery-dialog__body">
+              <p class="eyebrow">Guarded recovery action</p>
+              <h2 id="recovery-dialog-title">Confirm recovery</h2>
+              <p id="recovery-dialog-summary"></p>
+              <p id="recovery-warning" class="recovery-warning"></p>
+              <label id="recovery-acknowledgement" class="acknowledgement"><input id="recovery-ack" type="checkbox"> <span>I acknowledge that external effects may be duplicated.</span></label>
+              <p>Complete Job identity: <code id="recovery-job-identity" class="copyable"></code></p>
+              <div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep current evidence</button></form><button id="recovery-confirm" class="button" type="button">Confirm recovery</button></div>
+            </div>
+          </dialog>
           <h3>Immutable snapshot</h3><div id="job-snapshot" class="detail-grid"></div>
           <h3 class="section-heading">Attempt history</h3><p id="no-attempts" class="empty-state" hidden>No Attempts have been persisted for this Job.</p><div id="attempt-history" class="attempt-list"></div>
           <section id="output-observer" class="detail-card output-observer" data-state="idle" aria-labelledby="output-state">
@@ -2123,12 +2336,175 @@ async function handleCancellationIntent(
   }
 }
 
+async function readBoundedRecoveryJson(
+  request: IncomingMessage,
+): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_RECOVERY_INTENT_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_RECOVERY_INTENT_INVALID",
+        message: "Recovery intent exceeds the browser request limit.",
+        evidence: { maximumBytes: MAX_RECOVERY_INTENT_BYTES },
+        nextAction:
+          "Select the Job again and submit one ordinary confirmed recovery.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_RECOVERY_INTENT_INVALID",
+      message: "Recovery intent is not valid JSON.",
+      evidence: {},
+      nextAction:
+        "Select the Job again and submit one ordinary confirmed recovery.",
+    });
+  }
+}
+
+function parseRecoveryIntent(value: unknown): RecoveryIntent {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_RECOVERY_INTENT_INVALID",
+      message: "Recovery intent must be one structured object.",
+      evidence: {},
+      nextAction:
+        "Select the Job again and submit one ordinary confirmed recovery.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  const permitted = new Set([
+    "acknowledgeDuplicateEffects",
+    "action",
+    "interactionId",
+    "jobId",
+  ]);
+  if (
+    fields.some((field) => !permitted.has(field)) ||
+    typeof record.action !== "string" ||
+    (record.action !== "retry" && record.action !== "release_hold") ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    typeof record.jobId !== "string" ||
+    record.jobId.length === 0 ||
+    (record.acknowledgeDuplicateEffects !== undefined &&
+      typeof record.acknowledgeDuplicateEffects !== "boolean")
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_RECOVERY_INTENT_INVALID",
+      message: "Recovery intent has an invalid or unknown field.",
+      evidence: { fields: fields.join(",") },
+      nextAction:
+        "Select the Job again and submit one ordinary confirmed recovery.",
+    });
+  }
+  return {
+    action: record.action,
+    interactionId: record.interactionId,
+    jobId: record.jobId,
+    acknowledgeDuplicateEffects: record.acknowledgeDuplicateEffects === true,
+  };
+}
+
+async function handleRecoveryIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: RecoveryInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: RecoveryIntent;
+  try {
+    intent = parseRecoveryIntent(await readBoundedRecoveryJson(request));
+    interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    const recovery =
+      intent.action === "retry"
+        ? await requestQueueJobRetry(
+            env,
+            intent.jobId,
+            intent.interactionId,
+            intent.acknowledgeDuplicateEffects,
+          )
+        : await requestQueueExecutionHoldRelease(
+            env,
+            intent.jobId,
+            intent.acknowledgeDuplicateEffects,
+          );
+    const inspection = await requestQueueJobInspect(env, intent.jobId);
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        action: intent.action,
+        interactionId: intent.interactionId,
+        recovery,
+        inspection,
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    let inspection: JobInspection | undefined;
+    if (diagnostic.code !== "QUEUE_DAEMON_UNAVAILABLE") {
+      inspection = await requestQueueJobInspect(env, intent.jobId).catch(
+        () => undefined,
+      );
+    }
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+        ? 503
+        : diagnostic.code === "JOB_NOT_FOUND"
+          ? 404
+          : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        action: intent.action,
+        interactionId: intent.interactionId,
+        diagnostic,
+        ...(inspection === undefined ? {} : { inspection }),
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
 function createRequestHandler(
   expectedHost: string,
   origin: string,
   basePath: string,
   authority: WebAuthority,
   interactions: CancellationInteractions,
+  recoveryInteractions: RecoveryInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -2142,6 +2518,7 @@ function createRequestHandler(
   const jobDataPath = `${basePath}/job-data`;
   const outputEventsPath = `${basePath}/output-events`;
   const jobCancelPath = `${basePath}/job-cancel`;
+  const jobRecoveryPath = `${basePath}/job-recovery`;
 
   return async (request, response) => {
     if (!requestBoundaryAccepted(request, expectedHost, origin)) {
@@ -2206,6 +2583,27 @@ function createRequestHandler(
         origin,
         env,
         interactions,
+      );
+      return;
+    }
+    if (target.pathname === jobRecoveryPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleRecoveryIntent(
+        request,
+        response,
+        origin,
+        env,
+        recoveryInteractions,
       );
       return;
     }
@@ -2417,6 +2815,7 @@ export async function runLocalWebConsole(
   };
   const observer = new DashboardObserver(options.env);
   const interactions = new CancellationInteractions();
+  const recoveryInteractions = new RecoveryInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -2434,6 +2833,7 @@ export async function runLocalWebConsole(
       basePath,
       authority,
       interactions,
+      recoveryInteractions,
       observer,
       options.env,
     );

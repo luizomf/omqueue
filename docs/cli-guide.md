@@ -126,8 +126,23 @@ next-action description, complete supported Attempt history, outcomes and
 untrusted diagnostics, bounded stdout and stderr previews, and optional Result
 reference. Expand the Job evidence to inspect and copy complete Job, Definition,
 Schedule-origin, Attempt, recovery, revision, artifact, timestamp, diagnostic,
-and raw structured evidence. Manual Retry and Execution-hold release controls
-are not delivered.
+and raw structured evidence.
+
+For a selected failed Job with no automatic progress, choose **Retry this
+execution** to add one Manual Retry Attempt from its immutable snapshot. This
+does not reset automatic Retry or use the current Definition. An unknown Job
+offers the same action only after acknowledging that external effects may be
+repeated. One interaction keeps its Recovery identity when browser transport is
+retried; deliberately starting another recovery creates another identity.
+
+For an unknown Job with an active Execution hold, choose **Release the hold** as
+a separate acknowledgement-only action. It starts no Attempt and never changes
+the unknown outcome. The console explains duplicate-effect risk before either
+uncertain action, refreshes Attempt and hold evidence after effects, and keeps
+exact Recovery identities, Schedule blockers, diagnostics, and next actions
+copyable under progressive disclosure. Active, automatically progressing,
+succeeded, and cancelled Jobs show their valid alternative rather than an
+ineligible recovery control.
 
 For a selected waiting or active Job, choose **Cancel Job** to review a guarded
 confirmation. A `queued` or `retry_wait` Job becomes `cancelled` immediately and
@@ -191,10 +206,11 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Definition, Run, standalone Output, Manual Retry,
-Execution-hold release, or Startup-action route or form. Selected-Job Output
-observation uses only supported bounded Queue reads; guarded Cancellation uses
-only the production `job cancel` operation and refreshed `job inspect` evidence.
+and provides no Schedule, Definition, Run, standalone Output, or Startup-action
+route or form. Selected-Job Output observation uses only supported bounded Queue
+reads; guarded Cancellation and recovery use only the production `job cancel`,
+`job retry`, `job execution-hold release`, and refreshed `job inspect`
+operations.
 Strict Host, Origin, session, same-site, method, media-type, and closed-body
 checks reject unauthorized or unsupported mutation requests before Queue effects.
 No permissive CORS, a restrictive Content Security Policy, and a path-scoped
