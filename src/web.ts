@@ -741,6 +741,7 @@ const BROWSER_SCRIPT = `(() => {
   let inspectionRequestSequence = 0;
   let selectedInspection;
   let pendingCancellationIntent;
+  let cancellationEvidence;
   function cancellationEligible(state) {
     return state === "queued" || state === "retry_wait" || state === "running";
   }
@@ -808,6 +809,7 @@ const BROWSER_SCRIPT = `(() => {
       if (requestSequence !== inspectionRequestSequence) return;
       renderInspection(body);
       resetOutput(body.inspection.job.jobId);
+      cancellationEvidence = undefined;
       byId("cancel-result").hidden = true;
       byId("cancel-evidence").textContent = "No Cancellation requested from this selected Job view.";
       detail.removeAttribute("aria-busy");
@@ -845,14 +847,19 @@ const BROWSER_SCRIPT = `(() => {
           byId("cancel-result").textContent = body.inspection.job.state === "cancelled"
             ? "Cancellation was confirmed. Exact terminal evidence is refreshed below."
             : "The Cancellation race resolved as " + body.inspection.job.state.replace("_", " ") + ". Exact Queue evidence is refreshed below.";
-          byId("cancel-evidence").textContent = JSON.stringify({ state: "terminal_refresh", observedAt: body.observedAt, inspection: body.inspection }, null, 2);
+          cancellationEvidence = {
+            ...cancellationEvidence,
+            terminalRefresh: { observedAt: body.observedAt, inspection: body.inspection }
+          };
+          byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
           pendingCancellationIntent = undefined;
           return;
         }
       } catch (error) {
         byId("cancel-result").dataset.tone = "danger";
         byId("cancel-result").textContent = "Cancellation was accepted, but terminal evidence could not be refreshed. " + (error.diagnostic ? error.diagnostic.nextAction : "Inspect the selected Job again.");
-        byId("cancel-evidence").textContent = JSON.stringify(error, null, 2);
+        cancellationEvidence = { ...cancellationEvidence, terminalRefreshError: error };
+        byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
         return;
       }
     }
@@ -877,7 +884,8 @@ const BROWSER_SCRIPT = `(() => {
           ? "Cancellation was accepted. Refreshed durable Job evidence is shown below."
           : "The same Cancellation was already accepted. Refreshed durable Job evidence is shown below."
         : body.diagnostic.message + " " + body.diagnostic.nextAction;
-      byId("cancel-evidence").textContent = JSON.stringify(body, null, 2);
+      cancellationEvidence = body;
+      byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
       if (body.inspection) renderInspection({ observedAt: body.observedAt, inspection: body.inspection });
       if (body.ok && body.inspection.job.state === "cancel_requested") {
         void refreshCancellation(body.inspection.job.jobId);
@@ -892,7 +900,8 @@ const BROWSER_SCRIPT = `(() => {
       byId("cancel-result").hidden = false;
       byId("cancel-result").dataset.tone = "danger";
       byId("cancel-result").textContent = "The Cancellation response was lost. No rollback is assumed. Inspect current evidence, then retry this same Cancellation intent.";
-      byId("cancel-evidence").textContent = JSON.stringify({ state: "transport_lost", interactionId: intent.interactionId, jobId: intent.jobId }, null, 2);
+      cancellationEvidence = { state: "transport_lost", interactionId: intent.interactionId, jobId: intent.jobId };
+      byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
       byId("cancel-open").textContent = "Retry Cancellation";
       byId("cancel-result").focus();
     } finally {

@@ -740,6 +740,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(script.body, /crypto\.randomUUID\(\)/u);
   assert.match(script.body, /pendingCancellationIntent/u);
   assert.match(script.body, /refreshCancellation/u);
+  assert.match(script.body, /\.\.\.cancellationEvidence,\s+terminalRefresh:/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",
