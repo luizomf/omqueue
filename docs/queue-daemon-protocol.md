@@ -46,17 +46,18 @@ later or concurrently attached console.
 
 Before any Queue contact, the HTTP adapter requires the exact loopback Host,
 rejects any present nonmatching Origin and browser request identified as
-cross-site, and permits only safe reads of the Dashboard document, bundled stylesheet and
-script, and same-origin live event stream. It exposes no permissive CORS, stores
+cross-site, and permits only safe reads of the Dashboard and Jobs documents,
+bundled stylesheet and script, same-origin live event stream, and closed bounded
+Job list or selected-inspection resources. It exposes no permissive CORS, stores
 no response in caches, and sends a restrictive Content Security Policy that
 allows only its bundled same-origin stylesheet, script, and connection while
 disabling forms, objects, frames, media, fonts, and images. Browser isolation,
 no-referrer, no-sniff, and frame-denial headers apply to successful and rejected
 responses.
 
-After authorization, the Dashboard gateway performs only production version 1
-`status`, bounded `event catch-up`, and acknowledged `watch` operations over the
-owner-private Unix socket described below. The browser receives same-origin Server-Sent Event projections, not raw Queue-protocol frames or
+After authorization, the Dashboard gateway performs production version 1
+`status`, bounded `event catch-up`, acknowledged `watch`, and bounded recent
+`job list` operations over the owner-private Unix socket described below. The browser receives same-origin Server-Sent Event projections, not raw Queue-protocol frames or
 event details. Each catch-up request uses limit 200; continuation follows only
 server-issued opaque cursors. Initial synchronization and recovery after an
 expired or stale cursor catch up to the current retained position before reading
@@ -89,19 +90,40 @@ progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
-only for the delivered Dashboard. Its reusable state language distinguishes
+only for the delivered Dashboard and Jobs destinations. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
 native keyboard controls, visible focus, accessible names, sufficient contrast,
 reduced-motion behavior, and a single-column narrow layout prevent page-level
 horizontal scrolling; only bounded technical evidence may scroll horizontally.
 
+Recent Dashboard rows come from one `job list` page capped at six and never
+inspect each row. The Jobs destination requests pages of 25 by default and caps
+browser-requested pages at 100, below the Queue protocol's 200-record maximum.
+It forwards only the existing exact public-state OR set, exact case-sensitive
+Label, exact captured Concurrency key, effective limit, and server-issued opaque
+cursor to production `job list`. Unknown or repeated browser query fields fail
+closed. Ordering, live page membership, continuation binding, and canonical
+compact summaries remain Queue-owned.
+
+Selecting one stable Job identity performs one production `job inspect`. The
+read-only detail presents the captured Definition and canonical Trigger input
+plus immutable Job and Definition revision hashes, complete supported Attempt
+and recovery history, mechanical outcome diagnostics, bounded stdout and stderr
+previews, and optional Result references. Rows lead with Label
+or `(unnamed)`, public state, relative age with exact time available, concise
+latest outcome, and a lifecycle-valid next-action description. Complete Job,
+Definition, Schedule-origin, Attempt, artifact, revision, timestamp, diagnostic,
+and pagination evidence remains escaped, inspectable, and copyable under native
+progressive disclosure. The gateway adds no per-row inspection, raw protocol
+proxy, Output stream, Cancellation, Manual Retry, or Execution-hold release.
+
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Job,
-Schedule, Definition, Run, Output, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Definition, Run,
+Output-streaming, effectful Job, or Startup-action route or form.
 
 ## Startup database migration gate
 
@@ -1276,8 +1298,13 @@ and artifact-retention consumers. Startup performs this transition before
 becoming ready; runtime stale-lease reconciliation performs the same transition.
 The Job is never redelivered.
 
-`job inspect` returns the immutable Job summary, a derived `deadLetter` marker,
-and durable automatic-Retry history. Each Retry record identifies the failed
+`job inspect` returns the immutable Job summary plus a `snapshot` containing the
+complete captured Definition payload and canonical Trigger input, a derived
+`deadLetter` marker, and durable automatic-Retry history. The captured Definition
+remains identified by its stable identity, immutable revision, and snapshot
+SHA-256. Trigger input is untrusted
+structured data; clients preserve it as JSON rather than interpreting command or
+Workflow meaning. Each Retry record identifies the failed
 Attempt, failed and next Attempt numbers, exact `eligibleAt`, deterministic
 `delayMs`, and eventual `claimedAt`. It also returns Attempts ordered by
 Attempt number, including exact claim and terminal timestamps plus mechanical

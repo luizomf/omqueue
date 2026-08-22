@@ -1591,7 +1591,7 @@ function parseExactUtcInstant(value: string, path: string): string {
   return value;
 }
 
-function durableJob(row: JobRow): DurableJob {
+function jobTriggerInput(row: JobRow): unknown {
   const triggerInput = parseJsonText(
     row.trigger_input_json,
     "job/triggerInput",
@@ -1602,6 +1602,11 @@ function durableJob(row: JobRow): DurableJob {
       "expected canonical OMQueue JSON",
     );
   }
+  return triggerInput;
+}
+
+function durableJob(row: JobRow): DurableJob {
+  jobTriggerInput(row);
 
   let snapshot: DefinitionApplyDocument;
   try {
@@ -7447,6 +7452,10 @@ export function openQueueState(
       );
       return {
         job: durableJob(job),
+        snapshot: {
+          definition: jobPayload(job),
+          triggerInput: jobTriggerInput(job),
+        },
         attempts: attempts.map((attempt) =>
           durableAttempt(
             attempt,

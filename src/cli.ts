@@ -144,7 +144,7 @@ Observe:
   check        Run comprehensive Queue diagnostics
   watch        Stream live Queue events
   event        Catch up on retained Queue events
-  web          Launch the secured attached local status console
+  web          Launch the secured attached local operator console
 
 Manage work:
   definition   Manage immutable Job Definitions
@@ -186,11 +186,13 @@ first valid browser navigation exchanges its one-time in-memory bootstrap
 capability for the process's one HttpOnly SameSite=Strict browser session.
 Tabs sharing that cookie share the session; an independent session is rejected.
 
-The bundled task-first Dashboard contacts the Queue only through the production
-owner-private Queue protocol. It leads with plain status, freshness, and the next
-action, keeps complete technical evidence inspectable, and explicitly reports
-when the Queue is unavailable. The listener provides no remote binding, port
-option, auto-open, persistent startup, Queue mutation, or later console routes.
+The bundled task-first Dashboard and read-only Jobs browser contact the Queue
+only through the production owner-private Queue protocol. They lead with plain
+status, freshness, Labels, public Job state, outcomes, and lifecycle-valid next
+actions; complete technical evidence stays inspectable, and they explicitly
+report when the Queue is unavailable. The listener provides no remote binding,
+port option, auto-open, persistent startup, Queue mutation, or undelivered
+console routes.
 `,
   completion: `Print a static offline shell-completion script.
 
@@ -2285,6 +2287,12 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
     io.stdout.write(`    Lateness: ${job.origin.latenessMs} ms\n`);
   }
   io.stdout.write(`  Dead Letter: ${inspection.deadLetter ? "yes" : "no"}\n`);
+  io.stdout.write(
+    `  Definition snapshot: ${terminalSafeJson(inspection.snapshot.definition)}\n`,
+  );
+  io.stdout.write(
+    `  Trigger input: ${terminalSafeJson(inspection.snapshot.triggerInput)}\n`,
+  );
 
   for (const retry of inspection.automaticRetries) {
     io.stdout.write("\nAutomatic Retry\n");

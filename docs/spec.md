@@ -10,6 +10,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#133](https://github.com/luizomf/omqueue/issues/133) adds recent Dashboard
+  Jobs and a complete read-only Jobs browser journey through canonical bounded
+  `job list` and `job inspect` evidence, exact filters, opaque continuation, and
+  progressive selected-Job inspection.
 - [#132](https://github.com/luizomf/omqueue/issues/132) keeps the bounded
   Dashboard current through acknowledged Queue events, explicit reconnect and
   cursor/source discontinuity evidence, and complete supported-state
@@ -103,8 +107,10 @@ preserving complete exact technical evidence under progressive disclosure. It
 uses bounded event catch-up, an acknowledged Queue-event watch, and periodic
 status refresh to stay live. Disconnect, expired cursor, and changed daemon
 source evidence remains explicit until a complete supported-state
-resynchronization finishes. The Queue daemon remains Unix-socket-only and never
-hosts HTTP or browser authority.
+resynchronization finishes. Recent Dashboard Jobs and one Jobs destination use
+bounded canonical Job summaries, exact existing filters, opaque continuation,
+and on-demand inspection of one stable Job identity. The Queue daemon remains
+Unix-socket-only and never hosts HTTP or browser authority.
 
 ## User Stories
 
@@ -252,6 +258,10 @@ hosts HTTP or browser authority.
 142. As an operator, I want the Dashboard to acknowledge Queue events only after its bounded live projection accepts the refreshed evidence, so that browser backpressure cannot silently advance observation.
 143. As an operator, I want disconnect, expired cursor, and changed Queue-daemon source evidence shown explicitly, so that the Dashboard never silently resets lost progress or calls stale evidence current.
 144. As an operator, I want a complete bounded catch-up and production `status` resynchronization before the Dashboard returns to current, so that reconnect recovery has an inspectable completion point.
+145. As an operator, I want recent Dashboard Jobs and bounded Jobs discovery to lead with Label, public state, relative age, concise outcome, and lifecycle-valid next-action descriptions, so that routine scanning does not require protocol vocabulary.
+146. As an operator, I want the Jobs browser to preserve exact state, Label, and Concurrency-key filters, deterministic newest-first ordering, bounded pages, and opaque continuation, so that it does not create a competing discovery contract.
+147. As an operator, I want selection by stable Job identity to load complete supported `job inspect` evidence on demand, including the captured Definition payload and complete canonical Trigger input plus Definition identity, revision, and snapshot hash, complete Attempt history, outcomes, bounded Output previews, and Result references, so that no per-row inspection or private-state reconstruction is needed.
+148. As an operator, I want every Job identity, Definition revision, Attempt and artifact identity, exact timestamp, diagnostic, and pagination action to remain escaped, inspectable, and copyable under progressive disclosure, so that task-first presentation does not remove canonical evidence.
 
 ## Implementation Decisions
 
@@ -315,9 +325,12 @@ hosts HTTP or browser authority.
   Queue depth, Dead Letters, and capacity as independently timestamped sections;
   keep complete status identities, diagnostics, event-cursor evidence, and
   actions copyable in a native progressive-disclosure control.
-- Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard destination from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
+- Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard and Jobs destinations from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
+- Resolve recent Dashboard Jobs and Jobs discovery through bounded production `job list` requests. Preserve exact state, Label, and Concurrency-key filters, deterministic ordering, live page membership, server-issued opaque continuation, and canonical compact summaries without per-row inspection.
+- Resolve only a selected stable Job identity through production `job inspect`. Present the captured Definition payload and immutable canonical Trigger input, Job and Definition identity, revision, and snapshot-hash evidence, complete supported Attempt history, outcomes and diagnostics, bounded stdout and stderr previews, and optional Result references. Add no effectful Job operation or raw Queue-protocol proxy.
+- Lead Job rows with the exact Label or `(unnamed)`, public state, relative age with the exact instant available, concise latest outcome, and a lifecycle-valid read-only next-action description. Keep complete identities, hashes, revisions, timestamps, diagnostics, and continuation evidence escaped and copyable through native progressive disclosure.
 - Keep the shell keyboard accessible with logical headings, visible focus, accessible names, sufficient contrast, reduced-motion support, and a narrow layout without page-level horizontal scrolling. Render arbitrary values only as escaped untrusted text.
-- Render explicit Queue unavailability without reading SQLite, artifacts, runtime entries, logs, or process state, and provide no Job, Schedule, Definition, Run, Output, or Startup-action route or form.
+- Render explicit Queue and Jobs unavailability without reading SQLite, artifacts, runtime entries, logs, or process state, and provide no Schedule, Definition, Run, Output-streaming, effectful Job, or Startup-action route or form.
 - Use one UTF-8 NDJSON frame per ordinary request/response, cap frames at 2 MiB, and use a dedicated acknowledged stream for `watch` events and heartbeats.
 - Version the protocol with an integer major on every request; preserve field meaning and evolve additively within one major.
 - Provide deterministic opaque cursor pagination for lists and byte-bounded Diagnostic pages for validation, blockers, and checks.
@@ -381,7 +394,7 @@ hosts HTTP or browser authority.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk Schedule administration, new effectful lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first status Dashboard in this amendment.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard and read-only Jobs journey in these amendments.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes
