@@ -2793,7 +2793,7 @@ const BROWSER_SCRIPT = `(() => {
       if (startup) {
         const installationTone = startup.installation.state === "installed" ? "success" : startup.installation.state === "not_installed" ? "warning" : "danger";
         dimensions.append(systemCard("Startup integration", startup.installation.state.replaceAll("_", " "),
-          startup.installation.state === "not_installed" ? "No OMQueue-owned Startup manifest is installed." : startup.installation.state === "manifest_drift" ? "The owner-private manifest differs from expected OMQueue content." : "The owner-private manifest matches expected OMQueue content.",
+          startup.installation.state === "not_installed" ? "No OMQueue-owned Startup manifest is installed." : startup.installation.state === "manifest_drift" ? "The owner-private manifest differs from expected OMQueue content." : startup.installation.state === "observation_failed" ? "The owner-private manifest could not be validated safely." : "The owner-private manifest matches expected OMQueue content.",
           installationTone, startup.installation.nextAction, startup.observedAt));
         const platformTone = startup.platformService.state === "running" ? "success" : startup.platformService.state === "observation_failed" ? "danger" : "warning";
         dimensions.append(systemCard("Platform service", startup.platformService.state.replaceAll("_", " "),
@@ -3320,6 +3320,8 @@ export interface LocalWebConsoleOptions {
   readonly stopSignal?: AbortSignal;
   readonly observeStartup?: (
     env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
   ) => Promise<StartupStatusResult>;
   readonly readQueueStatus?: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>;
 }
@@ -6360,25 +6362,32 @@ interface SystemProjection {
 async function systemProjection(
   env: NodeJS.ProcessEnv,
   readQueueStatus: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>,
-  readStartupStatus: (env: NodeJS.ProcessEnv) => Promise<StartupStatusResult>,
+  readStartupStatus: (
+    env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
+  ) => Promise<StartupStatusResult>,
 ): Promise<SystemProjection> {
-  const observedAt = new Date().toISOString();
-  const [queueResult, startupResult] = await Promise.allSettled([
-    readQueueStatus(env),
-    readStartupStatus(env),
-  ]);
+  let queueStatus: QueueStatus | null = null;
+  let queueDiagnostic: QueueDiagnostic | null = null;
+  try {
+    queueStatus = await readQueueStatus(env);
+  } catch (error) {
+    queueDiagnostic = asDiagnostic(error);
+  }
+  let startup: StartupStatusResult | null = null;
+  let startupDiagnostic: QueueDiagnostic | null = null;
+  try {
+    startup = await readStartupStatus(env, queueStatus, queueDiagnostic);
+  } catch (error) {
+    startupDiagnostic = asDiagnostic(error);
+  }
   return {
-    observedAt,
-    queueStatus: queueResult.status === "fulfilled" ? queueResult.value : null,
-    queueDiagnostic:
-      queueResult.status === "rejected"
-        ? asDiagnostic(queueResult.reason)
-        : null,
-    startup: startupResult.status === "fulfilled" ? startupResult.value : null,
-    startupDiagnostic:
-      startupResult.status === "rejected"
-        ? asDiagnostic(startupResult.reason)
-        : null,
+    observedAt: new Date().toISOString(),
+    queueStatus,
+    queueDiagnostic,
+    startup,
+    startupDiagnostic,
   };
 }
 
@@ -6398,7 +6407,11 @@ function createRequestHandler(
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
   readQueueStatus: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>,
-  readStartupStatus: (env: NodeJS.ProcessEnv) => Promise<StartupStatusResult>,
+  readStartupStatus: (
+    env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
+  ) => Promise<StartupStatusResult>,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   const rootPath = `${basePath}/`;
   const bootstrapPrefix = `${basePath}/bootstrap/`;
@@ -7114,7 +7127,23 @@ export async function runLocalWebConsole(
       observer,
       options.env,
       options.readQueueStatus ?? requestQueueStatus,
-      options.observeStartup ?? ((env) => observeStartupStatus({ env })),
+      options.observeStartup ??
+        ((env, queueStatus, queueDiagnostic) =>
+          observeStartupStatus({
+            env,
+            status: async () => {
+              if (queueStatus !== null) return queueStatus;
+              throw new QueueDiagnosticError(
+                queueDiagnostic ?? {
+                  code: "QUEUE_DAEMON_UNAVAILABLE",
+                  message: "Queue daemon availability could not be observed.",
+                  evidence: { source: "system" },
+                  nextAction:
+                    "Start the Queue or repair its owner-private protocol socket, then reload System.",
+                },
+              );
+            },
+          })),
     );
     server.on("request", (request, response) => {
       void handleRequest(request, response).catch(() => {

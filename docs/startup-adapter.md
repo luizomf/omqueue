@@ -32,15 +32,18 @@ replaces the manifest, invokes service control, or copies raw manager output.
 
 The result keeps four dimensions independent:
 
-- installation is `not_installed`, `installed`, or `manifest_drift`;
-- platform service is `not_observed`, `stopped`, `running`, or
-  `observation_failed` with a five-second bound;
+- installation is `not_installed`, `installed`, `manifest_drift`, or
+  `observation_failed` when owner-private manifest validation itself fails;
+- platform service is independently `stopped`, `running`, or
+  `observation_failed` with a five-second bound, including when no manifest is
+  installed;
 - Queue protocol evidence is `available` or `unavailable`, retaining exact owner
   ID, PID, start instant, process-start evidence, diagnostics, and next action;
 - ownership is `service`, `foreground`, `mismatch`, or `unavailable`.
 
-A responding Queue is adapter-owned only when its exact daemon PID matches the
-running platform service PID. A responding Queue with no running service is
+A responding Queue is adapter-owned only when its exact daemon PID from the
+same status observation matches the running platform service PID. A responding
+Queue with no running service is
 reported as foreground-owned. Different PIDs are `mismatch`, never healthy.
 Unavailable Queue or platform evidence remains explicit rather than being
 inferred from the other dimension. Human and JSON output carry the same states,

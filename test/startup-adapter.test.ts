@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -14,7 +15,10 @@ import { after, test } from "node:test";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
-import { QueueDiagnosticError } from "../src/diagnostic.js";
+import {
+  QueueDiagnosticError,
+  type QueueDiagnostic,
+} from "../src/diagnostic.js";
 import {
   applyHostConfiguration,
   DEFAULT_HOST_CONFIGURATION,
@@ -1335,10 +1339,23 @@ test("daemon-independent Startup status keeps installation, platform, Queue, and
       },
     });
     assert.equal(absent.installation.state, "not_installed");
-    assert.equal(absent.platformService.state, "not_observed");
+    assert.equal(absent.platformService.state, "running");
     assert.equal(absent.queue.state, "unavailable");
     assert.equal(absent.ownership.state, "unavailable");
-    assert.deepEqual(service.calls, []);
+    assert.deepEqual(service.calls, ["inspect"]);
+
+    const absentRunning = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => ready,
+    });
+    assert.equal(absentRunning.installation.state, "not_installed");
+    assert.equal(absentRunning.platformService.state, "running");
+    assert.equal(absentRunning.ownership.state, "service");
+    assert.equal(absentRunning.ownership.servicePid, ready.daemon.pid);
 
     await writeExpected(install, platform);
     service.current = {
@@ -1424,6 +1441,34 @@ test("daemon-independent Startup status keeps installation, platform, Queue, and
       drift.installation.observedSha256,
       drift.installation.expectedSha256,
     );
+
+    const manifestPath =
+      platform === "darwin"
+        ? install.manifestPath
+        : systemdManifestPath(install);
+    await chmod(manifestPath, 0o644);
+    service.current = {
+      loaded: true,
+      ...(platform === "linux" ? { enabled: true, reloadNeeded: false } : {}),
+      state: "running",
+      pid: ready.daemon.pid,
+    };
+    const unsafe = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser: owner,
+      status: async () => ready,
+    });
+    assert.equal(unsafe.installation.state, "observation_failed");
+    assert.equal(
+      unsafe.installation.diagnostic?.code,
+      "STARTUP_MANIFEST_UNSAFE",
+    );
+    assert.equal(unsafe.platformService.state, "running");
+    assert.equal(unsafe.queue.state, "available");
+    assert.equal(unsafe.ownership.state, "service");
   }
 });
 
@@ -1575,6 +1620,7 @@ test("real CLI startup status human and JSON modes carry equivalent independent 
       state: "manifest_drift",
       expectedSha256: "expected-digest",
       observedSha256: "observed-digest",
+      diagnostic: null,
       nextAction: "Converge the manifest.",
     },
     platformService: {
@@ -1612,7 +1658,138 @@ test("real CLI startup status human and JSON modes carry equivalent independent 
       nextAction: "Inspect both PIDs.",
     },
   };
-  const run = async (json: boolean) => {
+  const diagnostic = (code: string, nextAction: string): QueueDiagnostic => ({
+    code,
+    message: `${code} message`,
+    evidence: { code },
+    nextAction,
+  });
+  const results: readonly StartupStatusResult[] = [
+    result,
+    {
+      ...result,
+      installation: {
+        ...result.installation,
+        state: "not_installed",
+        observedSha256: null,
+        nextAction: "Install integration.",
+      },
+      platformService: {
+        state: "stopped",
+        evidence: { loaded: false, state: "not_loaded" },
+        diagnostic: null,
+        nextAction: "Start integration.",
+      },
+      queue: {
+        state: "unavailable",
+        queueState: null,
+        ownerId: null,
+        pid: null,
+        startedAt: null,
+        processStartEvidence: null,
+        diagnostic: diagnostic("QUEUE_DAEMON_UNAVAILABLE", "Start the Queue."),
+        nextAction: "Start the Queue.",
+      },
+      ownership: {
+        state: "unavailable",
+        servicePid: null,
+        queuePid: null,
+        diagnostic: null,
+        nextAction: "Start the Queue.",
+      },
+    },
+    {
+      ...result,
+      installation: {
+        ...result.installation,
+        state: "installed",
+        diagnostic: null,
+        nextAction: "No manifest action.",
+      },
+      queue: { ...result.queue, pid: 5200 },
+      ownership: {
+        state: "service",
+        servicePid: 5200,
+        queuePid: 5200,
+        diagnostic: null,
+        nextAction: "No ownership action.",
+      },
+    },
+    {
+      ...result,
+      installation: { ...result.installation, state: "installed" },
+      platformService: {
+        state: "stopped",
+        evidence: { loaded: true, state: "dead" },
+        diagnostic: null,
+        nextAction: "Start the service.",
+      },
+      ownership: {
+        state: "foreground",
+        servicePid: null,
+        queuePid: 5201,
+        diagnostic: diagnostic(
+          "STARTUP_FOREGROUND_DAEMON_RUNNING",
+          "Keep foreground operation attached.",
+        ),
+        nextAction: "Keep foreground operation attached.",
+      },
+    },
+    {
+      ...result,
+      installation: {
+        ...result.installation,
+        state: "observation_failed",
+        diagnostic: diagnostic(
+          "STARTUP_MANIFEST_UNSAFE",
+          "Repair manifest ownership.",
+        ),
+        nextAction: "Repair manifest ownership.",
+      },
+      platformService: {
+        state: "observation_failed",
+        evidence: null,
+        diagnostic: diagnostic(
+          "STARTUP_SERVICE_INSPECTION_TIMEOUT",
+          "Retry bounded observation.",
+        ),
+        nextAction: "Retry bounded observation.",
+      },
+      ownership: {
+        state: "unavailable",
+        servicePid: null,
+        queuePid: 5201,
+        diagnostic: diagnostic(
+          "STARTUP_OWNERSHIP_UNAVAILABLE",
+          "Retry bounded observation.",
+        ),
+        nextAction: "Retry bounded observation.",
+      },
+    },
+    {
+      ...result,
+      platformService: {
+        state: "observation_failed",
+        evidence: null,
+        diagnostic: diagnostic(
+          "STARTUP_SERVICE_INSPECTION_FAILED",
+          "Repair platform observation.",
+        ),
+        nextAction: "Repair platform observation.",
+      },
+      ownership: {
+        state: "unavailable",
+        servicePid: null,
+        queuePid: 5201,
+        diagnostic: diagnostic(
+          "STARTUP_OWNERSHIP_UNAVAILABLE",
+          "Repair platform observation.",
+        ),
+        nextAction: "Repair platform observation.",
+      },
+    },
+  ];
+  const run = async (observed: StartupStatusResult, json: boolean) => {
     let stdout = "";
     let stderr = "";
     const context: CliContext = {
@@ -1628,7 +1805,7 @@ test("real CLI startup status human and JSON modes carry equivalent independent 
       apply: async () => {
         throw new Error("not used");
       },
-      startupStatus: async () => result,
+      startupStatus: async () => observed,
     };
     const code = await runCli(
       ["startup", "status", ...(json ? ["--json"] : [])],
@@ -1636,27 +1813,36 @@ test("real CLI startup status human and JSON modes carry equivalent independent 
     );
     return { code, stdout, stderr };
   };
-  const human = await run(false);
-  const json = await run(true);
-  assert.equal(human.code, 0);
-  assert.equal(human.stderr, "");
-  for (const evidence of [
-    result.adapter.manifestPath,
-    result.installation.expectedSha256,
-    result.installation.observedSha256 as string,
-    result.queue.ownerId as string,
-    String(result.ownership.servicePid),
-    String(result.ownership.queuePid),
-    "STARTUP_SERVICE_OWNER_MISMATCH",
-    result.ownership.nextAction,
-  ]) {
-    assert.match(human.stdout, new RegExp(evidence, "u"));
+  for (const observed of results) {
+    const human = await run(observed, false);
+    const json = await run(observed, true);
+    assert.equal(human.code, 0);
+    assert.equal(human.stderr, "");
+    for (const evidence of [
+      observed.adapter.manifestPath,
+      observed.installation.state,
+      observed.platformService.state,
+      observed.queue.state,
+      observed.ownership.state,
+      observed.installation.nextAction,
+      observed.platformService.nextAction,
+      observed.queue.nextAction,
+      observed.ownership.nextAction,
+      ...[
+        observed.installation.diagnostic,
+        observed.platformService.diagnostic,
+        observed.queue.diagnostic,
+        observed.ownership.diagnostic,
+      ].flatMap((finding) => (finding === null ? [] : [finding.code])),
+    ]) {
+      assert.match(human.stdout, new RegExp(evidence, "u"));
+    }
+    assert.deepEqual(JSON.parse(json.stdout), {
+      ok: true,
+      operation: "startup status",
+      result: observed,
+    });
   }
-  assert.deepEqual(JSON.parse(json.stdout), {
-    ok: true,
-    operation: "startup status",
-    result,
-  });
 });
 
 test("real CLI startup start human and JSON modes present equivalent evidence", async () => {

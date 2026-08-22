@@ -3206,6 +3206,11 @@ export async function runCli(
         context.io.stdout.write(
           `Installation: state=${result.installation.state} manifestPath=${JSON.stringify(result.adapter.manifestPath)} expectedSha256=${result.installation.expectedSha256} observedSha256=${result.installation.observedSha256 ?? "none"}\nNext: ${result.installation.nextAction}\n`,
         );
+        if (result.installation.diagnostic !== null) {
+          context.io.stdout.write(
+            `${result.installation.diagnostic.code}: ${result.installation.diagnostic.message} Evidence=${JSON.stringify(result.installation.diagnostic.evidence)} Next=${result.installation.diagnostic.nextAction}\n`,
+          );
+        }
         context.io.stdout.write(
           `Platform service: state=${result.platformService.state} evidence=${JSON.stringify(result.platformService.evidence)}\nNext: ${result.platformService.nextAction}\n`,
         );

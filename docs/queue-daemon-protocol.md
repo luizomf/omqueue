@@ -112,8 +112,9 @@ failure does not hide known Queue dimensions.
 Startup observation validates an owner-private `0600` regular manifest against
 exact generated content and reads bounded structured launchd/systemd state. It
 performs no service control or file rewrite and carries no raw manager output. A
-responding Queue is service-owned only when exact PIDs match; no running service
-means foreground ownership, and different PIDs are an explicit mismatch. Exact
+responding Queue is service-owned only when exact PIDs from one Queue-status
+snapshot match; no running service means foreground ownership, and different
+PIDs are an explicit mismatch. Exact
 owner IDs, PIDs, process-start evidence, manifest digests, manager evidence,
 diagnostics, timestamps, and next actions remain copyable under progressive
 disclosure. System exposes no Startup action or Host-configuration editor.

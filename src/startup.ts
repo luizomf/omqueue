@@ -103,6 +103,7 @@ export interface StartupIntegrationObservation {
   readonly manifestMatchesExpected: boolean | null;
   readonly expectedSha256: string;
   readonly observedSha256: string | null;
+  readonly manifestDiagnostic: QueueDiagnostic | null;
   readonly service: PlatformServiceState | null;
   readonly serviceDiagnostic: QueueDiagnostic | null;
 }
@@ -116,14 +117,15 @@ export interface StartupStatusResult {
     readonly manifestPath: string;
   };
   readonly installation: {
-    readonly state: "not_installed" | "installed" | "manifest_drift";
+    readonly state:
+      "not_installed" | "installed" | "manifest_drift" | "observation_failed";
     readonly expectedSha256: string;
     readonly observedSha256: string | null;
+    readonly diagnostic: QueueDiagnostic | null;
     readonly nextAction: string;
   };
   readonly platformService: {
-    readonly state:
-      "not_observed" | "stopped" | "running" | "observation_failed";
+    readonly state: "stopped" | "running" | "observation_failed";
     readonly evidence: PlatformServiceState | null;
     readonly diagnostic: QueueDiagnostic | null;
     readonly nextAction: string;
@@ -1602,6 +1604,8 @@ export async function observeStartupIntegration(
   > & {
     readonly observationTimeoutMs?: number;
     readonly observationCommand?: "check" | "startup status";
+    readonly observeServiceWithoutManifest?: boolean;
+    readonly captureManifestFailure?: boolean;
   },
 ): Promise<StartupIntegrationObservation> {
   const context = installedAdapterContext(options, "check");
@@ -1620,8 +1624,35 @@ export async function observeStartupIntegration(
       ? generateLaunchdManifest(command, context.environment)
       : generateSystemdUnit(command, context.environment);
   const expectedBytes = Buffer.from(expected, "utf8");
-  const actual = await inspectManifest(context.manifestPath, context.adapter);
-  if (actual === undefined) {
+  let actual: Buffer | undefined;
+  let manifestDiagnostic: QueueDiagnostic | null = null;
+  try {
+    actual = await inspectManifest(context.manifestPath, context.adapter);
+  } catch (error) {
+    if (!options.captureManifestFailure) throw error;
+    const diagnostic = isQueueDiagnosticError(error)
+      ? error.diagnostic
+      : undefined;
+    manifestDiagnostic = {
+      code: diagnostic?.code ?? "STARTUP_MANIFEST_INSPECTION_FAILED",
+      message:
+        diagnostic?.message ??
+        "Startup adapter manifest metadata could not be inspected safely.",
+      evidence: diagnostic?.evidence ?? {
+        platform: context.adapter,
+        manifestPath: context.manifestPath,
+        errorCode: isNodeError(error) ? (error.code ?? "UNKNOWN") : "UNKNOWN",
+      },
+      nextAction:
+        diagnostic?.nextAction ??
+        `Restore ${JSON.stringify(context.manifestPath)} as an owner-private regular file, then retry 'omqueue ${observationCommand}'.`,
+    };
+  }
+  if (
+    actual === undefined &&
+    manifestDiagnostic === null &&
+    !options.observeServiceWithoutManifest
+  ) {
     return {
       platform: context.adapter,
       label: context.service.label,
@@ -1631,6 +1662,7 @@ export async function observeStartupIntegration(
       manifestMatchesExpected: null,
       expectedSha256: manifestSha256(expectedBytes),
       observedSha256: null,
+      manifestDiagnostic: null,
       service: null,
       serviceDiagnostic: null,
     };
@@ -1690,10 +1722,12 @@ export async function observeStartupIntegration(
     label: context.service.label,
     target: context.service.target,
     manifestPath: context.manifestPath,
-    installed: true,
-    manifestMatchesExpected: actual.equals(expectedBytes),
+    installed: actual !== undefined,
+    manifestMatchesExpected:
+      actual === undefined ? null : actual.equals(expectedBytes),
     expectedSha256: manifestSha256(expectedBytes),
-    observedSha256: manifestSha256(actual),
+    observedSha256: actual === undefined ? null : manifestSha256(actual),
+    manifestDiagnostic,
     service,
     serviceDiagnostic,
   };
@@ -1712,16 +1746,19 @@ function startupStatusDiagnostic(
 export async function observeStartupStatus(
   options: StartupStatusOptions,
 ): Promise<StartupStatusResult> {
-  const observedAt = (options.now ?? (() => new Date()))().toISOString();
   const observation = await observeStartupIntegration({
     ...options,
     observationCommand: "startup status",
+    observeServiceWithoutManifest: true,
+    captureManifestFailure: true,
   });
-  const installationState = !observation.installed
-    ? "not_installed"
-    : observation.manifestMatchesExpected
-      ? "installed"
-      : "manifest_drift";
+  const installationState = observation.manifestDiagnostic
+    ? "observation_failed"
+    : !observation.installed
+      ? "not_installed"
+      : observation.manifestMatchesExpected
+        ? "installed"
+        : "manifest_drift";
   const service = observation.service;
   const serviceRunning =
     service?.loaded === true &&
@@ -1729,11 +1766,9 @@ export async function observeStartupStatus(
     service.pid !== undefined;
   const platformState = observation.serviceDiagnostic
     ? "observation_failed"
-    : !observation.installed
-      ? "not_observed"
-      : serviceRunning
-        ? "running"
-        : "stopped";
+    : serviceRunning
+      ? "running"
+      : "stopped";
 
   let queueStatus: StartupQueueStatus | undefined;
   let queueDiagnostic: QueueDiagnostic | null = null;
@@ -1801,18 +1836,17 @@ export async function observeStartupStatus(
   }
 
   const installationNextAction =
-    installationState === "not_installed"
+    observation.manifestDiagnostic?.nextAction ??
+    (installationState === "not_installed"
       ? "Run 'omqueue startup start' to install and verify background operation, or continue using attached 'omqueue daemon run'."
       : installationState === "manifest_drift"
         ? "Inspect the manifest digests, then run 'omqueue startup start' to converge and verify the adapter."
-        : "No manifest action is needed.";
+        : "No manifest action is needed.");
   const platformNextAction =
     observation.serviceDiagnostic?.nextAction ??
     (platformState === "running"
       ? "No platform service action is needed."
-      : platformState === "not_observed"
-        ? installationNextAction
-        : "Inspect the stopped user service, then run 'omqueue startup start' to converge and verify it.");
+      : "Inspect the stopped user service, then run 'omqueue startup start' to converge and verify it.");
   const queueNextAction =
     queueDiagnostic?.nextAction ??
     (queueStatus?.queue.state === "recovering"
@@ -1824,6 +1858,7 @@ export async function observeStartupStatus(
       ? "No ownership action is needed; service and Queue PIDs match."
       : queueNextAction);
 
+  const observedAt = (options.now ?? (() => new Date()))().toISOString();
   return {
     observedAt,
     adapter: {
@@ -1836,6 +1871,7 @@ export async function observeStartupStatus(
       state: installationState,
       expectedSha256: observation.expectedSha256,
       observedSha256: observation.observedSha256,
+      diagnostic: observation.manifestDiagnostic,
       nextAction: installationNextAction,
     },
     platformService: {
