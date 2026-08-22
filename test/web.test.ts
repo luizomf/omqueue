@@ -8,7 +8,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { test } from "node:test";
-import type { StartupStatusResult } from "../src/startup.js";
+import {
+  observeStartupStatus,
+  restartInstalledQueue,
+  startInstalledQueue,
+  type PlatformServiceState,
+  type StartupStartResult,
+  type StartupStatusResult,
+  type SystemdStartupService,
+} from "../src/startup.js";
 import { runLocalWebConsole } from "../src/web.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import type { ClaimedAttempt } from "../src/definition-store.js";
@@ -7058,7 +7066,9 @@ test("read-only System composes real Queue health and controlled daemon-independ
     /<section id="system-view"[\s\S]*?<section id="definitions-view"/u,
   )?.[0];
   assert.ok(systemMarkup !== undefined);
-  assert.doesNotMatch(systemMarkup, /<button/u);
+  assert.match(systemMarkup, /id="startup-start-open"[\s\S]*Review Start/u);
+  assert.match(systemMarkup, /id="startup-restart-open"[\s\S]*Review Restart/u);
+  assert.match(systemMarkup, /<dialog id="startup-dialog"/u);
 
   const response = await httpRequest(new URL("system-data", pageUrl), {
     headers,
@@ -7354,6 +7364,586 @@ test("System loopback boundary preserves every Startup state and one Queue snaps
     assert.doesNotMatch(response.body, /stdout|stderr|RAW_MANAGER_OUTPUT/u);
   }
   assert.equal(queueReads, cases.length);
+});
+
+test("System Start and Restart are lifecycle-valid, verified, interaction-stable intents", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const queueStatus = await requestQueueStatus(installation.env);
+  const queueUnavailable = new QueueDiagnosticError({
+    code: "QUEUE_DAEMON_UNAVAILABLE",
+    message: "Controlled Queue is stopped.",
+    evidence: { source: "controlled" },
+    nextAction: "Start background operation.",
+  });
+  let lifecycle: "stopped" | "running" = "stopped";
+  let startCalls = 0;
+  let restartCalls = 0;
+  let failRestart = false;
+  const startupStatus = (): StartupStatusResult => {
+    const running = lifecycle === "running";
+    return {
+      observedAt: "2026-08-22T13:00:00.000Z",
+      adapter: {
+        platform: "systemd",
+        label: "omqueue.service",
+        target: "omqueue.service",
+        manifestPath: "/tmp/controlled/omqueue.service",
+      },
+      installation: {
+        state: running ? "installed" : "not_installed",
+        expectedSha256: "expected",
+        observedSha256: running ? "expected" : null,
+        diagnostic: null,
+        nextAction: running ? "No manifest action." : "Start integration.",
+      },
+      platformService: {
+        state: running ? "running" : "stopped",
+        evidence: running
+          ? {
+              loaded: true,
+              enabled: true,
+              reloadNeeded: false,
+              state: "running",
+              pid: queueStatus.daemon.pid,
+            }
+          : { loaded: false, state: "not_loaded" },
+        diagnostic: null,
+        nextAction: running ? "No platform action." : "Start integration.",
+      },
+      queue: running
+        ? {
+            state: "available",
+            queueState: "ready",
+            ownerId: queueStatus.daemon.ownerId,
+            pid: queueStatus.daemon.pid,
+            startedAt: queueStatus.daemon.startedAt,
+            processStartEvidence: queueStatus.daemon.processStartEvidence,
+            diagnostic: null,
+            nextAction: "No Queue action.",
+          }
+        : {
+            state: "unavailable",
+            queueState: null,
+            ownerId: null,
+            pid: null,
+            startedAt: null,
+            processStartEvidence: null,
+            diagnostic: queueUnavailable.diagnostic,
+            nextAction: queueUnavailable.diagnostic.nextAction,
+          },
+      ownership: running
+        ? {
+            state: "service",
+            servicePid: queueStatus.daemon.pid,
+            queuePid: queueStatus.daemon.pid,
+            diagnostic: null,
+            nextAction: "No ownership action.",
+          }
+        : {
+            state: "unavailable",
+            servicePid: null,
+            queuePid: null,
+            diagnostic: null,
+            nextAction: "Start integration.",
+          },
+    };
+  };
+  const verifiedResult = (): StartupStartResult => ({
+    platform: "systemd",
+    label: "omqueue.service",
+    target: "omqueue.service",
+    manifestPath: "/tmp/controlled/omqueue.service",
+    manifestChanged: lifecycle === "stopped",
+    service: { state: "running", pid: queueStatus.daemon.pid },
+    queue: {
+      state: "ready",
+      ownerId: queueStatus.daemon.ownerId,
+      pid: queueStatus.daemon.pid,
+      startedAt: queueStatus.daemon.startedAt,
+      processStartEvidence: queueStatus.daemon.processStartEvidence,
+    },
+  });
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    readQueueStatus: async () => {
+      if (lifecycle === "stopped") throw queueUnavailable;
+      return queueStatus;
+    },
+    observeStartup: async () => startupStatus(),
+    startStartup: async () => {
+      startCalls += 1;
+      lifecycle = "running";
+      return verifiedResult();
+    },
+    restartStartup: async () => {
+      restartCalls += 1;
+      if (failRestart) {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_SERVICE_CONTROL_FAILED",
+          message: "Controlled Restart failed.",
+          evidence: {
+            target: "omqueue.service",
+            output: "private raw manager failure",
+          },
+          nextAction:
+            "Run '/usr/bin/systemctl --user status omqueue.service --no-pager', then retry Restart.",
+        });
+      }
+      return verifiedResult();
+    },
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+
+  const stoppedResponse = await httpRequest(new URL("system-data", pageUrl), {
+    headers,
+  });
+  const stoppedProjection = JSON.parse(stoppedResponse.body) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly start: { readonly available: boolean };
+      readonly restart: { readonly available: boolean };
+    };
+  };
+  assert.equal(stoppedProjection.startupActions.start.available, true);
+  assert.equal(stoppedProjection.startupActions.restart.available, false);
+  const startBody = JSON.stringify({
+    action: "start",
+    interactionId: "c0000000-0000-4000-8000-000000000001",
+    observationFingerprint:
+      stoppedProjection.startupActions.observationFingerprint,
+  });
+  const started = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: startBody,
+  });
+  assert.equal(started.statusCode, 200, started.body);
+  assert.match(started.body, /"state":"ready"/u);
+  assert.equal(startCalls, 1);
+  const startReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: startBody,
+  });
+  assert.equal(startReplay.statusCode, 200, startReplay.body);
+  assert.equal(startCalls, 1);
+
+  const runningResponse = await httpRequest(new URL("system-data", pageUrl), {
+    headers,
+  });
+  const runningProjection = JSON.parse(runningResponse.body) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly start: { readonly available: boolean };
+      readonly restart: { readonly available: boolean };
+    };
+  };
+  assert.equal(runningProjection.startupActions.start.available, false);
+  assert.equal(runningProjection.startupActions.restart.available, true);
+  const restartBody = JSON.stringify({
+    action: "restart",
+    interactionId: "c0000000-0000-4000-8000-000000000002",
+    observationFingerprint:
+      runningProjection.startupActions.observationFingerprint,
+  });
+  const restarted = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: restartBody,
+  });
+  assert.equal(restarted.statusCode, 200, restarted.body);
+  assert.equal(restartCalls, 1);
+  const restartReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: restartBody,
+  });
+  assert.equal(restartReplay.statusCode, 200, restartReplay.body);
+  assert.equal(restartCalls, 1);
+
+  const changedIntent = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "start",
+      interactionId: "c0000000-0000-4000-8000-000000000002",
+      observationFingerprint:
+        runningProjection.startupActions.observationFingerprint,
+    }),
+  });
+  assert.equal(changedIntent.statusCode, 409, changedIntent.body);
+  assert.match(changedIntent.body, /WEB_STARTUP_INTENT_CONFLICT/u);
+  assert.equal(startCalls, 1);
+  assert.equal(restartCalls, 1);
+
+  failRestart = true;
+  const failedRestartBody = JSON.stringify({
+    action: "restart",
+    interactionId: "c0000000-0000-4000-8000-000000000005",
+    observationFingerprint:
+      runningProjection.startupActions.observationFingerprint,
+  });
+  const failedRestart = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: failedRestartBody,
+  });
+  assert.equal(failedRestart.statusCode, 409, failedRestart.body);
+  assert.match(failedRestart.body, /STARTUP_SERVICE_CONTROL_FAILED/u);
+  assert.doesNotMatch(
+    failedRestart.body,
+    /systemctl|private raw manager failure/u,
+  );
+  assert.match(
+    failedRestart.body,
+    /Inspect the identified platform service in an owner-local terminal/u,
+  );
+  assert.equal(restartCalls, 2);
+  const failedReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: failedRestartBody,
+  });
+  assert.equal(failedReplay.statusCode, 409, failedReplay.body);
+  assert.deepEqual(
+    JSON.parse(failedReplay.body),
+    JSON.parse(failedRestart.body),
+  );
+  assert.equal(restartCalls, 2);
+});
+
+test("browser Restart crosses the production adapter boundary while the console and active Attempt supervisor survive", async (t) => {
+  const installation = await createInstallation();
+  const command = {
+    executable: process.execPath,
+    arguments: [cliPath, "daemon", "run", "--json"],
+  } as const;
+  const installationUser = {
+    uid: process.getuid?.() ?? 1000,
+    username: installation.env.USER ?? "operator",
+  };
+  let daemon: RunningCommand | undefined;
+  let restartStopped!: () => void;
+  const restartStoppedPromise = new Promise<void>((resolve) => {
+    restartStopped = resolve;
+  });
+  let resumeRestart!: () => void;
+  const restartResume = new Promise<void>((resolve) => {
+    resumeRestart = resolve;
+  });
+  const service: SystemdStartupService = {
+    platform: "systemd",
+    label: "omqueue.service",
+    target: "omqueue.service",
+    async inspect(): Promise<PlatformServiceState> {
+      const pid = daemon?.child.pid;
+      return pid === undefined
+        ? { loaded: true, enabled: true, state: "stopped" }
+        : { loaded: true, enabled: true, state: "running", pid };
+    },
+    async reload(): Promise<void> {},
+    async enableStart(): Promise<void> {
+      daemon = startCommand(["daemon", "run"], installation.env);
+      await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+    },
+    async restart(): Promise<void> {
+      assert.ok(daemon !== undefined);
+      await stopCommand(daemon);
+      daemon = undefined;
+      restartStopped();
+      await restartResume;
+      daemon = startCommand(["daemon", "run"], installation.env);
+      await waitForOutput(
+        daemon,
+        /Queue daemon ready:/u,
+        "replacement Queue daemon",
+      );
+    },
+    async disableStop(): Promise<void> {
+      if (daemon !== undefined) await stopCommand(daemon);
+      daemon = undefined;
+    },
+  };
+  await startInstalledQueue({
+    env: installation.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser,
+    status: requestQueueStatus,
+  });
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(
+      "setTimeout(() => process.stdout.write('supervisor survived'), 1000)",
+    ),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "browser-startup-restart-active-attempt",
+    {},
+  );
+  await waitForJobState(installation.env, job.jobId, "running");
+
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    observeStartup: async (_env, queueStatus, queueDiagnostic) =>
+      await observeStartupStatus({
+        env: installation.env,
+        platform: "linux",
+        service,
+        command,
+        installationUser,
+        status: async () => {
+          if (queueStatus !== null) return queueStatus;
+          throw new QueueDiagnosticError(
+            queueDiagnostic ?? {
+              code: "QUEUE_DAEMON_UNAVAILABLE",
+              message: "Queue daemon unavailable during controlled restart.",
+              evidence: {},
+              nextAction: "Wait for verified recovery.",
+            },
+          );
+        },
+      }),
+    restartStartup: async () =>
+      await restartInstalledQueue({
+        env: installation.env,
+        platform: "linux",
+        service,
+        command,
+        installationUser,
+        status: requestQueueStatus,
+      }),
+  });
+  t.after(async () => {
+    resumeRestart();
+    controller.abort();
+    await web;
+    if (daemon !== undefined) await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+  const initial = JSON.parse(
+    (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
+  ) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly restart: { readonly available: boolean };
+    };
+  };
+  assert.equal(initial.startupActions.restart.available, true);
+  const restartResponse = httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "restart",
+      interactionId: "c0000000-0000-4000-8000-000000000007",
+      observationFingerprint: initial.startupActions.observationFingerprint,
+    }),
+  });
+  await restartStoppedPromise;
+  const availableDuringRestart = await httpRequest(new URL("system", pageUrl), {
+    headers,
+  });
+  assert.equal(availableDuringRestart.statusCode, 200);
+  assert.match(
+    availableDuringRestart.body,
+    /Keep background operation available/u,
+  );
+  resumeRestart();
+  const restarted = await restartResponse;
+  assert.equal(restarted.statusCode, 200, restarted.body);
+  assert.match(restarted.body, /"state":"ready"/u);
+  await waitForJobState(installation.env, job.jobId, "succeeded");
+  assert.ok(daemon !== undefined);
+});
+
+test("Startup browser intent rejects changed ownership and unauthorized or open shapes before effects", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const queueStatus = await requestQueueStatus(installation.env);
+  let ownership: "service" | "foreground" = "service";
+  let calls = 0;
+  const observation = (): StartupStatusResult => ({
+    observedAt: "2026-08-22T13:30:00.000Z",
+    adapter: {
+      platform: "systemd",
+      label: "omqueue.service",
+      target: "omqueue.service",
+      manifestPath: "/tmp/controlled/omqueue.service",
+    },
+    installation: {
+      state: "installed",
+      expectedSha256: "expected",
+      observedSha256: "expected",
+      diagnostic: null,
+      nextAction: "No manifest action.",
+    },
+    platformService: {
+      state: ownership === "service" ? "running" : "stopped",
+      evidence:
+        ownership === "service"
+          ? {
+              loaded: true,
+              enabled: true,
+              state: "running",
+              pid: queueStatus.daemon.pid,
+            }
+          : { loaded: false, state: "stopped" },
+      diagnostic: null,
+      nextAction: "Inspect service ownership.",
+    },
+    queue: {
+      state: "available",
+      queueState: "ready",
+      ownerId: queueStatus.daemon.ownerId,
+      pid: queueStatus.daemon.pid,
+      startedAt: queueStatus.daemon.startedAt,
+      processStartEvidence: queueStatus.daemon.processStartEvidence,
+      diagnostic: null,
+      nextAction: "No Queue action.",
+    },
+    ownership: {
+      state: ownership,
+      servicePid: ownership === "service" ? queueStatus.daemon.pid : null,
+      queuePid: queueStatus.daemon.pid,
+      diagnostic: null,
+      nextAction:
+        ownership === "service"
+          ? "No ownership action."
+          : "Stop the foreground daemon in its terminal and rerun 'omqueue daemon run'.",
+    },
+  });
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    readQueueStatus: async () => queueStatus,
+    observeStartup: async () => observation(),
+    restartStartup: async () => {
+      calls += 1;
+      throw new Error("must not run");
+    },
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+  const initial = JSON.parse(
+    (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
+  ) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly restart: { readonly available: boolean };
+    };
+  };
+  assert.equal(initial.startupActions.restart.available, true);
+  ownership = "foreground";
+  const body = JSON.stringify({
+    action: "restart",
+    interactionId: "c0000000-0000-4000-8000-000000000003",
+    observationFingerprint: initial.startupActions.observationFingerprint,
+  });
+  const changed = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body,
+  });
+  assert.equal(changed.statusCode, 409, changed.body);
+  assert.match(changed.body, /WEB_STARTUP_OBSERVATION_CHANGED/u);
+  assert.match(changed.body, /foreground/u);
+  assert.equal(calls, 0);
+
+  const crossOrigin = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers: { ...headers, Origin: "https://attacker.invalid" },
+    body,
+  });
+  assert.equal(crossOrigin.statusCode, 403);
+  const openShape = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "restart",
+      interactionId: "c0000000-0000-4000-8000-000000000004",
+      observationFingerprint: initial.startupActions.observationFingerprint,
+      command: "/usr/bin/systemctl restart",
+    }),
+  });
+  assert.equal(openShape.statusCode, 400, openShape.body);
+  assert.match(openShape.body, /WEB_STARTUP_INTENT_INVALID/u);
+  const duplicateField = await httpRequest(
+    new URL("startup-control", pageUrl),
+    {
+      method: "POST",
+      headers,
+      body: `{"action":"restart","action":"start","interactionId":"c0000000-0000-4000-8000-000000000006","observationFingerprint":"${initial.startupActions.observationFingerprint}"}`,
+    },
+  );
+  assert.equal(duplicateField.statusCode, 400, duplicateField.body);
+  assert.match(duplicateField.body, /WEB_STARTUP_INTENT_INVALID/u);
+  assert.equal(calls, 0);
 });
 
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
@@ -7781,7 +8371,7 @@ test("web security rejects independent and cross-origin requests before daemon-d
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
   assert.equal(systemRoute.statusCode, 200);
-  assert.match(systemRoute.body, /Understand why OMQueue is unavailable/u);
+  assert.match(systemRoute.body, /Keep background operation available/u);
   assert.match(
     systemRoute.body,
     /Queue response, Host configuration, storage/u,
@@ -7791,7 +8381,12 @@ test("web security rejects independent and cross-origin requests before daemon-d
     /<section id="system-view"[\s\S]*?<section id="definitions-view"/u,
   )?.[0];
   assert.ok(systemMarkup !== undefined);
-  assert.doesNotMatch(systemMarkup, /<button/u);
+  assert.match(systemMarkup, /id="startup-start-open"/u);
+  assert.match(systemMarkup, /id="startup-restart-open"/u);
+  assert.doesNotMatch(
+    systemMarkup,
+    /startup-(?:stop|remove)|Remove integration/u,
+  );
   const rejectedRoute = await httpRequest(new URL("output", pageUrl), {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });

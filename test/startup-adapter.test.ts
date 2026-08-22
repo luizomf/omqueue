@@ -2054,9 +2054,76 @@ test("startup restart explicitly restarts matching launchd and systemd services 
     assert.deepEqual(
       service.calls,
       platform === "darwin"
-        ? ["inspect", "bootout", `bootstrap:${install.manifestPath}`, "inspect"]
-        : ["inspect", "restart", "inspect"],
+        ? [
+            "inspect",
+            "inspect",
+            "bootout",
+            `bootstrap:${install.manifestPath}`,
+            "inspect",
+          ]
+        : ["inspect", "inspect", "restart", "inspect"],
     );
+  }
+});
+
+test("startup restart rejects stopped, unavailable, and changed service ownership before platform effects", async () => {
+  for (const failure of ["stopped", "unavailable", "changed"] as const) {
+    const install = await installation();
+    const service = new ControlledSystemdService();
+    const command = {
+      executable: "/absolute/node",
+      arguments: ["/absolute/omqueue.js", "daemon", "run", "--json"],
+    } as const;
+    await startInstalledQueue({
+      env: install.env,
+      platform: "linux",
+      service,
+      command,
+      installationUser: { uid: 1000, username: "operator" },
+      status: sequencedStatus([unavailable(), SYSTEMD_READY_STATUS]),
+    });
+    service.calls.length = 0;
+    if (failure === "stopped") {
+      service.current = {
+        loaded: true,
+        enabled: true,
+        state: "stopped",
+      };
+    }
+    await assert.rejects(
+      restartInstalledQueue({
+        env: install.env,
+        platform: "linux",
+        service,
+        command,
+        installationUser: { uid: 1000, username: "operator" },
+        status: async () => {
+          if (failure === "unavailable") throw unavailable();
+          if (failure === "changed") {
+            service.current = {
+              loaded: true,
+              enabled: true,
+              state: "running",
+              pid: SYSTEMD_READY_STATUS.daemon.pid + 1,
+            };
+          }
+          return SYSTEMD_READY_STATUS;
+        },
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof QueueDiagnosticError);
+        assert.equal(
+          error.diagnostic.code,
+          failure === "stopped"
+            ? "STARTUP_RESTART_INVALID_STATE"
+            : failure === "unavailable"
+              ? "STARTUP_RESTART_QUEUE_UNAVAILABLE"
+              : "STARTUP_DAEMON_CHANGED",
+        );
+        return true;
+      },
+    );
+    assert.doesNotMatch(service.calls.join(","), /restart|enableStart|reload/u);
   }
 });
 
