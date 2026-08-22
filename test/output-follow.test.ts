@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
   chmod,
   mkdir,
@@ -52,6 +52,15 @@ const cliPath = join(
   "bin.js",
 );
 const WAIT_MS = 20_000;
+const SIGNAL_READY_MESSAGE = "output-follow-signal-handler-ready";
+const signalReadyImport = `data:text/javascript,${encodeURIComponent(`
+const originalOnce = process.once;
+process.once = function (event, listener) {
+  const result = originalOnce.call(this, event, listener);
+  if (event === "SIGTERM") process.send?.(${JSON.stringify(SIGNAL_READY_MESSAGE)});
+  return result;
+};
+`)}`;
 
 interface Installation {
   readonly root: string;
@@ -279,6 +288,29 @@ function startCli(
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });
+}
+
+function startSignalReadyCli(
+  arguments_: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ChildProcessWithoutNullStreams {
+  return spawn(
+    process.execPath,
+    ["--import", signalReadyImport, cliPath, ...arguments_],
+    {
+      env,
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
+    },
+  ) as ChildProcessWithoutNullStreams;
+}
+
+async function waitForSignalHandler(
+  child: ChildProcessWithoutNullStreams,
+): Promise<void> {
+  const [message] = await once(child, "message", {
+    signal: AbortSignal.timeout(WAIT_MS),
+  });
+  assert.equal(message, SIGNAL_READY_MESSAGE);
 }
 
 async function collectCli(
@@ -666,12 +698,12 @@ test("follow handles Cancellation, signals, disconnected sinks, and daemon loss 
     "follow-signal",
     null,
   );
-  const signalledFollow = startCli(
+  const signalledFollow = startSignalReadyCli(
     ["output", "follow", signalledJob.jobId, "--raw"],
     installation.env,
   );
   const signalledResult = collectCli(signalledFollow);
-  await delay(75);
+  await waitForSignalHandler(signalledFollow);
   signalledFollow.kill("SIGTERM");
   const signalled = await signalledResult;
   assert.equal(signalled.code, 0, signalled.stderr.toString("utf8"));
