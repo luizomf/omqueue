@@ -561,6 +561,15 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.equal(script.statusCode, 200);
   assert.match(script.body, /new EventSource\("events"\)/u);
   assert.match(script.body, /textContent/u);
+  assert.match(
+    script.body,
+    /catch \(error\) \{\s+list\.replaceChildren\(\);\s+byId\("recent-jobs-empty"\)\.hidden = true;/u,
+  );
+  assert.match(
+    script.body,
+    /byId\("jobs-list"\)\.replaceChildren\(\);\s+byId\("jobs-next"\)\.disabled = true;/u,
+  );
+  assert.match(script.body, /"No current Job page"/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",

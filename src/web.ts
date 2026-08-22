@@ -510,8 +510,12 @@ const BROWSER_SCRIPT = `(() => {
       byId("recent-jobs-error").hidden = true;
       byId("recent-jobs-evidence").textContent = JSON.stringify(body, null, 2);
     } catch (error) {
+      list.replaceChildren();
+      byId("recent-jobs-empty").hidden = true;
+      setTime("recent-jobs-observed-at", "");
       byId("recent-jobs-error").hidden = false;
       byId("recent-jobs-error").textContent = "Recent Jobs are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Reload this page.");
+      byId("recent-jobs-evidence").textContent = JSON.stringify(error, null, 2);
     } finally { recentLoading = false; }
   }
   function previewText(payload) {
@@ -602,6 +606,11 @@ const BROWSER_SCRIPT = `(() => {
     view.setAttribute("aria-busy", "true");
     byId("jobs-loading").hidden = false;
     byId("jobs-error").hidden = true;
+    byId("jobs-empty").hidden = true;
+    byId("jobs-list").replaceChildren();
+    byId("jobs-next").disabled = true;
+    byId("jobs-page-status").textContent = "Loading a bounded Job page";
+    byId("job-detail").hidden = true;
     const parameters = new URLSearchParams({ limit: "25" });
     const states = [...document.querySelectorAll('input[name="state"]:checked')].map((input) => input.value);
     if (states.length) parameters.set("state", states.join(","));
@@ -622,6 +631,7 @@ const BROWSER_SCRIPT = `(() => {
     } catch (error) {
       byId("jobs-error").hidden = false;
       byId("jobs-error").textContent = (error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Jobs are unavailable. Reload this page.");
+      byId("jobs-page-status").textContent = "No current Job page";
       byId("jobs-page-evidence").textContent = JSON.stringify(error, null, 2);
     } finally {
       byId("jobs-loading").hidden = true;
