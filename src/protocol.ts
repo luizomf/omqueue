@@ -49,6 +49,7 @@ import type {
   DefinitionInspectResult,
   DefinitionListPage,
   DefinitionRevisionListPage,
+  DefinitionScheduleReferencePage,
   DefinitionListCursor,
   JobListPage,
   DefinitionRevisionsCursor,
@@ -287,6 +288,16 @@ interface ProtocolDefinitionRevisionsRequest {
   readonly cursor?: string;
 }
 
+interface ProtocolDefinitionScheduleReferencesRequest {
+  readonly protocolVersion: typeof PROTOCOL_MAJOR;
+  readonly requestId?: string;
+  readonly operation: "definition schedule references";
+  readonly definitionId: string;
+  readonly revision?: number;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
 interface ProtocolDefinitionReadinessRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
@@ -466,6 +477,7 @@ type ProtocolRequest =
   | ProtocolDefinitionInspectRequest
   | ProtocolDefinitionListRequest
   | ProtocolDefinitionRevisionsRequest
+  | ProtocolDefinitionScheduleReferencesRequest
   | ProtocolDefinitionReadinessRequest
   | ProtocolDefinitionEnableRequest
   | ProtocolDefinitionDisableRequest
@@ -489,6 +501,16 @@ type ProtocolRequest =
 
 interface DefinitionListResponse {
   readonly definitions: DefinitionListPage["definitions"];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly nextAction: string;
+}
+
+export interface DefinitionScheduleReferencesResponse {
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly checkedAt: string;
+  readonly references: DefinitionScheduleReferencePage["references"];
   readonly hasMore: boolean;
   readonly nextCursor?: string;
   readonly nextAction: string;
@@ -569,6 +591,7 @@ type ProtocolSuccessResult =
   | DefinitionInspectResult
   | DefinitionListResponse
   | DefinitionRevisionsResponse
+  | DefinitionScheduleReferencesResponse
   | DefinitionReadinessPage
   | DefinitionProtectionPage
   | DefinitionApplyExport
@@ -622,6 +645,15 @@ interface DefinitionRevisionsCursorPayload {
   readonly definitionId: string;
   readonly limit: number;
   readonly afterRevision: number;
+}
+
+interface DefinitionScheduleReferencesCursorPayload {
+  readonly schema: 1;
+  readonly operation: "definition schedule references";
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly limit: number;
+  readonly afterScheduleId: string;
 }
 
 interface ScheduleListCursorPayload {
@@ -1122,6 +1154,62 @@ function isCanonicalScheduleListStatuses(
   );
 }
 
+function assertDefinitionScheduleReferencesCursor(
+  cursorText: string,
+  definitionId: string,
+  revision: number | undefined,
+  limit: number,
+): DefinitionScheduleReferencesCursorPayload {
+  const cursor = decodeCursor(cursorText);
+  if (
+    !isRecord(cursor) ||
+    cursor.schema !== 1 ||
+    cursor.operation !== "definition schedule references"
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is bound to a different operation.",
+        { cursor: "definition schedule references" },
+        "Use a cursor returned by Definition Schedule references on the same query.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    cursor.definitionId !== definitionId ||
+    cursor.limit !== limit ||
+    (revision !== undefined && cursor.revision !== revision)
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_MISMATCH",
+        "Queue cursor does not match the Definition Schedule-reference query.",
+        { path: "/cursor", definitionId, requestedLimit: limit },
+        "Repeat the request with the same Definition identity, selected revision, and effective limit.",
+      ),
+      undefined,
+    );
+  }
+  if (
+    !Number.isSafeInteger(cursor.revision) ||
+    (cursor.revision as number) < 1 ||
+    typeof cursor.afterScheduleId !== "string" ||
+    cursor.afterScheduleId.length === 0
+  ) {
+    throw requestError(
+      protocolError(
+        "PROTOCOL_CURSOR_INVALID",
+        "Queue cursor is missing a Definition Schedule-reference anchor.",
+        { path: "/cursor" },
+        "Request a new cursor from Definition Schedule references.",
+      ),
+      undefined,
+    );
+  }
+  return cursor as unknown as DefinitionScheduleReferencesCursorPayload;
+}
+
 function assertScheduleListCursor(
   cursorText: string,
   limit: number,
@@ -1422,6 +1510,12 @@ function encodeDefinitionListCursor(
 
 function encodeDefinitionRevisionsCursor(
   payload: DefinitionRevisionsCursorPayload,
+): string {
+  return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+function encodeDefinitionScheduleReferencesCursor(
+  payload: DefinitionScheduleReferencesCursorPayload,
 ): string {
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
@@ -2260,6 +2354,59 @@ function parseRevisionsRequest(
     limit,
     ...(requestId === undefined ? {} : { requestId }),
     ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+  };
+}
+
+function parseDefinitionScheduleReferencesRequest(
+  parsed: Record<string, unknown>,
+  requestId: string | undefined,
+): ProtocolDefinitionScheduleReferencesRequest {
+  strictUnknownRootFields(
+    parsed,
+    [
+      "protocolVersion",
+      "requestId",
+      "operation",
+      "definitionId",
+      "revision",
+      "limit",
+      "cursor",
+    ],
+    requestId,
+  );
+  const definitionId = parseDefinitionId(parsed.definitionId, "/definitionId");
+  const revision = parseRevision(parsed.revision, "/revision");
+  const limit = parseLimit(parsed.limit, "/limit");
+  const canonicalCursor = (() => {
+    if (parsed.cursor === undefined) return undefined;
+    if (typeof parsed.cursor !== "string" || parsed.cursor.length === 0) {
+      throw requestError(
+        protocolError(
+          "PROTOCOL_REQUEST_INVALID",
+          "Definition Schedule-reference cursor is invalid.",
+          { path: "/cursor" },
+          "Use a non-empty cursor returned by this operation.",
+        ),
+        requestId,
+      );
+    }
+    return encodeDefinitionScheduleReferencesCursor(
+      assertDefinitionScheduleReferencesCursor(
+        parsed.cursor,
+        definitionId,
+        revision,
+        limit,
+      ),
+    );
+  })();
+  return {
+    protocolVersion: PROTOCOL_MAJOR,
+    operation: "definition schedule references",
+    definitionId,
+    limit,
+    ...(revision === undefined ? {} : { revision }),
+    ...(canonicalCursor === undefined ? {} : { cursor: canonicalCursor }),
+    ...(requestId === undefined ? {} : { requestId }),
   };
 }
 
@@ -3465,6 +3612,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
     if (parsed.operation === "definition readiness") {
       return parseReadinessRequest(parsed, requestId);
     }
+    if (parsed.operation === "definition schedule references") {
+      return parseDefinitionScheduleReferencesRequest(parsed, requestId);
+    }
     if (parsed.operation === "definition enable") {
       return parseEnableRequest(parsed, requestId);
     }
@@ -3538,7 +3688,7 @@ function parseRequest(frame: Buffer): ProtocolRequest {
         {
           operation: parsed.operation,
           supportedOperation:
-            "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job list | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
+            "status | check | definition apply | definition inspect | definition list | definition revisions | definition readiness | definition schedule references | definition enable | definition disable | definition archive | definition restore | definition export | schedule apply | schedule enable | schedule disable | schedule archive | schedule restore | schedule inspect | schedule list | schedule revisions | schedule export | job list | job inspect | job cancel | job retry | job execution-hold release | output read | trigger | event catch-up | watch",
         },
         "Set 'operation' to a supported status, check, Definition, Schedule, Job, Output, Trigger, event catch-up, or watch operation.",
       ),
@@ -4252,6 +4402,43 @@ async function dispatchOrdinaryRequest(
         request.definitionId,
       ),
     } as DefinitionRevisionsResponse;
+  } else if (request.operation === "definition schedule references") {
+    const limit = request.limit ?? DEFAULT_LIST_LIMIT;
+    const cursorPayload =
+      request.cursor === undefined
+        ? undefined
+        : (decodeCursor(
+            request.cursor,
+          ) as DefinitionScheduleReferencesCursorPayload);
+    const page = definitionState.listDefinitionScheduleReferences(
+      request.definitionId,
+      cursorPayload?.revision ?? request.revision,
+      limit,
+      cursorPayload?.afterScheduleId,
+    );
+    const nextCursor =
+      page.hasMore && page.nextAfterScheduleId !== undefined
+        ? encodeDefinitionScheduleReferencesCursor({
+            schema: 1,
+            operation: "definition schedule references",
+            definitionId: request.definitionId,
+            revision: page.revision,
+            limit,
+            afterScheduleId: page.nextAfterScheduleId,
+          })
+        : undefined;
+    result = {
+      definitionId: page.definitionId,
+      revision: page.revision,
+      checkedAt: page.checkedAt,
+      references: page.references,
+      hasMore: page.hasMore,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+      nextAction:
+        nextCursor === undefined
+          ? "No further 'definition schedule references' page is available; this result is complete."
+          : `Send ${JSON.stringify({ protocolVersion: PROTOCOL_MAJOR, operation: "definition schedule references", definitionId: page.definitionId, revision: page.revision, limit, cursor: nextCursor })} on a new connection to fetch the next Schedule-reference page.`,
+    } as DefinitionScheduleReferencesResponse;
   } else if (request.operation === "definition readiness") {
     const evaluation = definitionState.readDefinitionReadiness(
       request.definitionId,
@@ -5633,6 +5820,36 @@ function isDefinitionRevisionsResponse(
     value.definitionId.length > 0 &&
     Array.isArray(value.revisions) &&
     value.revisions.every((entry) => isDefinitionRevisionSummary(entry)) &&
+    hasValidContinuation(value)
+  );
+}
+
+function isDefinitionScheduleReferencesResponse(
+  value: unknown,
+): value is DefinitionScheduleReferencesResponse {
+  return (
+    isRecord(value) &&
+    typeof value.definitionId === "string" &&
+    value.definitionId.length > 0 &&
+    isPositiveSafeInteger(value.revision) &&
+    isExactUtcInstant(value.checkedAt) &&
+    Array.isArray(value.references) &&
+    value.references.every(
+      (reference) =>
+        isRecord(reference) &&
+        typeof reference.scheduleId === "string" &&
+        reference.scheduleId.length > 0 &&
+        isPositiveSafeInteger(reference.scheduleRevision) &&
+        isScheduleStatus(reference.scheduleStatus) &&
+        typeof reference.protectionActive === "boolean" &&
+        typeof reference.compatible === "boolean" &&
+        Number.isSafeInteger(reference.findingCount) &&
+        (reference.findingCount as number) >= 0 &&
+        (reference.firstFindingPath === undefined ||
+          typeof reference.firstFindingPath === "string") &&
+        typeof reference.nextAction === "string" &&
+        reference.nextAction.length > 0,
+    ) &&
     hasValidContinuation(value)
   );
 }
@@ -7414,6 +7631,27 @@ export async function requestQueueDefinitionRevisions(
       ...(cursor === undefined ? {} : { cursor }),
     },
     isDefinitionRevisionsResponse,
+  );
+}
+
+export async function requestQueueDefinitionScheduleReferences(
+  env: NodeJS.ProcessEnv,
+  definitionId: string,
+  revision?: number,
+  limit?: number,
+  cursor?: string,
+): Promise<DefinitionScheduleReferencesResponse> {
+  return requestWithShape<DefinitionScheduleReferencesResponse>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "definition schedule references",
+      definitionId,
+      ...(revision === undefined ? {} : { revision }),
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isDefinitionScheduleReferencesResponse,
   );
 }
 

@@ -9,6 +9,7 @@ import { Script } from "node:vm";
 import { test } from "node:test";
 import { runForegroundDaemon } from "../src/daemon.js";
 import type { ClaimedAttempt } from "../src/definition-store.js";
+import { QueueDiagnosticError } from "../src/diagnostic.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
   DEFAULT_HOST_CONFIGURATION,
@@ -20,7 +21,9 @@ import {
 } from "../src/output.js";
 import {
   requestQueueDefinitionApply,
+  requestQueueDefinitionArchive,
   requestQueueDefinitionEnable,
+  requestQueueDefinitionScheduleReferences,
   requestQueueEventCatchUp,
   requestQueueJobInspect,
   requestQueueJobRetry,
@@ -820,10 +823,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(page.body, /No Jobs recorded yet/u);
   assert.doesNotMatch(page.body, /<unsafe/u);
   assert.match(page.body, />Jobs<\/a>/u);
-  assert.doesNotMatch(
-    page.body,
-    />\s*(Run|Schedules|System|Advanced Definitions)\s*</u,
-  );
+  assert.doesNotMatch(page.body, />\s*(Run|Schedules|System)\s*</u);
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
   assert.match(page.body, /Stop this Job/u);
@@ -851,7 +851,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /\.output-pane__content[^}]*overflow: auto/su);
   assert.match(
     stylesheet.body,
-    /\.output-panes, \.recovery-choices \{ grid-template-columns: 1fr/u,
+    /\.output-panes, \.recovery-choices, \.definition-contract \{ grid-template-columns: 1fr/u,
   );
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
@@ -3026,6 +3026,366 @@ test("web Output observation reports daemon loss without reconnecting and releas
   assert.match(pageAfterLoss.body, /does not claim cross-stream ordering/u);
 });
 
+test("Advanced Definitions browses current and historical revisions, readiness, archived identities, and portable export", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+
+  const created = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: "/missing/<unsafe-definition>",
+        arguments: ["--first", "<literal>"],
+        workingDirectory: tmpdir(),
+      },
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        required: ["subject"],
+        properties: { subject: { type: "string" } },
+      },
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+      retryPolicy: { maxAttempts: 2 },
+      executionTimeoutMs: 60_000,
+      concurrencyKey: "definition-browser-key",
+    }),
+  );
+  const revised = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      definitionId: created.definitionId,
+      baseRevision: 1,
+      ...definitionDocument("second revision"),
+    }),
+  );
+
+  assert.equal(revised.revision, 2);
+  const referenceSchedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: created.definitionId,
+    triggerInput: { incompatible: true },
+    timeZone: "UTC",
+    cron: "0 1 * * *",
+    latePolicy: "skip",
+  });
+  const secondReferenceSchedule = await requestQueueScheduleApply(
+    installation.env,
+    {
+      definitionId: created.definitionId,
+      triggerInput: { subject: "compatible" },
+      timeZone: "UTC",
+      cron: "30 1 * * *",
+      latePolicy: "skip",
+    },
+  );
+  const referenceFirstPage = await requestQueueDefinitionScheduleReferences(
+    installation.env,
+    created.definitionId,
+    1,
+    1,
+  );
+  assert.equal(referenceFirstPage.references.length, 1);
+  assert.equal(referenceFirstPage.hasMore, true);
+  assert.ok(referenceFirstPage.nextCursor !== undefined);
+  const referenceSecondPage = await requestQueueDefinitionScheduleReferences(
+    installation.env,
+    created.definitionId,
+    1,
+    1,
+    referenceFirstPage.nextCursor,
+  );
+  assert.equal(referenceSecondPage.references.length, 1);
+  assert.equal(referenceSecondPage.hasMore, false);
+  assert.deepEqual(
+    [
+      referenceFirstPage.references[0]?.scheduleId,
+      referenceSecondPage.references[0]?.scheduleId,
+    ].sort(),
+    [referenceSchedule.scheduleId, secondReferenceSchedule.scheduleId].sort(),
+  );
+  await assert.rejects(
+    requestQueueDefinitionScheduleReferences(
+      installation.env,
+      created.definitionId,
+      2,
+      1,
+      referenceFirstPage.nextCursor,
+    ),
+    (error) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "PROTOCOL_CURSOR_MISMATCH",
+  );
+
+  const page = await httpRequest(new URL("definitions", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /Advanced/u);
+  assert.match(page.body, /Job Definitions/u);
+  assert.match(page.body, /Inspect a stable identity directly/u);
+  assert.doesNotMatch(
+    page.body,
+    /definition apply|archive Definition|enable Definition/iu,
+  );
+
+  const list = await httpRequest(
+    new URL("definitions-data?limit=1", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(list.statusCode, 200, list.body);
+  const listBody = JSON.parse(list.body) as {
+    readonly page: {
+      readonly definitions: ReadonlyArray<{
+        readonly definitionId: string;
+        readonly currentRevision: number;
+        readonly status: string;
+      }>;
+    };
+  };
+  assert.equal(listBody.page.definitions.length, 1);
+  assert.equal(
+    listBody.page.definitions[0]?.definitionId,
+    created.definitionId,
+  );
+  assert.equal(listBody.page.definitions[0]?.currentRevision, 2);
+  assert.equal(listBody.page.definitions[0]?.status, "disabled");
+
+  const current = await httpRequest(
+    new URL(
+      `definition-data?definitionId=${encodeURIComponent(created.definitionId)}`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(current.statusCode, 200, current.body);
+  const currentBody = JSON.parse(current.body) as {
+    readonly inspection: {
+      readonly revision: number;
+      readonly command: { readonly arguments: readonly string[] };
+    };
+    readonly readiness: { readonly revision: number; readonly ready: boolean };
+    readonly revisions: {
+      readonly revisions: readonly { readonly revision: number }[];
+    };
+    readonly references: {
+      readonly references: ReadonlyArray<{
+        readonly scheduleId: string;
+        readonly compatible: boolean;
+        readonly protectionActive: boolean;
+      }>;
+    };
+    readonly export: {
+      readonly revision: number;
+      readonly definition: unknown;
+    };
+  };
+  assert.equal(currentBody.inspection.revision, 2);
+  assert.deepEqual(currentBody.inspection.command.arguments, [
+    "second revision",
+  ]);
+  assert.equal(currentBody.readiness.revision, 2);
+  assert.equal(currentBody.readiness.ready, true);
+  assert.deepEqual(
+    currentBody.revisions.revisions.map(({ revision }) => revision),
+    [1, 2],
+  );
+  assert.deepEqual(
+    currentBody.references.references
+      .map(({ scheduleId }) => scheduleId)
+      .sort(),
+    [referenceSchedule.scheduleId, secondReferenceSchedule.scheduleId].sort(),
+  );
+  assert.equal(
+    currentBody.references.references.every(({ compatible }) => compatible),
+    true,
+  );
+  assert.equal(
+    currentBody.references.references.every(
+      ({ protectionActive }) => !protectionActive,
+    ),
+    true,
+  );
+  assert.equal(currentBody.export.revision, 2);
+
+  const historical = await httpRequest(
+    new URL(
+      `definition-data?definitionId=${encodeURIComponent(created.definitionId)}&revision=1`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(historical.statusCode, 200, historical.body);
+  const historicalBody = JSON.parse(historical.body) as {
+    readonly inspection: {
+      readonly revision: number;
+      readonly command: { readonly executable: string };
+    };
+    readonly readiness: {
+      readonly ready: boolean;
+      readonly findings: ReadonlyArray<{
+        readonly evidence: { readonly path: string };
+        readonly nextAction: string;
+      }>;
+    };
+    readonly references: {
+      readonly references: ReadonlyArray<{
+        readonly scheduleId: string;
+        readonly compatible: boolean;
+        readonly firstFindingPath?: string;
+        readonly nextAction: string;
+      }>;
+    };
+  };
+  assert.equal(historicalBody.inspection.revision, 1);
+  assert.equal(
+    historicalBody.inspection.command.executable,
+    "/missing/<unsafe-definition>",
+  );
+  assert.equal(historicalBody.readiness.ready, false);
+  assert.equal(
+    historicalBody.readiness.findings[0]?.evidence.path,
+    "/command/executable",
+  );
+  assert.match(
+    historicalBody.readiness.findings[0]?.nextAction ?? "",
+    /Create or install/u,
+  );
+  const incompatibleReference = historicalBody.references.references.find(
+    ({ scheduleId }) => scheduleId === referenceSchedule.scheduleId,
+  );
+  assert.equal(incompatibleReference?.compatible, false);
+  assert.equal(incompatibleReference?.firstFindingPath, "/subject");
+  assert.match(incompatibleReference?.nextAction ?? "", /Inspect Schedule/u);
+  assert.equal(
+    historicalBody.references.references.find(
+      ({ scheduleId }) => scheduleId === secondReferenceSchedule.scheduleId,
+    )?.compatible,
+    true,
+  );
+
+  const changedSourceDirectory = join(
+    installation.root,
+    "changed-readiness-source",
+  );
+  const changedSource = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      ...definitionDocument("changed source"),
+      command: {
+        executable: "/missing/changed-source-executable",
+        arguments: [],
+        workingDirectory: changedSourceDirectory,
+      },
+    }),
+  );
+  const readinessFirst = await httpRequest(
+    new URL(
+      `definition-readiness-data?definitionId=${encodeURIComponent(changedSource.definitionId)}&limit=1`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(readinessFirst.statusCode, 200, readinessFirst.body);
+  const readinessFirstBody = JSON.parse(readinessFirst.body) as {
+    readonly readiness: {
+      readonly hasMore: boolean;
+      readonly nextCursor?: string;
+    };
+  };
+  assert.equal(readinessFirstBody.readiness.hasMore, true);
+  assert.ok(readinessFirstBody.readiness.nextCursor !== undefined);
+  await mkdir(changedSourceDirectory);
+  const staleReadiness = new URL(
+    "definition-readiness-data",
+    authorized.pageUrl,
+  );
+  staleReadiness.searchParams.set("definitionId", changedSource.definitionId);
+  staleReadiness.searchParams.set("limit", "1");
+  staleReadiness.searchParams.set(
+    "cursor",
+    readinessFirstBody.readiness.nextCursor,
+  );
+  const stale = await httpRequest(staleReadiness, {
+    headers: authorized.headers,
+  });
+  assert.equal(stale.statusCode, 400);
+  assert.match(stale.body, /PROTOCOL_CURSOR_STALE/u);
+
+  const portable = await httpRequest(
+    new URL(
+      `definition-export?definitionId=${encodeURIComponent(created.definitionId)}&revision=1`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(portable.statusCode, 200, portable.body);
+  assert.match(
+    String(portable.headers["content-disposition"] ?? ""),
+    /^attachment;/u,
+  );
+  const portableBody = JSON.parse(portable.body) as Readonly<
+    Record<string, unknown>
+  >;
+  assert.equal(Object.hasOwn(portableBody, "definitionId"), false);
+  assert.equal(Object.hasOwn(portableBody, "baseRevision"), false);
+  assert.deepEqual(
+    (portableBody.command as { arguments: readonly string[] }).arguments,
+    ["--first", "<literal>"],
+  );
+
+  await requestQueueDefinitionArchive(installation.env, created.definitionId);
+  await requestQueueDefinitionArchive(
+    installation.env,
+    changedSource.definitionId,
+  );
+  const archivedList = await httpRequest(
+    new URL("definitions-data?limit=25", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(archivedList.statusCode, 200);
+  assert.deepEqual(
+    (
+      JSON.parse(archivedList.body) as {
+        page: { definitions: readonly unknown[] };
+      }
+    ).page.definitions,
+    [],
+  );
+  const archivedDirect = await httpRequest(
+    new URL(
+      `definition-data?definitionId=${encodeURIComponent(created.definitionId)}`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(archivedDirect.statusCode, 200, archivedDirect.body);
+  assert.equal(
+    (JSON.parse(archivedDirect.body) as { inspection: { status: string } })
+      .inspection.status,
+    "archived",
+  );
+
+  await stopCommand(daemon);
+  const unavailable = await httpRequest(
+    new URL("definitions-data?limit=25", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(unavailable.statusCode, 503);
+  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+});
+
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
   const installation = await createInstallation();
   const first = startCommand(["web"], installation.env);
@@ -3310,13 +3670,16 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(jobsRoute.statusCode, 200);
   assert.match(jobsRoute.body, /aria-current="page">Jobs/u);
 
-  for (const route of [
-    "schedules",
-    "definitions",
-    "run",
-    "output",
-    "startup",
-  ]) {
+  const definitionsRoute = await httpRequest(new URL("definitions", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(definitionsRoute.statusCode, 200);
+  assert.match(
+    definitionsRoute.body,
+    /Advanced Job Definitions|Job Definitions/u,
+  );
+
+  for (const route of ["schedules", "run", "output", "startup"]) {
     const rejectedRoute = await httpRequest(new URL(route, pageUrl), {
       headers: { Cookie: cookie, Origin: pageUrl.origin },
     });

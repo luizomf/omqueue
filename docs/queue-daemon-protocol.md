@@ -90,7 +90,8 @@ progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
-only for the delivered Dashboard and Jobs destinations. Its reusable state language distinguishes
+only for the delivered Dashboard, Jobs, and Advanced Job Definitions
+destinations. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
 native keyboard controls, visible focus, accessible names, sufficient contrast,
@@ -205,12 +206,43 @@ after terminal observation requires **Start new observation**, whose own first
 inspection selects the then-latest Attempt. Observation success remains
 independent of Job outcome.
 
+The Advanced Job Definitions destination composes only production `definition
+list`, `definition inspect`, `definition revisions`, `definition readiness`,
+`definition schedule references`, and `definition export` reads. Discovery requests 25 identities by default and caps
+browser-requested pages at 100, below the protocol maximum. It follows opaque
+Queue continuation without client sorting, and direct inspection by complete
+stable identity remains available for archived Definitions omitted from normal
+discovery.
+
+Selecting the current or one historical immutable revision returns its complete
+fixed command, Trigger input schema, resource limits, Retry policy, optional
+Execution timeout, optional Concurrency key, current administrative status,
+exact identity, and revision. Readiness and revision history remain independently
+bounded. Readiness continuation preserves exact diagnostic paths and actions and
+forwards Queue-issued source-bound cursors, so changed host or Definition evidence
+fails as `PROTOCOL_CURSOR_STALE`. The additive read-only `definition schedule references` operation selects one
+Definition revision and returns current Schedule references in ascending stable
+Schedule-identity pages. Each row carries the complete Schedule identity, current
+revision and status, whether enabled transition protection is active,
+compatibility with the selected Definition revision, finding count, first exact
+failing Trigger path when present, and a repair action. Its opaque cursor binds
+the Definition identity, selected revision, and effective limit. The gateway
+never probes reference evidence by attempting a mutation or predicts later host
+drift.
+
+Export downloads only the selected revision's portable Definition apply payload,
+without local Definition identity, base revision, SQLite, files, paths discovered
+outside the document, or runtime evidence. The page also previews that raw
+portable document as untrusted text. It provides no Definition apply, enable,
+disable, archive, restore, or other lifecycle intent and creates no second live
+configuration source.
+
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no
-Schedule, Definition, Run, standalone Output, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Run, standalone Output, Startup-action, Definition apply,
+or Definition lifecycle route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
@@ -369,8 +401,8 @@ list`, `job inspect`, `job cancel`, `job retry`,
 `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
-`definition list`, `definition revisions`, `definition readiness`, and
-`definition export`, and the Schedule operations `schedule apply`, `schedule
+`definition list`, `definition revisions`, `definition readiness`, `definition
+schedule references`, and `definition export`, and the Schedule operations `schedule apply`, `schedule
 enable`, `schedule disable`, `schedule archive`, `schedule restore`, `schedule
 inspect`, `schedule list`, `schedule revisions`, and `schedule export`. `watch`
 uses its own dedicated acknowledged stream on a

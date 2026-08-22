@@ -171,6 +171,26 @@ export interface DefinitionApplyExport {
   readonly definition: DefinitionApplyPayload;
 }
 
+export interface DefinitionScheduleReference {
+  readonly scheduleId: string;
+  readonly scheduleRevision: number;
+  readonly scheduleStatus: ScheduleStatus;
+  readonly protectionActive: boolean;
+  readonly compatible: boolean;
+  readonly findingCount: number;
+  readonly firstFindingPath?: string;
+  readonly nextAction: string;
+}
+
+export interface DefinitionScheduleReferencePage {
+  readonly definitionId: string;
+  readonly revision: number;
+  readonly checkedAt: string;
+  readonly references: readonly DefinitionScheduleReference[];
+  readonly hasMore: boolean;
+  readonly nextAfterScheduleId: string | undefined;
+}
+
 export interface DefinitionListCursor {
   readonly lastDefinitionId: string;
 }
@@ -969,6 +989,12 @@ export interface QueueState {
     definitionId: string,
     revision?: number,
   ): DefinitionApplyExport;
+  listDefinitionScheduleReferences(
+    definitionId: string,
+    revision: number | undefined,
+    limit: number,
+    afterScheduleId?: string,
+  ): DefinitionScheduleReferencePage;
   readDefinitionReadiness(
     definitionId: string,
     revision?: number,
@@ -3971,6 +3997,38 @@ export function openQueueState(
      ORDER BY definition_id ASC
   `);
   const inspectLatestScheduleSql = inspectLatestScheduleStatement(database);
+  const definitionScheduleReferencesSql = database.prepare(`
+    SELECT
+      s.schedule_id, s.current_revision, s.status, s.archived_at,
+      s.completed_at, s.completion_occurrence_id,
+      r.revision, r.created_at, r.label, r.definition_id, r.trigger_input_json,
+      r.time_zone, r.schedule_kind, r.at_utc, r.cron, r.late_policy,
+      r.schedule_snapshot_hash,
+      o.schedule_id AS occurrence_schedule_id,
+      o.schedule_revision AS occurrence_schedule_revision,
+      o.scheduled_at AS occurrence_scheduled_at,
+      o.local_minute AS occurrence_local_minute,
+      o.accounted_at AS occurrence_accounted_at,
+      o.time_zone AS occurrence_time_zone,
+      o.status AS occurrence_status,
+      o.miss_reason AS occurrence_miss_reason,
+      o.lateness_ms AS occurrence_lateness_ms,
+      o.job_id AS occurrence_job_id,
+      o.overlap_blocking_job_id AS occurrence_overlap_blocking_job_id,
+      o.overlap_blocking_job_state AS occurrence_overlap_blocking_job_state,
+      o.overlap_blocking_execution_hold_attempt_id
+        AS occurrence_overlap_blocking_execution_hold_attempt_id
+    FROM schedules AS s
+    JOIN schedule_revisions AS r
+      ON r.schedule_id = s.schedule_id
+     AND r.revision = s.current_revision
+    LEFT JOIN schedule_occurrences AS o
+      ON o.occurrence_id = s.completion_occurrence_id
+    WHERE r.definition_id = :definitionId
+      AND s.schedule_id > :afterScheduleId
+    ORDER BY s.schedule_id ASC
+    LIMIT :limit
+  `);
   const enabledScheduleReferencesSql = database.prepare(`
     SELECT
       s.schedule_id, s.current_revision, s.status, s.archived_at,
@@ -7086,6 +7144,78 @@ export function openQueueState(
         definitionId,
         revision: definition.revision,
         definition: definitionPayload(definition),
+      };
+    },
+    listDefinitionScheduleReferences(
+      definitionId,
+      revision,
+      limit,
+      afterScheduleId = "",
+    ) {
+      const definition = this.inspectDefinition(definitionId, revision);
+      const safeLimit = Math.min(limit, 200);
+      if (!Number.isSafeInteger(safeLimit) || safeLimit < 1) {
+        throw new QueueDiagnosticError({
+          code: "DEFINITION_REFERENCE_LIST_INVALID_CURSOR",
+          message: "Invalid Schedule reference page limit.",
+          evidence: { limit },
+          nextAction: "Use a positive page limit no greater than 200.",
+        });
+      }
+      const rows = definitionScheduleReferencesSql.all({
+        definitionId,
+        afterScheduleId,
+        limit: safeLimit + 1,
+      }) as unknown as readonly ScheduleRevisionRow[];
+      const selected = rows.slice(0, safeLimit).map(inspectScheduleRevisionRow);
+      const payload = definitionPayload(definition);
+      const references = selected.map(
+        (schedule): DefinitionScheduleReference => {
+          const canonicalInput = canonicalJson(schedule.triggerInput);
+          const inputBytes = Buffer.byteLength(canonicalInput, "utf8");
+          const effectiveLimit = Math.min(
+            payload.resourceLimits.triggerInputBytes,
+            readinessContext.hostConfiguration.resources.triggerInputBytes,
+          );
+          const validation = evaluateTriggerInput(
+            definitionId,
+            definition.revision,
+            payload.triggerInputSchema,
+            schedule.triggerInput,
+            canonicalInput,
+            effectiveLimit,
+          );
+          const tooLarge = inputBytes > effectiveLimit;
+          const findingCount = validation.findings.length + (tooLarge ? 1 : 0);
+          const firstFindingPath = tooLarge
+            ? "/triggerInput"
+            : validation.findings[0] === undefined
+              ? undefined
+              : String(validation.findings[0].evidence.path ?? "/triggerInput");
+          return {
+            scheduleId: schedule.scheduleId,
+            scheduleRevision: schedule.revision,
+            scheduleStatus: schedule.status,
+            protectionActive: schedule.status === "enabled",
+            compatible: findingCount === 0,
+            findingCount,
+            ...(firstFindingPath === undefined ? {} : { firstFindingPath }),
+            nextAction:
+              findingCount === 0
+                ? schedule.status === "enabled"
+                  ? "No compatibility repair is needed for this enabled Schedule reference."
+                  : "Enablement will recheck this Schedule against the then-current Definition revision."
+                : `Inspect Schedule ${JSON.stringify(schedule.scheduleId)} revision ${schedule.revision}, correct its Trigger input beginning at ${JSON.stringify(firstFindingPath)}, or keep it disabled before relying on this Definition revision.`,
+          };
+        },
+      );
+      return {
+        definitionId,
+        revision: definition.revision,
+        checkedAt: nowIsoString(clock),
+        references,
+        hasMore: rows.length > safeLimit,
+        nextAfterScheduleId: selected.at(-1)?.scheduleId,
       };
     },
     readDefinitionReadiness(definitionId, revision) {
