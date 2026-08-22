@@ -83,7 +83,13 @@ import {
   submitQuickRunSubmission,
   type QuickRunIntent,
 } from "./quick-run.js";
-import { observeStartupStatus, type StartupStatusResult } from "./startup.js";
+import {
+  observeStartupStatus,
+  restartInstalledQueue,
+  startInstalledQueue,
+  type StartupStartResult,
+  type StartupStatusResult,
+} from "./startup.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
@@ -105,6 +111,9 @@ const MAX_DEFINITION_LIFECYCLE_INTERACTIONS = 1_024;
 const MAX_TRIGGER_INTERACTIONS = 1_024;
 const MAX_SCHEDULE_APPLY_INTERACTIONS = 1_024;
 const MAX_SCHEDULE_LIFECYCLE_INTERACTIONS = 1_024;
+const MAX_STARTUP_INTERACTIONS = 1_024;
+const MAX_STARTUP_INTENT_BYTES = 4 * 1024;
+const STARTUP_ACTIONS = new Set(["start", "restart"] as const);
 const TRIGGER_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
@@ -326,8 +335,17 @@ p { max-width: 68ch; }
 .cancel-action,
 .recovery-action,
 .definition-lifecycle,
-.schedule-lifecycle { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
-.cancel-action p, .recovery-action p, .definition-lifecycle p, .schedule-lifecycle p { margin: 0.35rem 0; }
+.schedule-lifecycle,
+.startup-controls { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
+.cancel-action p, .recovery-action p, .definition-lifecycle p, .schedule-lifecycle p, .startup-controls p { margin: 0.35rem 0; }
+.startup-controls { border-left: 0.3rem solid #47c990; }
+.startup-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: center; padding-block: 0.8rem; }
+.startup-control + .startup-control { border-top: 1px solid #33415d; }
+.startup-control h3 { margin-bottom: 0.25rem; }
+.startup-control .button { min-width: 8rem; }
+.startup-progress { border-style: solid; border-left: 0.3rem solid #f4bd50; }
+.startup-progress[aria-busy="true"]::before { content: "↻ "; }
+.startup-result { scroll-margin-top: 1rem; }
 .recovery-action { border-left: 0.3rem solid #f4bd50; }
 .definition-lifecycle, .schedule-lifecycle { border-left: 0.3rem solid #8cc8ff; }
 .definition-lifecycle__actions, .schedule-lifecycle__actions { margin-top: 1rem; }
@@ -338,11 +356,12 @@ p { max-width: 68ch; }
 .cancel-dialog,
 .recovery-dialog,
 .definition-lifecycle-dialog,
-.schedule-lifecycle-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
-.cancel-dialog::backdrop, .recovery-dialog::backdrop, .definition-lifecycle-dialog::backdrop, .schedule-lifecycle-dialog::backdrop { background: rgb(3 7 18 / 78%); }
-.cancel-dialog__body, .recovery-dialog__body, .definition-lifecycle-dialog__body, .schedule-lifecycle-dialog__body { padding: 1.25rem; }
-.cancel-dialog__body h2, .recovery-dialog__body h2, .definition-lifecycle-dialog__body h2, .schedule-lifecycle-dialog__body h2 { margin-top: 0; }
-.cancel-warning, .recovery-warning, .definition-lifecycle-warning, .schedule-lifecycle-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
+.schedule-lifecycle-dialog,
+.startup-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
+.cancel-dialog::backdrop, .recovery-dialog::backdrop, .definition-lifecycle-dialog::backdrop, .schedule-lifecycle-dialog::backdrop, .startup-dialog::backdrop { background: rgb(3 7 18 / 78%); }
+.cancel-dialog__body, .recovery-dialog__body, .definition-lifecycle-dialog__body, .schedule-lifecycle-dialog__body, .startup-dialog__body { padding: 1.25rem; }
+.cancel-dialog__body h2, .recovery-dialog__body h2, .definition-lifecycle-dialog__body h2, .schedule-lifecycle-dialog__body h2, .startup-dialog__body h2 { margin-top: 0; }
+.cancel-warning, .recovery-warning, .definition-lifecycle-warning, .schedule-lifecycle-warning, .startup-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
 .acknowledgement { display: flex; align-items: flex-start; gap: 0.65rem; margin-top: 1rem; font-weight: 650; }
 .acknowledgement input { flex: 0 0 auto; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; }
 .cancel-dialog .actions, .recovery-dialog .actions, .definition-lifecycle-dialog .actions, .schedule-lifecycle-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
@@ -441,6 +460,8 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
   .job-label { grid-column: 1 / -1; }
   .job-action { grid-column: 1 / -1; }
   .pagination, .detail-heading { align-items: stretch; flex-direction: column; }
+  .startup-control { grid-template-columns: 1fr; }
+  .startup-control .button { width: 100%; }
 }
 @media (max-width: 28rem) {
   .job-row, .schedule-row { grid-template-columns: 1fr; }
@@ -473,6 +494,8 @@ const BROWSER_SCRIPT = `(() => {
         : location.pathname.endsWith("/system")
           ? "system"
           : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
+  let systemProjection = null;
+  let pendingStartupIntent = null;
 
   function setText(id, value) { byId(id).textContent = value; }
   function timeText(value) { return value || "No observation available"; }
@@ -2771,61 +2794,136 @@ const BROWSER_SCRIPT = `(() => {
     return systemCard(name, dimension.health, detail(dimension), tone(dimension.health),
       diagnosticAction(dimension, "No action is needed for this dimension."), dimension.observedAt);
   }
-  async function loadSystem() {
+  function renderSystem(projection) {
+    systemProjection = projection;
     const dimensions = byId("system-dimensions");
+    setTime("system-observed-at", projection.observedAt);
+    dimensions.replaceChildren();
+    const queue = projection.queueStatus;
+    dimensions.append(systemCard("Queue availability", queue ? "Responding" : "Unavailable",
+      queue ? "The production owner-private Queue protocol responded as " + queue.queue.state + "." : "The console remains available without a Queue response.",
+      queue ? (queue.queue.state === "ready" ? "success" : "warning") : "danger",
+      queue ? (queue.queue.state === "ready" ? "No Queue availability action is needed." : "Wait for Startup recovery to complete.") : projection.queueDiagnostic.nextAction,
+      projection.observedAt));
+    dimensions.append(queueDimensionCard(projection, "Host configuration", queue && queue.hostConfiguration.disk,
+      (dimension) => dimension.matchesLoaded === true ? "Disk and loaded Host configuration match." : dimension.matchesLoaded === false ? "Disk content differs from the configuration loaded at daemon start." : "Disk-versus-loaded comparison is unavailable."));
+    dimensions.append(queueDimensionCard(projection, "Storage", queue && queue.storage,
+      (dimension) => dimension.databaseSizeBytes === null ? "Database size evidence is unavailable." : "Queue database size is " + dimension.databaseSizeBytes + " bytes."));
+    dimensions.append(queueDimensionCard(projection, "Database migration", queue && queue.migration,
+      (dimension) => "Schema " + (dimension.schemaVersion === null ? "unavailable" : dimension.schemaVersion) + "; supported schema " + dimension.supportedSchemaVersion + "."));
+    const startup = projection.startup;
+    if (startup) {
+      const installationTone = startup.installation.state === "installed" ? "success" : startup.installation.state === "not_installed" ? "warning" : "danger";
+      dimensions.append(systemCard("Startup integration", startup.installation.state.replaceAll("_", " "),
+        startup.installation.state === "not_installed" ? "No OMQueue-owned Startup manifest is installed." : startup.installation.state === "manifest_drift" ? "The owner-private manifest differs from expected OMQueue content." : startup.installation.state === "observation_failed" ? "The owner-private manifest could not be validated safely." : "The owner-private manifest matches expected OMQueue content.",
+        installationTone, startup.installation.nextAction, startup.observedAt));
+      const platformTone = startup.platformService.state === "running" ? "success" : startup.platformService.state === "observation_failed" ? "danger" : "warning";
+      dimensions.append(systemCard("Platform service", startup.platformService.state.replaceAll("_", " "),
+        startup.platformService.evidence ? "Bounded " + startup.adapter.platform + " state: " + startup.platformService.evidence.state + (startup.platformService.evidence.pid ? "; PID " + startup.platformService.evidence.pid : "; no service PID") + "." : "No current platform service evidence is available.",
+        platformTone, startup.platformService.nextAction, startup.observedAt));
+      const ownershipTone = startup.ownership.state === "service" ? "success" : startup.ownership.state === "unavailable" ? "warning" : "danger";
+      dimensions.append(systemCard("Queue ownership", startup.ownership.state,
+        startup.ownership.state === "service" ? "The responding Queue PID matches the platform service PID." : startup.ownership.state === "foreground" ? "A foreground daemon owns this Queue installation. Stop it in its terminal and rerun 'omqueue daemon run' when a foreground restart is intended." : startup.ownership.state === "mismatch" ? "Queue and platform service PIDs disagree; this is not presented as healthy." : "Current Queue ownership cannot be correlated.",
+        ownershipTone, startup.ownership.nextAction, startup.observedAt));
+    } else {
+      const next = projection.startupDiagnostic.nextAction;
+      dimensions.append(systemCard("Startup integration", "Observation failed", "Manifest evidence could not be observed safely.", "danger", next, projection.observedAt));
+      dimensions.append(systemCard("Platform service", "Observation failed", "No platform state is claimed from the failed observation.", "danger", next, projection.observedAt));
+      dimensions.append(systemCard("Queue ownership", "Unavailable", "Queue and service ownership cannot be correlated without platform evidence.", "warning", next, projection.observedAt));
+    }
+    const actions = projection.startupActions;
+    const startAvailable = actions && actions.start.available;
+    const restartAvailable = actions && actions.restart.available;
+    byId("startup-controls").hidden = !startAvailable && !restartAvailable;
+    byId("startup-start-control").hidden = !startAvailable;
+    byId("startup-restart-control").hidden = !restartAvailable;
+    const hasUnavailable = !queue || !startup || startup.platformService.state === "observation_failed" || startup.ownership.state === "unavailable";
+    const hasAttention = hasUnavailable || (startup && (startup.installation.state !== "installed" || startup.ownership.state !== "service")) ||
+      (queue && [queue.hostConfiguration.disk, queue.storage, queue.migration].some((dimension) => dimension.health !== "healthy"));
+    byId("system-summary").dataset.state = hasUnavailable ? "partial" : hasAttention ? "degraded" : "current";
+    setText("system-summary-label", hasUnavailable ? "Partial observation" : hasAttention ? "Needs attention" : "Observation complete");
+    setText("system-summary-heading", startAvailable ? "Background operation can be started safely" : restartAvailable ? "The installed Queue daemon can be restarted safely" : "Independent System evidence is available");
+    setText("system-summary-copy", hasUnavailable ? "Known dimensions remain current while unavailable observations stay explicit." : "Review each dimension independently; no combined red or green verdict replaces its evidence.");
+    setText("system-summary-next", startAvailable || restartAvailable ? "Review the available Startup action and its verified outcome before confirming." : "Review any dimension that needs attention, then expand the complete copyable evidence.");
+    byId("system-evidence").textContent = JSON.stringify(projection, null, 2);
+  }
+  async function loadSystem() {
     try {
-      const projection = await fetchJson("system-data");
-      setTime("system-observed-at", projection.observedAt);
-      dimensions.replaceChildren();
-      const queue = projection.queueStatus;
-      dimensions.append(systemCard("Queue availability", queue ? "Responding" : "Unavailable",
-        queue ? "The production owner-private Queue protocol responded as " + queue.queue.state + "." : "The console remains available without a Queue response.",
-        queue ? (queue.queue.state === "ready" ? "success" : "warning") : "danger",
-        queue ? (queue.queue.state === "ready" ? "No Queue availability action is needed." : "Wait for Startup recovery to complete.") : projection.queueDiagnostic.nextAction,
-        projection.observedAt));
-      dimensions.append(queueDimensionCard(projection, "Host configuration", queue && queue.hostConfiguration.disk,
-        (dimension) => dimension.matchesLoaded === true ? "Disk and loaded Host configuration match." : dimension.matchesLoaded === false ? "Disk content differs from the configuration loaded at daemon start." : "Disk-versus-loaded comparison is unavailable."));
-      dimensions.append(queueDimensionCard(projection, "Storage", queue && queue.storage,
-        (dimension) => dimension.databaseSizeBytes === null ? "Database size evidence is unavailable." : "Queue database size is " + dimension.databaseSizeBytes + " bytes."));
-      dimensions.append(queueDimensionCard(projection, "Database migration", queue && queue.migration,
-        (dimension) => "Schema " + (dimension.schemaVersion === null ? "unavailable" : dimension.schemaVersion) + "; supported schema " + dimension.supportedSchemaVersion + "."));
-      const startup = projection.startup;
-      if (startup) {
-        const installationTone = startup.installation.state === "installed" ? "success" : startup.installation.state === "not_installed" ? "warning" : "danger";
-        dimensions.append(systemCard("Startup integration", startup.installation.state.replaceAll("_", " "),
-          startup.installation.state === "not_installed" ? "No OMQueue-owned Startup manifest is installed." : startup.installation.state === "manifest_drift" ? "The owner-private manifest differs from expected OMQueue content." : startup.installation.state === "observation_failed" ? "The owner-private manifest could not be validated safely." : "The owner-private manifest matches expected OMQueue content.",
-          installationTone, startup.installation.nextAction, startup.observedAt));
-        const platformTone = startup.platformService.state === "running" ? "success" : startup.platformService.state === "observation_failed" ? "danger" : "warning";
-        dimensions.append(systemCard("Platform service", startup.platformService.state.replaceAll("_", " "),
-          startup.platformService.evidence ? "Bounded " + startup.adapter.platform + " state: " + startup.platformService.evidence.state + (startup.platformService.evidence.pid ? "; PID " + startup.platformService.evidence.pid : "; no service PID") + "." : "No current platform service evidence is available.",
-          platformTone, startup.platformService.nextAction, startup.observedAt));
-        const ownershipTone = startup.ownership.state === "service" ? "success" : startup.ownership.state === "unavailable" ? "warning" : "danger";
-        dimensions.append(systemCard("Queue ownership", startup.ownership.state,
-          startup.ownership.state === "service" ? "The responding Queue PID matches the platform service PID." : startup.ownership.state === "foreground" ? "A foreground daemon owns this Queue installation." : startup.ownership.state === "mismatch" ? "Queue and platform service PIDs disagree; this is not presented as healthy." : "Current Queue ownership cannot be correlated.",
-          ownershipTone, startup.ownership.nextAction, startup.observedAt));
-      } else {
-        const next = projection.startupDiagnostic.nextAction;
-        dimensions.append(systemCard("Startup integration", "Observation failed", "Manifest evidence could not be observed safely.", "danger", next, projection.observedAt));
-        dimensions.append(systemCard("Platform service", "Observation failed", "No platform state is claimed from the failed observation.", "danger", next, projection.observedAt));
-        dimensions.append(systemCard("Queue ownership", "Unavailable", "Queue and service ownership cannot be correlated without platform evidence.", "warning", next, projection.observedAt));
-      }
-      const hasUnavailable = !queue || !startup || startup.platformService.state === "observation_failed" || startup.ownership.state === "unavailable";
-      const hasAttention = hasUnavailable || (startup && (startup.installation.state !== "installed" || startup.ownership.state !== "service")) ||
-        (queue && [queue.hostConfiguration.disk, queue.storage, queue.migration].some((dimension) => dimension.health !== "healthy"));
-      byId("system-summary").dataset.state = hasUnavailable ? "partial" : hasAttention ? "degraded" : "current";
-      setText("system-summary-label", hasUnavailable ? "Partial observation" : hasAttention ? "Needs attention" : "Observation complete");
-      setText("system-summary-heading", "Independent System evidence is available");
-      setText("system-summary-copy", hasUnavailable ? "Known dimensions remain current while unavailable observations stay explicit." : "Review each dimension independently; no combined red or green verdict replaces its evidence.");
-      setText("system-summary-next", "Review any dimension that needs attention, then expand the complete copyable evidence.");
-      byId("system-evidence").textContent = JSON.stringify(projection, null, 2);
+      renderSystem(await fetchJson("system-data"));
     } catch (error) {
+      systemProjection = null;
+      byId("startup-controls").hidden = true;
       byId("system-summary").dataset.state = "unavailable";
       setText("system-summary-label", "Observation failed");
       setText("system-summary-heading", "System evidence could not be loaded");
-      setText("system-summary-copy", "The read-only System page remains available, but this request did not produce trustworthy current evidence.");
+      setText("system-summary-copy", "The System page remains available, but this request did not produce trustworthy current evidence.");
       setText("system-summary-next", error.diagnostic ? error.diagnostic.nextAction : "Reload this System view.");
-      dimensions.replaceChildren(systemCard("System observation", "Unavailable", "No stale values are presented as current.", "danger", error.diagnostic ? error.diagnostic.nextAction : "Reload this System view.", new Date().toISOString()));
+      byId("system-dimensions").replaceChildren(systemCard("System observation", "Unavailable", "No stale values are presented as current.", "danger", error.diagnostic ? error.diagnostic.nextAction : "Reload this System view.", new Date().toISOString()));
       byId("system-evidence").textContent = JSON.stringify(error, null, 2);
+    }
+  }
+  function openStartup(action) {
+    if (!systemProjection || !systemProjection.startupActions || !systemProjection.startupActions[action].available) return;
+    pendingStartupIntent = {
+      action,
+      interactionId: crypto.randomUUID(),
+      observationFingerprint: systemProjection.startupActions.observationFingerprint
+    };
+    const start = action === "start";
+    setText("startup-dialog-title", start ? "Confirm Start" : "Confirm Restart");
+    setText("startup-dialog-summary", start
+      ? "Start installs or converges the owner-private manifest and delegates to the platform service. Success means the service PID and a ready Queue owner were verified to agree."
+      : "Restart requires this matching adapter-owned daemon. Active Attempt supervisors continue independently while the replacement daemon recovers; success means its service PID and ready Queue owner were verified to agree.");
+    setText("startup-dialog-warning", start
+      ? "This does not edit Host configuration or durable Queue state. Verification may take up to 60 seconds, and no ready state is claimed before it completes."
+      : "The console stays attached while the Queue restarts. This does not Cancel Attempts, edit Host configuration, or mutate durable Queue state. Verification may take up to 60 seconds.");
+    setText("startup-dialog-target", systemProjection.startup.adapter.platform + " · " + systemProjection.startup.adapter.target);
+    setText("startup-confirm", start ? "Confirm Start" : "Confirm Restart");
+    byId("startup-dialog").showModal();
+  }
+  async function submitStartup() {
+    if (!pendingStartupIntent) return;
+    const intent = pendingStartupIntent;
+    byId("startup-dialog").close();
+    byId("startup-confirm").disabled = true;
+    byId("startup-start-open").disabled = true;
+    byId("startup-restart-open").disabled = true;
+    byId("startup-progress").hidden = false;
+    byId("startup-progress").setAttribute("aria-busy", "true");
+    setText("startup-progress", intent.action === "start" ? "Starting through the platform service and waiting for verified ready ownership (bounded to 60 seconds)." : "Restarting the adapter-owned daemon and waiting for replacement ready ownership (bounded to 60 seconds). The console remains available.");
+    try {
+      const response = await fetch("startup-control", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(intent)
+      });
+      const body = await response.json();
+      if (body.projection) renderSystem(body.projection);
+      const result = byId("startup-result");
+      result.hidden = false;
+      result.dataset.tone = body.ok ? "success" : "danger";
+      result.textContent = body.ok
+        ? (intent.action === "start" ? "Start verified: the platform service PID owns a ready Queue." : "Restart verified: the replacement service PID owns a ready Queue; Attempt supervisors were not Cancelled.")
+        : (body.diagnostic ? body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction : "Startup action failed without verified readiness.");
+      byId("startup-retry").hidden = true;
+      byId("startup-result-details").hidden = false;
+      byId("startup-result-evidence").textContent = JSON.stringify(body, null, 2);
+      result.focus();
+    } catch (error) {
+      const result = byId("startup-result");
+      result.hidden = false;
+      result.dataset.tone = "danger";
+      result.textContent = "The browser transport outcome is ambiguous. Retry this unchanged interaction only; OMQueue will not invoke the Startup action twice.";
+      byId("startup-retry").hidden = false;
+      byId("startup-result-details").hidden = false;
+      byId("startup-result-evidence").textContent = JSON.stringify({ intent, browserTransport: "ambiguous" }, null, 2);
+      result.focus();
+    } finally {
+      byId("startup-progress").hidden = true;
+      byId("startup-progress").setAttribute("aria-busy", "false");
+      byId("startup-confirm").disabled = false;
+      byId("startup-start-open").disabled = false;
+      byId("startup-restart-open").disabled = false;
     }
   }
 
@@ -2859,6 +2957,10 @@ const BROWSER_SCRIPT = `(() => {
     void loadRecentJobs();
     void loadRecentSchedules();
   } else if (currentRoute === "system") {
+    byId("startup-start-open").addEventListener("click", () => openStartup("start"));
+    byId("startup-restart-open").addEventListener("click", () => openStartup("restart"));
+    byId("startup-confirm").addEventListener("click", () => void submitStartup());
+    byId("startup-retry").addEventListener("click", () => void submitStartup());
     void loadSystem();
   } else if (currentRoute === "jobs") {
     byId("job-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadJobs(); });
@@ -3318,6 +3420,12 @@ export interface LocalWebConsoleOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly onReady?: (ready: LocalWebConsoleReady) => void;
   readonly stopSignal?: AbortSignal;
+  readonly startStartup?: (
+    env: NodeJS.ProcessEnv,
+  ) => Promise<StartupStartResult>;
+  readonly restartStartup?: (
+    env: NodeJS.ProcessEnv,
+  ) => Promise<StartupStartResult>;
   readonly observeStartup?: (
     env: NodeJS.ProcessEnv,
     queueStatus: QueueStatus | null,
@@ -4167,8 +4275,8 @@ function pageDocument(
       <section id="system-view" class="route-view"${system ? "" : " hidden"} aria-labelledby="system-heading">
         <header class="page-heading">
           <p class="eyebrow">System</p>
-          <h1 id="system-heading">Understand why OMQueue is unavailable</h1>
-          <p>Queue response, Host configuration, storage, Startup integration, platform service, and ownership are observed independently. This read-only view offers no service controls.</p>
+          <h1 id="system-heading">Keep background operation available</h1>
+          <p>See what is running, why it needs attention, and use only the Startup action that is safe for the current verified ownership. Queue response, Host configuration, storage, migration, Startup integration, platform service, and ownership remain independent; durable Queue state is never edited here.</p>
           <p class="freshness">Observed <time id="system-observed-at">No observation available</time></p>
         </header>
         <section id="system-summary" class="status-panel" data-state="loading" aria-labelledby="system-summary-heading" aria-live="polite">
@@ -4177,6 +4285,20 @@ function pageDocument(
           <p id="system-summary-copy" class="summary">The console is reading the production Queue protocol and daemon-independent Startup adapter evidence.</p>
           <p class="next-action"><strong>Next:</strong> <span id="system-summary-next">Wait for the bounded observation to complete.</span></p>
         </section>
+        <section id="startup-controls" class="startup-controls" aria-labelledby="startup-controls-heading" hidden>
+          <p class="eyebrow">Background operation</p>
+          <h2 id="startup-controls-heading">Choose one verified Startup action</h2>
+          <p>Actions appear only when the latest complete observation admits them. Start and Restart are distinct and always confirmed separately.</p>
+          <div id="startup-start-control" class="startup-control" hidden><div><h3>Start background operation</h3><p>Install or converge the owner-private Startup manifest, ask the platform service to run, then verify that its PID owns a ready Queue.</p></div><button id="startup-start-open" class="button" type="button">Review Start</button></div>
+          <div id="startup-restart-control" class="startup-control" hidden><div><h3>Restart the installed Queue daemon</h3><p>Restart only the matching adapter-owned daemon, preserve active Attempt supervisors, then verify the replacement service PID owns a ready Queue.</p></div><button id="startup-restart-open" class="button" type="button">Review Restart</button></div>
+        </section>
+        <p id="startup-progress" class="notice startup-progress" aria-live="polite" aria-busy="false" hidden></p>
+        <p id="startup-result" class="notice startup-result" role="status" tabindex="-1" hidden></p>
+        <p><button id="startup-retry" class="button" type="button" hidden>Retry unchanged Startup interaction</button></p>
+        <details id="startup-result-details" class="evidence" hidden><summary>Startup interaction, verification, and diagnostic evidence</summary><div class="evidence__body"><p>The complete browser interaction, observed ownership fence, adapter identity, exact service and Queue PIDs, readiness evidence, diagnostic code, timestamp, and next action remain copyable.</p><pre id="startup-result-evidence" class="technical-evidence" tabindex="0">No Startup action requested.</pre></div></details>
+        <dialog id="startup-dialog" class="startup-dialog" aria-labelledby="startup-dialog-title">
+          <div class="startup-dialog__body"><p class="eyebrow">Startup control</p><h2 id="startup-dialog-title">Confirm Startup action</h2><p id="startup-dialog-summary"></p><p id="startup-dialog-warning" class="startup-warning"></p><p>Observed adapter: <code id="startup-dialog-target" class="copyable"></code></p><div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep current service</button></form><button id="startup-confirm" class="button" type="button">Confirm action</button></div></div>
+        </dialog>
         <header class="section-heading"><h2>What is known and what needs attention</h2><p>No combined red or green verdict hides another dimension. Each item keeps its own evidence and next safe diagnostic step.</p></header>
         <div id="system-dimensions" class="grid" aria-label="Independent System dimensions">
           <p class="loading-state" aria-busy="true">Reading Queue and Startup observations.</p>
@@ -4964,7 +5086,8 @@ function sendJobDiagnostic(
         ? 503
         : diagnostic.code === "IDEMPOTENCY_CONFLICT" ||
             diagnostic.code === "WEB_SCHEDULE_APPLY_INTENT_CONFLICT" ||
-            diagnostic.code === "WEB_SCHEDULE_LIFECYCLE_INTENT_CONFLICT"
+            diagnostic.code === "WEB_SCHEDULE_LIFECYCLE_INTENT_CONFLICT" ||
+            diagnostic.code === "WEB_STARTUP_INTENT_CONFLICT"
           ? 409
           : 400;
   send(
@@ -6351,12 +6474,121 @@ async function handleScheduleApplyIntent(
   }
 }
 
+type StartupAction = "start" | "restart";
+
+interface StartupActionAvailability {
+  readonly available: boolean;
+  readonly expectedOutcome: string;
+  readonly unavailableReason: string | null;
+}
+
 interface SystemProjection {
   readonly observedAt: string;
   readonly queueStatus: QueueStatus | null;
   readonly queueDiagnostic: QueueDiagnostic | null;
   readonly startup: StartupStatusResult | null;
   readonly startupDiagnostic: QueueDiagnostic | null;
+  readonly startupActions: {
+    readonly observationFingerprint: string;
+    readonly start: StartupActionAvailability;
+    readonly restart: StartupActionAvailability;
+  };
+}
+
+function startupObservationFingerprint(
+  startup: StartupStatusResult | null,
+  startupDiagnostic: QueueDiagnostic | null,
+): string {
+  return hashUtf8(
+    canonicalJson({
+      startup:
+        startup === null
+          ? null
+          : {
+              adapter: startup.adapter,
+              installation: startup.installation,
+              platformService: startup.platformService,
+              queue: startup.queue,
+              ownership: startup.ownership,
+            },
+      startupDiagnostic,
+    }),
+  );
+}
+
+function startupActionAvailability(
+  startup: StartupStatusResult | null,
+  startupDiagnostic: QueueDiagnostic | null,
+): SystemProjection["startupActions"] {
+  const observationFingerprint = startupObservationFingerprint(
+    startup,
+    startupDiagnostic,
+  );
+  const startExpected =
+    "Install or converge the owner-private manifest, delegate to the platform service, and verify that its PID owns a ready Queue.";
+  const restartExpected =
+    "Restart the matching adapter-owned Queue daemon, preserve Attempt supervisors, and verify that the replacement service PID owns a ready Queue.";
+  if (startup === null) {
+    const reason =
+      startupDiagnostic?.nextAction ??
+      "Obtain a complete Startup observation before choosing a service action.";
+    return {
+      observationFingerprint,
+      start: {
+        available: false,
+        expectedOutcome: startExpected,
+        unavailableReason: reason,
+      },
+      restart: {
+        available: false,
+        expectedOutcome: restartExpected,
+        unavailableReason: reason,
+      },
+    };
+  }
+  const observationSafe =
+    startup.installation.state !== "observation_failed" &&
+    startup.platformService.state !== "observation_failed";
+  const ownershipSafe =
+    startup.ownership.state !== "foreground" &&
+    startup.ownership.state !== "mismatch";
+  const startAvailable =
+    observationSafe &&
+    ownershipSafe &&
+    (startup.installation.state === "not_installed" ||
+      startup.installation.state === "manifest_drift" ||
+      startup.platformService.state === "stopped");
+  const restartAvailable =
+    observationSafe &&
+    startup.installation.state === "installed" &&
+    startup.platformService.state === "running" &&
+    startup.queue.state === "available" &&
+    startup.ownership.state === "service";
+  return {
+    observationFingerprint,
+    start: {
+      available: startAvailable,
+      expectedOutcome: startExpected,
+      unavailableReason: startAvailable
+        ? null
+        : startup.ownership.state === "foreground"
+          ? startup.ownership.nextAction
+          : startup.ownership.state === "mismatch"
+            ? startup.ownership.nextAction
+            : "Start is available only for absent, stopped, or drifted integration under an unambiguous ownership observation.",
+    },
+    restart: {
+      available: restartAvailable,
+      expectedOutcome: restartExpected,
+      unavailableReason: restartAvailable
+        ? null
+        : startup.ownership.state === "foreground"
+          ? startup.ownership.nextAction
+          : startup.ownership.state === "mismatch"
+            ? startup.ownership.nextAction
+            : "Restart is available only for a matching installed adapter-owned daemon.",
+    },
+  };
 }
 
 async function systemProjection(
@@ -6388,7 +6620,292 @@ async function systemProjection(
     queueDiagnostic,
     startup,
     startupDiagnostic,
+    startupActions: startupActionAvailability(startup, startupDiagnostic),
   };
+}
+
+interface StartupControlIntent {
+  readonly action: StartupAction;
+  readonly interactionId: string;
+  readonly observationFingerprint: string;
+}
+
+interface StartupControlOutcome {
+  readonly ok: boolean;
+  readonly observedAt: string;
+  readonly interactionId: string;
+  readonly action: StartupAction;
+  readonly observationFingerprint: string;
+  readonly result?: StartupStartResult;
+  readonly diagnostic?: QueueDiagnostic;
+  readonly projection: SystemProjection;
+}
+
+interface StartupControlInteraction {
+  readonly action: StartupAction;
+  readonly observationFingerprint: string;
+  pending?: Promise<StartupControlOutcome>;
+  outcome?: StartupControlOutcome;
+}
+
+class StartupControlInteractions {
+  readonly #interactions = new Map<string, StartupControlInteraction>();
+
+  bind(intent: StartupControlIntent): StartupControlInteraction {
+    const existing = this.#interactions.get(intent.interactionId);
+    if (existing !== undefined) {
+      if (
+        existing.action !== intent.action ||
+        existing.observationFingerprint !== intent.observationFingerprint
+      ) {
+        throw new QueueDiagnosticError({
+          code: "WEB_STARTUP_INTENT_CONFLICT",
+          message:
+            "Startup interaction identity is already bound to another action or ownership observation.",
+          evidence: {
+            interactionId: intent.interactionId,
+            action: intent.action,
+            boundAction: existing.action,
+            observationFingerprint: intent.observationFingerprint,
+            boundObservationFingerprint: existing.observationFingerprint,
+          },
+          nextAction:
+            "Retry the original unchanged Startup interaction, or refresh System and separately confirm a new action.",
+        });
+      }
+      return existing;
+    }
+    if (this.#interactions.size >= MAX_STARTUP_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_STARTUP_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Startup interaction.",
+        evidence: { maximum: MAX_STARTUP_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before confirming another Startup action.",
+      });
+    }
+    const interaction = {
+      action: intent.action,
+      observationFingerprint: intent.observationFingerprint,
+    };
+    this.#interactions.set(intent.interactionId, interaction);
+    return interaction;
+  }
+}
+
+async function readStartupControlIntent(
+  request: IncomingMessage,
+): Promise<StartupControlIntent> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_STARTUP_INTENT_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_STARTUP_INTENT_INVALID",
+        message: "Startup intent exceeds the browser request limit.",
+        evidence: { maximumBytes: MAX_STARTUP_INTENT_BYTES },
+        nextAction: "Submit one bounded confirmed Start or Restart intent.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_STARTUP_INTENT_INVALID",
+      message: "Startup intent is not valid JSON.",
+      evidence: { path: "/" },
+      nextAction: "Submit one confirmed Start or Restart intent.",
+    });
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_STARTUP_INTENT_INVALID",
+      message: "Startup intent must be one structured object.",
+      evidence: { path: "/" },
+      nextAction: "Submit one confirmed Start or Restart intent.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  if (
+    fields.length !== 3 ||
+    fields.some(
+      (field) =>
+        field !== "action" &&
+        field !== "interactionId" &&
+        field !== "observationFingerprint",
+    ) ||
+    typeof record.action !== "string" ||
+    !STARTUP_ACTIONS.has(record.action as StartupAction) ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    typeof record.observationFingerprint !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(record.observationFingerprint)
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_STARTUP_INTENT_INVALID",
+      message: "Startup intent has an invalid or unknown field.",
+      evidence: { path: "/", fields: fields.join(",") },
+      nextAction:
+        "Submit only one action, interaction identity, and observed ownership fingerprint from System.",
+    });
+  }
+  return {
+    action: record.action as StartupAction,
+    interactionId: record.interactionId,
+    observationFingerprint: record.observationFingerprint,
+  };
+}
+
+async function handleStartupControlIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: StartupControlInteractions,
+  readQueueStatus: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>,
+  readStartupStatus: (
+    env: NodeJS.ProcessEnv,
+    queueStatus: QueueStatus | null,
+    queueDiagnostic: QueueDiagnostic | null,
+  ) => Promise<StartupStatusResult>,
+  startStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
+  restartStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+  let intent: StartupControlIntent;
+  let interaction: StartupControlInteraction;
+  try {
+    intent = await readStartupControlIntent(request);
+    interaction = interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+  if (interaction.outcome === undefined) {
+    interaction.pending ??= (async (): Promise<StartupControlOutcome> => {
+      const before = await systemProjection(
+        env,
+        readQueueStatus,
+        readStartupStatus,
+      );
+      if (
+        before.startupActions.observationFingerprint !==
+        intent.observationFingerprint
+      ) {
+        const diagnostic: QueueDiagnostic = {
+          code: "WEB_STARTUP_OBSERVATION_CHANGED",
+          message:
+            "Startup integration or Queue ownership changed after this System observation.",
+          evidence: {
+            interactionId: intent.interactionId,
+            action: intent.action,
+            expectedObservationFingerprint: intent.observationFingerprint,
+            observedObservationFingerprint:
+              before.startupActions.observationFingerprint,
+          },
+          nextAction:
+            "Review the refreshed System evidence and separately confirm a lifecycle-valid Startup action.",
+        };
+        return {
+          ok: false,
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          action: intent.action,
+          observationFingerprint: intent.observationFingerprint,
+          diagnostic,
+          projection: before,
+        };
+      }
+      const availability = before.startupActions[intent.action];
+      if (!availability.available) {
+        const diagnostic: QueueDiagnostic = {
+          code: "WEB_STARTUP_ACTION_UNAVAILABLE",
+          message: `${intent.action === "start" ? "Start" : "Restart"} is not valid for the observed Startup lifecycle and ownership state.`,
+          evidence: {
+            interactionId: intent.interactionId,
+            action: intent.action,
+            observationFingerprint: intent.observationFingerprint,
+          },
+          nextAction:
+            availability.unavailableReason ??
+            "Review System and choose only an available Startup action.",
+        };
+        return {
+          ok: false,
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          action: intent.action,
+          observationFingerprint: intent.observationFingerprint,
+          diagnostic,
+          projection: before,
+        };
+      }
+      try {
+        const result = await (intent.action === "start"
+          ? startStartup(env)
+          : restartStartup(env));
+        const projection = await systemProjection(
+          env,
+          readQueueStatus,
+          readStartupStatus,
+        );
+        return {
+          ok: true,
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          action: intent.action,
+          observationFingerprint: intent.observationFingerprint,
+          result,
+          projection,
+        };
+      } catch (error) {
+        const diagnostic = asDiagnostic(error);
+        const projection = await systemProjection(
+          env,
+          readQueueStatus,
+          readStartupStatus,
+        );
+        return {
+          ok: false,
+          observedAt: new Date().toISOString(),
+          interactionId: intent.interactionId,
+          action: intent.action,
+          observationFingerprint: intent.observationFingerprint,
+          diagnostic,
+          projection,
+        };
+      }
+    })();
+    try {
+      interaction.outcome = await interaction.pending;
+    } finally {
+      delete interaction.pending;
+    }
+  } else if (interaction.pending !== undefined) {
+    interaction.outcome = await interaction.pending;
+  }
+  const outcome = interaction.outcome as StartupControlOutcome;
+  send(
+    request,
+    response,
+    outcome.ok ? 200 : 409,
+    JSON.stringify(outcome),
+    "application/json; charset=utf-8",
+  );
 }
 
 function createRequestHandler(
@@ -6404,6 +6921,7 @@ function createRequestHandler(
   triggerInteractions: TriggerInteractions,
   scheduleInteractions: WebScheduleInteractions,
   scheduleLifecycleInteractions: ScheduleLifecycleInteractions,
+  startupInteractions: StartupControlInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
   readQueueStatus: (env: NodeJS.ProcessEnv) => Promise<QueueStatus>,
@@ -6412,6 +6930,8 @@ function createRequestHandler(
     queueStatus: QueueStatus | null,
     queueDiagnostic: QueueDiagnostic | null,
   ) => Promise<StartupStatusResult>,
+  startStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
+  restartStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   const rootPath = `${basePath}/`;
   const bootstrapPrefix = `${basePath}/bootstrap/`;
@@ -6424,6 +6944,7 @@ function createRequestHandler(
   const schedulesDataPath = `${basePath}/schedules-data`;
   const systemPath = `${basePath}/system`;
   const systemDataPath = `${basePath}/system-data`;
+  const startupControlPath = `${basePath}/startup-control`;
   const scheduleDataPath = `${basePath}/schedule-data`;
   const scheduleApplyPath = `${basePath}/schedule-apply`;
   const scheduleLifecyclePath = `${basePath}/schedule-lifecycle`;
@@ -6491,6 +7012,31 @@ function createRequestHandler(
       return;
     }
 
+    if (target.pathname === startupControlPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleStartupControlIntent(
+        request,
+        response,
+        origin,
+        env,
+        startupInteractions,
+        readQueueStatus,
+        readStartupStatus,
+        startStartup,
+        restartStartup,
+      );
+      return;
+    }
     if (target.pathname === jobCancelPath) {
       if (request.method !== "POST") {
         send(
@@ -7100,6 +7646,7 @@ export async function runLocalWebConsole(
     MAX_SCHEDULE_APPLY_INTERACTIONS,
   );
   const scheduleLifecycleInteractions = new ScheduleLifecycleInteractions();
+  const startupInteractions = new StartupControlInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -7124,6 +7671,7 @@ export async function runLocalWebConsole(
       triggerInteractions,
       scheduleInteractions,
       scheduleLifecycleInteractions,
+      startupInteractions,
       observer,
       options.env,
       options.readQueueStatus ?? requestQueueStatus,
@@ -7144,6 +7692,8 @@ export async function runLocalWebConsole(
               );
             },
           })),
+      options.startStartup ?? ((env) => startInstalledQueue({ env })),
+      options.restartStartup ?? ((env) => restartInstalledQueue({ env })),
     );
     server.on("request", (request, response) => {
       void handleRequest(request, response).catch(() => {

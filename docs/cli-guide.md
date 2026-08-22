@@ -250,8 +250,25 @@ drift, storage, migration, Startup-manifest integration, bounded platform state,
 and Queue ownership are separate plain-language dimensions with independent
 freshness and next actions. Expand the complete evidence for exact Queue owner
 and service PIDs, manifest digests, manager state, diagnostics, timestamps, and
-actions. The page has no Start, Restart, Stop, Remove, repair, or Host-configuration
-editing control.
+actions.
+
+System shows **Start background operation** only when current observation admits
+installation, convergence, or a stopped service without foreground or mismatched
+ownership. It shows **Restart the installed Queue daemon** only for a matching
+installed adapter-owned daemon. Start and Restart have separate confirmations.
+Before either effect, the dialog explains the expected verified outcome: the
+platform service PID must own a ready Queue. Restart also explains that the
+attached console and independent active Attempt supervisors remain available.
+No success is shown while recovery or PID verification is incomplete.
+
+One browser interaction remains bound to its action and observed ownership across
+an ambiguous HTTP response. Use **Retry unchanged Startup interaction** after
+transport loss; the console returns its retained settled result and never invokes
+a second platform action. Changed ownership or intent requires a fresh System
+observation and confirmation. Exact Startup diagnostics and foreground-daemon
+terminal guidance remain under progressive evidence. System has no Stop, Remove,
+repair, raw platform-command, or Host-configuration editing control, and Start or
+Restart changes no durable Queue state.
 
 System stays available when Queue-dependent dimensions fail because Startup
 status is observed directly through the existing read-only Startup module. A
@@ -263,7 +280,8 @@ The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
 and exposes only the selected identity-bound task intents described above, not a
-raw Queue operation, standalone Output, or Startup-action route or form.
+raw Queue or platform-manager proxy. Its Startup route accepts only the closed
+Start/Restart interaction shape described above.
 Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,

@@ -1967,7 +1967,7 @@ async function observeInstalledDaemon(
   timeoutMs: number,
   deadline: number,
   monotonicNow: () => number,
-): Promise<StartupQueueStatus | undefined> {
+): Promise<StartupQueueStatus> {
   try {
     const observation = await beforeDeadline(
       status(env),
@@ -1996,8 +1996,19 @@ async function observeInstalledDaemon(
     }
     return observation.value;
   } catch (error) {
-    if (statusUnavailable(error)) return undefined;
-    throw error;
+    if (!statusUnavailable(error)) throw error;
+    throw new QueueDiagnosticError({
+      code: "STARTUP_RESTART_QUEUE_UNAVAILABLE",
+      message:
+        "The installed service owner cannot be verified while the Queue protocol is unavailable.",
+      evidence: serviceDiagnosticEvidence(
+        context.service,
+        context.manifestPath,
+        serviceState,
+      ),
+      nextAction:
+        "Restore the installed Queue protocol response without starting another daemon, then retry 'omqueue startup restart'.",
+    });
   }
 }
 
@@ -2048,6 +2059,24 @@ export async function restartInstalledQueue(
     );
   }
   const initialServiceState = inspection.value;
+  if (
+    !initialServiceState.loaded ||
+    initialServiceState.state !== "running" ||
+    initialServiceState.pid === undefined
+  ) {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_RESTART_INVALID_STATE",
+      message:
+        "Startup restart requires a running installed adapter-owned Queue daemon.",
+      evidence: serviceDiagnosticEvidence(
+        context.service,
+        context.manifestPath,
+        initialServiceState,
+      ),
+      nextAction:
+        "Run 'omqueue startup start' to start and verify the installed service instead of restarting an inactive service.",
+    });
+  }
   await observeInstalledDaemon(
     context,
     initialServiceState,
@@ -2057,6 +2086,38 @@ export async function restartInstalledQueue(
     deadline,
     monotonicNow,
   );
+  const ownershipFence = await beforeDeadline(
+    inspectService(context.service, context.manifestPath, "restart"),
+    deadline,
+    monotonicNow,
+  );
+  if (
+    !ownershipFence.completed ||
+    !ownershipFence.value.loaded ||
+    ownershipFence.value.state !== "running" ||
+    ownershipFence.value.pid !== initialServiceState.pid
+  ) {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_DAEMON_CHANGED",
+      message:
+        "The installed service owner changed during Startup restart preparation.",
+      evidence: {
+        ...serviceDiagnosticEvidence(
+          context.service,
+          context.manifestPath,
+          initialServiceState,
+        ),
+        observedServicePid: ownershipFence.completed
+          ? (ownershipFence.value.pid ?? "none")
+          : "observation_timeout",
+        observedServiceState: ownershipFence.completed
+          ? ownershipFence.value.state
+          : "observation_timeout",
+      },
+      nextAction:
+        "Inspect the refreshed Startup owner and retry 'omqueue startup restart' only if the installed service and Queue owner match again.",
+    });
+  }
 
   if (context.service.platform === "launchd") {
     if (initialServiceState.loaded) {

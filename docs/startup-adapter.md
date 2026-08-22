@@ -88,9 +88,13 @@ daemon on either platform.
 
 ## Explicit restart and manifest drift
 
-`omqueue startup restart [--json]` restarts only an installed adapter-owned
-Queue daemon and verifies the replacement daemon through the same service-PID
-and ready Queue-protocol checks as `startup start`. Restart preserves durable
+`omqueue startup restart [--json]` restarts only an installed, running,
+adapter-owned Queue daemon and verifies the replacement daemon through the same
+service-PID and ready Queue-protocol checks as `startup start`. A stopped service
+is not Restart: use `startup start`. An unavailable Queue response cannot prove
+adapter ownership and fails before service control. The service PID is inspected
+again after Queue-owner correlation; changed ownership fails as
+`STARTUP_DAEMON_CHANGED` before restart. Restart preserves durable
 Queue state and does not cancel active Attempts: independent Attempt supervisors
 continue while the Queue daemon restarts and reconnects to them.
 
@@ -185,6 +189,30 @@ live launchd or systemd user manager.
 The opt-in `OMQUEUE_REAL_PLATFORM_SMOKE=1` test performs only this read-only
 observation against the current user's real platform manager while every normal
 test uses controlled services and temporary XDG roots.
+
+## System console controls
+
+The attached **System** page composes the same daemon-independent observation
+with separately confirmed **Start** and **Restart** controls. Start appears only
+for absent, stopped, or drifted integration under unambiguous ownership. Restart
+appears only for a matching installed, running, adapter-owned Queue daemon.
+Foreground ownership, PID mismatch, unsafe or failed observation, and invalid
+lifecycle states show guidance instead of a service control.
+
+Before confirmation, System explains that Start may install or converge the
+owner-private manifest while Restart preserves the matching manifest and active
+Attempt supervisors. Both delegate only through this Startup module and report
+success only after the service PID and ready Queue owner agree. Bounded progress
+never claims readiness early, and the attached console remains available while
+the Queue daemon restarts.
+
+Each browser interaction is bound to Start or Restart and to the complete
+observed manifest, platform, Queue-owner, and PID fingerprint. System reobserves
+that fingerprint before effects, retains the first settled verified result or
+exact diagnostic, and replays an ambiguous HTTP delivery without invoking the
+platform action again. Changed intent or ownership fails closed and requires a
+fresh observation and confirmation. The endpoint accepts no platform command,
+Host-configuration field, or durable Queue-state operation.
 
 These commands do not automatically restart after Host configuration writes,
 watch configuration, repair drift without an explicit operator command, or

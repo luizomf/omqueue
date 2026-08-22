@@ -100,7 +100,7 @@ native keyboard controls, visible focus, accessible names, sufficient contrast,
 reduced-motion behavior, and a single-column narrow layout prevent page-level
 horizontal scrolling; only bounded technical evidence may scroll horizontally.
 
-The read-only System destination composes two independent production boundaries:
+The System destination composes two independent production boundaries:
 Queue `status` through the owner-private protocol and daemon-independent Startup
 observation through the existing platform module. Queue response,
 disk-versus-loaded Host-configuration drift, storage, migration, Startup manifest,
@@ -117,7 +117,33 @@ snapshot match; no running service means foreground ownership, and different
 PIDs are an explicit mismatch. Exact
 owner IDs, PIDs, process-start evidence, manifest digests, manager evidence,
 diagnostics, timestamps, and next actions remain copyable under progressive
-disclosure. System exposes no Startup action or Host-configuration editor.
+disclosure.
+
+System may expose one separately confirmed, lifecycle-valid **Start** or
+**Restart** task intent. Start is available only for absent, stopped, or drifted
+integration under unambiguous observed ownership. Restart is available only for
+a matching installed, running, adapter-owned daemon. Foreground ownership, PID
+mismatch, unsafe observation, and invalid states expose exact guidance without a
+control. Neither intent accepts Host-configuration content, durable Queue-state
+operations, a protocol operation name, or a platform-manager command.
+
+The closed JSON mutation carries exactly `action`, one browser `interactionId`,
+and the complete Startup-observation SHA-256 fingerprint. It uses the same
+session, Host, Origin, same-site, method, media-type, and body limits as other
+console mutations. The gateway reobserves manifest, service, Queue owner, and
+PID evidence before delegating to the existing Startup adapter. Changed evidence
+fails as `WEB_STARTUP_OBSERVATION_CHANGED`. Reusing an interaction for another
+action or fingerprint fails as `WEB_STARTUP_INTENT_CONFLICT`.
+
+Concurrent copies share one in-flight action, and the first settled verified
+result or exact diagnostic is retained for replay. Therefore an ambiguous HTTP
+response cannot invoke another platform action or retry under changed ownership.
+Success is returned only after the adapter verifies that the resulting service
+PID owns a ready Queue. The console listener remains attached while the Queue
+restarts, shows bounded progress without optimistic readiness, then refreshes
+System from new production observations. Start and Restart edit neither Host
+configuration nor durable Queue state; Stop and Remove remain unavailable in
+this delivery.
 
 Recent Dashboard rows come from one `job list` page capped at six and never
 inspect each row. The Jobs destination requests pages of 25 by default and caps
@@ -447,8 +473,9 @@ stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It exposes only
 the selected identity-bound Schedule lifecycle route, the editor's explicit
-post-apply enable sequence, and the Quick Run intent described below; it has no
-standalone Output or Startup-action route or form. The selected-Job Cancellation,
+post-apply enable sequence, Quick Run, and the closed observation-fenced System
+Start/Restart intent described above; it has no standalone Output, Stop, Remove,
+Host-configuration, raw protocol, or platform-command route. The selected-Job Cancellation,
 recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
