@@ -10,6 +10,11 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#144](https://github.com/luizomf/omqueue/issues/144) makes Quick Run the
+  primary Run journey through a packaged direct-execution launcher, strict
+  command form, ordinary managed Definitions, fail-closed marker/key discovery,
+  relocation and payload reconciliation, fixed default ceilings and Retry, and
+  interaction-stable asynchronous Trigger acceptance.
 - [#143](https://github.com/luizomf/omqueue/issues/143) adds selected Schedule
   enable, disable, archive, and restore controls to the attached console, with
   Definition and Trigger compatibility protection, future-Occurrence-only
@@ -178,9 +183,22 @@ source. A selected Definition exposes only its current-status-valid enable,
 disable, archive, or restore action through guarded complete-identity browser
 intents. The console distinguishes future Trigger admission from accepted Jobs,
 preserves fresh readiness and enabled-Schedule archive blockers with bounded
-continuation, and refreshes canonical Definition evidence after every result. Run adds one
-explicit Advanced Trigger Definition lane over the production manual Trigger
-operation. It discovers enabled Definitions through bounded canonical pages,
+continuation, and refreshes canonical Definition evidence after every result. Run leads with Quick Run for one structured executable, literal argument
+vector, absolute working directory, optional durable UTF-8 standard input,
+optional Label, and optional fixed Concurrency key. The packaged launcher
+executes the target directly with the canonical Command environment and no shell,
+custom environment, Secret, `.env`, PTY, interactive, or binary-input facility.
+The console provisions and reuses an ordinary managed Definition identified only
+by a stable reserved package marker and exact Concurrency key, fails closed on
+observed duplicates, reconciles marker-preserving package payload drift through
+one current-base revision, readiness-checks and enables disabled managed
+Definitions, and leaves archived or unmarked Definitions untouched. Managed
+Definitions remain inspectable with 1 MiB Trigger input, 64 MiB Attempt Output,
+16 MiB Result, one Attempt, and no timeout. The browser preserves one Trigger
+Idempotency identity across retries and returns Job identity and initial state
+without waiting. Run also retains one explicit Advanced Trigger Definition lane
+over the production manual Trigger operation. It discovers enabled Definitions
+through bounded canonical pages,
 preserves exact JSON editor and optional Job Label input, binds one browser
 interaction to its first complete request, retains that identity across exact
 transport replay and validation continuation, exposes changed replay as an
@@ -395,6 +413,9 @@ instant.
 182. As a Scheduler user, I want browser enablement to preserve every current Definition-status and Trigger-input blocker before effects, so that repair evidence remains equivalent to the Queue contract.
 183. As a Scheduler user, I want disable and archive presented as future-Occurrence administration separate from Job Cancellation, so that accepted Jobs, Execution holds, and external effects are never presented as Cancelled or rolled back.
 184. As a Scheduler user, I want archive, restore, repeated actions, and stale browser replay to preserve stable identity, history, disabled restoration, no-op outcomes, and authoritative current evidence, so that concurrent administration stays explicit.
+185. As an operator, I want Quick Run to ask only for a structured executable, literal arguments, absolute working directory, optional durable UTF-8 standard input, optional Label, and optional fixed Concurrency key, so that managed Definition mechanics and shell syntax do not obstruct running one command.
+186. As an operator, I want Quick Run to preserve one interaction identity across retries and return the durable Job identity and initial state without waiting, so that transport ambiguity cannot duplicate one intentional submission.
+187. As an operator, I want managed Quick Run Definitions to remain ordinary inspectable Queue records and duplicate marker/key candidates to fail closed with exact repair actions, so that convenience never creates a hidden durable authority.
 
 ## Implementation Decisions
 
@@ -473,6 +494,36 @@ instant.
 - Keep the shell keyboard accessible with logical headings, visible focus, accessible names, sufficient contrast, reduced-motion support, and a narrow layout without page-level horizontal scrolling. Render arbitrary values only as escaped untrusted text.
 - Render explicit Queue, Jobs, and Job Definition unavailability without reading SQLite, artifacts, runtime entries, logs, or process state. Resolve the Advanced Job Definitions library through production `definition list`, `definition inspect`, `definition revisions`, `definition readiness`, `definition schedule references`, `definition export`, and ordinary `definition apply`. Definition discovery adds current executable purpose, readiness, freshness, and next-action evidence to stable identity and status while shortening before the protocol frame bound. Pin every selected current inspection to the revision first observed before composing readiness, reference, and export reads. Preserve bounded opaque continuation, direct archived identity access, exact current or historical revision content, every bounded Schedule-compatibility finding and repair path, changed readiness or reference-source failure, and portable documents without installation identity.
 - Present Definition apply as one semantic, keyboard-accessible Advanced workbench rather than raw protocol JSON. Expose every supported command, Trigger schema, resource-limit, Retry, optional timeout, optional Concurrency-key, stable-identity, and base-revision field explicitly; add no shell, custom environment, external schema, or implicit value. Bind one browser interaction identity to the complete validated apply document before Queue contact. Cache a successful creation result for ambiguous replay and rely on canonical apply convergence for identified content; changed content requires a new interaction. Preserve all form input after local, readiness, Schedule-compatibility, stale-base, or daemon rejection. Continue protection pages with the same interaction, document, limit, and Queue cursor, render exact paths beside their fields, and keep complete evidence copyable. Refresh the canonical library and selected immutable revision only after durable success.
+- Present Quick Run as the primary Run lane. Accept only one target executable,
+  repeatable literal argument vector, absolute working directory, optional UTF-8
+  standard input, optional Label, and optional fixed Concurrency key. Identify
+  managed ordinary Definitions only by the stable reserved
+  `omqueue:managed-quick-run:v1` package marker in their fixed payload plus the
+  exact optional Concurrency key; scan only bounded ordinary Definition list and
+  inspection pages. Create disabled when absent, recheck after creation, reuse a
+  sole match, and fail closed with every identity and an exact archive-or-revise
+  repair action on observed duplicates. Do not claim atomic cross-console
+  uniqueness or automatically merge, delete, reclaim archived, or reclaim
+  marker-removed Definitions.
+- Reconcile the packaged Node executable, launcher location, working directory,
+  schema, limits, Retry, timeout absence, or other marker-preserving managed
+  payload drift through one ordinary current-base revision without stale retry.
+  Readiness-check and enable a disabled selected Definition before Triggering.
+  Fix managed limits at 1 MiB Trigger input, 64 MiB Attempt Output, and 16 MiB
+  Result, `maxAttempts: 1`, and no Execution timeout; lower Host ceilings retain
+  existing readiness rejection and create no Job.
+- Package the strict Quick Run launcher with OMQueue. Its closed Trigger schema
+  accepts exactly executable, literal `argv`, absolute `cwd`, and optional UTF-8
+  `stdin`. It directly spawns that target with an explicitly reconstructed
+  canonical Command environment and accepts no shell text, environment map,
+  Secret, `.env`, PTY, interactive or binary input, application-specific
+  forwarding, or executable-name denylist.
+- Preserve one browser interaction as the Trigger Idempotency identity across
+  exact Quick Run retries. Warn before submission that standard input is durable
+  Queue data unsuitable for Secrets, and return Job identity and initial state
+  without waiting. Keep managed identity, revision, status, readiness, limits,
+  Retry, timeout, and Concurrency key progressively inspectable after success or
+  failure.
 - Present Trigger Definition as the explicit Advanced lane within Run. Discover
   enabled stable Definition identities through bounded canonical Definition
   pages, accept one exact JSON input document and optional exact Label, and
@@ -530,6 +581,15 @@ instant.
 - **Local web status:** invoke the real attached CLI against temporary XDG roots and a real foreground Queue, then exercise its loopback HTTP boundary for bootstrap exchange, one-session cookies, shared tabs, exact Host and Origin enforcement, cross-site and mutation rejection, CSP and CORS policy, bundled assets, current/recovering/degraded/partial/stale/unavailable presentation, independent health dimensions, task hierarchy, progressive exact evidence, keyboard and narrow-layout structure, escaped untrusted values, live updates, bounded browser backpressure, disconnect/reconnect, cursor expiry, daemon-source change, complete resynchronization, absent later-feature routes, ephemeral-port collision avoidance, and authority loss on process exit.
 - **Browser Cancellation:** through the same attached console and real temporary Queue, cover waiting and active Cancellation, complete identity selection, confirmation copy, interaction replay and conflict, invalid terminal races, confirmed terminal evidence, daemon loss, closed request shape, and authorization or cross-origin rejection before Queue effects.
 - **Browser recovery:** through the same attached console and real temporary Queue, cover failed and unknown Manual Retry, Execution-hold release, interaction replay and deliberate new identity, acknowledgement omission, automatic and active blockers, Schedule overlap, invalid states, exact diagnostics, and refreshed immutable Attempt and hold evidence.
+- **Browser Quick Run:** through the same attached console and real temporary
+  Queue, cover first provisioning, restart reuse, duplicate refusal, late
+  competing creation followed by refusal, one Job per interaction, payload and
+  package-location reconciliation, disabled and archived behavior, marker
+  removal, distinct Concurrency keys, direct literal argv, canonical environment,
+  UTF-8 standard input, Labels, fixed limits and Retry, no timeout, lower-Host
+  readiness failure, exact duplicate transport, closed unsupported-field
+  rejection, task-first hierarchy, preserved form state, semantic controls, and
+  desktop and narrow layouts.
 - **Browser Trigger Definition:** through the same attached console and real
   temporary Queue, cover enabled stable identity discovery, exact valid and
   invalid JSON schemas, exact optional Labels, oversized input, bounded
@@ -559,7 +619,7 @@ instant.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk recovery, bulk Schedule administration, bulk Definition lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Advanced Trigger Definition Run lane, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), read-only Schedules journey, and Advanced Job Definitions library, apply editor, and selected lifecycle administration in these amendments.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Advanced Trigger Definition Run lane, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), read-only Schedules journey, primary Quick Run and Advanced Trigger Definition Run lanes, and Advanced Job Definitions library, apply editor, and selected lifecycle administration in these amendments.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes

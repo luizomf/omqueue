@@ -262,6 +262,9 @@ ${marker}`,
 }
 
 interface TriggerBrowserTestApi {
+  submitQuickRun(): Promise<void>;
+  startNewQuickRun(): void;
+  pendingQuickRunIntent(): Readonly<Record<string, unknown>> | undefined;
   submitTrigger(cursor?: string): Promise<void>;
   startNewTrigger(): void;
   loadRunDefinitions(cursor?: string): Promise<void>;
@@ -279,6 +282,7 @@ function triggerBrowserFixture(scriptBody: string): {
   readonly api: TriggerBrowserTestApi;
   readonly elements: Map<string, BrowserTestElement>;
   readonly requests: Array<{ readonly path: string; readonly body: string }>;
+  readonly quickRunArguments: BrowserTestElement[];
   setFetch(handler: () => Promise<Readonly<Record<string, unknown>>>): void;
 } {
   const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
@@ -286,6 +290,9 @@ function triggerBrowserFixture(scriptBody: string): {
   const instrumented = scriptBody.replace(
     marker,
     `  globalThis.triggerBrowserTest = {
+    submitQuickRun: submitQuickRunIntent,
+    startNewQuickRun,
+    pendingQuickRunIntent() { return pendingQuickRunIntent; },
     submitTrigger,
     startNewTrigger,
     loadRunDefinitions,
@@ -303,6 +310,7 @@ ${marker}`,
     return created;
   };
   const requests: Array<{ readonly path: string; readonly body: string }> = [];
+  const quickRunArguments: BrowserTestElement[] = [];
   let fetchHandler = async (): Promise<Readonly<Record<string, unknown>>> => {
     throw new Error("Unexpected Trigger browser fetch.");
   };
@@ -310,11 +318,24 @@ ${marker}`,
     document: {
       getElementById: (id: string) => element(id),
       createElement: () => new BrowserTestElement(),
-      querySelectorAll: () => [],
+      querySelectorAll: (selector: string) =>
+        selector === ".quick-run-argument" ? quickRunArguments : [],
     },
     location: { pathname: "/console/run" },
     crypto: {
-      randomUUID: () => "ca000000-0000-4000-8000-000000000001",
+      randomUUID: (() => {
+        const identities = [
+          "a4000000-0000-4000-8000-000000000001",
+          "b4000000-0000-4000-8000-000000000002",
+          "ca000000-0000-4000-8000-000000000001",
+          "ca000000-0000-4000-8000-000000000001",
+        ];
+        return () => {
+          const identity = identities.shift();
+          assert.ok(identity !== undefined);
+          return identity;
+        };
+      })(),
     },
     fetch: async (path: string, options?: { readonly body?: string }) => {
       requests.push({ path, body: options?.body ?? "" });
@@ -328,6 +349,17 @@ ${marker}`,
   };
   new Script(instrumented).runInNewContext(context);
   for (const id of [
+    "quick-run-executable",
+    "quick-run-cwd",
+    "quick-run-stdin",
+    "quick-run-label",
+    "quick-run-concurrency",
+    "quick-run-form",
+    "quick-run-submit",
+    "quick-run-new",
+    "quick-run-error",
+    "quick-run-result",
+    "quick-run-evidence",
     "trigger-definition",
     "trigger-input",
     "trigger-label",
@@ -353,6 +385,7 @@ ${marker}`,
     api: context.triggerBrowserTest as TriggerBrowserTestApi,
     elements,
     requests,
+    quickRunArguments,
     setFetch(handler): void {
       fetchHandler = handler;
     },
@@ -725,7 +758,7 @@ async function httpRequest(
   options: {
     readonly method?: string;
     readonly headers?: Readonly<Record<string, string>>;
-    readonly body?: string;
+    readonly body?: string | Uint8Array;
   } = {},
 ): Promise<HttpResult> {
   return await new Promise((resolve, reject) => {
@@ -5944,7 +5977,13 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   });
   assert.equal(page.statusCode, 200, page.body);
   assert.match(page.body, /aria-current="page">Run/u);
-  assert.match(page.body, /Trigger a reusable Definition/u);
+  assert.match(page.body, /<h1 id="run-heading">Run a command<\/h1>/u);
+  assert.match(page.body, /Quick Run/u);
+  assert.match(page.body, /Target executable/u);
+  assert.match(page.body, /Literal arguments/u);
+  assert.match(page.body, /Absolute working directory/u);
+  assert.match(page.body, /durable Queue data.*Do not enter Secrets/isu);
+  assert.match(page.body, /Advanced: Trigger an existing Job Definition/u);
   assert.match(page.body, /Enabled Job Definition/u);
   assert.match(page.body, /Trigger input \(JSON\)/u);
   assert.match(page.body, /Job Label/u);
@@ -5964,6 +6003,82 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
     /<label[^>]*>\s*(Shell|Protocol operation|Command arguments)/iu,
   );
 
+  const quickRunInteraction = "14400000-0000-4000-8000-000000000001";
+  const quickRunRequest = {
+    interactionId: quickRunInteraction,
+    executable: "/usr/bin/true",
+    argv: ["literal *", ""],
+    cwd: installation.root,
+    stdin: "durable UTF-8 input",
+    label: "Quick Run Label",
+  };
+  const quickRun = await httpRequest(new URL("quick-run", authorized.pageUrl), {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify(quickRunRequest),
+  });
+  assert.equal(quickRun.statusCode, 200, quickRun.body);
+  const quickRunBody = JSON.parse(quickRun.body) as {
+    readonly result: {
+      readonly definition: {
+        readonly definitionId: string;
+        readonly status: string;
+        readonly resourceLimits: Record<string, number>;
+        readonly retryPolicy: { readonly maxAttempts: number };
+        readonly executionTimeoutMs: number | null;
+      };
+      readonly job: { readonly jobId: string; readonly state: string };
+    };
+  };
+  assert.equal(quickRunBody.result.job.state, "queued");
+  assert.equal(quickRunBody.result.definition.status, "enabled");
+  assert.deepEqual(
+    quickRunBody.result.definition.resourceLimits,
+    DEFAULT_HOST_CONFIGURATION.resources,
+  );
+  assert.equal(quickRunBody.result.definition.retryPolicy.maxAttempts, 1);
+  assert.equal(quickRunBody.result.definition.executionTimeoutMs, null);
+  const replayedQuickRun = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(quickRunRequest),
+    },
+  );
+  assert.equal(replayedQuickRun.statusCode, 200, replayedQuickRun.body);
+  assert.equal(
+    (JSON.parse(replayedQuickRun.body) as typeof quickRunBody).result.job.jobId,
+    quickRunBody.result.job.jobId,
+  );
+  const unsupportedQuickRun = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({ ...quickRunRequest, environment: {} }),
+    },
+  );
+  assert.equal(unsupportedQuickRun.statusCode, 400);
+  assert.match(unsupportedQuickRun.body, /WEB_QUICK_RUN_INTENT_INVALID/u);
+  assert.match(unsupportedQuickRun.body, /environment/u);
+  const invalidUtf8QuickRun = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: Buffer.concat([
+        Buffer.from(
+          `{"interactionId":"14400000-0000-4000-8000-000000000002","executable":"`,
+        ),
+        Buffer.from([0xff]),
+        Buffer.from(`","argv":[],"cwd":"/"}`),
+      ]),
+    },
+  );
+  assert.equal(invalidUtf8QuickRun.statusCode, 400);
+  assert.match(invalidUtf8QuickRun.body, /not valid UTF-8 JSON/u);
+
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
   const script = await httpRequest(new URL(scriptPath, authorized.pageUrl), {
@@ -5975,6 +6090,91 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
     assert.ok(selected !== undefined, id);
     return selected;
   };
+  browserElement("quick-run-executable").value = "/usr/bin/printf";
+  browserElement("quick-run-cwd").value = installation.root;
+  browserElement("quick-run-stdin").value = "durable input";
+  browserElement("quick-run-label").value = "Browser Quick Run";
+  const quickRunArgument = new BrowserTestElement();
+  quickRunArgument.value = "literal *";
+  browser.quickRunArguments.push(quickRunArgument);
+  let releaseQuickRunRejection!: (
+    value: Readonly<Record<string, unknown>>,
+  ) => void;
+  browser.setFetch(
+    async () =>
+      await new Promise((resolve) => (releaseQuickRunRejection = resolve)),
+  );
+  const rejectedQuickRun = browser.api.submitQuickRun();
+  assert.equal(browserElement("quick-run-submit").disabled, true);
+  assert.equal(
+    browserElement("quick-run-form").attributes.get("aria-busy"),
+    "true",
+  );
+  releaseQuickRunRejection({
+    ok: false,
+    diagnostic: {
+      code: "WEB_QUICK_RUN_INTENT_INVALID",
+      message: "Quick Run intent is invalid.",
+      evidence: { path: "/argv/0" },
+      nextAction: "Correct that literal argument.",
+    },
+  });
+  await rejectedQuickRun;
+  assert.equal(browserElement("quick-run-submit").disabled, false);
+  assert.equal(browserElement("quick-run-error").hidden, false);
+  assert.equal(browserElement("quick-run-error").dataset.tone, "danger");
+  assert.equal(quickRunArgument.attributes.get("aria-invalid"), "true");
+  assert.equal(browserElement("quick-run-executable").value, "/usr/bin/printf");
+  const firstQuickRunIntent = browser.api.pendingQuickRunIntent();
+  assert.equal(
+    firstQuickRunIntent?.interactionId,
+    "a4000000-0000-4000-8000-000000000001",
+  );
+  browser.setFetch(async () => ({
+    ok: true,
+    result: { job: { jobId: "job-browser-quick-run-1", state: "queued" } },
+  }));
+  await browser.api.submitQuickRun();
+  assert.equal(browserElement("quick-run-result").dataset.tone, "success");
+  assert.match(
+    browserElement("quick-run-result").textContent,
+    /did not wait for execution/u,
+  );
+  const firstQuickRunBodies = browser.requests
+    .filter(({ path }) => path === "quick-run")
+    .map(({ body }) => body);
+  assert.equal(firstQuickRunBodies[0], firstQuickRunBodies[1]);
+
+  browser.api.startNewQuickRun();
+  assert.equal(browser.api.pendingQuickRunIntent(), undefined);
+  assert.equal(browserElement("quick-run-executable").value, "/usr/bin/printf");
+  browserElement("quick-run-executable").value = "/usr/bin/true";
+  browser.setFetch(async () => ({
+    ok: false,
+    diagnostic: {
+      code: "QUEUE_DAEMON_UNAVAILABLE",
+      message: "Queue daemon is unavailable.",
+      evidence: {},
+      nextAction: "Start the Queue daemon, then retry unchanged.",
+    },
+  }));
+  await browser.api.submitQuickRun();
+  assert.equal(browserElement("quick-run-error").dataset.tone, "warning");
+  const secondQuickRunIntent = browser.api.pendingQuickRunIntent();
+  assert.equal(
+    secondQuickRunIntent?.interactionId,
+    "b4000000-0000-4000-8000-000000000002",
+  );
+  browser.setFetch(async () => ({
+    ok: true,
+    result: { job: { jobId: "job-browser-quick-run-2", state: "queued" } },
+  }));
+  await browser.api.submitQuickRun();
+  assert.equal(
+    browser.api.pendingQuickRunIntent()?.interactionId,
+    secondQuickRunIntent?.interactionId,
+  );
+
   browserElement("trigger-definition").value = enabled.definitionId;
   const preservedSource = '{\n  "operator": "exact input"\n}';
   browserElement("trigger-input").value = preservedSource;
@@ -6031,10 +6231,13 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   }));
   await browser.api.submitTrigger();
   assert.equal(browser.api.pendingIntent()?.interactionId, browserInteraction);
-  assert.equal(browser.requests.length, 2);
+  const triggerRequests = browser.requests.filter(
+    ({ path }) => path === "trigger-definition",
+  );
+  assert.equal(triggerRequests.length, 2);
   assert.equal(
     (
-      JSON.parse(browser.requests[1]?.body ?? "{}") as {
+      JSON.parse(triggerRequests[1]?.body ?? "{}") as {
         interactionId?: string;
       }
     ).interactionId,
@@ -6731,6 +6934,59 @@ test("web security rejects independent and cross-origin requests before daemon-d
     /c25d5520-ed70-4949-b467-09521916a82f/u,
   );
 
+  const quickRunUrl = new URL("quick-run", pageUrl);
+  const quickRunBody = JSON.stringify({
+    interactionId: "144d5520-ed70-4949-b467-09521916a844",
+    executable: "/usr/bin/true",
+    argv: [],
+    cwd: "/",
+  });
+  const unauthorizedQuickRun = await httpRequest(quickRunUrl, {
+    method: "POST",
+    headers: {
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: quickRunBody,
+  });
+  assert.equal(unauthorizedQuickRun.statusCode, 403);
+  const crossOriginQuickRun = await httpRequest(quickRunUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: "http://example.invalid",
+      "Sec-Fetch-Site": "cross-site",
+      "Content-Type": "application/json",
+    },
+    body: quickRunBody,
+  });
+  assert.equal(crossOriginQuickRun.statusCode, 403);
+  const malformedQuickRun = await httpRequest(quickRunUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ ...JSON.parse(quickRunBody), environment: {} }),
+  });
+  assert.equal(malformedQuickRun.statusCode, 400);
+  assert.match(malformedQuickRun.body, /WEB_QUICK_RUN_INTENT_INVALID/u);
+  const quickRunDaemonLoss = await httpRequest(quickRunUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: quickRunBody,
+  });
+  assert.equal(quickRunDaemonLoss.statusCode, 503);
+  assert.match(quickRunDaemonLoss.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+
   const definitionApplyUrl = new URL("definition-apply", pageUrl);
   const definitionApplyBody = JSON.stringify({
     interactionId: "d35d5520-ed70-4949-b467-09521916a830",
@@ -6855,7 +7111,8 @@ test("web security rejects independent and cross-origin requests before daemon-d
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
   assert.equal(runRoute.statusCode, 200);
-  assert.match(runRoute.body, /Trigger a reusable Definition/u);
+  assert.match(runRoute.body, /<h1 id="run-heading">Run a command<\/h1>/u);
+  assert.match(runRoute.body, /Advanced: Trigger an existing Job Definition/u);
 
   const schedulesRoute = await httpRequest(new URL("schedules", pageUrl), {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
@@ -6888,6 +7145,10 @@ test("web security rejects independent and cross-origin requests before daemon-d
     crossOriginRecovery,
     malformedRecovery,
     recoveryDaemonLoss,
+    unauthorizedQuickRun,
+    crossOriginQuickRun,
+    malformedQuickRun,
+    quickRunDaemonLoss,
     unauthorizedDefinitionApply,
     crossOriginDefinitionApply,
     malformedDefinitionApply,

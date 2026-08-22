@@ -6,6 +6,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { TextDecoder } from "node:util";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import {
   isQueueDiagnosticError,
@@ -76,6 +77,12 @@ import {
   parseWebScheduleApplyIntent,
   WebScheduleInteractions,
 } from "./web-schedule-editor.js";
+import {
+  parseQuickRunIntent,
+  QuickRunInteractions,
+  submitQuickRun,
+  type QuickRunIntent,
+} from "./quick-run.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
@@ -102,6 +109,7 @@ const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
 const INTERACTION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const PUBLIC_JOB_STATES = new Set<JobState>([
   "queued",
   "running",
@@ -284,6 +292,13 @@ p { max-width: 68ch; }
 .definition-editor { margin-block: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
 .run-lane { margin-block: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
 .run-form { display: grid; gap: 1rem; margin-top: 1rem; }
+.quick-run-lane { border-left-color: #47c990; }
+.argv-fields { display: grid; gap: 0.55rem; }
+.argv-row { display: flex; gap: 0.55rem; align-items: center; }
+.argv-row input { flex: 1 1 auto; }
+.argv-row .button { flex: 0 0 auto; }
+.advanced-run-lane { margin-top: 2rem; }
+.advanced-run-lane > summary { cursor: pointer; font-weight: 800; }
 .run-form select {
   width: 100%; min-height: 2.65rem; padding: 0.55rem 0.65rem;
   border: 1px solid #53627d; border-radius: 0.45rem; background: #090e1a; color: #f4f7fc; font: inherit;
@@ -420,6 +435,7 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
   .jobs-toolbar, .schedules-toolbar { grid-template-columns: 1fr; }
   .state-filters { grid-column: auto; }
   .job-row, .schedule-row { grid-template-columns: 1fr 1fr; }
+  .argv-row { align-items: stretch; flex-direction: column; }
   .schedule-label { grid-column: 1 / -1; }
   .job-label { grid-column: 1 / -1; }
   .job-action { grid-column: 1 / -1; }
@@ -1755,6 +1771,103 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
 
+  let pendingQuickRunIntent;
+  function addQuickRunArgument(value = "") {
+    const row = document.createElement("div");
+    row.className = "argv-row";
+    const input = document.createElement("input");
+    input.className = "quick-run-argument";
+    input.value = value;
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", "Literal argument " + (byId("quick-run-argv").children.length + 1));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "button button--quiet";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      row.remove();
+      byId("quick-run-argv-empty").hidden = byId("quick-run-argv").children.length !== 0;
+    });
+    row.append(input, remove);
+    byId("quick-run-argv").append(row);
+    byId("quick-run-argv-empty").hidden = true;
+    input.focus();
+  }
+  function quickRunFormIntent() {
+    const label = byId("quick-run-label").value;
+    const stdin = byId("quick-run-stdin").value;
+    const concurrencyKey = byId("quick-run-concurrency").value;
+    return {
+      interactionId: crypto.randomUUID(),
+      executable: byId("quick-run-executable").value,
+      argv: [...document.querySelectorAll(".quick-run-argument")].map((input) => input.value),
+      cwd: byId("quick-run-cwd").value,
+      ...(stdin === "" ? {} : { stdin }),
+      ...(label === "" ? {} : { label }),
+      ...(concurrencyKey === "" ? {} : { concurrencyKey })
+    };
+  }
+  function clearQuickRunErrors() {
+    for (const id of ["executable", "cwd", "stdin", "label", "concurrency"]) {
+      byId("quick-run-" + id).removeAttribute("aria-invalid");
+    }
+    for (const input of document.querySelectorAll(".quick-run-argument")) input.removeAttribute("aria-invalid");
+    byId("quick-run-error").hidden = true;
+  }
+  function startNewQuickRun() {
+    pendingQuickRunIntent = undefined;
+    clearQuickRunErrors();
+    byId("quick-run-result").hidden = true;
+    byId("quick-run-new").hidden = true;
+    byId("quick-run-submit").textContent = "Run command";
+    byId("quick-run-evidence").textContent = "No Quick Run interaction yet.";
+    byId("quick-run-executable").focus();
+  }
+  async function submitQuickRunIntent() {
+    pendingQuickRunIntent ||= quickRunFormIntent();
+    const intent = pendingQuickRunIntent;
+    const submit = byId("quick-run-submit");
+    clearQuickRunErrors();
+    byId("quick-run-form").setAttribute("aria-busy", "true");
+    submit.disabled = true;
+    submit.textContent = "Accepting without waiting…";
+    try {
+      const response = await fetch("quick-run", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(intent)
+      });
+      const body = await response.json();
+      if (!response.ok || body.ok !== true) throw body;
+      const notice = byId("quick-run-result");
+      notice.hidden = false;
+      notice.dataset.tone = "success";
+      notice.textContent = "Accepted as Job " + body.result.job.jobId + " in initial state " + body.result.job.state + ". OMQueue did not wait for execution.";
+      byId("quick-run-evidence").textContent = JSON.stringify(body, null, 2);
+      byId("quick-run-submit").textContent = "Replay accepted Quick Run";
+      byId("quick-run-new").hidden = false;
+      notice.focus();
+    } catch (error) {
+      const diagnostic = error.diagnostic || { code: "WEB_QUICK_RUN_TRANSPORT_INTERRUPTED", message: "Browser transport was interrupted.", evidence: {}, nextAction: "Retry this unchanged Quick Run." };
+      const path = String(diagnostic.evidence?.path || "");
+      const argumentIndex = path.match(/^\\/argv\\/(\\d+)$/)?.[1];
+      const field = path.includes("executable") ? "executable" : path.includes("cwd") ? "cwd" : path.includes("stdin") ? "stdin" : path.includes("label") ? "label" : path.includes("concurrency") ? "concurrency" : undefined;
+      if (field) byId("quick-run-" + field).setAttribute("aria-invalid", "true");
+      if (argumentIndex !== undefined) document.querySelectorAll(".quick-run-argument")[Number(argumentIndex)]?.setAttribute("aria-invalid", "true");
+      const notice = byId("quick-run-error");
+      notice.hidden = false;
+      notice.dataset.tone = diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" || diagnostic.code === "QUEUE_RECOVERING" ? "warning" : "danger";
+      notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged. Use Start another Quick Run before submitting corrected or changed work.";
+      byId("quick-run-evidence").textContent = JSON.stringify(error, null, 2);
+      byId("quick-run-submit").textContent = "Retry same Quick Run";
+      byId("quick-run-new").hidden = false;
+      notice.focus();
+    } finally {
+      byId("quick-run-form").removeAttribute("aria-busy");
+      submit.disabled = false;
+    }
+  }
+
   let runDefinitionCursor;
   let runDefinitionRequestSequence = 0;
   let pendingTriggerIntent;
@@ -2640,6 +2753,12 @@ const BROWSER_SCRIPT = `(() => {
     const directScheduleId = new URLSearchParams(location.search).get("scheduleId");
     if (directScheduleId) void loadSchedule(directScheduleId);
   } else if (currentRoute === "run") {
+    byId("quick-run-add-argument").addEventListener("click", () => addQuickRunArgument());
+    byId("quick-run-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitQuickRunIntent();
+    });
+    byId("quick-run-new").addEventListener("click", startNewQuickRun);
     byId("trigger-form").addEventListener("submit", (event) => {
       event.preventDefault();
       void submitTrigger();
@@ -3540,7 +3659,7 @@ function pageDocument(
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${dashboard ? "Dashboard" : run ? "Run · Trigger Definition" : schedules ? "Schedules" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
+    <title>${dashboard ? "Dashboard" : run ? "Run · Quick Run" : schedules ? "Schedules" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
     <script src="${basePath}/app.js" defer></script>
   </head>
@@ -3615,11 +3734,35 @@ function pageDocument(
 
       <section id="run-view" class="route-view"${run ? "" : " hidden"} aria-labelledby="run-heading">
         <header class="page-heading">
-          <p class="eyebrow">Run · Advanced lane</p>
-          <h1 id="run-heading">Trigger a reusable Definition</h1>
-          <p>Select an enabled execution contract, provide its exact JSON input and an optional Job Label, then receive durable acceptance without waiting for execution.</p>
-          <p class="freshness">Enabled Definitions observed <time id="run-definitions-observed-at">No observation available</time></p>
+          <p class="eyebrow">Run</p>
+          <h1 id="run-heading">Run a command</h1>
+          <p>Submit one structured, non-interactive command now and receive durable acceptance without waiting for execution.</p>
         </header>
+        <section class="status-panel" data-state="current" aria-labelledby="quick-run-purpose">
+          <p class="status-label">Quick Run</p>
+          <h2 id="quick-run-purpose">Run one command directly</h2>
+          <p class="summary">Choose the executable and literal arguments separately. OMQueue never evaluates shell text or applies an executable-name denylist.</p>
+          <p class="next-action"><strong>Next:</strong> Enter the command task. Managed Definition provisioning stays inspectable after acceptance or failure.</p>
+        </section>
+        <section class="panel run-lane quick-run-lane" aria-labelledby="quick-run-form-heading">
+          <h2 id="quick-run-form-heading">Command task</h2>
+          <form id="quick-run-form" class="run-form" novalidate>
+            <div class="field"><label for="quick-run-executable">Target executable</label><input id="quick-run-executable" required autocomplete="off" placeholder="/usr/bin/printf"><p class="field-help">One opaque executable value. No shell expression is synthesized.</p></div>
+            <fieldset class="editor-section"><legend>Literal arguments</legend><div id="quick-run-argv" class="argv-fields"></div><p id="quick-run-argv-empty" class="empty-state">No arguments. Add fields only for arguments the executable should receive.</p><button id="quick-run-add-argument" class="button button--quiet" type="button">Add literal argument</button></fieldset>
+            <div class="field"><label for="quick-run-cwd">Absolute working directory</label><input id="quick-run-cwd" required autocomplete="off" placeholder="/Users/me/project"></div>
+            <div class="field"><label for="quick-run-stdin">Standard input <span aria-hidden="true">(optional)</span></label><textarea id="quick-run-stdin" spellcheck="false" aria-describedby="quick-run-stdin-help"></textarea><p id="quick-run-stdin-help" class="field-help"><strong>Standard input becomes durable Queue data. Do not enter Secrets.</strong> Quick Run accepts UTF-8 text only, not binary or interactive input.</p></div>
+            <div class="field"><label for="quick-run-label">Job Label <span aria-hidden="true">(optional)</span></label><input id="quick-run-label" autocomplete="off"><p class="field-help">Presentation only; it never selects or changes execution.</p></div>
+            <div class="field"><label for="quick-run-concurrency">Fixed Concurrency key <span aria-hidden="true">(optional)</span></label><input id="quick-run-concurrency" autocomplete="off"><p class="field-help">Jobs with the same exact fixed key do not run overlapping Attempts.</p></div>
+            <div class="actions"><button id="quick-run-submit" class="button" type="submit">Run command</button><button id="quick-run-new" class="button button--quiet" type="button" hidden>Start another Quick Run</button></div>
+          </form>
+          <p id="quick-run-error" class="notice" data-tone="danger" role="alert" tabindex="-1" hidden></p>
+          <p id="quick-run-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <details class="evidence"><summary>Managed Definition, readiness, Idempotency, and Job evidence</summary><div class="evidence__body"><p>Complete Definition and Job identities, status, readiness, revision, fixed limits, Retry policy, Concurrency key, diagnostics, and interaction identity remain inspectable and copyable.</p><pre id="quick-run-evidence" class="technical-evidence" tabindex="0">No Quick Run interaction yet.</pre></div></details>
+        </section>
+        <details class="evidence advanced-run-lane">
+          <summary>Advanced: Trigger an existing Job Definition</summary>
+          <div class="evidence__body">
+        <p class="freshness">Enabled Definitions observed <time id="run-definitions-observed-at">No observation available</time></p>
         <section class="status-panel" data-state="current" aria-labelledby="trigger-purpose">
           <p class="status-label">Trigger Definition</p>
           <h2 id="trigger-purpose">Run validated reusable work</h2>
@@ -3645,6 +3788,8 @@ function pageDocument(
           <details class="evidence"><summary>Enabled Definition selection and continuation evidence</summary><div class="evidence__body"><p>Stable identities, current revisions, status, freshness, opaque continuation, and exact next action remain copyable.</p><pre id="trigger-definition-evidence" class="technical-evidence" tabindex="0">Waiting for enabled Definition discovery.</pre></div></details>
           <details class="evidence"><summary>Trigger Idempotency, revision, validation, and Job evidence</summary><div class="evidence__body"><p>The interaction-stable Idempotency identity, captured Definition revision, exact diagnostic paths, codes, evidence, cursor, next actions, and durable Job result remain inspectable and copyable.</p><pre id="trigger-evidence" class="technical-evidence" tabindex="0">No Trigger interaction yet.</pre></div></details>
         </section>
+          </div>
+        </details>
       </section>
 
       <section id="jobs-view" class="route-view"${route === "jobs" ? "" : " hidden"} aria-labelledby="jobs-heading">
@@ -4941,6 +5086,108 @@ async function handleRecoveryIntent(
   }
 }
 
+async function readQuickRunIntent(
+  request: IncomingMessage,
+): Promise<QuickRunIntent> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > PROTOCOL_FRAME_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_QUICK_RUN_INTENT_INVALID",
+        message: "Quick Run intent exceeds the bounded browser request limit.",
+        evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
+        nextAction:
+          "Shorten durable standard input or command fields and retry.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(
+      FATAL_UTF8_DECODER.decode(Buffer.concat(chunks)),
+    ) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_QUICK_RUN_INTENT_INVALID",
+      message: "Quick Run intent is not valid UTF-8 JSON.",
+      evidence: { path: "/" },
+      nextAction: "Submit the Quick Run form again.",
+    });
+  }
+  return parseQuickRunIntent(value);
+}
+
+async function handleQuickRunIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: QuickRunInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+  let intent: QuickRunIntent;
+  let interaction: ReturnType<QuickRunInteractions["bind"]>;
+  try {
+    intent = await readQuickRunIntent(request);
+    interaction = interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+  try {
+    interaction.pending ??= submitQuickRun(env, intent);
+    try {
+      interaction.result ??= await interaction.pending;
+    } finally {
+      delete interaction.pending;
+    }
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        result: interaction.result,
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+      diagnostic.code === "QUEUE_RECOVERING"
+        ? 503
+        : diagnostic.code === "WEB_QUICK_RUN_INTENT_INVALID" ||
+            diagnostic.code === "TRIGGER_LABEL_INVALID"
+          ? 400
+          : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        diagnostic,
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
 async function readTriggerIntent(
   request: IncomingMessage,
 ): Promise<TriggerIntent> {
@@ -5871,6 +6118,7 @@ function createRequestHandler(
   recoveryInteractions: RecoveryInteractions,
   definitionApplyInteractions: DefinitionApplyInteractions,
   definitionLifecycleInteractions: DefinitionLifecycleInteractions,
+  quickRunInteractions: QuickRunInteractions,
   triggerInteractions: TriggerInteractions,
   scheduleInteractions: WebScheduleInteractions,
   scheduleLifecycleInteractions: ScheduleLifecycleInteractions,
@@ -5890,6 +6138,7 @@ function createRequestHandler(
   const scheduleApplyPath = `${basePath}/schedule-apply`;
   const scheduleLifecyclePath = `${basePath}/schedule-lifecycle`;
   const runPath = `${basePath}/run`;
+  const quickRunPath = `${basePath}/quick-run`;
   const runDefinitionsDataPath = `${basePath}/run-definitions-data`;
   const triggerDefinitionPath = `${basePath}/trigger-definition`;
   const definitionsPath = `${basePath}/definitions`;
@@ -5990,6 +6239,27 @@ function createRequestHandler(
         origin,
         env,
         recoveryInteractions,
+      );
+      return;
+    }
+    if (target.pathname === quickRunPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleQuickRunIntent(
+        request,
+        response,
+        origin,
+        env,
+        quickRunInteractions,
       );
       return;
     }
@@ -6495,6 +6765,7 @@ export async function runLocalWebConsole(
   const recoveryInteractions = new RecoveryInteractions();
   const definitionApplyInteractions = new DefinitionApplyInteractions();
   const definitionLifecycleInteractions = new DefinitionLifecycleInteractions();
+  const quickRunInteractions = new QuickRunInteractions();
   const triggerInteractions = new TriggerInteractions();
   const scheduleInteractions = new WebScheduleInteractions(
     MAX_SCHEDULE_APPLY_INTERACTIONS,
@@ -6520,6 +6791,7 @@ export async function runLocalWebConsole(
       recoveryInteractions,
       definitionApplyInteractions,
       definitionLifecycleInteractions,
+      quickRunInteractions,
       triggerInteractions,
       scheduleInteractions,
       scheduleLifecycleInteractions,
