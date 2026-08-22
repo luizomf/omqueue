@@ -318,12 +318,17 @@ continuation without changing any Schedule. Restore returns the Definition to
 normal discovery as disabled and performs no readiness check or hidden
 enablement.
 
-A lost browser response can retry the same interaction and target. Repeated
-accepted actions return the Queue's stable no-op result without another lifecycle
-event. Success, rejection, Queue unavailability, and concurrent status change
-refresh exact canonical Definition evidence; expand **Lifecycle interaction,
-diagnostic, and refreshed evidence** to copy complete identities, status,
-revision, timestamps, diagnostic findings, cursor, and next action.
+A lost browser response can retry the same interaction and target. The attached
+console shares an in-flight request and retains its first successful lifecycle
+result, so transport replay never invokes another transition. A deliberate new
+interaction against a Definition already in the requested status returns the
+Queue's stable no-op without another lifecycle event. Success, rejection, Queue
+unavailability, and concurrent status change refresh exact canonical Definition
+evidence. If refreshed status differs from the retained lifecycle result, the
+console reports both explicitly and leads with the current controls. Expand
+**Lifecycle interaction, diagnostic, and refreshed evidence** to copy complete
+identities, status, revision, timestamps, diagnostic findings, cursor, and next
+action.
 
 ## Administer Job Definitions
 

@@ -16,7 +16,13 @@ import {
   parseDefinitionApplyPayload,
   type DefinitionApplyDocument,
 } from "./definition.js";
-import type { DefinitionApplyResult } from "./definition-store.js";
+import type {
+  DefinitionApplyResult,
+  DefinitionArchiveResult,
+  DefinitionDisableResult,
+  DefinitionEnableResult,
+  DefinitionRestoreResult,
+} from "./definition-store.js";
 import {
   openQueueEventWatch,
   requestQueueEventCatchUp,
@@ -1381,9 +1387,11 @@ const BROWSER_SCRIPT = `(() => {
     if (result.ok) {
       notice.textContent = result.refreshDiagnostic
         ? "The Definition lifecycle result was accepted, but refreshed evidence is unavailable. " + result.refreshDiagnostic.nextAction
-        : result.lifecycle.changed
-          ? "Definition status is now " + result.lifecycle.status + ". Authoritative Queue evidence is refreshed below."
-          : "Definition was already " + result.lifecycle.status + ". No duplicate lifecycle event was created; authoritative evidence is refreshed below.";
+        : result.statusChangedAfterLifecycle
+          ? "This interaction returned " + result.lifecycle.status + ", but the current refreshed status is " + result.statusChangedAfterLifecycle.refreshedStatus + " after another lifecycle transition. Use the refreshed controls below."
+          : result.lifecycle.changed
+            ? "Definition status is now " + result.lifecycle.status + ". Authoritative Queue evidence is refreshed below."
+            : "Definition was already " + result.lifecycle.status + ". No duplicate lifecycle event was created; authoritative evidence is refreshed below.";
     } else {
       notice.textContent = result.diagnostic.code + ": " + result.diagnostic.message + " " + result.diagnostic.nextAction;
     }
@@ -1469,11 +1477,14 @@ const BROWSER_SCRIPT = `(() => {
     const detail = byId("definition-detail");
     selectedDefinitionId = undefined;
     selectedDefinitionRevision = undefined;
+    selectedDefinitionInspection = undefined;
     readinessCursor = undefined;
     revisionCursor = undefined;
     referenceCursor = undefined;
     detail.hidden = false;
     detail.setAttribute("aria-busy", "true");
+    byId("definition-lifecycle").hidden = true;
+    for (const id of ["definition-enable", "definition-disable", "definition-archive", "definition-restore"]) byId(id).hidden = true;
     byId("definition-detail-content").hidden = true;
     byId("definition-detail-title").textContent = "Loading execution contract…";
     byId("definition-detail-status").textContent = "Waiting for one revision-pinned Queue observation.";
@@ -1964,17 +1975,25 @@ interface DefinitionLifecycleIntent {
   readonly cursor?: string;
 }
 
-class DefinitionLifecycleInteractions {
-  readonly #intents = new Map<
-    string,
-    {
-      readonly definitionId: string;
-      readonly action: DefinitionLifecycleAction;
-      readonly limit?: number;
-    }
-  >();
+type DefinitionLifecycleResult =
+  | DefinitionEnableResult
+  | DefinitionDisableResult
+  | DefinitionArchiveResult
+  | DefinitionRestoreResult;
 
-  bind(intent: DefinitionLifecycleIntent): void {
+interface DefinitionLifecycleInteraction {
+  readonly definitionId: string;
+  readonly action: DefinitionLifecycleAction;
+  readonly limit?: number;
+  result?: DefinitionLifecycleResult;
+  pending?: Promise<DefinitionLifecycleResult>;
+  pendingCursor?: string;
+}
+
+class DefinitionLifecycleInteractions {
+  readonly #intents = new Map<string, DefinitionLifecycleInteraction>();
+
+  bind(intent: DefinitionLifecycleIntent): DefinitionLifecycleInteraction {
     const existing = this.#intents.get(intent.interactionId);
     if (existing !== undefined) {
       if (
@@ -1997,7 +2016,7 @@ class DefinitionLifecycleInteractions {
             "Retry the original unchanged Definition lifecycle request, or deliberately confirm a new action with a new interaction identity.",
         });
       }
-      return;
+      return existing;
     }
     if (this.#intents.size >= MAX_DEFINITION_LIFECYCLE_INTERACTIONS) {
       throw new QueueDiagnosticError({
@@ -2009,11 +2028,13 @@ class DefinitionLifecycleInteractions {
           "Finish current work, then restart 'omqueue web' before starting another Definition lifecycle action.",
       });
     }
-    this.#intents.set(intent.interactionId, {
+    const interaction = {
       definitionId: intent.definitionId,
       action: intent.action,
       ...(intent.limit === undefined ? {} : { limit: intent.limit }),
-    });
+    };
+    this.#intents.set(intent.interactionId, interaction);
+    return interaction;
   }
 }
 
@@ -3780,28 +3801,58 @@ async function handleDefinitionLifecycleIntent(
   }
 
   let intent: DefinitionLifecycleIntent;
+  let interaction: DefinitionLifecycleInteraction;
   try {
     intent = await readDefinitionLifecycleIntent(request);
-    interactions.bind(intent);
+    interaction = interactions.bind(intent);
   } catch (error) {
     sendJobDiagnostic(request, response, error);
     return;
   }
 
   try {
-    const lifecycle =
-      intent.action === "enable"
-        ? await requestQueueDefinitionEnable(env, intent.definitionId)
-        : intent.action === "disable"
-          ? await requestQueueDefinitionDisable(env, intent.definitionId)
-          : intent.action === "archive"
-            ? await requestQueueDefinitionArchive(
-                env,
-                intent.definitionId,
-                intent.limit,
-                intent.cursor,
-              )
-            : await requestQueueDefinitionRestore(env, intent.definitionId);
+    let lifecycle: DefinitionLifecycleResult;
+    if (interaction.result !== undefined) {
+      lifecycle = interaction.result;
+    } else if (interaction.pending !== undefined) {
+      if (interaction.pendingCursor !== intent.cursor) {
+        throw new QueueDiagnosticError({
+          code: "WEB_DEFINITION_LIFECYCLE_INTENT_IN_PROGRESS",
+          message:
+            "This Definition lifecycle interaction is still processing another archive page.",
+          evidence: {
+            interactionId: intent.interactionId,
+            definitionId: intent.definitionId,
+          },
+          nextAction:
+            "Wait for the current response, then retry the same Queue-issued archive continuation if it is still required.",
+        });
+      }
+      lifecycle = await interaction.pending;
+    } else {
+      if (intent.cursor === undefined) delete interaction.pendingCursor;
+      else interaction.pendingCursor = intent.cursor;
+      interaction.pending =
+        intent.action === "enable"
+          ? requestQueueDefinitionEnable(env, intent.definitionId)
+          : intent.action === "disable"
+            ? requestQueueDefinitionDisable(env, intent.definitionId)
+            : intent.action === "archive"
+              ? requestQueueDefinitionArchive(
+                  env,
+                  intent.definitionId,
+                  intent.limit,
+                  intent.cursor,
+                )
+              : requestQueueDefinitionRestore(env, intent.definitionId);
+      try {
+        lifecycle = await interaction.pending;
+        interaction.result = lifecycle;
+      } finally {
+        delete interaction.pending;
+        delete interaction.pendingCursor;
+      }
+    }
     let definition;
     let refreshDiagnostic: QueueDiagnostic | undefined;
     try {
@@ -3812,6 +3863,14 @@ async function handleDefinitionLifecycleIntent(
     } catch (error) {
       refreshDiagnostic = asDiagnostic(error);
     }
+    const statusChangedAfterLifecycle =
+      definition !== undefined &&
+      definition.inspection.status !== lifecycle.status
+        ? {
+            lifecycleStatus: lifecycle.status,
+            refreshedStatus: definition.inspection.status,
+          }
+        : undefined;
     send(
       request,
       response,
@@ -3823,6 +3882,9 @@ async function handleDefinitionLifecycleIntent(
         action: intent.action,
         lifecycle,
         ...(definition === undefined ? {} : { definition }),
+        ...(statusChangedAfterLifecycle === undefined
+          ? {}
+          : { statusChangedAfterLifecycle }),
         ...(refreshDiagnostic === undefined ? {} : { refreshDiagnostic }),
       }),
       "application/json; charset=utf-8",

@@ -284,10 +284,14 @@ identity, complete Definition identity, and exact `enable`, `disable`, `archive`
 or `restore` action. Archive additionally carries the fixed effective finding
 limit of 25 and, only for continuation, the Queue-issued cursor. The gateway
 binds the interaction before Queue contact to its first action, Definition
-identity, and archive limit. Replay retains that binding; a changed target,
-action, or limit fails as `WEB_DEFINITION_LIFECYCLE_INTENT_CONFLICT`. The
-gateway composes only production `definition enable`, `definition disable`,
-`definition archive`, or `definition restore`; it is not a raw protocol proxy.
+identity, and archive limit. Concurrent copies share one in-flight Queue request,
+and the first successful lifecycle result is retained for every later transport
+replay, so an intervening status change cannot make the same interaction perform
+a second transition. A changed target, action, or limit fails as
+`WEB_DEFINITION_LIFECYCLE_INTENT_CONFLICT`. A deliberate new interaction against
+the requested status receives the Queue's ordinary stable no-op. The gateway
+composes only production `definition enable`, `definition disable`, `definition
+archive`, or `definition restore`; it is not a raw protocol proxy.
 
 Enable freshly checks the current revision's readiness. `DEFINITION_NOT_READY`
 keeps status disabled and presents every finding on the bounded page with exact
@@ -301,15 +305,17 @@ action, identity, effective limit, and Queue cursor until the bounded diagnostic
 is complete. No Schedule is changed. Restore returns archived state to disabled
 without readiness or hidden enablement.
 
-Every actual transition and stable no-op returns the exact Queue lifecycle
-result plus a fresh canonical Definition projection. Rejection returns the exact
-Queue diagnostic and, when still inspectable, refreshed canonical status,
-readiness, references, revisions, and export evidence. Concurrent status changes
-therefore appear as authoritative no-op or rejection evidence rather than a
-fabricated rollback, Job Cancellation, or generic browser error. If the
-transition succeeds but the subsequent refresh becomes unavailable, the exact
-lifecycle result remains successful and the separate refresh diagnostic is
-reported honestly.
+Every actual transition, retained replay, and stable no-op returns the exact
+Queue lifecycle result plus a fresh canonical Definition projection. Rejection
+returns the exact Queue diagnostic and, when still inspectable, refreshed
+canonical status, readiness, references, revisions, and export evidence. When a
+concurrent later transition makes refreshed status differ from the retained
+lifecycle result, the response carries both statuses and the browser explicitly
+leads with the refreshed current controls rather than announcing stale success.
+No result is presented as fabricated rollback, Job Cancellation, or a generic
+browser error. If the transition succeeds but the subsequent refresh becomes
+unavailable, the exact lifecycle result remains successful and the separate
+refresh diagnostic is reported honestly.
 
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is

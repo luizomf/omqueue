@@ -208,6 +208,7 @@ ${marker}`,
 interface DefinitionBrowserTestApi {
   loadDefinition(definitionId: string, revision?: number): Promise<void>;
   setLifecycle(definition: unknown): void;
+  renderLifecycleResult(result: unknown): void;
   loadMoreReadiness(): Promise<void>;
   loadMoreReferences(): Promise<void>;
   loadMoreRevisions(): Promise<void>;
@@ -231,6 +232,7 @@ function definitionBrowserFixture(scriptBody: string): {
     `  globalThis.definitionBrowserTest = {
     loadDefinition,
     setLifecycle(definition) { selectedDefinitionInspection = definition; renderDefinitionLifecycle(definition); },
+    renderLifecycleResult: renderDefinitionLifecycleResult,
     loadMoreReadiness: loadMoreDefinitionReadiness,
     loadMoreReferences: loadMoreDefinitionReferences,
     loadMoreRevisions: loadMoreDefinitionRevisions,
@@ -1203,6 +1205,19 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     definitionBrowser.elements.get("definition-disable")?.hidden,
     false,
   );
+  definitionBrowser.api.renderLifecycleResult({
+    ok: true,
+    lifecycle: { status: "disabled", changed: true },
+    statusChangedAfterLifecycle: {
+      lifecycleStatus: "disabled",
+      refreshedStatus: "enabled",
+    },
+  });
+  assert.match(
+    definitionBrowser.elements.get("definition-lifecycle-result")
+      ?.textContent ?? "",
+    /returned disabled.*current refreshed status is enabled.*another lifecycle transition/u,
+  );
 
   const definitionBody = (
     definitionId: string,
@@ -1299,6 +1314,14 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     throw new Error(`Unexpected Definition browser path: ${path}`);
   });
   const loadingFirst = definitionBrowser.api.loadDefinition("definition-a", 1);
+  assert.equal(
+    definitionBrowser.elements.get("definition-lifecycle")?.hidden,
+    true,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-disable")?.hidden,
+    true,
+  );
   const loadingSecond = definitionBrowser.api.loadDefinition("definition-b", 2);
   secondSelection.resolve(definitionBody("definition-b", 2, "B_FINDING"));
   await loadingSecond;
@@ -4324,28 +4347,26 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
     "web-definition-lifecycle-accepted-job",
     {},
   );
-  const disabled = await lifecycle(
-    "a0000000-0000-4000-8000-000000000002",
-    definition.definitionId,
-    "disable",
-  );
+  const disableInteraction = "a0000000-0000-4000-8000-000000000002";
+  const [disabled, concurrentDisable] = await Promise.all([
+    lifecycle(disableInteraction, definition.definitionId, "disable"),
+    lifecycle(disableInteraction, definition.definitionId, "disable"),
+  ]);
   assert.equal(disabled.statusCode, 200, disabled.body);
-  assert.equal(
-    (JSON.parse(disabled.body) as { lifecycle: { changed: boolean } }).lifecycle
-      .changed,
-    true,
-  );
-  const repeatedDisable = await lifecycle(
-    "a0000000-0000-4000-8000-000000000002",
-    definition.definitionId,
-    "disable",
-  );
-  assert.equal(repeatedDisable.statusCode, 200, repeatedDisable.body);
-  assert.equal(
-    (JSON.parse(repeatedDisable.body) as { lifecycle: { changed: boolean } })
-      .lifecycle.changed,
-    false,
-  );
+  assert.equal(concurrentDisable.statusCode, 200, concurrentDisable.body);
+  const disabledBody = JSON.parse(disabled.body) as {
+    lifecycle: { changed: boolean; status: string };
+  };
+  const concurrentDisableBody = JSON.parse(concurrentDisable.body) as {
+    lifecycle: { changed: boolean; status: string };
+  };
+  assert.deepEqual(concurrentDisableBody.lifecycle, disabledBody.lifecycle);
+  assert.deepEqual(disabledBody.lifecycle, {
+    definitionId: definition.definitionId,
+    revision: definition.revision,
+    status: "disabled",
+    changed: true,
+  });
   const acceptedAfterDisable = await requestQueueJobInspect(
     installation.env,
     accepted.jobId,
@@ -4356,9 +4377,62 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
     definition.revision,
   );
 
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const replayAfterInterveningEnable = await lifecycle(
+    disableInteraction,
+    definition.definitionId,
+    "disable",
+  );
+  assert.equal(
+    replayAfterInterveningEnable.statusCode,
+    200,
+    replayAfterInterveningEnable.body,
+  );
+  const replayBody = JSON.parse(replayAfterInterveningEnable.body) as {
+    lifecycle: { changed: boolean; status: string };
+    definition: { inspection: { status: string } };
+    statusChangedAfterLifecycle: {
+      lifecycleStatus: string;
+      refreshedStatus: string;
+    };
+  };
+  assert.deepEqual(replayBody.lifecycle, disabledBody.lifecycle);
+  assert.equal(replayBody.definition.inspection.status, "enabled");
+  assert.deepEqual(replayBody.statusChangedAfterLifecycle, {
+    lifecycleStatus: "disabled",
+    refreshedStatus: "enabled",
+  });
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        definition.definitionId,
+      )
+    ).status,
+    "enabled",
+  );
+
+  const disabledAgain = await lifecycle(
+    "a0000000-0000-4000-8000-000000000003",
+    definition.definitionId,
+    "disable",
+  );
+  assert.equal(disabledAgain.statusCode, 200, disabledAgain.body);
+  const deliberateNoOp = await lifecycle(
+    "a0000000-0000-4000-8000-000000000004",
+    definition.definitionId,
+    "disable",
+  );
+  assert.equal(deliberateNoOp.statusCode, 200, deliberateNoOp.body);
+  assert.equal(
+    (JSON.parse(deliberateNoOp.body) as { lifecycle: { changed: boolean } })
+      .lifecycle.changed,
+    false,
+  );
+
   await rm(executable);
   const readinessDrift = await lifecycle(
-    "a0000000-0000-4000-8000-000000000003",
+    "a0000000-0000-4000-8000-000000000005",
     definition.definitionId,
     "enable",
   );
@@ -4383,33 +4457,42 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
     installation.env,
     definitionDocument("archive and restore"),
   );
+  const archiveSuccessInteraction = "a0000000-0000-4000-8000-000000000006";
   const archived = await lifecycle(
-    "a0000000-0000-4000-8000-000000000004",
+    archiveSuccessInteraction,
     restoredDefinition.definitionId,
     "archive",
   );
   assert.equal(archived.statusCode, 200, archived.body);
-  assert.equal(
-    (
-      JSON.parse(archived.body) as {
-        definition: { inspection: { status: string } };
-      }
-    ).definition.inspection.status,
-    "archived",
-  );
+  const archivedBody = JSON.parse(archived.body) as {
+    lifecycle: { changed: boolean; status: string };
+    definition: { inspection: { status: string } };
+  };
+  assert.equal(archivedBody.definition.inspection.status, "archived");
   const repeatedArchive = await lifecycle(
-    "a0000000-0000-4000-8000-000000000004",
+    archiveSuccessInteraction,
     restoredDefinition.definitionId,
     "archive",
   );
   assert.equal(repeatedArchive.statusCode, 200, repeatedArchive.body);
+  assert.deepEqual(
+    (JSON.parse(repeatedArchive.body) as { lifecycle: unknown }).lifecycle,
+    archivedBody.lifecycle,
+  );
+  const archiveNoOp = await lifecycle(
+    "a0000000-0000-4000-8000-000000000007",
+    restoredDefinition.definitionId,
+    "archive",
+  );
+  assert.equal(archiveNoOp.statusCode, 200, archiveNoOp.body);
   assert.equal(
-    (JSON.parse(repeatedArchive.body) as { lifecycle: { changed: boolean } })
+    (JSON.parse(archiveNoOp.body) as { lifecycle: { changed: boolean } })
       .lifecycle.changed,
     false,
   );
+  const restoreSuccessInteraction = "a0000000-0000-4000-8000-000000000008";
   const restored = await lifecycle(
-    "a0000000-0000-4000-8000-000000000005",
+    restoreSuccessInteraction,
     restoredDefinition.definitionId,
     "restore",
   );
@@ -4426,13 +4509,23 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
     restoredDefinition.revision,
   );
   const repeatedRestore = await lifecycle(
-    "a0000000-0000-4000-8000-000000000005",
+    restoreSuccessInteraction,
     restoredDefinition.definitionId,
     "restore",
   );
   assert.equal(repeatedRestore.statusCode, 200, repeatedRestore.body);
+  assert.deepEqual(
+    (JSON.parse(repeatedRestore.body) as { lifecycle: unknown }).lifecycle,
+    restoredBody.lifecycle,
+  );
+  const restoreNoOp = await lifecycle(
+    "a0000000-0000-4000-8000-000000000009",
+    restoredDefinition.definitionId,
+    "restore",
+  );
+  assert.equal(restoreNoOp.statusCode, 200, restoreNoOp.body);
   assert.equal(
-    (JSON.parse(repeatedRestore.body) as { lifecycle: { changed: boolean } })
+    (JSON.parse(restoreNoOp.body) as { lifecycle: { changed: boolean } })
       .lifecycle.changed,
     false,
   );
@@ -4455,7 +4548,7 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
     });
     await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
   }
-  const archiveInteraction = "a0000000-0000-4000-8000-000000000006";
+  const archiveInteraction = "a0000000-0000-4000-8000-000000000010";
   const firstBlockers = await lifecycle(
     archiveInteraction,
     protectedDefinition.definitionId,
@@ -4506,7 +4599,7 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
     method: "POST",
     headers: authorized.headers,
     body: JSON.stringify({
-      interactionId: "a0000000-0000-4000-8000-000000000007",
+      interactionId: "a0000000-0000-4000-8000-000000000011",
       definitionId: protectedDefinition.definitionId,
       action: "disable",
       operation: "definition disable",
@@ -4532,7 +4625,7 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      interactionId: "a0000000-0000-4000-8000-000000000008",
+      interactionId: "a0000000-0000-4000-8000-000000000012",
       definitionId: protectedDefinition.definitionId,
       action: "disable",
     }),
