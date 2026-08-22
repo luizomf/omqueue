@@ -12,7 +12,13 @@ import {
   DEFAULT_HOST_CONFIGURATION,
   type HostConfiguration,
 } from "../src/host-config.js";
-import { requestQueueDefinitionApply } from "../src/protocol.js";
+import {
+  requestQueueDefinitionApply,
+  requestQueueDefinitionEnable,
+  requestQueueJobInspect,
+  requestQueueJobRetry,
+  requestQueueTrigger,
+} from "../src/protocol.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -381,6 +387,43 @@ function definitionDocument(label: string) {
   });
 }
 
+function executableDefinitionDocument(
+  script: string,
+  options: { readonly concurrencyKey?: string } = {},
+) {
+  return parseDefinitionApplyPayload({
+    command: {
+      executable: process.execPath,
+      arguments: ["-e", script],
+      workingDirectory: tmpdir(),
+    },
+    triggerInputSchema: true,
+    resourceLimits: {
+      triggerInputBytes: 1024,
+      attemptOutputBytes: 2048,
+      resultArtifactBytes: 4096,
+    },
+    retryPolicy: { maxAttempts: 1 },
+    ...(options.concurrencyKey === undefined
+      ? {}
+      : { concurrencyKey: options.concurrencyKey }),
+  });
+}
+
+async function waitForJobState(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+  state: string,
+): Promise<Awaited<ReturnType<typeof requestQueueJobInspect>>> {
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const inspection = await requestQueueJobInspect(env, jobId);
+    if (inspection.job.state === state) return inspection;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Job ${jobId} did not reach ${state}.`);
+}
+
 function sessionCookie(headers: IncomingHttpHeaders): string {
   const cookies = headers["set-cookie"];
   assert.equal(cookies?.length, 1);
@@ -483,13 +526,17 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   );
   assert.match(page.body, /No Jobs recorded yet/u);
   assert.doesNotMatch(page.body, /<unsafe/u);
+  assert.match(page.body, />Jobs<\/a>/u);
   assert.doesNotMatch(
     page.body,
-    />\s*(Run|Jobs|Schedules|System|Advanced Definitions)\s*</u,
+    />\s*(Run|Schedules|System|Advanced Definitions)\s*</u,
   );
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
-  assert.doesNotMatch(page.body, /<form/iu);
+  assert.doesNotMatch(
+    page.body,
+    /job cancel|job retry|execution-hold release/iu,
+  );
   assert.equal(page.body.includes("https://"), false);
   assert.equal(page.headers["access-control-allow-origin"], undefined);
 
@@ -901,6 +948,253 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
   );
 });
 
+test("Jobs browser preserves bounded filters and continuation and inspects complete read-only evidence", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const apiHeaders = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+
+  const empty = await httpRequest(new URL("jobs-data?limit=1", pageUrl), {
+    headers: apiHeaders,
+  });
+  assert.equal(empty.statusCode, 200);
+  const emptyBody = JSON.parse(empty.body) as {
+    readonly ok: boolean;
+    readonly page: {
+      readonly jobs: readonly unknown[];
+      readonly hasMore: boolean;
+    };
+  };
+  assert.equal(emptyBody.ok, true);
+  assert.deepEqual(emptyBody.page.jobs, []);
+  assert.equal(emptyBody.page.hasMore, false);
+
+  const blockingDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("setTimeout(() => {}, 1500)", {
+      concurrencyKey: "browser-key",
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    blockingDefinition.definitionId,
+  );
+  const first = await requestQueueTrigger(
+    installation.env,
+    blockingDefinition.definitionId,
+    "web-first",
+    { arbitrary: "<trigger & evidence>" },
+    undefined,
+    undefined,
+    "Shared <unsafe> Label",
+  );
+  await waitForJobState(installation.env, first.jobId, "running");
+  const second = await requestQueueTrigger(
+    installation.env,
+    blockingDefinition.definitionId,
+    "web-second",
+    { page: 2 },
+    undefined,
+    undefined,
+    "Shared <unsafe> Label",
+  );
+  await waitForJobState(installation.env, second.jobId, "queued");
+
+  const filteredUrl = new URL("jobs-data", pageUrl);
+  filteredUrl.searchParams.set("limit", "1");
+  filteredUrl.searchParams.set("state", "queued");
+  filteredUrl.searchParams.set("label", "Shared <unsafe> Label");
+  filteredUrl.searchParams.set("concurrencyKey", "browser-key");
+  const filtered = await httpRequest(filteredUrl, { headers: apiHeaders });
+  assert.equal(filtered.statusCode, 200);
+  const filteredBody = JSON.parse(filtered.body) as {
+    readonly page: {
+      readonly jobs: ReadonlyArray<{
+        readonly jobId: string;
+        readonly label: string;
+        readonly state: string;
+        readonly latestAttempt: unknown;
+      }>;
+      readonly hasMore: boolean;
+      readonly nextCursor?: string;
+      readonly nextAction: string;
+    };
+  };
+  assert.equal(filteredBody.page.jobs[0]?.jobId, second.jobId);
+  assert.equal(filteredBody.page.jobs[0]?.label, "Shared <unsafe> Label");
+  assert.equal(filteredBody.page.jobs[0]?.state, "queued");
+  assert.equal(filteredBody.page.jobs[0]?.latestAttempt, null);
+  assert.match(filteredBody.page.nextAction, /job list/u);
+
+  const firstPageUrl = new URL("jobs-data?limit=1", pageUrl);
+  const firstPage = JSON.parse(
+    (await httpRequest(firstPageUrl, { headers: apiHeaders })).body,
+  ) as {
+    readonly page: {
+      readonly jobs: ReadonlyArray<{ readonly jobId: string }>;
+      readonly hasMore: boolean;
+      readonly nextCursor?: string;
+    };
+  };
+  assert.equal(firstPage.page.jobs[0]?.jobId, second.jobId);
+  assert.equal(firstPage.page.hasMore, true);
+  assert.ok(firstPage.page.nextCursor !== undefined);
+  const third = await requestQueueTrigger(
+    installation.env,
+    blockingDefinition.definitionId,
+    "web-third",
+    { page: 3 },
+    undefined,
+    undefined,
+    "Newest while paging",
+  );
+  const nextPageUrl = new URL("jobs-data?limit=1", pageUrl);
+  nextPageUrl.searchParams.set("cursor", firstPage.page.nextCursor);
+  const nextPage = JSON.parse(
+    (await httpRequest(nextPageUrl, { headers: apiHeaders })).body,
+  ) as {
+    readonly page: {
+      readonly jobs: ReadonlyArray<{ readonly jobId: string }>;
+    };
+  };
+  assert.equal(nextPage.page.jobs[0]?.jobId, first.jobId);
+  assert.notEqual(nextPage.page.jobs[0]?.jobId, third.jobId);
+
+  const noAttempt = await httpRequest(
+    new URL(`job-data?jobId=${encodeURIComponent(second.jobId)}`, pageUrl),
+    { headers: apiHeaders },
+  );
+  assert.equal(noAttempt.statusCode, 200);
+  const noAttemptBody = JSON.parse(noAttempt.body) as {
+    readonly inspection: {
+      readonly snapshot: { readonly triggerInput: unknown };
+      readonly attempts: readonly unknown[];
+    };
+  };
+  assert.deepEqual(noAttemptBody.inspection.snapshot.triggerInput, { page: 2 });
+  assert.deepEqual(noAttemptBody.inspection.attempts, []);
+
+  await waitForJobState(installation.env, first.jobId, "succeeded");
+  await waitForJobState(installation.env, second.jobId, "succeeded");
+  await waitForJobState(installation.env, third.jobId, "succeeded");
+
+  const failingDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(
+      'process.stdout.write("<output & evidence>"); process.stderr.write("diagnostic > text"); process.exit(1)',
+    ),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    failingDefinition.definitionId,
+  );
+  const failed = await requestQueueTrigger(
+    installation.env,
+    failingDefinition.definitionId,
+    "web-failed",
+    { arbitrary: ["trigger", "data"] },
+    undefined,
+    undefined,
+    "Failed terminal Job",
+  );
+  const failedOnce = await waitForJobState(
+    installation.env,
+    failed.jobId,
+    "failed",
+  );
+  assert.equal(failedOnce.attempts.length, 1);
+  await requestQueueJobRetry(
+    installation.env,
+    failed.jobId,
+    "web-manual-retry",
+  );
+  const failedTwice = await waitForJobState(
+    installation.env,
+    failed.jobId,
+    "failed",
+  );
+  const retryDeadline = Date.now() + 8_000;
+  let multiple = failedTwice;
+  while (multiple.attempts.length < 2 && Date.now() < retryDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    multiple = await requestQueueJobInspect(installation.env, failed.jobId);
+  }
+  assert.equal(multiple.attempts.length, 2);
+  const detail = await httpRequest(
+    new URL(`job-data?jobId=${encodeURIComponent(failed.jobId)}`, pageUrl),
+    { headers: apiHeaders },
+  );
+  assert.equal(detail.statusCode, 200);
+  const detailBody = JSON.parse(detail.body) as {
+    readonly inspection: {
+      readonly snapshot: { readonly triggerInput: unknown };
+      readonly deadLetter: boolean;
+      readonly attempts: ReadonlyArray<{
+        readonly outcome?: {
+          readonly code: string;
+          readonly diagnostic: string;
+        };
+        readonly output: { readonly stdout: { readonly first: unknown } };
+      }>;
+    };
+  };
+  assert.deepEqual(detailBody.inspection.snapshot.triggerInput, {
+    arbitrary: ["trigger", "data"],
+  });
+  assert.equal(detailBody.inspection.deadLetter, true);
+  assert.equal(detailBody.inspection.attempts.length, 2);
+  assert.equal(
+    detailBody.inspection.attempts[1]?.outcome?.code,
+    "COMMAND_EXITED_NONZERO",
+  );
+  assert.match(detail.body, /<output & evidence>/u);
+
+  const wrongContinuation = new URL("jobs-data?limit=1&state=failed", pageUrl);
+  wrongContinuation.searchParams.set("cursor", firstPage.page.nextCursor);
+  const rejectedCursor = await httpRequest(wrongContinuation, {
+    headers: apiHeaders,
+  });
+  assert.equal(rejectedCursor.statusCode, 400);
+  assert.match(rejectedCursor.body, /PROTOCOL_CURSOR_MISMATCH/u);
+
+  const unknownQuery = await httpRequest(
+    new URL("jobs-data?operation=job%20cancel", pageUrl),
+    { headers: apiHeaders },
+  );
+  assert.equal(unknownQuery.statusCode, 400);
+  assert.match(unknownQuery.body, /WEB_JOB_QUERY_INVALID/u);
+
+  await stopCommand(daemon);
+  const unavailable = await httpRequest(new URL("jobs-data?limit=1", pageUrl), {
+    headers: apiHeaders,
+  });
+  assert.equal(unavailable.statusCode, 503);
+  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+});
+
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
   const installation = await createInstallation();
   const first = startCommand(["web"], installation.env);
@@ -1050,8 +1344,13 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(sameSessionBootstrap.statusCode, 303);
   assert.equal(sameSessionBootstrap.headers["set-cookie"], undefined);
 
+  const jobsRoute = await httpRequest(new URL("jobs", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(jobsRoute.statusCode, 200);
+  assert.match(jobsRoute.body, /aria-current="page">Jobs/u);
+
   for (const route of [
-    "jobs",
     "schedules",
     "definitions",
     "run",

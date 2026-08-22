@@ -6470,10 +6470,26 @@ function isExecutionHold(value: unknown): boolean {
   );
 }
 
+function isJobInspectionSnapshot(value: unknown): boolean {
+  if (
+    !isRecord(value) ||
+    !Object.prototype.hasOwnProperty.call(value, "triggerInput")
+  ) {
+    return false;
+  }
+  try {
+    canonicalJson(value.triggerInput);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isJobInspection(value: unknown): value is JobInspection {
   return (
     isRecord(value) &&
     isDurableJob(value.job) &&
+    isJobInspectionSnapshot(value.snapshot) &&
     Array.isArray(value.attempts) &&
     value.attempts.every((attempt) => isDurableAttempt(attempt)) &&
     Array.isArray(value.automaticRetries) &&

@@ -200,6 +200,9 @@ export interface ManualRetryResult {
 
 export interface JobInspection {
   readonly job: DurableJob;
+  readonly snapshot: {
+    readonly triggerInput: unknown;
+  };
   readonly attempts: readonly DurableAttempt[];
   readonly automaticRetries: readonly AutomaticRetry[];
   readonly manualRetries: readonly ManualRetry[];

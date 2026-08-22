@@ -77,10 +77,10 @@ Stopping the command removes all bootstrap and session authority immediately.
 There is no explicit port, remote-binding, or persistent-startup option.
 
 The self-contained application shell and stylesheet ship with OMQueue and use no
-CDN or external frontend. The delivered navigation contains only Dashboard; the
-accepted future hierarchy is Dashboard, Run, Jobs, Schedules, System, and
-Advanced Definitions, but no undelivered destination, placeholder, or inert
-control is rendered.
+CDN or external frontend. Delivered navigation contains Dashboard and Jobs. The
+accepted future hierarchy also includes Run, Schedules, System, and Advanced
+Definitions, but no undelivered destination, placeholder, or inert control is
+rendered.
 
 The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
 acknowledged `watch` through the owner-private Queue protocol. Initial
@@ -106,6 +106,29 @@ lost events: it exposes available and lost sequence bounds, restarts bounded
 catch-up without the expired cursor, and retains the discontinuity in the
 completed resynchronization evidence.
 
+The Dashboard also shows six recent Jobs from one bounded canonical `job list`
+request. These rows lead with Label or `(unnamed)`, public state, relative age,
+latest outcome, and a lifecycle-valid read-only next-action description. They do
+not inspect each Job. Expand **Recent Job pagination evidence** to copy the exact
+bounded response and continuation action.
+
+Open **Jobs** to query pages of 25 Jobs in deterministic newest-first order.
+Public-state checkboxes preserve the existing OR-set filter; exact Label and
+Concurrency-key fields compose with it using AND. **Next older page** follows
+only the server-issued opaque continuation. **Restart from newest** deliberately
+discards that continuation so changing live membership is never mixed into an
+older page journey.
+
+Select one row by its stable Job identity to issue one supported `job inspect`.
+The detail shows complete canonical Trigger input plus the captured Definition
+identity, immutable revision, and snapshot hash, lifecycle next-action description,
+complete supported Attempt history, outcomes and
+untrusted diagnostics, bounded stdout and stderr previews, and optional Result
+reference. There are no Cancellation, Manual Retry, Execution-hold release, or
+Output-streaming controls. Expand the Job evidence to inspect and copy complete
+Job, Definition, Schedule-origin, Attempt, recovery, revision, artifact,
+timestamp, diagnostic, and raw structured evidence.
+
 Expand **Technical evidence, freshness, and resynchronization** with the keyboard
 or pointer to inspect and copy complete identities, status dimensions, exact
 timestamps, diagnostic codes, available event bounds, the catch-up limit and
@@ -124,8 +147,8 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Job, Schedule, Definition, Run, Output, or Startup-action route
-or form. Strict Host and Origin checks, cross-site and non-read-method rejection,
+and provides no Schedule, Definition, Run, Output-streaming, effectful Job, or
+Startup-action route or form. Strict Host and Origin checks, cross-site and non-read-method rejection,
 no permissive CORS, a restrictive Content Security Policy, and a path-scoped
 process-session cookie protect its local authority.
 

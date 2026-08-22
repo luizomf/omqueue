@@ -14,16 +14,32 @@ import {
 import {
   openQueueEventWatch,
   requestQueueEventCatchUp,
+  requestQueueJobInspect,
+  requestQueueJobList,
   requestQueueStatus,
+  type JobListResponse,
   type QueueEventWatchConnection,
   type QueueStatus,
 } from "./protocol.js";
+import type { JobInspection, JobState } from "./trigger.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
 const CAPABILITY_BYTES = 32;
 const CONSOLE_ID_BYTES = 16;
 const WATCH_RECONNECT_MS = 500;
+const DEFAULT_WEB_JOB_LIMIT = 25;
+const MAX_WEB_JOB_LIMIT = 100;
+const PUBLIC_JOB_STATES = new Set<JobState>([
+  "queued",
+  "running",
+  "retry_wait",
+  "succeeded",
+  "failed",
+  "cancel_requested",
+  "cancelled",
+  "unknown",
+]);
 
 const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
@@ -168,6 +184,57 @@ p { max-width: 68ch; }
   color: #dce6f7;
   font: 0.82rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
 }
+.jobs-toolbar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+  align-items: end;
+  margin-block: 1rem;
+  padding: 1rem;
+}
+.field { display: grid; gap: 0.35rem; min-width: 0; }
+.field label, .filter-legend { font-size: 0.85rem; font-weight: 750; color: #dce6f7; }
+.field input {
+  width: 100%; min-height: 2.65rem; padding: 0.55rem 0.65rem;
+  border: 1px solid #53627d; border-radius: 0.45rem; background: #090e1a; color: #f4f7fc;
+}
+.state-filters { grid-column: 1 / -1; margin: 0; padding: 0; border: 0; }
+.state-filter-options { display: flex; flex-wrap: wrap; gap: 0.45rem 0.9rem; margin-top: 0.4rem; }
+.state-filter-options label { white-space: nowrap; color: #c5d0e1; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.65rem; }
+.button {
+  min-height: 2.65rem; padding: 0.55rem 0.9rem; border: 1px solid #60718f;
+  border-radius: 0.45rem; background: #24324b; color: #f4f7fc; font: inherit; font-weight: 750; cursor: pointer;
+}
+.button:hover { background: #30415f; }
+.button--quiet { background: transparent; }
+.button:disabled { cursor: not-allowed; opacity: 0.55; }
+.jobs-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
+.job-row {
+  width: 100%; display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(7rem, 0.7fr));
+  gap: 0.8rem; align-items: center; padding: 0.95rem 1rem; text-align: left;
+  border: 1px solid #33415d; border-radius: 0.65rem; background: #151f34; color: inherit; font: inherit; cursor: pointer;
+}
+.job-row:hover, .job-row[aria-current="true"] { border-color: #8cc8ff; background: #1b2942; }
+.job-label { min-width: 0; font-weight: 800; }
+.job-label small, .job-cell small { display: block; margin-top: 0.2rem; color: #aab7cc; font-weight: 500; }
+.job-state { font-weight: 750; text-transform: capitalize; }
+.job-state::before { content: "● "; color: #8cc8ff; }
+.job-state[data-state="succeeded"]::before { color: #72dda9; }
+.job-state[data-state="failed"], .job-state[data-state="unknown"] { color: #ffaaa4; }
+.job-state[data-state="failed"]::before, .job-state[data-state="unknown"]::before { color: #ff7b72; }
+.pagination { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: 1rem; }
+.pagination p { margin: 0; color: #aab7cc; }
+.job-detail { margin-top: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); scroll-margin-top: 1rem; }
+.detail-heading { display: flex; justify-content: space-between; gap: 1rem; align-items: start; }
+.detail-heading p { margin: 0.3rem 0 0; color: #aab7cc; }
+.detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; }
+.detail-card { min-width: 0; padding: 1rem; border: 1px solid #33415d; border-radius: 0.6rem; background: #10182a; }
+.detail-card p { margin: 0.35rem 0; }
+.copyable { display: block; max-width: 100%; overflow-wrap: anywhere; user-select: all; color: #dce6f7; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.attempt-list { display: grid; gap: 0.8rem; }
+.output-preview { max-width: 100%; max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.route-view[aria-busy="true"] { cursor: progress; }
 [hidden] { display: none !important; }
 :focus-visible { outline: 3px solid #8cc8ff; outline-offset: 3px; }
 @media (max-width: 42rem) {
@@ -175,7 +242,17 @@ p { max-width: 68ch; }
   .primary-nav { width: 100%; }
   .primary-nav a { width: 100%; text-align: center; }
   .page { padding-block: 1.5rem 3rem; }
-  .grid { grid-template-columns: 1fr; }
+  .grid, .detail-grid { grid-template-columns: 1fr; }
+  .jobs-toolbar { grid-template-columns: 1fr; }
+  .state-filters { grid-column: auto; }
+  .job-row { grid-template-columns: 1fr 1fr; }
+  .job-label { grid-column: 1 / -1; }
+  .job-action { grid-column: 1 / -1; }
+  .pagination, .detail-heading { align-items: stretch; flex-direction: column; }
+}
+@media (max-width: 28rem) {
+  .job-row { grid-template-columns: 1fr; }
+  .job-label, .job-action { grid-column: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
@@ -189,6 +266,9 @@ const BROWSER_SCRIPT = `(() => {
   const cards = byId("health-dimensions");
   const empty = byId("empty-state");
   const evidence = byId("technical-evidence");
+  const dashboardView = byId("dashboard-view");
+  const jobsView = byId("jobs-view");
+  const currentRoute = location.pathname.endsWith("/jobs") ? "jobs" : "dashboard";
 
   function setText(id, value) { byId(id).textContent = value; }
   function timeText(value) { return value || "No observation available"; }
@@ -338,29 +418,244 @@ const BROWSER_SCRIPT = `(() => {
       cards.append(notice);
     }
     evidence.textContent = JSON.stringify(projection, null, 2);
+    void loadRecentJobs();
   }
-  const events = new EventSource("events");
-  events.addEventListener("dashboard", (event) => {
-    try { render(JSON.parse(event.data)); }
-    catch { setText("status-next", "Reload this Dashboard; live evidence could not be decoded."); }
-  });
-  events.onerror = () => {
-    statusPanel.dataset.state = "stale";
-    setText("status-label", "Stale");
-    setText("status-heading", "Live connection interrupted");
-    setText("status-summary", "Displayed dimensions are no longer presented as current while the browser reconnects.");
-    setText("status-next", "Keep this page open for bounded automatic reconnection, or reload if it persists.");
+
+  function relativeAge(value) {
+    const milliseconds = Date.now() - Date.parse(value);
+    if (!Number.isFinite(milliseconds)) return "exact time available";
+    const future = milliseconds < 0;
+    const absolute = Math.abs(milliseconds);
+    const units = absolute < 60_000 ? [Math.max(1, Math.round(absolute / 1000)), "second"]
+      : absolute < 3_600_000 ? [Math.round(absolute / 60_000), "minute"]
+      : absolute < 86_400_000 ? [Math.round(absolute / 3_600_000), "hour"]
+      : [Math.round(absolute / 86_400_000), "day"];
+    return future ? "in " + units[0] + " " + units[1] + (units[0] === 1 ? "" : "s")
+      : units[0] + " " + units[1] + (units[0] === 1 ? "" : "s") + " ago";
+  }
+  function jobAction(job, inspection) {
+    if (job.state === "queued") return "Waiting for execution capacity; no operator action is needed.";
+    if (job.state === "running") return "An Attempt is running; inspect its current bounded evidence.";
+    if (job.state === "retry_wait") return "Automatic Retry is scheduled; inspect its eligibility time.";
+    if (job.state === "cancel_requested") return "Cancellation is pending confirmation; inspect the active Attempt.";
+    if (job.state === "succeeded") return "No recovery is needed; Trigger a new Job for another execution.";
+    if (job.state === "cancelled") return "Trigger a new Job if another execution is intended.";
+    if (job.state === "failed") return "Choose an explicit recovery: Manual Retry this immutable snapshot or Trigger a new Job from the current Definition.";
+    return inspection && inspection.executionHold
+      ? "Reconcile execution evidence, or acknowledge possible duplicate effects before recovery."
+      : "Inspect the unknown Attempt evidence before choosing recovery.";
+  }
+  function outcome(job) {
+    return job.latestAttempt && job.latestAttempt.outcomeCode
+      ? job.latestAttempt.outcomeCode
+      : job.latestAttempt ? "Attempt " + job.latestAttempt.state : "No Attempt yet";
+  }
+  function appendTime(parent, value) {
+    const time = document.createElement("time");
+    time.dateTime = value;
+    time.title = value;
+    time.textContent = relativeAge(value);
+    parent.append(time);
+  }
+  function makeJobRow(job, select) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "job-row";
+    button.dataset.jobId = job.jobId;
+    button.setAttribute("aria-label", "Inspect " + (job.label === undefined ? "unnamed Job" : job.label));
+    const label = document.createElement("span");
+    label.className = "job-label";
+    label.textContent = job.label === undefined ? "(unnamed)" : job.label;
+    const identity = document.createElement("small");
+    identity.textContent = "Job " + job.jobId;
+    label.append(identity);
+    const state = document.createElement("span");
+    state.className = "job-state";
+    state.dataset.state = job.state;
+    state.textContent = job.state.replace("_", " ");
+    const age = document.createElement("span");
+    age.className = "job-cell";
+    appendTime(age, job.createdAt);
+    const exact = document.createElement("small");
+    exact.textContent = job.createdAt;
+    age.append(exact);
+    const result = document.createElement("span");
+    result.className = "job-cell";
+    result.textContent = outcome(job);
+    const action = document.createElement("span");
+    action.className = "job-cell job-action";
+    action.textContent = jobAction(job);
+    button.append(label, state, age, result, action);
+    if (select) button.addEventListener("click", () => void loadJob(job.jobId, button));
+    item.append(button);
+    return item;
+  }
+  async function fetchJson(path) {
+    const response = await fetch(path, { headers: { "Accept": "application/json" } });
+    const body = await response.json();
+    if (!response.ok || body.ok !== true) throw body;
+    return body;
+  }
+  let recentLoading = false;
+  async function loadRecentJobs() {
+    const list = byId("recent-jobs-list");
+    if (!list || recentLoading) return;
+    recentLoading = true;
     try {
-      const previous = JSON.parse(evidence.textContent);
-      previous.phase = "stale";
-      previous.browserTransport = {
-        state: "reconnecting",
-        observedAt: new Date().toISOString(),
-        nextAction: "Keep this page open for bounded automatic reconnection, or reload if it persists."
-      };
-      evidence.textContent = JSON.stringify(previous, null, 2);
-    } catch {}
-  };
+      const body = await fetchJson("jobs-data?limit=6");
+      list.replaceChildren(...body.page.jobs.map((job) => makeJobRow(job, false)));
+      byId("recent-jobs-empty").hidden = body.page.jobs.length !== 0;
+      setTime("recent-jobs-observed-at", body.observedAt);
+      byId("recent-jobs-error").hidden = true;
+      byId("recent-jobs-evidence").textContent = JSON.stringify(body, null, 2);
+    } catch (error) {
+      byId("recent-jobs-error").hidden = false;
+      byId("recent-jobs-error").textContent = "Recent Jobs are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Reload this page.");
+    } finally { recentLoading = false; }
+  }
+  function previewText(payload) {
+    return payload.encoding === "utf8" ? payload.text : "Base64: " + payload.base64;
+  }
+  function copyable(label, value) {
+    const p = document.createElement("p");
+    const strong = document.createElement("strong");
+    strong.textContent = label + ": ";
+    const code = document.createElement("code");
+    code.className = "copyable";
+    code.textContent = String(value);
+    p.append(strong, code);
+    return p;
+  }
+  function attemptCard(attempt) {
+    const card = document.createElement("section");
+    card.className = "detail-card";
+    const heading = document.createElement("h3");
+    heading.textContent = "Attempt " + attempt.attemptNumber + " · " + attempt.state;
+    card.append(heading, copyable("Attempt identity", attempt.attemptId), copyable("Claimed", attempt.claimedAt));
+    if (attempt.finishedAt) card.append(copyable("Finished", attempt.finishedAt));
+    if (attempt.outcome) {
+      card.append(copyable("Outcome", attempt.outcome.code));
+      const diagnostic = document.createElement("p");
+      diagnostic.textContent = attempt.outcome.diagnostic;
+      card.append(diagnostic, copyable("Exit code", attempt.outcome.exitCode === null ? "none" : attempt.outcome.exitCode), copyable("Exit signal", attempt.outcome.exitSignal || "none"));
+    }
+    for (const stream of ["stdout", "stderr"]) {
+      const output = attempt.output[stream];
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = stream + " preview · " + output.totalBytes + " bytes · " + output.availability;
+      const first = document.createElement("pre");
+      first.className = "technical-evidence output-preview";
+      first.textContent = previewText(output.first);
+      const tail = document.createElement("pre");
+      tail.className = "technical-evidence output-preview";
+      tail.textContent = previewText(output.tail);
+      details.append(summary, copyable("Artifact identity", output.artifactId), copyable("SHA-256", output.sha256 || "pending"), first);
+      if (output.omittedBytes > 0) details.append(document.createTextNode(output.omittedBytes + " bytes omitted between previews."), tail);
+      card.append(details);
+    }
+    if (attempt.result) card.append(copyable("Result artifact", attempt.result.artifactId), copyable("Result availability", attempt.result.availability), copyable("Result SHA-256", attempt.result.sha256));
+    else { const none = document.createElement("p"); none.textContent = "No Result artifact."; card.append(none); }
+    return card;
+  }
+  async function loadJob(jobId, button) {
+    const detail = byId("job-detail");
+    detail.hidden = false;
+    detail.setAttribute("aria-busy", "true");
+    byId("job-detail-title").textContent = "Loading selected Job…";
+    document.querySelectorAll(".job-row[aria-current]").forEach((row) => row.removeAttribute("aria-current"));
+    button.setAttribute("aria-current", "true");
+    try {
+      const body = await fetchJson("job-data?jobId=" + encodeURIComponent(jobId));
+      const inspection = body.inspection;
+      const job = inspection.job;
+      byId("job-detail-title").textContent = job.label === undefined ? "(unnamed)" : job.label;
+      byId("job-detail-summary").textContent = job.state.replace("_", " ") + " · " + relativeAge(job.createdAt);
+      byId("job-detail-action").textContent = jobAction(job, inspection);
+      const snapshot = byId("job-snapshot");
+      const triggerInput = document.createElement("pre");
+      triggerInput.className = "technical-evidence";
+      triggerInput.textContent = JSON.stringify(inspection.snapshot.triggerInput, null, 2);
+      snapshot.replaceChildren(copyable("Job identity", job.jobId), copyable("Definition identity", job.definitionId), copyable("Definition revision", job.definitionRevision), copyable("Definition snapshot SHA-256", job.definitionSnapshotSha256), copyable("Trigger input bytes", job.triggerInputBytes), copyable("Trigger input SHA-256", job.triggerInputSha256), copyable("Created", job.createdAt), copyable("Queued", job.queuedAt), copyable("Canonical Trigger input", "Escaped JSON follows"), triggerInput);
+      const attempts = byId("attempt-history");
+      attempts.replaceChildren(...inspection.attempts.map(attemptCard));
+      byId("no-attempts").hidden = inspection.attempts.length !== 0;
+      byId("job-detail-evidence").textContent = JSON.stringify(body, null, 2);
+      setTime("job-detail-observed-at", body.observedAt);
+      detail.removeAttribute("aria-busy");
+      detail.focus();
+    } catch (error) {
+      byId("job-detail-title").textContent = "Selected Job is unavailable";
+      byId("job-detail-summary").textContent = error.diagnostic ? error.diagnostic.message : "The Job could not be loaded.";
+      byId("job-detail-action").textContent = error.diagnostic ? error.diagnostic.nextAction : "Reload the Jobs page.";
+      byId("job-detail-evidence").textContent = JSON.stringify(error, null, 2);
+      detail.removeAttribute("aria-busy");
+    }
+  }
+  let listCursor;
+  async function loadJobs(cursor) {
+    const view = jobsView;
+    view.setAttribute("aria-busy", "true");
+    byId("jobs-loading").hidden = false;
+    byId("jobs-error").hidden = true;
+    const parameters = new URLSearchParams({ limit: "25" });
+    const states = [...document.querySelectorAll('input[name="state"]:checked')].map((input) => input.value);
+    if (states.length) parameters.set("state", states.join(","));
+    const label = byId("label-filter").value;
+    const concurrencyKey = byId("concurrency-filter").value;
+    if (label !== "") parameters.set("label", label);
+    if (concurrencyKey !== "") parameters.set("concurrencyKey", concurrencyKey);
+    if (cursor) parameters.set("cursor", cursor);
+    try {
+      const body = await fetchJson("jobs-data?" + parameters.toString());
+      listCursor = body.page.nextCursor;
+      byId("jobs-list").replaceChildren(...body.page.jobs.map((job) => makeJobRow(job, true)));
+      byId("jobs-empty").hidden = body.page.jobs.length !== 0;
+      byId("jobs-next").disabled = !body.page.hasMore;
+      byId("jobs-page-evidence").textContent = JSON.stringify(body, null, 2);
+      setTime("jobs-observed-at", body.observedAt);
+      byId("jobs-page-status").textContent = body.page.jobs.length + " Jobs on this bounded page";
+    } catch (error) {
+      byId("jobs-error").hidden = false;
+      byId("jobs-error").textContent = (error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Jobs are unavailable. Reload this page.");
+      byId("jobs-page-evidence").textContent = JSON.stringify(error, null, 2);
+    } finally {
+      byId("jobs-loading").hidden = true;
+      view.removeAttribute("aria-busy");
+    }
+  }
+
+  dashboardView.hidden = currentRoute !== "dashboard";
+  jobsView.hidden = currentRoute !== "jobs";
+  document.querySelectorAll(".primary-nav a").forEach((link) => link.removeAttribute("aria-current"));
+  byId(currentRoute + "-nav").setAttribute("aria-current", "page");
+  if (currentRoute === "dashboard") {
+    const events = new EventSource("events");
+    events.addEventListener("dashboard", (event) => {
+      try { render(JSON.parse(event.data)); }
+      catch { setText("status-next", "Reload this Dashboard; live evidence could not be decoded."); }
+    });
+    events.onerror = () => {
+      statusPanel.dataset.state = "stale";
+      setText("status-label", "Stale");
+      setText("status-heading", "Live connection interrupted");
+      setText("status-summary", "Displayed dimensions are no longer presented as current while the browser reconnects.");
+      setText("status-next", "Keep this page open for bounded automatic reconnection, or reload if it persists.");
+      try {
+        const previous = JSON.parse(evidence.textContent);
+        previous.phase = "stale";
+        previous.browserTransport = { state: "reconnecting", observedAt: new Date().toISOString(), nextAction: "Keep this page open for bounded automatic reconnection, or reload if it persists." };
+        evidence.textContent = JSON.stringify(previous, null, 2);
+      } catch {}
+    };
+    void loadRecentJobs();
+  } else {
+    byId("job-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadJobs(); });
+    byId("jobs-next").addEventListener("click", () => void loadJobs(listCursor));
+    byId("jobs-restart").addEventListener("click", () => void loadJobs());
+    void loadJobs();
+  }
 })();
 `;
 
@@ -861,13 +1156,14 @@ class DashboardObserver {
   }
 }
 
-function pageDocument(basePath: string): string {
+function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
+  const dashboard = route === "dashboard";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Dashboard — OMQueue</title>
+    <title>${dashboard ? "Dashboard" : "Jobs"} — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
     <script src="${basePath}/app.js" defer></script>
   </head>
@@ -876,11 +1172,13 @@ function pageDocument(basePath: string): string {
       <div class="shell-header__inner">
         <p class="brand">OMQueue <span>Operator console</span></p>
         <nav class="primary-nav" aria-label="Primary navigation">
-          <a href="${basePath}/" aria-current="page">Dashboard</a>
+          <a id="dashboard-nav" href="${basePath}/"${dashboard ? ' aria-current="page"' : ""}>Dashboard</a>
+          <a id="jobs-nav" href="${basePath}/jobs"${dashboard ? "" : ' aria-current="page"'}>Jobs</a>
         </nav>
       </div>
     </header>
     <main class="page" id="main-content">
+      <section id="dashboard-view" class="route-view"${dashboard ? "" : " hidden"}>
       <header class="page-heading">
         <p class="eyebrow">Dashboard</p>
         <h1>Queue overview</h1>
@@ -900,6 +1198,19 @@ function pageDocument(basePath: string): string {
         <p class="loading-state" aria-busy="true">Waiting for the first complete supported-state synchronization.</p>
       </div>
       <p id="empty-state" class="empty-state" hidden><strong>No Jobs recorded yet.</strong> Queue status is current; there is nothing to review.</p>
+      <header class="section-heading">
+        <h2>Recent Jobs</h2>
+        <p>Compact Queue summaries only; select the Jobs page to filter, page, and inspect one Job.</p>
+        <p class="dimension-freshness">Observed <time id="recent-jobs-observed-at">No observation available</time></p>
+      </header>
+      <p id="recent-jobs-error" class="notice" data-tone="danger" hidden></p>
+      <p id="recent-jobs-empty" class="empty-state" hidden>No recent Jobs match this bounded view.</p>
+      <ul id="recent-jobs-list" class="jobs-list" aria-label="Recent Jobs"></ul>
+      <p><a class="button" href="${basePath}/jobs">Browse and filter Jobs</a></p>
+      <details class="evidence">
+        <summary>Recent Job pagination evidence</summary>
+        <div class="evidence__body"><pre id="recent-jobs-evidence" class="technical-evidence" tabindex="0">Waiting for recent Jobs.</pre></div>
+      </details>
       <details class="evidence">
         <summary>Technical evidence, freshness, and resynchronization</summary>
         <div class="evidence__body">
@@ -910,6 +1221,47 @@ function pageDocument(basePath: string): string {
 }</code></pre>
         </div>
       </details>
+      </section>
+
+      <section id="jobs-view" class="route-view"${dashboard ? " hidden" : ""} aria-labelledby="jobs-heading">
+        <header class="page-heading">
+          <p class="eyebrow">Jobs</p>
+          <h1 id="jobs-heading">Browse Jobs</h1>
+          <p>Scan recent work, preserve exact Queue filters and continuation, then inspect one immutable Job.</p>
+          <p class="freshness">Observed <time id="jobs-observed-at">No observation available</time></p>
+        </header>
+        <form id="job-filters" class="panel jobs-toolbar">
+          <div class="field"><label for="label-filter">Exact Label</label><input id="label-filter" name="label" autocomplete="off" placeholder="Morning report"></div>
+          <div class="field"><label for="concurrency-filter">Exact Concurrency key</label><input id="concurrency-filter" name="concurrencyKey" autocomplete="off" placeholder="reports"></div>
+          <div class="actions"><button class="button" type="submit">Apply filters</button><button id="jobs-restart" class="button button--quiet" type="button">Restart from newest</button></div>
+          <fieldset class="state-filters"><legend class="filter-legend">Public state (any selected state matches)</legend><div class="state-filter-options">
+            <label><input type="checkbox" name="state" value="queued"> queued</label>
+            <label><input type="checkbox" name="state" value="running"> running</label>
+            <label><input type="checkbox" name="state" value="retry_wait"> retry wait</label>
+            <label><input type="checkbox" name="state" value="succeeded"> succeeded</label>
+            <label><input type="checkbox" name="state" value="failed"> failed</label>
+            <label><input type="checkbox" name="state" value="cancel_requested"> cancel requested</label>
+            <label><input type="checkbox" name="state" value="cancelled"> cancelled</label>
+            <label><input type="checkbox" name="state" value="unknown"> unknown</label>
+          </div></fieldset>
+        </form>
+        <p id="jobs-loading" class="loading-state" aria-busy="true">Loading a bounded Job page.</p>
+        <p id="jobs-error" class="notice" data-tone="danger" role="alert" hidden></p>
+        <p id="jobs-empty" class="empty-state" hidden><strong>No matching Jobs.</strong> Change an exact filter or restart from the newest page.</p>
+        <ul id="jobs-list" class="jobs-list" aria-label="Filtered Jobs"></ul>
+        <div class="pagination"><p id="jobs-page-status">No page loaded</p><button id="jobs-next" class="button" type="button" disabled>Next older page</button></div>
+        <details class="evidence">
+          <summary>Exact filters and pagination evidence</summary>
+          <div class="evidence__body"><p>The server-issued continuation and exact next action remain copyable here.</p><pre id="jobs-page-evidence" class="technical-evidence" tabindex="0">Waiting for a bounded Job page.</pre></div>
+        </details>
+        <article id="job-detail" class="panel job-detail" tabindex="-1" hidden aria-labelledby="job-detail-title">
+          <header class="detail-heading"><div><p class="eyebrow">Selected Job</p><h2 id="job-detail-title">Select a Job</h2><p id="job-detail-summary"></p></div><p class="freshness">Observed <time id="job-detail-observed-at">No observation available</time></p></header>
+          <p class="next-action"><strong>Next:</strong> <span id="job-detail-action">Select one stable Job identity.</span></p>
+          <h3>Immutable snapshot</h3><div id="job-snapshot" class="detail-grid"></div>
+          <h3 class="section-heading">Attempt history</h3><p id="no-attempts" class="empty-state" hidden>No Attempts have been persisted for this Job.</p><div id="attempt-history" class="attempt-list"></div>
+          <details class="evidence"><summary>Complete Job, recovery, revision, and artifact evidence</summary><div class="evidence__body"><p>The complete supported <code>job inspect</code> response remains escaped, inspectable, and copyable.</p><pre id="job-detail-evidence" class="technical-evidence" tabindex="0">Select a Job to load inspection evidence.</pre></div></details>
+        </article>
+      </section>
     </main>
   </body>
 </html>
@@ -981,18 +1333,172 @@ function writeWithBackpressure(
   });
 }
 
+function singleQueryValue(target: URL, name: string): string | undefined {
+  const values = target.searchParams.getAll(name);
+  if (values.length > 1) {
+    throw new QueueDiagnosticError({
+      code: "WEB_JOB_QUERY_INVALID",
+      message: "Jobs browser query contains a repeated field.",
+      evidence: { field: name },
+      nextAction: "Submit each supported Jobs filter exactly once.",
+    });
+  }
+  return values[0];
+}
+
+function parseJobListQuery(target: URL): {
+  readonly limit: number;
+  readonly cursor?: string;
+  readonly state?: string;
+  readonly concurrencyKey?: string;
+  readonly label?: string;
+} {
+  const supported = new Set([
+    "limit",
+    "cursor",
+    "state",
+    "concurrencyKey",
+    "label",
+  ]);
+  for (const name of target.searchParams.keys()) {
+    if (!supported.has(name)) {
+      throw new QueueDiagnosticError({
+        code: "WEB_JOB_QUERY_INVALID",
+        message: "Jobs browser query contains an unknown field.",
+        evidence: { field: name },
+        nextAction:
+          "Use only the delivered state, Label, Concurrency-key, limit, and continuation fields.",
+      });
+    }
+  }
+  const rawLimit = singleQueryValue(target, "limit");
+  const limit =
+    rawLimit === undefined ? DEFAULT_WEB_JOB_LIMIT : Number(rawLimit);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_WEB_JOB_LIMIT) {
+    throw new QueueDiagnosticError({
+      code: "WEB_JOB_QUERY_INVALID",
+      message: "Jobs browser page limit is outside its bounded range.",
+      evidence: { limit: rawLimit ?? "omitted", maximum: MAX_WEB_JOB_LIMIT },
+      nextAction: `Use a whole-number limit from 1 through ${MAX_WEB_JOB_LIMIT}.`,
+    });
+  }
+  const state = singleQueryValue(target, "state");
+  if (state !== undefined) {
+    const states = state.split(",");
+    if (
+      states.length === 0 ||
+      states.some((entry) => !PUBLIC_JOB_STATES.has(entry as JobState))
+    ) {
+      throw new QueueDiagnosticError({
+        code: "WEB_JOB_QUERY_INVALID",
+        message:
+          "Jobs browser state filter contains an unsupported public state.",
+        evidence: { state },
+        nextAction:
+          "Select only delivered public Job states and retry the bounded query.",
+      });
+    }
+  }
+  const cursor = singleQueryValue(target, "cursor");
+  const concurrencyKey = singleQueryValue(target, "concurrencyKey");
+  const label = singleQueryValue(target, "label");
+  return {
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(state === undefined ? {} : { state }),
+    ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
+    ...(label === undefined ? {} : { label }),
+  };
+}
+
+async function jobListProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+): Promise<{ readonly observedAt: string; readonly page: JobListResponse }> {
+  const query = parseJobListQuery(target);
+  const page = await requestQueueJobList(
+    env,
+    query.limit,
+    query.cursor,
+    query.state,
+    query.concurrencyKey,
+    query.label,
+  );
+  return { observedAt: new Date().toISOString(), page };
+}
+
+async function jobInspectionProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+): Promise<{
+  readonly observedAt: string;
+  readonly inspection: JobInspection;
+}> {
+  const names = [...target.searchParams.keys()];
+  if (names.length !== 1 || names[0] !== "jobId") {
+    throw new QueueDiagnosticError({
+      code: "WEB_JOB_QUERY_INVALID",
+      message: "Job inspection requires exactly one Job identity.",
+      evidence: { fields: names.join(",") },
+      nextAction:
+        "Select one Job from the current bounded page and retry inspection.",
+    });
+  }
+  const jobId = singleQueryValue(target, "jobId");
+  if (jobId === undefined || jobId.length === 0) {
+    throw new QueueDiagnosticError({
+      code: "WEB_JOB_QUERY_INVALID",
+      message: "Job inspection is missing its stable Job identity.",
+      evidence: {},
+      nextAction:
+        "Select one Job from the current bounded page and retry inspection.",
+    });
+  }
+  const inspection = await requestQueueJobInspect(env, jobId);
+  return { observedAt: new Date().toISOString(), inspection };
+}
+
+function sendJobDiagnostic(
+  request: IncomingMessage,
+  response: ServerResponse,
+  error: unknown,
+): void {
+  const diagnostic = asDiagnostic(error);
+  const statusCode =
+    diagnostic.code === "JOB_NOT_FOUND"
+      ? 404
+      : diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+        ? 503
+        : 400;
+  send(
+    request,
+    response,
+    statusCode,
+    JSON.stringify({
+      ok: false,
+      observedAt: new Date().toISOString(),
+      diagnostic,
+    }),
+    "application/json; charset=utf-8",
+  );
+}
+
 function createRequestHandler(
   expectedHost: string,
   origin: string,
   basePath: string,
   authority: WebAuthority,
   observer: DashboardObserver,
+  env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   const rootPath = `${basePath}/`;
   const bootstrapPrefix = `${basePath}/bootstrap/`;
   const stylesheetPath = `${basePath}/style.css`;
   const scriptPath = `${basePath}/app.js`;
   const eventPath = `${basePath}/events`;
+  const jobsPath = `${basePath}/jobs`;
+  const jobsDataPath = `${basePath}/jobs-data`;
+  const jobDataPath = `${basePath}/job-data`;
 
   return async (request, response) => {
     if (!requestBoundaryAccepted(request, expectedHost, origin)) {
@@ -1050,6 +1556,36 @@ function createRequestHandler(
       return;
     }
 
+    if (target.pathname === jobsDataPath) {
+      try {
+        const projection = await jobListProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === jobDataPath) {
+      try {
+        const projection = await jobInspectionProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
     if (target.search !== "") {
       send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
       return;
@@ -1092,7 +1628,7 @@ function createRequestHandler(
       response.once("close", unsubscribe);
       return;
     }
-    if (target.pathname !== rootPath) {
+    if (target.pathname !== rootPath && target.pathname !== jobsPath) {
       send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
       return;
     }
@@ -1101,7 +1637,10 @@ function createRequestHandler(
       request,
       response,
       200,
-      pageDocument(basePath),
+      pageDocument(
+        basePath,
+        target.pathname === jobsPath ? "jobs" : "dashboard",
+      ),
       "text/html; charset=utf-8",
     );
   };
@@ -1205,6 +1744,7 @@ export async function runLocalWebConsole(
       basePath,
       authority,
       observer,
+      options.env,
     );
     server.on("request", (request, response) => {
       void handleRequest(request, response).catch(() => {
