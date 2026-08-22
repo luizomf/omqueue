@@ -186,13 +186,13 @@ first valid browser navigation exchanges its one-time in-memory bootstrap
 capability for the process's one HttpOnly SameSite=Strict browser session.
 Tabs sharing that cookie share the session; an independent session is rejected.
 
-The bundled task-first Dashboard and read-only Jobs browser contact the Queue
-only through the production owner-private Queue protocol. They lead with plain
-status, freshness, Labels, public Job state, outcomes, and lifecycle-valid next
-actions; complete technical evidence stays inspectable, and they explicitly
-report when the Queue is unavailable. The listener provides no remote binding,
-port option, auto-open, persistent startup, Queue mutation, or undelivered
-console routes.
+The bundled task-first Dashboard, Jobs browser, and Advanced Job Definitions
+workbench contact the Queue only through the production owner-private Queue
+protocol. They lead with plain status, freshness, Labels, public state, and
+lifecycle-valid next actions while complete technical evidence stays inspectable.
+The Advanced editor applies inert immutable Definition revisions; it provides no
+lifecycle action. Queue unavailability remains explicit. The listener provides no
+remote binding, port option, auto-open, persistent startup, or undelivered route.
 `,
   completion: `Print a static offline shell-completion script.
 

@@ -152,7 +152,7 @@ test("contextual help describes every command without contacting the Queue daemo
   }
 });
 
-test("web help explains attached local authority and delivered read-only console scope", async () => {
+test("web help explains attached local authority and delivered console scope", async () => {
   const result = await runCommand(["web", "--help", "--json"]);
 
   assert.equal(result.code, 0, result.stderr);
@@ -163,20 +163,19 @@ test("web help explains attached local authority and delivered read-only console
   assert.match(normalized, /one-time in-memory bootstrap capability/u);
   assert.match(normalized, /HttpOnly SameSite=Strict browser session/u);
   assert.match(normalized, /Tabs sharing that cookie share the session/u);
-  assert.match(normalized, /task-first Dashboard and read-only Jobs browser/u);
-  assert.match(normalized, /production owner-private Queue protocol/u);
   assert.match(
     normalized,
-    /plain status, freshness, Labels, public Job state/u,
+    /task-first Dashboard, Jobs browser, and Advanced Job Definitions workbench/u,
   );
+  assert.match(normalized, /production owner-private Queue protocol/u);
+  assert.match(normalized, /plain status, freshness, Labels, public state/u);
   assert.match(normalized, /lifecycle-valid next actions/u);
   assert.match(normalized, /complete technical evidence stays inspectable/u);
-  assert.match(normalized, /Queue is unavailable/u);
+  assert.match(normalized, /applies inert immutable Definition revisions/u);
+  assert.match(normalized, /provides no lifecycle action/u);
+  assert.match(normalized, /Queue unavailability remains explicit/u);
   assert.match(normalized, /no remote binding, port option, auto-open/u);
-  assert.match(
-    normalized,
-    /no .*Queue mutation, or undelivered console routes/u,
-  );
+  assert.match(normalized, /persistent startup, or undelivered route/u);
   assert.equal(result.stdout.startsWith("{"), false);
 });
 
