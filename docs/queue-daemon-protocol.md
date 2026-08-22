@@ -46,10 +46,10 @@ later or concurrently attached console.
 
 Before any Queue contact, the HTTP adapter requires the exact loopback Host,
 rejects any present nonmatching Origin and browser request identified as
-cross-site, and permits only safe reads of the Dashboard, Run, and Jobs documents,
+cross-site, and permits only safe reads of the Dashboard, Run, Jobs, and Schedules documents,
 bundled stylesheet and script, same-origin live event stream, closed bounded
-Job list or selected-inspection resources, and the closed Trigger Definition
-intent described below. It exposes no permissive CORS, stores
+list or selected-inspection resources, and the closed Trigger Definition and
+Schedule apply intents described below. It exposes no permissive CORS, stores
 no response in caches, and sends a restrictive Content Security Policy that
 allows only its bundled same-origin stylesheet, script, and connection while
 disabling forms, objects, frames, media, fonts, and images. Browser isolation,
@@ -232,11 +232,55 @@ evidence remain escaped and copyable under progressive disclosure.
 
 Schedule rows and detail explicitly describe status as future Occurrence
 administration. A Job already accepted by the Queue keeps its immutable snapshot
-and requires separate Job administration. The route has no mutation control,
+and requires separate Job administration. The route adds only the guided Schedule apply and explicit post-apply enable
+sequence described below. It has no unrelated lifecycle control,
 wrapper-specific interpretation, speculative next-fire calculation, raw protocol
 proxy, or private-state read. Recurring inspection honestly reports that the
 supported Schedule inspection has no one-time completion link rather than
 inventing Occurrence history.
+
+### Create or revise a Schedule in the browser
+
+**Create a Schedule** opens one guided form for stable identity and base revision,
+an enabled Definition identity, exact raw JSON Trigger input, optional Label,
+explicit IANA time zone, Late policy, and one timing mode. **Revise this current
+Schedule** prefills the selected current immutable revision. Exact one-time
+instants retain the Queue's explicit-offset and whole-minute requirements.
+Recurring timing accepts only the Queue's numeric five-field cron syntax. The
+strict relative convenience accepts one positive decimal delay plus minutes,
+hours, or days; the gateway converts it once, rounds upward to the first exact
+UTC whole-minute instant that is not early, exposes that instant in the result,
+and sends only the canonical `at` value to the Queue. Natural-language dates and
+browser next-fire prediction remain unsupported.
+
+The Trigger editor is one exact JSON document. The gateway rejects malformed or
+duplicate-field JSON and otherwise passes the parsed value unchanged to
+production `schedule apply`; Definition schema validation, canonical byte limits,
+Label validation, time-zone recognition, cron canonicalization, and immutable
+Schedule rules remain Queue-owned. Rejection preserves every field and presents
+the exact path, code, diagnostic, and repair action beside the relevant field and
+under copyable progressive evidence.
+
+Creation omits Schedule identity and base revision and returns one disabled stable
+identity at revision 1. Revision carries both current identity and base. Identical
+content converges without another revision; a current-base difference appends one
+immutable revision; stale different content fails without mutation, input loss,
+or automatic rebase. One browser interaction binds the complete editor and
+explicit enable choice before Queue contact. Exact transport replay retains its
+resolved relative instant and successful creation apply result; identified replay
+uses ordinary Queue convergence. Changed content or enable choice requires a new
+interaction.
+
+**After apply succeeds, separately enable future Occurrences** is an explicit
+choice shown before submission. The gateway always completes production
+`schedule apply` first, then and only then calls production `schedule enable`.
+Success reports both actions. If enablement fails because the Definition is no
+longer enabled, Trigger input is incompatible or too large, the Queue is
+recovering, or another exact Queue check rejects it, the response is durable
+partial success: it reports the applied disabled Schedule identity and revision,
+exact enable diagnostic, and repair action. It never deletes the Schedule,
+rewrites the revision, claims rollback, or silently substitutes another request.
+Lifecycle administration after this explicit enable sequence remains separate.
 
 The Advanced Job Definitions destination composes only production `definition
 list`, `definition inspect`, `definition revisions`, `definition readiness`,
@@ -353,7 +397,7 @@ refresh diagnostic is reported honestly.
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule mutation, Quick Run, standalone Output, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule lifecycle route beyond the editor's explicit post-apply enable sequence, Quick Run, standalone Output, or Startup-action route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser

@@ -10,6 +10,10 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#142](https://github.com/luizomf/omqueue/issues/142) adds a guided Schedule
+  editor for exact, strict relative-to-exact, and numeric cron timing, ordinary
+  immutable apply and convergence, exact Definition Trigger input, and explicit
+  post-apply enablement with durable disabled partial-success evidence.
 - [#141](https://github.com/luizomf/omqueue/issues/141) adds bounded Dashboard
   Schedule evidence and a read-only Schedules journey through canonical summary
   filters and continuation, direct archived inspection, and on-demand selected
@@ -182,8 +186,15 @@ continuation, archived exclusion, exact timing, time zone, Late policy,
 Definition identity, and one-time completion links without per-row inspection.
 Only one selected stable Schedule identity loads its immutable revision, Trigger
 input, available completion Occurrence evidence, and current fixed Definition
-command through supported Queue reads. The browser does not infer wrapper
-meaning, calculate a next-fire instant, or offer Schedule mutations.
+command through supported Queue reads. A guided editor creates or revises
+ordinary immutable Schedule apply documents with exact one-time, strict relative
+delay converted upward once to a visible whole-minute exact instant, or numeric
+five-field cron timing in an explicit IANA zone. It preserves exact JSON Trigger
+input and field-local rejection evidence. An explicit enable choice runs only
+after durable apply; failed enablement leaves and reports the durable disabled
+Schedule identity and revision without rollback. Interaction-stable replay cannot
+create another identity or revision. The browser does not infer wrapper meaning
+or calculate a next-fire instant.
 
 ## User Stories
 
@@ -362,7 +373,11 @@ meaning, calculate a next-fire instant, or offer Schedule mutations.
 173. As an operator, I want changed input, Label, or Definition under that interaction to fail as an Idempotency conflict and deliberate new work to require an explicit new Trigger, so that changed replay never silently mints execution identity.
 174. As a Scheduler user, I want bounded browser Schedule discovery with exact status and Label filters, canonical timing summaries, and opaque continuation, so that routine observation requires no per-row inspection.
 175. As a Scheduler user, I want one selected stable Schedule to load immutable revision, Trigger input, available Occurrence completion evidence, and the fixed Definition command on demand, so that rich inspection remains bounded and authoritative.
-176. As a Scheduler user, I want archived Schedules available only through direct stable-identity inspection and no browser next-fire prediction or effectful Schedule control, so that discovery and lifecycle boundaries remain honest.
+176. As a Scheduler user, I want archived Schedules available only through direct stable-identity inspection and no browser next-fire prediction or unrelated lifecycle control, so that discovery and lifecycle boundaries remain honest.
+177. As a Scheduler user, I want a guided create and revise form for exact one-time, strict relative, or numeric cron timing, explicit IANA zone, Late policy, enabled Definition identity, exact JSON Trigger input, and optional Label, so that the browser composes only canonical Schedule apply documents.
+178. As a Scheduler user, I want relative delay rounded visibly upward once to an exact whole-minute instant before Queue submission, so that transport replay remains stable and the Scheduler never receives relative time or runs early.
+179. As a Scheduler user, I want apply and enablement sequenced as separate Queue actions, so that failed enablement reports the durable disabled identity, revision, exact diagnostic, and repair action without fabricated rollback.
+180. As a Scheduler user, I want stale different editor content preserved and rejected without automatic rebase while identical content converges, so that browser convenience preserves immutable revision safety.
 
 ## Implementation Decisions
 
@@ -427,7 +442,8 @@ meaning, calculate a next-fire instant, or offer Schedule mutations.
   keep complete status identities, diagnostics, event-cursor evidence, and
   actions copyable in a native progressive-disclosure control.
 - Establish one self-contained semantic shell and presentation language for loading, empty, current, stale, partial, unavailable, success, warning, and dangerous states. Render only the delivered Dashboard, Run, Jobs, Schedules, and Advanced Job Definitions destinations from the accepted Dashboard, Run, Jobs, Schedules, System, and Advanced Definitions hierarchy; provide no later route, inert control, or fabricated state.
-- Resolve Dashboard Schedules and the Schedules destination through bounded production `schedule list` requests. Preserve exact status and Label filters, server-issued opaque continuation, archived exclusion, canonical exact timing, time zone, Late policy, Definition identity, and one-time completion links without per-row inspection. Resolve only one selected stable identity through `schedule inspect` and one related `definition inspect`; race-fence browser selection, expose Trigger input and available completion Occurrence evidence, and add no wrapper inference, next-fire calculation, or Schedule mutation.
+- Resolve Dashboard Schedules and the Schedules destination through bounded production `schedule list` requests. Preserve exact status and Label filters, server-issued opaque continuation, archived exclusion, canonical exact timing, time zone, Late policy, Definition identity, and one-time completion links without per-row inspection. Resolve only one selected stable identity through `schedule inspect` and one related `definition inspect`; race-fence browser selection and expose Trigger input and available completion Occurrence evidence.
+- Compose one closed Schedule editor intent into production `schedule apply` and, only after its durable success and an explicit operator choice, production `schedule enable`. Convert a strict positive decimal delay in minutes, hours, or days upward once to an exact UTC whole-minute instant and retain that conversion with the browser interaction. Preserve raw JSON editor text, canonical Schedule validation, resource limits, convergence, stale-base rejection, complete identities, revisions, diagnostics, and repair actions. Cache the apply result for creation replay and rely on identified convergence; never automatically rebase, roll back a successful apply, infer Trigger meaning, predict a next fire, or expose unrelated Schedule lifecycle control.
 - Resolve recent Dashboard Jobs and Jobs discovery through bounded production `job list` requests. Preserve exact state, Label, and Concurrency-key filters, deterministic ordering, live page membership, server-issued opaque continuation, and canonical compact summaries without per-row inspection.
 - Resolve only a selected stable Job identity through production `job inspect`. Present the captured Definition payload and immutable canonical Trigger input, Job and Definition identity, revision, and snapshot-hash evidence, complete supported Attempt history, outcomes and diagnostics, bounded stdout and stderr previews, and optional Result references. Add no raw Queue-protocol proxy.
 - Offer Cancellation only for a selected `queued`, `retry_wait`, or `running` Job. Submit one same-origin JSON-only closed-shape intent containing the complete Job identity and one browser interaction identity retained across retries. Bind that interaction to its first Job before Queue contact, call production `job cancel`, and return its exact result, diagnostics, and refreshed `job inspect` evidence without reading private state or claiming rollback. Waiting Jobs refresh directly to `cancelled`; accepted active Cancellation refreshes until its canonical terminal race evidence appears or Queue loss ends that refresh explicitly.
@@ -502,7 +518,7 @@ meaning, calculate a next-fire instant, or offer Schedule mutations.
   validation continuation, duplicate transport, changed replay, disabled races,
   Startup recovery, preserved editor input, asynchronous Job acceptance, closed
   intent shape, and authorization rejection before Queue effects.
-- **Browser Schedules:** through the same attached console and real temporary Queue, cover exact status and Label filters, duplicate Labels, bounded continuation and mismatch, recurring and completed one-time canonical summaries, archived direct inspection, selected immutable revision, Trigger input, Occurrence completion evidence, fixed Definition command loading, unavailable and empty states, race-fenced selection, and absence of per-row inspection or next-fire prediction.
+- **Browser Schedules:** through the same attached console and real temporary Queue, cover exact status and Label filters, duplicate Labels, bounded continuation and mismatch, recurring and completed one-time canonical summaries, archived direct inspection, selected immutable revision, Trigger input, Occurrence completion evidence, fixed Definition command loading, unavailable and empty states, race-fenced selection, and absence of per-row inspection or next-fire prediction. Also cover exact one-time, strict relative upward conversion, cron and IANA/DST validation, exact raw Trigger incompatibility and limits, convergence, stale bases, apply-success/enable-failure durable partial success, interaction replay, closed intent shape, authorization rejection, preserved form state, field-local diagnostics, semantic controls, and desktop and narrow layouts.
 - **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, complete apply shape, disabled creation, ambiguous creation replay, identified convergence, current-base immutable revision, stale rejection, disabled host-unready staging, enabled readiness rejection, resource ceilings, complete bounded enabled-Schedule incompatibility, preserved input and interaction identity, fresh enablement under readiness drift, future-only disablement with accepted Jobs unchanged, bounded enabled-Schedule archive rejection, archived restoration to disabled, lifecycle no-ops, authorization rejection, and concurrent status races through the real Queue and HTTP boundary.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 

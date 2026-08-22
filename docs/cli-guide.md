@@ -227,16 +227,18 @@ discovery. Complete Schedule and Definition identities, revisions, exact
 timestamps, Trigger input, Occurrence links, command, and raw selected evidence
 remain escaped, copyable, and progressively disclosed.
 
-This journey is read-only. Schedule status controls future Occurrences; disabling
-or archiving a Schedule elsewhere does not Cancel a Job already accepted by the
-Queue. Use Jobs for accepted execution administration. No Schedule effectful
-control or speculative recurring Occurrence history appears in the browser.
+Schedule discovery and inspection remain read-only. The same page additionally
+provides the guided create and revise editor described below. Schedule status
+controls future Occurrences; disabling or archiving a Schedule elsewhere does
+not Cancel a Job already accepted by the Queue. Use Jobs for accepted execution
+administration. No unrelated Schedule lifecycle control or speculative recurring
+Occurrence history appears in the browser.
 
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule mutation, Quick Run, standalone Output, or Startup-action route
-or form. Selected-Job Output observation
+and provides no Schedule lifecycle action beyond explicit post-apply enablement,
+Quick Run, standalone Output, or Startup-action route or form. Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`
@@ -281,6 +283,38 @@ an Attempt, or completion. Expand **Trigger Idempotency, revision, validation,
 and Job evidence** to inspect and copy the complete interaction identity,
 revision, exact timestamps, diagnostics, continuation, input and snapshot
 digests, Label, and durable Job result.
+
+### Create or revise a Schedule in the browser
+
+Choose **Create a Schedule**, or inspect one identity and choose **Revise this
+current Schedule**. The guided form preserves the stable identity and current
+base revision, exact enabled Definition identity, raw JSON Trigger input,
+optional Label, explicit IANA time zone, Late policy, and selected timing mode.
+It never edits the Definition command or interprets Trigger fields.
+
+For one-time work, enter an exact ISO 8601 instant with `Z` or a numeric offset
+and zero seconds. For recurring work, enter five numeric cron fields. **Relative
+delay** accepts a strict positive decimal plus minutes, hours, or days. Before
+Queue submission the gateway converts that delay once, rounds upward to an exact
+whole-minute UTC instant so it cannot run early, and reports the converted
+instant. The Queue Scheduler receives only that canonical exact instant; natural
+language and browser next-fire prediction are not accepted.
+
+Apply stores configuration only. New Schedules are disabled at revision 1,
+identical identified content converges, current-base changes append one immutable
+revision, and stale different content is rejected without automatic rebase. Your
+form values and field-local exact diagnostic paths remain after malformed JSON,
+Label, zone, cron, Trigger-schema, resource-limit, stale-base, recovery, or daemon
+rejection.
+
+Select **After apply succeeds, separately enable future Occurrences** only when
+you intend both steps. The console performs ordinary `schedule apply` first and
+then production `schedule enable`. If enablement fails, the result is durable
+partial success: the applied Schedule remains disabled and its complete identity,
+revision, exact Queue diagnostic, and repair action are shown. Nothing is rolled
+back. Retry unchanged after transport loss to retain the same browser interaction
+and converted instant; deliberately changed content starts another interaction.
+Schedule disable, archive, and restore remain outside this editor.
 
 ### Inspect Advanced Job Definitions in the browser
 
