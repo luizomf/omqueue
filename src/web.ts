@@ -325,6 +325,7 @@ button.schedule-row:hover, button.schedule-row[aria-current="true"] { border-col
 .schedule-status[data-status="disabled"], .schedule-status[data-status="archived"] { color: #c5d0e1; }
 .schedule-detail { margin-top: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); scroll-margin-top: 1rem; }
 .schedule-timing { font-weight: 700; }
+.schedule-completion-links { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; margin: 0.45rem 0 0.9rem; padding-inline: 1rem; font-size: 0.85rem; }
 .definition-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 0.8rem; align-items: center; padding: 1rem; text-align: left;
@@ -698,10 +699,25 @@ const BROWSER_SCRIPT = `(() => {
   function scheduleAction(schedule) {
     if (schedule.status === "enabled") return "Future Occurrences remain enabled; inspect timing and input.";
     if (schedule.status === "disabled") return "No future Occurrence will be accepted until separately enabled.";
-    if (schedule.status === "completed") return schedule.completion?.occurrence.jobId
-      ? "Open completed Job " + schedule.completion.occurrence.jobId + "."
-      : "Inspect the completed Occurrence evidence.";
+    if (schedule.status === "completed") return "Open the completed Occurrence evidence or accepted Job.";
     return "Archived from normal discovery; inspect this stable identity directly.";
+  }
+  function completionLinks(schedule) {
+    const completion = schedule.completion;
+    if (!completion) return;
+    const links = document.createElement("p");
+    links.className = "schedule-completion-links";
+    const occurrence = document.createElement("a");
+    occurrence.href = "schedules?scheduleId=" + encodeURIComponent(schedule.scheduleId);
+    occurrence.textContent = "Inspect completed Occurrence " + completion.occurrence.occurrenceId;
+    links.append(occurrence);
+    if (completion.occurrence.jobId) {
+      const job = document.createElement("a");
+      job.href = "jobs?jobId=" + encodeURIComponent(completion.occurrence.jobId);
+      job.textContent = "Inspect accepted Job " + completion.occurrence.jobId;
+      links.append(job);
+    }
+    return links;
   }
   function makeScheduleRow(schedule, select) {
     const item = document.createElement("li");
@@ -709,7 +725,7 @@ const BROWSER_SCRIPT = `(() => {
     if (select) row.type = "button";
     row.className = "schedule-row";
     row.dataset.scheduleId = schedule.scheduleId;
-    if (select) row.setAttribute("aria-label", "Inspect " + (schedule.label === undefined ? "unnamed Schedule" : schedule.label));
+    if (select) row.setAttribute("aria-label", "Inspect " + (schedule.label === undefined ? "unnamed Schedule" : schedule.label) + ", identity " + schedule.scheduleId);
     const label = document.createElement("span");
     label.className = "schedule-label";
     label.textContent = schedule.label === undefined ? "(unnamed)" : schedule.label;
@@ -735,12 +751,19 @@ const BROWSER_SCRIPT = `(() => {
     row.append(label, timing, status, action);
     if (select) row.addEventListener("click", () => void loadSchedule(schedule.scheduleId, row));
     item.append(row);
+    const links = completionLinks(schedule);
+    if (links) item.append(links);
     return item;
   }
   let recentSchedulesLoading = false;
+  let recentSchedulesRefreshPending = false;
   async function loadRecentSchedules() {
     const list = byId("recent-schedules-list");
-    if (!list || recentSchedulesLoading) return;
+    if (!list) return;
+    if (recentSchedulesLoading) {
+      recentSchedulesRefreshPending = true;
+      return;
+    }
     recentSchedulesLoading = true;
     try {
       const body = await fetchJson("schedules-data?limit=6");
@@ -758,6 +781,10 @@ const BROWSER_SCRIPT = `(() => {
       setTime("recent-schedules-observed-at", "");
     } finally {
       recentSchedulesLoading = false;
+      if (recentSchedulesRefreshPending) {
+        recentSchedulesRefreshPending = false;
+        void loadRecentSchedules();
+      }
     }
   }
 
@@ -1296,6 +1323,16 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-occurrence-evidence").textContent = JSON.stringify(schedule.completion, null, 2);
     byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
   }
+  function clearScheduleDetailEvidence(message) {
+    setTime("schedule-detail-observed-at", "");
+    byId("schedule-overview").replaceChildren();
+    byId("schedule-trigger-input").textContent = message;
+    byId("schedule-definition-revision").textContent = "";
+    byId("schedule-definition-command").textContent = message;
+    byId("schedule-occurrence-empty").hidden = true;
+    byId("schedule-occurrence-evidence").textContent = message;
+    byId("schedule-detail-evidence").textContent = message;
+  }
   async function loadSchedule(scheduleId, button) {
     const requestSequence = ++scheduleInspectionRequestSequence;
     const detail = byId("schedule-detail");
@@ -1304,10 +1341,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-detail-title").textContent = "Loading selected Schedule…";
     byId("schedule-detail-summary").textContent = "Waiting for immutable Schedule and Definition evidence.";
     byId("schedule-detail-action").textContent = "Wait for this selected inspection to complete.";
-    byId("schedule-overview").replaceChildren();
-    byId("schedule-trigger-input").textContent = "Loading Trigger input.";
-    byId("schedule-definition-command").textContent = "Loading fixed Definition command.";
-    byId("schedule-occurrence-evidence").textContent = "Loading Occurrence evidence.";
+    clearScheduleDetailEvidence("Loading current selected evidence.");
     byId("schedule-detail-error").hidden = true;
     document.querySelectorAll(".schedule-row[aria-current]").forEach((row) => row.removeAttribute("aria-current"));
     if (button) button.setAttribute("aria-current", "true");
@@ -1324,6 +1358,7 @@ const BROWSER_SCRIPT = `(() => {
       byId("schedule-detail-action").textContent = error.diagnostic ? error.diagnostic.nextAction : "Reload Schedules.";
       byId("schedule-detail-error").hidden = false;
       byId("schedule-detail-error").textContent = byId("schedule-detail-summary").textContent;
+      clearScheduleDetailEvidence("No current selected Schedule evidence is available.");
       byId("schedule-detail-evidence").textContent = JSON.stringify(error, null, 2);
       detail.removeAttribute("aria-busy");
     }
@@ -1337,6 +1372,9 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedules-empty").hidden = true;
     byId("schedules-list").replaceChildren();
     byId("schedules-next").disabled = true;
+    byId("schedules-page-status").textContent = "Loading a bounded Schedule page";
+    byId("schedules-page-evidence").textContent = "Loading current bounded Schedule evidence.";
+    setTime("schedules-observed-at", "");
     byId("schedule-detail").hidden = true;
     const parameters = new URLSearchParams({ limit: "25" });
     const statuses = [...document.querySelectorAll('input[name="schedule-status"]:checked')].map((input) => input.value);
@@ -1360,6 +1398,7 @@ const BROWSER_SCRIPT = `(() => {
       byId("schedules-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Schedules are unavailable.";
       byId("schedules-page-status").textContent = "No current Schedule page";
       byId("schedules-page-evidence").textContent = JSON.stringify(error, null, 2);
+      setTime("schedules-observed-at", "");
     } finally {
       if (requestSequence === scheduleListRequestSequence) {
         byId("schedules-loading").hidden = true;
@@ -2221,6 +2260,8 @@ const BROWSER_SCRIPT = `(() => {
     });
     byId("recovery-confirm").addEventListener("click", () => void submitRecovery());
     void loadJobs();
+    const directJobId = new URLSearchParams(location.search).get("jobId");
+    if (directJobId) void loadJob(directJobId);
   } else if (currentRoute === "schedules") {
     byId("schedule-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadSchedules(); });
     byId("schedules-next").addEventListener("click", () => void loadSchedules(scheduleListCursor));
@@ -2231,6 +2272,8 @@ const BROWSER_SCRIPT = `(() => {
       if (scheduleId !== "") void loadSchedule(scheduleId);
     });
     void loadSchedules();
+    const directScheduleId = new URLSearchParams(location.search).get("scheduleId");
+    if (directScheduleId) void loadSchedule(directScheduleId);
   } else if (currentRoute === "run") {
     byId("trigger-form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -5358,8 +5401,33 @@ function createRequestHandler(
       return;
     }
     if (target.search !== "") {
-      send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
-      return;
+      const directIdentityField =
+        target.pathname === jobsPath
+          ? "jobId"
+          : target.pathname === schedulesPath
+            ? "scheduleId"
+            : undefined;
+      const directIdentity =
+        directIdentityField === undefined
+          ? undefined
+          : target.searchParams.getAll(directIdentityField);
+      if (
+        directIdentityField === undefined ||
+        [...target.searchParams.keys()].some(
+          (name) => name !== directIdentityField,
+        ) ||
+        directIdentity?.length !== 1 ||
+        directIdentity[0]?.length === 0
+      ) {
+        send(
+          request,
+          response,
+          404,
+          "Not found.\n",
+          "text/plain; charset=utf-8",
+        );
+        return;
+      }
     }
     if (target.pathname.startsWith(bootstrapPrefix)) {
       sendEmpty(response, 303, { Location: rootPath });

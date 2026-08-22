@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request, type IncomingHttpHeaders } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1107,6 +1108,12 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   );
   assert.match(script.body, /requestSequence !== inspectionRequestSequence/u);
   assert.match(script.body, /requestSequence !== listRequestSequence/u);
+  assert.match(script.body, /recentSchedulesRefreshPending/u);
+  assert.match(script.body, /clearScheduleDetailEvidence/u);
+  assert.match(script.body, /setTime\("schedules-observed-at", ""\)/u);
+  assert.match(script.body, /Inspect completed Occurrence/u);
+  assert.match(script.body, /Inspect accepted Job/u);
+  assert.match(script.body, /identity " \+ schedule\.scheduleId/u);
   assert.match(script.body, /MAX_OUTPUT_PANE_CHARACTERS = 262144/u);
   assert.match(script.body, /pane\.textContent = content/u);
   assert.match(script.body, /Base64 bytes; not decoded as text/u);
@@ -2111,6 +2118,17 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
   assert.equal(rejected.statusCode, 400);
   assert.match(rejected.body, /PROTOCOL_CURSOR_MISMATCH/u);
 
+  const unfilteredPage = await httpRequest(
+    new URL("schedules-data?limit=25", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  const discoverableIdentities = (
+    JSON.parse(unfilteredPage.body) as {
+      page: { schedules: Array<{ scheduleId: string }> };
+    }
+  ).page.schedules.map(({ scheduleId }) => scheduleId);
+  assert.equal(discoverableIdentities.includes(archived.scheduleId), false);
+
   const completedPage = await httpRequest(
     new URL("schedules-data?status=completed", authorized.pageUrl),
     { headers: authorized.headers },
@@ -2122,6 +2140,27 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
   ).page.schedules[0];
   assert.equal(completedSummary?.scheduleId, oneTime.scheduleId);
   assert.ok(completedSummary?.completion !== null);
+
+  const linkedSchedulePage = await httpRequest(
+    new URL(
+      `schedules?scheduleId=${encodeURIComponent(oneTime.scheduleId)}`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(linkedSchedulePage.statusCode, 200);
+  assert.match(linkedSchedulePage.body, /See what runs later/u);
+  const completedJobId = completed.completion?.occurrence.jobId;
+  assert.ok(completedJobId !== null && completedJobId !== undefined);
+  const linkedJobPage = await httpRequest(
+    new URL(
+      `jobs?jobId=${encodeURIComponent(completedJobId)}`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(linkedJobPage.statusCode, 200);
+  assert.match(linkedJobPage.body, /Browse Jobs/u);
 
   const recurringDetail = await httpRequest(
     new URL(
@@ -2177,6 +2216,61 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
   );
   assert.equal(unavailable.statusCode, 503);
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+});
+
+test("Schedules Dashboard discovery uses exactly one bounded Queue list request", async (t) => {
+  const installation = await createInstallation("oq-");
+  const runtimeRoot = join(
+    installation.env.XDG_RUNTIME_DIR as string,
+    "omqueue",
+  );
+  await mkdir(runtimeRoot, { recursive: true, mode: 0o700 });
+  const socketPath = join(runtimeRoot, "queue.sock");
+  const operations: Array<Record<string, unknown>> = [];
+  const queue = createNetServer((socket) => {
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("end", () => {
+      const request = JSON.parse(
+        Buffer.concat(chunks).toString("utf8"),
+      ) as Record<string, unknown>;
+      operations.push(request);
+      socket.end(
+        `${JSON.stringify({
+          protocolVersion: 1,
+          ok: true,
+          result: {
+            schedules: [],
+            hasMore: false,
+            nextAction: "No continuation is required.",
+          },
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    queue.once("error", reject);
+    queue.listen(socketPath, resolve);
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await new Promise<void>((resolve) => queue.close(() => resolve()));
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const response = await httpRequest(
+    new URL("schedules-data?limit=6", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(
+    operations.map(({ operation }) => operation),
+    ["schedule list"],
+  );
+  assert.equal(operations[0]?.limit, 6);
 });
 
 test("Jobs browser preserves bounded filters and continuation and inspects complete read-only evidence", async (t) => {
