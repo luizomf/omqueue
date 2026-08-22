@@ -1,0 +1,396 @@
+import { fileURLToPath } from "node:url";
+import { dirname, isAbsolute } from "node:path";
+import { canonicalJson, hashUtf8 } from "./canonical-json.js";
+import { QueueDiagnosticError } from "./diagnostic.js";
+import type { DefinitionApplyDocument } from "./definition.js";
+import type {
+  DefinitionApplyResult,
+  DefinitionEnableResult,
+  DefinitionInspectResult,
+} from "./definition-store.js";
+import type { DefinitionReadinessPage } from "./definition-readiness.js";
+import { DEFAULT_HOST_CONFIGURATION } from "./host-config.js";
+import {
+  requestQueueDefinitionApply,
+  requestQueueDefinitionEnable,
+  requestQueueDefinitionInspect,
+  requestQueueDefinitionList,
+  requestQueueDefinitionReadiness,
+  requestQueueTrigger,
+} from "./protocol.js";
+import {
+  QUICK_RUN_PACKAGE_MARKER,
+  type QuickRunTriggerInput,
+} from "./quick-run-launcher.js";
+import type { DurableJob } from "./trigger.js";
+
+const DISCOVERY_PAGE_LIMIT = 100;
+const READINESS_FINDING_LIMIT = 100;
+const QUICK_RUN_SCHEMA = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  properties: {
+    executable: { type: "string", minLength: 1 },
+    argv: { type: "array", items: { type: "string" } },
+    cwd: { type: "string", pattern: "^/" },
+    stdin: { type: "string" },
+  },
+  required: ["executable", "argv", "cwd"],
+  additionalProperties: false,
+} as const;
+
+export interface QuickRunIntent extends QuickRunTriggerInput {
+  readonly interactionId: string;
+  readonly label?: string;
+  readonly concurrencyKey?: string;
+}
+
+export interface QuickRunResult {
+  readonly interactionId: string;
+  readonly provisioning: {
+    readonly created: boolean;
+    readonly reconciled: boolean;
+    readonly enabled: boolean;
+  };
+  readonly definition: DefinitionInspectResult;
+  readonly readiness: DefinitionReadinessPage;
+  readonly job: DurableJob;
+}
+
+interface QuickRunInteraction {
+  readonly requestHash: string;
+  result?: QuickRunResult;
+  pending?: Promise<QuickRunResult>;
+}
+
+export class QuickRunInteractions {
+  readonly #interactions = new Map<string, QuickRunInteraction>();
+
+  constructor(private readonly maximum = 1_024) {}
+
+  bind(intent: QuickRunIntent): QuickRunInteraction {
+    const requestHash = hashUtf8(canonicalJson(intent));
+    const existing = this.#interactions.get(intent.interactionId);
+    if (existing !== undefined) {
+      if (existing.requestHash !== requestHash) {
+        throw new QueueDiagnosticError({
+          code: "IDEMPOTENCY_CONFLICT",
+          message:
+            "Quick Run interaction identity is already bound to different work.",
+          evidence: { interactionId: intent.interactionId },
+          nextAction:
+            "Retry the original unchanged Quick Run, or deliberately start a new interaction for changed or repeated work.",
+        });
+      }
+      return existing;
+    }
+    if (this.#interactions.size >= this.maximum) {
+      throw new QueueDiagnosticError({
+        code: "WEB_QUICK_RUN_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Quick Run interaction.",
+        evidence: { maximum: this.maximum },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another Quick Run.",
+      });
+    }
+    const interaction = { requestHash };
+    this.#interactions.set(intent.interactionId, interaction);
+    return interaction;
+  }
+}
+
+function invalid(path: string, reason: string, nextAction: string): never {
+  throw new QueueDiagnosticError({
+    code: "WEB_QUICK_RUN_INTENT_INVALID",
+    message: "Quick Run intent is invalid.",
+    evidence: { path, reason },
+    nextAction,
+  });
+}
+
+export function parseQuickRunIntent(value: unknown): QuickRunIntent {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return invalid(
+      "/",
+      "expected one object",
+      "Submit the Quick Run form again.",
+    );
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const allowed = new Set([
+    "interactionId",
+    "executable",
+    "argv",
+    "cwd",
+    "stdin",
+    "label",
+    "concurrencyKey",
+  ]);
+  const unknown = Object.keys(record).find((field) => !allowed.has(field));
+  if (unknown !== undefined) {
+    return invalid(
+      `/${unknown}`,
+      "unsupported field",
+      `Remove '${unknown}'; Quick Run does not accept environment, Secrets, .env, PTY, interactive input, binary input, or application-specific forwarding.`,
+    );
+  }
+  if (
+    typeof record.interactionId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
+      record.interactionId,
+    )
+  ) {
+    return invalid(
+      "/interactionId",
+      "expected a browser interaction UUID",
+      "Start a new Quick Run interaction and retry.",
+    );
+  }
+  if (
+    typeof record.executable !== "string" ||
+    record.executable.length === 0 ||
+    record.executable.includes("\0")
+  ) {
+    return invalid(
+      "/executable",
+      "expected a non-empty executable without null bytes",
+      "Enter the target executable as one opaque value.",
+    );
+  }
+  if (!Array.isArray(record.argv)) {
+    return invalid(
+      "/argv",
+      "expected a literal argument vector",
+      "Enter each literal argument in its own field.",
+    );
+  }
+  for (const [index, argument] of record.argv.entries()) {
+    if (typeof argument !== "string" || argument.includes("\0")) {
+      return invalid(
+        `/argv/${index}`,
+        "expected a string without null bytes",
+        "Correct that literal argument and retry.",
+      );
+    }
+  }
+  if (
+    typeof record.cwd !== "string" ||
+    !isAbsolute(record.cwd) ||
+    record.cwd.includes("\0")
+  ) {
+    return invalid(
+      "/cwd",
+      "expected an absolute working directory",
+      "Enter an absolute working directory path.",
+    );
+  }
+  for (const field of ["stdin", "label", "concurrencyKey"] as const) {
+    const item = record[field];
+    if (item !== undefined && typeof item !== "string") {
+      return invalid(
+        `/${field}`,
+        "expected a UTF-8 string when present",
+        `Correct or omit '${field}'.`,
+      );
+    }
+  }
+  if (record.concurrencyKey === "") {
+    return invalid(
+      "/concurrencyKey",
+      "Concurrency key must be non-empty when present",
+      "Enter a fixed Concurrency key or omit it.",
+    );
+  }
+  return {
+    interactionId: record.interactionId,
+    executable: record.executable,
+    argv: record.argv as readonly string[],
+    cwd: record.cwd,
+    ...(record.stdin === undefined ? {} : { stdin: record.stdin as string }),
+    ...(record.label === undefined ? {} : { label: record.label as string }),
+    ...(record.concurrencyKey === undefined
+      ? {}
+      : { concurrencyKey: record.concurrencyKey as string }),
+  };
+}
+
+export function quickRunDefinitionDocument(
+  launcherUrl: URL = new URL("./quick-run-launcher.js", import.meta.url),
+  concurrencyKey?: string,
+): DefinitionApplyDocument {
+  const launcherPath = fileURLToPath(launcherUrl);
+  return {
+    command: {
+      executable: process.execPath,
+      arguments: [launcherPath, QUICK_RUN_PACKAGE_MARKER],
+      workingDirectory: dirname(launcherPath),
+    },
+    triggerInputSchema: QUICK_RUN_SCHEMA,
+    resourceLimits: { ...DEFAULT_HOST_CONFIGURATION.resources },
+    retryPolicy: { maxAttempts: 1 },
+    ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
+  };
+}
+
+function isManaged(
+  inspection: DefinitionInspectResult,
+  concurrencyKey: string | undefined,
+): boolean {
+  return (
+    inspection.status !== "archived" &&
+    inspection.command.arguments.length === 2 &&
+    inspection.command.arguments[1] === QUICK_RUN_PACKAGE_MARKER &&
+    inspection.concurrencyKey === (concurrencyKey ?? null)
+  );
+}
+
+async function discoverManaged(
+  env: NodeJS.ProcessEnv,
+  concurrencyKey: string | undefined,
+): Promise<DefinitionInspectResult[]> {
+  const matches: DefinitionInspectResult[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await requestQueueDefinitionList(
+      env,
+      DISCOVERY_PAGE_LIMIT,
+      cursor,
+    );
+    const inspections = await Promise.all(
+      page.definitions.map(({ definitionId }) =>
+        requestQueueDefinitionInspect(env, definitionId),
+      ),
+    );
+    matches.push(
+      ...inspections.filter((inspection) =>
+        isManaged(inspection, concurrencyKey),
+      ),
+    );
+    cursor = page.nextCursor;
+  } while (cursor !== undefined);
+  return matches;
+}
+
+function soleManaged(
+  matches: readonly DefinitionInspectResult[],
+): DefinitionInspectResult {
+  if (matches.length === 1) return matches[0] as DefinitionInspectResult;
+  const identities = matches.map(({ definitionId }) => definitionId).join(", ");
+  throw new QueueDiagnosticError({
+    code: "QUICK_RUN_MANAGED_DEFINITION_AMBIGUOUS",
+    message:
+      "Quick Run found multiple active managed Definitions for the same Concurrency key.",
+    evidence: {
+      candidateCount: matches.length,
+      candidateDefinitionIds: identities,
+    },
+    nextAction: `Inspect candidates ${identities}; archive all but one, or revise all but one to remove the reserved '${QUICK_RUN_PACKAGE_MARKER}' marker, then retry. OMQueue will not merge or delete them automatically.`,
+  });
+}
+
+function currentPayload(
+  inspection: DefinitionInspectResult,
+): DefinitionApplyDocument {
+  return {
+    command: inspection.command,
+    triggerInputSchema: inspection.triggerInputSchema,
+    resourceLimits: inspection.resourceLimits,
+    retryPolicy: inspection.retryPolicy,
+    ...(inspection.executionTimeoutMs === null
+      ? {}
+      : { executionTimeoutMs: inspection.executionTimeoutMs }),
+    ...(inspection.concurrencyKey === null
+      ? {}
+      : { concurrencyKey: inspection.concurrencyKey }),
+  };
+}
+
+export interface QuickRunSubmissionOptions {
+  /** Narrow deterministic seam for concurrent first-provisioning tests. */
+  readonly afterDiscovery?: (
+    matches: readonly DefinitionInspectResult[],
+  ) => Promise<void>;
+  /** Narrow deterministic seam for a late competitor after identity selection. */
+  readonly afterSelection?: (
+    definition: DefinitionInspectResult,
+  ) => Promise<void>;
+}
+
+export async function submitQuickRun(
+  env: NodeJS.ProcessEnv,
+  intent: QuickRunIntent,
+  launcherUrl?: URL,
+  options: QuickRunSubmissionOptions = {},
+): Promise<QuickRunResult> {
+  const desired = quickRunDefinitionDocument(
+    launcherUrl,
+    intent.concurrencyKey,
+  );
+  let matches = await discoverManaged(env, intent.concurrencyKey);
+  await options.afterDiscovery?.(matches);
+  let created = false;
+  if (matches.length === 0) {
+    const creation: DefinitionApplyResult = await requestQueueDefinitionApply(
+      env,
+      desired,
+    );
+    created = creation.created;
+    matches = await discoverManaged(env, intent.concurrencyKey);
+  }
+  let definition = soleManaged(matches);
+  await options.afterSelection?.(definition);
+  let reconciled = false;
+  if (canonicalJson(currentPayload(definition)) !== canonicalJson(desired)) {
+    await requestQueueDefinitionApply(env, {
+      ...desired,
+      definitionId: definition.definitionId,
+      baseRevision: definition.currentRevision,
+    });
+    reconciled = true;
+    definition = await requestQueueDefinitionInspect(
+      env,
+      definition.definitionId,
+    );
+  }
+  const readiness = await requestQueueDefinitionReadiness(
+    env,
+    definition.definitionId,
+    definition.currentRevision,
+    READINESS_FINDING_LIMIT,
+  );
+  let enable: DefinitionEnableResult | undefined;
+  if (definition.status === "disabled") {
+    enable = await requestQueueDefinitionEnable(env, definition.definitionId);
+    definition = await requestQueueDefinitionInspect(
+      env,
+      definition.definitionId,
+    );
+  }
+  const input: QuickRunTriggerInput = {
+    executable: intent.executable,
+    argv: intent.argv,
+    cwd: intent.cwd,
+    ...(intent.stdin === undefined ? {} : { stdin: intent.stdin }),
+  };
+  const job = await requestQueueTrigger(
+    env,
+    definition.definitionId,
+    intent.interactionId,
+    input,
+    undefined,
+    undefined,
+    intent.label,
+  );
+  return {
+    interactionId: intent.interactionId,
+    provisioning: {
+      created,
+      reconciled,
+      enabled: enable?.changed ?? false,
+    },
+    definition,
+    readiness,
+    job,
+  };
+}

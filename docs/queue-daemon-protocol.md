@@ -92,8 +92,8 @@ progressive-disclosure control.
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
 only for the delivered Dashboard, Run, Jobs, Schedules, and Advanced Job
-Definitions destinations. Run currently contains only the explicit Advanced Trigger
-Definition lane; it does not fabricate the deferred primary Quick Run lane. Its reusable state language distinguishes
+Definitions destinations. Run contains the primary Quick Run lane and the
+explicit Advanced Trigger Definition lane. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
 native keyboard controls, visible focus, accessible names, sufficient contrast,
@@ -427,18 +427,65 @@ web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It exposes only
-the selected identity-bound Schedule lifecycle route and the editor's explicit
-post-apply enable sequence described above; it has no Quick Run, standalone
-Output, or Startup-action route or form. The selected-Job Cancellation,
+the selected identity-bound Schedule lifecycle route, the editor's explicit
+post-apply enable sequence, and the Quick Run intent described below; it has no
+standalone Output or Startup-action route or form. The selected-Job Cancellation,
 recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
 observations use request-scoped disconnect handling and do not install another
 set of process-wide signal handlers per tab.
 
+### Quick Run one structured command
+
+The primary **Run** lane accepts one closed same-origin browser intent containing
+an interaction UUID, target executable, literal `argv` array, absolute `cwd`,
+optional UTF-8 `stdin`, optional Label, and optional fixed Concurrency key.
+Unknown fields—including environment, Secret, `.env`, PTY, interactive, binary,
+or application-specific forwarding fields—are rejected before Queue contact.
+There is no shell expression, shell synthesis, or executable-name denylist.
+
+Quick Run composes only ordinary protocol operations. It traverses bounded
+`definition list` pages and inspects ordinary active Definitions. A candidate
+matches only when its fixed payload carries the reserved
+`omqueue:managed-quick-run:v1` marker and its optional Concurrency key matches
+exactly. The installed launcher path is not identity. No SQLite, sidecar,
+registry, artifact, runtime file, or arbitrary metadata is read.
+
+No match creates one disabled ordinary Definition and repeats discovery before
+any enable or Trigger. One match is reused. Multiple observed matches fail as
+`QUICK_RUN_MANAGED_DEFINITION_AMBIGUOUS` with every identity and an exact action
+to archive all but one or remove the marker through ordinary revision; the
+console never merges or deletes candidates. Discovery is not an atomic
+cross-process uniqueness guarantee. A competitor created after another console
+selected its identity may coexist with that one completed interaction; later
+discovery refuses.
+
+The desired managed payload fixes the packaged launcher, closed Trigger schema,
+1 MiB Trigger input, 64 MiB Attempt Output, 16 MiB Result, `maxAttempts: 1`, no
+Execution timeout, and the exact optional Concurrency key. Marker-preserving
+path, package, or payload drift is revised once using the observed current base;
+`DEFINITION_REVISION_CONFLICT` is not retried. Archived and marker-removed
+Definitions remain untouched. The gateway requests readiness and enables a
+disabled selected Definition. A lower Host ceiling retains the existing
+`DEFINITION_NOT_READY` response and no Job is created.
+
+The packaged launcher receives canonical JSON with exactly `executable`, `argv`,
+absolute `cwd`, and optional UTF-8 `stdin`, reconstructs exactly the existing
+canonical Command environment fields, and directly spawns the target. It does
+not inherit other launcher environment entries. The browser warns that standard
+input is durable Queue data unsuitable for Secrets.
+
+One deliberate browser interaction is also the manual Trigger Idempotency key.
+Exact transport replay returns the same Job; changed content conflicts, and a
+new deliberate run requires a new interaction. Success returns the Job identity
+and initial state without waiting. The response keeps managed Definition
+identity, revision, status, readiness, fixed limits, Retry, timeout, Concurrency
+key, and exact diagnostics inspectable.
+
 ### Trigger an enabled Definition from Run
 
-The **Run** destination currently provides one explicit Advanced **Trigger
+The **Run** destination also provides one explicit Advanced **Trigger
 Definition** lane. It discovers stable enabled Definition identities through
 bounded production `definition list` pages and follows only their Queue-issued
 opaque continuation. A canonical page may contain no enabled rows while still

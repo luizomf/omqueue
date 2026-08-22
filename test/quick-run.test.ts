@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { runForegroundDaemon } from "../src/daemon.js";
+import {
+  applyHostConfiguration,
+  DEFAULT_HOST_CONFIGURATION,
+} from "../src/host-config.js";
+import {
+  parseQuickRunIntent,
+  quickRunDefinitionDocument,
+  submitQuickRun,
+  type QuickRunIntent,
+} from "../src/quick-run.js";
+import {
+  QUICK_RUN_PACKAGE_MARKER,
+  parseQuickRunTriggerInput,
+  quickRunCommandEnvironment,
+} from "../src/quick-run-launcher.js";
+import {
+  requestQueueDefinitionApply,
+  requestQueueDefinitionArchive,
+  requestQueueDefinitionInspect,
+  requestQueueJobInspect,
+} from "../src/protocol.js";
+import { QueueDiagnosticError } from "../src/diagnostic.js";
+
+type Installation = {
+  readonly root: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly stop: () => Promise<void>;
+};
+
+async function installation(
+  configure?: (configuration: typeof DEFAULT_HOST_CONFIGURATION) => void,
+): Promise<Installation> {
+  const root = await mkdtemp(join(tmpdir(), "omqueue-quick-run-"));
+  const home = join(root, "home");
+  const config = join(root, "config");
+  const state = join(root, "state");
+  const runtime = join(root, "runtime");
+  await Promise.all([home, config, state, runtime].map((path) => mkdir(path)));
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: config,
+    XDG_STATE_HOME: state,
+    XDG_RUNTIME_DIR: runtime,
+  };
+  const host = structuredClone(DEFAULT_HOST_CONFIGURATION);
+  configure?.(host);
+  await applyHostConfiguration(JSON.stringify(host), env);
+  const controller = new AbortController();
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env,
+    stopSignal: controller.signal,
+    onReady: ready,
+  });
+  await readyPromise;
+  return {
+    root,
+    env,
+    stop: async () => {
+      controller.abort();
+      await daemon;
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function intent(
+  root: string,
+  overrides: Partial<QuickRunIntent> = {},
+): QuickRunIntent {
+  return {
+    interactionId: randomUUID(),
+    executable: "/usr/bin/true",
+    argv: [],
+    cwd: root,
+    ...overrides,
+  };
+}
+
+async function waitForTerminal(
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<void> {
+  for (let count = 0; count < 200; count += 1) {
+    const state = (await requestQueueJobInspect(env, jobId)).job.state;
+    if (["succeeded", "failed", "cancelled", "unknown"].includes(state)) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`Job ${jobId} did not become terminal.`);
+}
+
+test("packaged Quick Run launcher rejects unsupported fields and forwards direct argv, UTF-8 stdin, cwd, and only canonical environment", async (t) => {
+  assert.throws(
+    () =>
+      parseQuickRunTriggerInput({
+        executable: "/bin/true",
+        argv: [],
+        cwd: "/",
+        environment: {},
+      }),
+    /unsupported field 'environment'/u,
+  );
+  assert.throws(
+    () =>
+      parseQuickRunIntent({
+        interactionId: randomUUID(),
+        executable: "/bin/true",
+        argv: [],
+        cwd: "/",
+        secrets: [],
+      }),
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "WEB_QUICK_RUN_INTENT_INVALID",
+  );
+  const root = await mkdtemp(join(tmpdir(), "omqueue-quick-run-launcher-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = join(root, "target.mjs");
+  await writeFile(
+    target,
+    `let input = ""; for await (const chunk of process.stdin) input += chunk; console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), input, env: process.env }));`,
+    "utf8",
+  );
+  const launcher = fileURLToPath(
+    new URL("../src/quick-run-launcher.js", import.meta.url),
+  );
+  const sourceEnvironment: NodeJS.ProcessEnv = {
+    HOME: root,
+    USER: "quick-run-user",
+    LOGNAME: "quick-run-user",
+    PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    OMQUEUE_JOB_ID: "job-test",
+    OMQUEUE_ATTEMPT_ID: "attempt-test",
+    OMQUEUE_DEFINITION_ID: "definition-test",
+    OMQUEUE_DEFINITION_REVISION: "1",
+    OMQUEUE_RESULT_PATH: join(root, "result"),
+    OMQUEUE_TEMP_DIR: root,
+    TMPDIR: root,
+    TMP: root,
+    TEMP: root,
+    SHOULD_NOT_FORWARD: "private-client-value",
+  };
+  assert.equal(
+    Object.keys(quickRunCommandEnvironment(sourceEnvironment)).length,
+    13,
+  );
+  const child = spawn(process.execPath, [launcher, QUICK_RUN_PACKAGE_MARKER], {
+    env: sourceEnvironment,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const output: Buffer[] = [];
+  const errors: Buffer[] = [];
+  child.stdout.on("data", (chunk: Buffer) => output.push(chunk));
+  child.stderr.on("data", (chunk: Buffer) => errors.push(chunk));
+  child.stdin.end(
+    JSON.stringify({
+      executable: process.execPath,
+      argv: [target, "literal *", ""],
+      cwd: root,
+      stdin: "Olá, Queue!",
+    }),
+  );
+  const code = await new Promise<number | null>((resolve) =>
+    child.once("close", resolve),
+  );
+  assert.equal(code, 0, Buffer.concat(errors).toString("utf8"));
+  const observed = JSON.parse(Buffer.concat(output).toString("utf8")) as {
+    argv: string[];
+    cwd: string;
+    input: string;
+    env: Record<string, string>;
+  };
+  assert.deepEqual(observed.argv, ["literal *", ""]);
+  assert.equal(observed.cwd, await realpath(root));
+  assert.equal(observed.input, "Olá, Queue!");
+  assert.equal(observed.env.SHOULD_NOT_FORWARD, undefined);
+  assert.equal(observed.env.OMQUEUE_JOB_ID, "job-test");
+});
+
+test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, keys, limits, Labels, and Idempotency", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  const firstIntent = intent(current.root, { label: "First Quick Run" });
+  const first = await submitQuickRun(current.env, firstIntent);
+  assert.equal(first.provisioning.created, true);
+  assert.equal(first.provisioning.enabled, true);
+  assert.equal(first.definition.status, "enabled");
+  assert.deepEqual(
+    first.definition.resourceLimits,
+    DEFAULT_HOST_CONFIGURATION.resources,
+  );
+  assert.deepEqual(first.definition.retryPolicy, { maxAttempts: 1 });
+  assert.equal(first.definition.executionTimeoutMs, null);
+  assert.equal(first.job.label, "First Quick Run");
+  const replay = await submitQuickRun(current.env, firstIntent);
+  assert.equal(replay.job.jobId, first.job.jobId);
+  assert.equal(replay.definition.definitionId, first.definition.definitionId);
+
+  const restart = await submitQuickRun(current.env, intent(current.root));
+  assert.equal(restart.definition.definitionId, first.definition.definitionId);
+  assert.notEqual(restart.job.jobId, first.job.jobId);
+
+  const drifted = await requestQueueDefinitionInspect(
+    current.env,
+    first.definition.definitionId,
+  );
+  await requestQueueDefinitionApply(current.env, {
+    ...quickRunDefinitionDocument(),
+    definitionId: drifted.definitionId,
+    baseRevision: drifted.currentRevision,
+    command: {
+      ...drifted.command,
+      arguments: ["/relocated/launcher.js", QUICK_RUN_PACKAGE_MARKER],
+    },
+  });
+  const reconciled = await submitQuickRun(current.env, intent(current.root));
+  assert.equal(
+    reconciled.definition.definitionId,
+    first.definition.definitionId,
+  );
+  assert.equal(reconciled.provisioning.reconciled, true);
+  assert.deepEqual(
+    reconciled.definition.command,
+    quickRunDefinitionDocument().command,
+  );
+
+  const keyed = await submitQuickRun(
+    current.env,
+    intent(current.root, { concurrencyKey: "database" }),
+  );
+  assert.notEqual(keyed.definition.definitionId, first.definition.definitionId);
+  assert.equal(keyed.definition.concurrencyKey, "database");
+
+  const markerRemoved = await requestQueueDefinitionInspect(
+    current.env,
+    first.definition.definitionId,
+  );
+  await requestQueueDefinitionApply(current.env, {
+    ...quickRunDefinitionDocument(),
+    definitionId: markerRemoved.definitionId,
+    baseRevision: markerRemoved.currentRevision,
+    command: {
+      ...markerRemoved.command,
+      arguments: [
+        markerRemoved.command.arguments[0] as string,
+        "marker-removed",
+      ],
+    },
+  });
+  const replacement = await submitQuickRun(current.env, intent(current.root));
+  assert.notEqual(
+    replacement.definition.definitionId,
+    first.definition.definitionId,
+  );
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        current.env,
+        first.definition.definitionId,
+      )
+    ).command.arguments[1],
+    "marker-removed",
+  );
+
+  await requestQueueDefinitionArchive(
+    current.env,
+    replacement.definition.definitionId,
+  );
+  const afterArchive = await submitQuickRun(current.env, intent(current.root));
+  assert.notEqual(
+    afterArchive.definition.definitionId,
+    replacement.definition.definitionId,
+  );
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        current.env,
+        replacement.definition.definitionId,
+      )
+    ).status,
+    "archived",
+  );
+  await waitForTerminal(current.env, first.job.jobId);
+});
+
+test("Quick Run fails closed for observed duplicates and permits one selected late-race interaction before later refusal", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  let releaseFirstDiscovery!: () => void;
+  let releaseSecondDiscovery!: () => void;
+  let releaseFirstSelection!: () => void;
+  const firstDiscovery = new Promise<void>(
+    (resolve) => (releaseFirstDiscovery = resolve),
+  );
+  const secondDiscovery = new Promise<void>(
+    (resolve) => (releaseSecondDiscovery = resolve),
+  );
+  const firstSelection = new Promise<void>(
+    (resolve) => (releaseFirstSelection = resolve),
+  );
+  let discovered = 0;
+  const afterDiscovery = async (): Promise<void> => {
+    discovered += 1;
+    await (discovered === 1 ? firstDiscovery : secondDiscovery);
+  };
+  const first = submitQuickRun(current.env, intent(current.root), undefined, {
+    afterDiscovery,
+    afterSelection: async () => firstSelection,
+  });
+  const second = submitQuickRun(current.env, intent(current.root), undefined, {
+    afterDiscovery,
+  });
+  while (discovered < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  releaseFirstDiscovery();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  releaseSecondDiscovery();
+  await assert.rejects(
+    second,
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "QUICK_RUN_MANAGED_DEFINITION_AMBIGUOUS" &&
+      String(error.diagnostic.evidence.candidateDefinitionIds).includes(","),
+  );
+  releaseFirstSelection();
+  const accepted = await first;
+  assert.ok(accepted.job.jobId);
+  await assert.rejects(
+    submitQuickRun(current.env, intent(current.root)),
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "QUICK_RUN_MANAGED_DEFINITION_AMBIGUOUS" &&
+      /archive all but one/u.test(error.diagnostic.nextAction),
+  );
+});
+
+test("Quick Run preserves existing readiness failure and creates no Job under lower Host ceilings", async (t) => {
+  const current = await installation((configuration) => {
+    (
+      configuration.resources as { triggerInputBytes: number }
+    ).triggerInputBytes = 1024;
+  });
+  t.after(current.stop);
+  await assert.rejects(
+    submitQuickRun(current.env, intent(current.root)),
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "DEFINITION_NOT_READY",
+  );
+});

@@ -77,11 +77,11 @@ Stopping the command removes all bootstrap and session authority immediately.
 There is no explicit port, remote-binding, or persistent-startup option.
 
 The self-contained application shell and stylesheet ship with OMQueue and use no
-CDN or external frontend. Delivered navigation contains Dashboard, Run, Jobs,
-Schedules, and an explicitly Advanced Job Definitions destination. Run currently contains
-only the explicit Advanced Trigger Definition lane. The accepted future
-hierarchy also includes System, but no undelivered destination,
-placeholder, or inert control is rendered.
+CDN or external frontend. Delivered navigation contains Dashboard, Run, Jobs, Schedules, and an
+explicitly Advanced Job Definitions destination. Run leads with Quick Run and
+retains Trigger Definition as an explicit Advanced lane. The accepted future
+hierarchy also includes System, but no undelivered destination, placeholder, or
+inert control is rendered.
 
 The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
 acknowledged `watch` through the owner-private Queue protocol. Initial
@@ -256,6 +256,52 @@ process-session cookie protect its local authority.
 Use `omqueue web --json` when a launcher needs the same single authorized URL in
 bounded structured startup output. The command still remains attached and does
 not auto-open a browser.
+
+### Run one command now with Quick Run
+
+Open **Run** for the primary **Quick Run** journey. Enter one target executable,
+add each literal argument in its own field, and provide an absolute working
+directory. Optional UTF-8 standard input, Job Label, and fixed Concurrency key
+remain separate values. There is no shell-expression field, shell synthesis, or
+executable-name denylist.
+
+Standard input is durable Trigger data retained in Queue history. Do not put
+Secrets in it. Quick Run does not accept environment maps, Secret fields, `.env`
+loading, PTYs, interactive or binary input, or application-specific environment
+forwarding. The packaged OMQueue launcher executes the target directly with the
+same canonical Command environment used by ordinary commands.
+
+On first use for an exact optional Concurrency key, the console creates a
+disabled ordinary managed Definition, checks its readiness, enables it, and
+submits one ordinary Trigger. Later console processes reuse its stable identity.
+The managed contract fixes the documented default Host ceilings—1 MiB Trigger
+input, 64 MiB Attempt Output, and 16 MiB Result—plus `maxAttempts: 1` and no
+Execution timeout. A Host configured below those ceilings returns the ordinary
+readiness failure and creates no Job.
+
+Management remains visible under **Managed Definition, readiness, Idempotency,
+and Job evidence** and in Advanced Job Definitions. Recognition uses the
+reserved `omqueue:managed-quick-run:v1` package marker in the ordinary fixed
+payload plus the exact optional Concurrency key, not the installed launcher
+path. A package relocation or marker-preserving managed-payload change creates
+one current-base revision on that identity. A stale revision is not retried.
+Archived Definitions and Definitions whose marker was removed are not reclaimed.
+
+If multiple active marker/key candidates are observed, Quick Run refuses before
+enablement or Trigger submission and lists every candidate identity. Inspect
+those identities and either archive all but one or revise all but one to remove
+the reserved marker; OMQueue never merges or deletes them automatically. This
+bounded discovery is not an atomic cross-console uniqueness claim: a late
+competing console may create another candidate after one identity was selected,
+and that selected interaction may finish once, but later discovery refuses.
+
+One deliberate click creates one Trigger Idempotency identity and preserves it
+through exact browser transport retries. A changed or deliberate repeated
+command requires **Start another Quick Run**. Success returns the stable Job
+identity and initial state immediately without waiting for Dispatch or
+completion. Expand the evidence to inspect the Definition identity, revision,
+status, readiness, limits, Retry policy, timeout absence, Concurrency key,
+interaction identity, Job identity, and exact diagnostics.
 
 ### Trigger an existing Job Definition from Run
 
