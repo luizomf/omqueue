@@ -1333,9 +1333,11 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-occurrence-empty").hidden = schedule.completion !== null;
     byId("schedule-occurrence-evidence").textContent = JSON.stringify(schedule.completion, null, 2);
     byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
-    byId("schedule-edit-current").hidden = false;
+    byId("schedule-edit-current").hidden = schedule.status === "completed";
   }
   function clearScheduleDetailEvidence(message) {
+    selectedScheduleInspection = undefined;
+    byId("schedule-edit-current").hidden = true;
     setTime("schedule-detail-observed-at", "");
     byId("schedule-overview").replaceChildren();
     byId("schedule-trigger-input").textContent = message;
@@ -1569,7 +1571,7 @@ const BROWSER_SCRIPT = `(() => {
         const conversion = body.relativeConversion ? " Relative delay rounded upward to " + body.relativeConversion.convertedAt + "." : "";
         byId("schedule-editor-result").textContent = body.outcome === "applied_and_enabled"
           ? "Schedule applied and separately enabled for future Occurrences." + conversion
-          : "Schedule applied durably and remains disabled until separately enabled." + conversion;
+          : "Schedule applied durably and is " + body.apply.status + "." + (body.apply.status === "disabled" ? " Enable future Occurrences separately when ready." : "") + conversion;
         void loadSchedules();
       }
       byId("schedule-editor-result").hidden = false;
@@ -5293,7 +5295,7 @@ async function handleScheduleApplyIntent(
         200,
         JSON.stringify({
           ok: true,
-          outcome: "applied_disabled",
+          outcome: apply.status === "disabled" ? "applied_disabled" : "applied",
           observedAt: new Date().toISOString(),
           interactionId: intent.interactionId,
           apply,

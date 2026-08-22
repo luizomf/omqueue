@@ -2258,6 +2258,18 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
     schedulePage.body,
     /data-schedule-editor-error[^>]+role="alert"/u,
   );
+  const scheduleScript = await httpRequest(
+    new URL("app.js", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.match(
+    scheduleScript.body,
+    /selectedScheduleInspection = undefined;[\s\S]*schedule-edit-current["']\)\.hidden = true/u,
+  );
+  assert.match(
+    scheduleScript.body,
+    /schedule-edit-current["']\)\.hidden = schedule\.status === ["']completed["']/u,
+  );
 
   const definition = await requestQueueDefinitionApply(
     installation.env,
@@ -2322,6 +2334,28 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
     apply: { scheduleId: string; revision: number };
   };
   assert.deepEqual(exactReplay.apply, exactBody.apply);
+
+  const enabledRevision = JSON.parse(
+    (
+      await post({
+        ...exactIntent,
+        interactionId: "a0000000-0000-4000-8000-000000000109",
+        enable: false,
+        schedule: {
+          ...exactIntent.schedule,
+          scheduleId: exactBody.apply.scheduleId,
+          baseRevision: exactBody.apply.revision,
+          label: "DST first instant revised",
+        },
+      })
+    ).body,
+  ) as {
+    outcome: string;
+    apply: { revision: number; status: string };
+  };
+  assert.equal(enabledRevision.outcome, "applied");
+  assert.equal(enabledRevision.apply.revision, 2);
+  assert.equal(enabledRevision.apply.status, "enabled");
 
   const relativeIntent = {
     interactionId: "a0000000-0000-4000-8000-000000000102",
