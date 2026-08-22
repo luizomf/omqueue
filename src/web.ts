@@ -1017,8 +1017,11 @@ const BROWSER_SCRIPT = `(() => {
         : result.diagnostic.message + " " + result.diagnostic.nextAction;
       recoveryEvidence = result;
       byId("recovery-evidence").textContent = JSON.stringify(recoveryEvidence, null, 2);
+      if (result.ok || result.diagnostic?.code === "RECOVERY_IDEMPOTENCY_CONFLICT") {
+        pendingRecoveryIntent = undefined;
+      }
       if (result.inspection) renderInspection({ observedAt: result.observedAt, inspection: result.inspection });
-      if (result.ok) pendingRecoveryIntent = undefined;
+      else if (selectedInspection) renderRecoveryChoices(selectedInspection);
       byId("recovery-result").focus();
     } catch {
       byId("recovery-dialog").close();
@@ -1180,9 +1183,7 @@ class RecoveryInteractions {
     if (existing !== undefined) {
       if (
         existing.jobId !== intent.jobId ||
-        existing.action !== intent.action ||
-        existing.acknowledgeDuplicateEffects !==
-          intent.acknowledgeDuplicateEffects
+        existing.action !== intent.action
       ) {
         throw new QueueDiagnosticError({
           code: "WEB_RECOVERY_INTENT_CONFLICT",

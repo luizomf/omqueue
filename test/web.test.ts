@@ -87,6 +87,100 @@ interface PausedHttpStream {
   close(): Promise<void>;
 }
 
+class BrowserTestElement {
+  readonly dataset: Record<string, string> = {};
+  hidden = false;
+  disabled = false;
+  checked = false;
+  textContent = "";
+  modalOpen = false;
+
+  setAttribute(): void {}
+  removeAttribute(): void {}
+  replaceChildren(): void {}
+  append(): void {}
+  focus(): void {}
+  showModal(): void {
+    this.modalOpen = true;
+  }
+  close(): void {
+    this.modalOpen = false;
+  }
+}
+
+interface RecoveryBrowserTestApi {
+  setInspection(inspection: unknown): void;
+  openRecovery(action: "retry" | "release_hold"): void;
+  submitRecovery(): Promise<void>;
+  jobAction(job: unknown, inspection?: unknown): string;
+  pendingIntent():
+    | {
+        readonly action: "retry" | "release_hold";
+        readonly interactionId: string;
+        readonly jobId: string;
+      }
+    | undefined;
+}
+
+function recoveryBrowserFixture(scriptBody: string): {
+  readonly api: RecoveryBrowserTestApi;
+  readonly elements: Map<string, BrowserTestElement>;
+  setFetch(handler: () => Promise<unknown>): void;
+} {
+  const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
+  assert.equal(scriptBody.includes(marker), true);
+  const instrumented = scriptBody.replace(
+    marker,
+    `  globalThis.recoveryBrowserTest = {
+    setInspection(inspection) { selectedInspection = inspection; renderRecoveryChoices(inspection); },
+    openRecovery,
+    submitRecovery,
+    jobAction,
+    pendingIntent() { return pendingRecoveryIntent; }
+  };
+  return;
+${marker}`,
+  );
+  const elements = new Map<string, BrowserTestElement>();
+  const element = (id: string): BrowserTestElement => {
+    const existing = elements.get(id);
+    if (existing !== undefined) return existing;
+    const created = new BrowserTestElement();
+    elements.set(id, created);
+    return created;
+  };
+  const identifiers = [
+    "a5f783af-2f3c-4ddf-975c-8d18402ea344",
+    "b6f783af-2f3c-4ddf-975c-8d18402ea355",
+    "c7f783af-2f3c-4ddf-975c-8d18402ea366",
+  ];
+  let fetchHandler = async (): Promise<unknown> => {
+    throw new Error("Unexpected browser fetch.");
+  };
+  const context: Record<string, unknown> = {
+    document: {
+      getElementById: (id: string) => element(id),
+    },
+    location: { pathname: "/console/jobs" },
+    crypto: {
+      randomUUID: () => {
+        const identity = identifiers.shift();
+        assert.ok(identity !== undefined);
+        return identity;
+      },
+    },
+    fetch: () => fetchHandler(),
+  };
+  new Script(instrumented).runInNewContext(context);
+  return {
+    api: context.recoveryBrowserTest as RecoveryBrowserTestApi,
+    elements,
+    setFetch(handler): void {
+      fetchHandler = handler;
+    },
+  };
+}
+
 interface DashboardProjection {
   readonly phase: "loading" | "current" | "stale" | "unavailable";
   readonly status: null | {
@@ -801,6 +895,114 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   );
   assert.match(script.body, /if \(!preserveCancellationEvidence\)/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
+
+  const browser = recoveryBrowserFixture(script.body);
+  const browserElement = (id: string): BrowserTestElement => {
+    const selected = browser.elements.get(id);
+    assert.ok(selected !== undefined, id);
+    return selected;
+  };
+  const inspection = (
+    state: string,
+    activeHold = false,
+  ): Readonly<Record<string, unknown>> => ({
+    job: { jobId: "job-browser-recovery", state },
+    ...(activeHold
+      ? { executionHold: { status: "active", attemptId: "attempt-unknown" } }
+      : {}),
+  });
+
+  browser.api.setInspection(inspection("running"));
+  assert.equal(browserElement("recovery-action").hidden, true);
+  assert.match(
+    browser.api.jobAction({ state: "running" }),
+    /Attempt is running/u,
+  );
+  browser.api.setInspection(inspection("retry_wait"));
+  assert.equal(browserElement("recovery-action").hidden, true);
+  assert.match(
+    browser.api.jobAction({ state: "retry_wait" }),
+    /Automatic Retry is scheduled/u,
+  );
+  browser.api.setInspection(inspection("succeeded"));
+  assert.equal(browserElement("recovery-action").hidden, true);
+  assert.match(
+    browser.api.jobAction({ state: "succeeded" }),
+    /Trigger a new Job/u,
+  );
+  browser.api.setInspection(inspection("failed"));
+  assert.equal(browserElement("recovery-action").hidden, false);
+  assert.equal(browserElement("recovery-retry-choice").hidden, false);
+  assert.equal(browserElement("recovery-release-choice").hidden, true);
+
+  browser.api.setInspection(inspection("unknown", true));
+  assert.equal(browserElement("recovery-retry-choice").hidden, false);
+  assert.equal(browserElement("recovery-release-choice").hidden, false);
+  browser.api.openRecovery("retry");
+  const firstRecoveryIdentity = browser.api.pendingIntent()?.interactionId;
+  assert.equal(firstRecoveryIdentity, "a5f783af-2f3c-4ddf-975c-8d18402ea344");
+  assert.equal(browserElement("recovery-acknowledgement").hidden, false);
+  assert.equal(browserElement("recovery-confirm").disabled, true);
+  browserElement("recovery-ack").checked = true;
+  browser.setFetch(async () => ({
+    json: async () => ({
+      ok: false,
+      diagnostic: {
+        code: "RECOVERY_IDEMPOTENCY_CONFLICT",
+        message: "Recovery identity belongs to another Job.",
+        nextAction: "Start a deliberate recovery with a new identity.",
+      },
+    }),
+  }));
+  await browser.api.submitRecovery();
+  assert.equal(browser.api.pendingIntent(), undefined);
+  assert.equal(
+    browserElement("recovery-retry-open").textContent,
+    "Retry this execution",
+  );
+
+  browser.api.openRecovery("retry");
+  const deliberateRecoveryIdentity = browser.api.pendingIntent()?.interactionId;
+  assert.equal(
+    deliberateRecoveryIdentity,
+    "b6f783af-2f3c-4ddf-975c-8d18402ea355",
+  );
+  browserElement("recovery-ack").checked = true;
+  browser.setFetch(async () => {
+    throw new Error("simulated transport loss");
+  });
+  await browser.api.submitRecovery();
+  assert.equal(
+    browser.api.pendingIntent()?.interactionId,
+    deliberateRecoveryIdentity,
+  );
+  assert.equal(
+    browserElement("recovery-retry-open").textContent,
+    "Retry this recovery request",
+  );
+  browser.api.openRecovery("retry");
+  assert.equal(
+    browser.api.pendingIntent()?.interactionId,
+    deliberateRecoveryIdentity,
+  );
+
+  browserElement("recovery-ack").checked = true;
+  browser.setFetch(async () => ({
+    json: async () => ({ ok: true, recovery: { changed: true } }),
+  }));
+  await browser.api.submitRecovery();
+  assert.equal(browser.api.pendingIntent(), undefined);
+  assert.equal(
+    browserElement("recovery-retry-open").textContent,
+    "Retry this execution",
+  );
+  browser.api.openRecovery("release_hold");
+  assert.equal(
+    browser.api.pendingIntent()?.interactionId,
+    "c7f783af-2f3c-4ddf-975c-8d18402ea366",
+  );
+  assert.equal(browser.api.pendingIntent()?.action, "release_hold");
+
   for (const state of [
     "current",
     "stale",
@@ -1778,7 +1980,7 @@ test("web guards unknown retry and hold release with exact acknowledgement and r
 
   const releaseBody = JSON.stringify({
     action: "release_hold",
-    interactionId: "e9f783af-2f3c-4ddf-975c-8d18402ea388",
+    interactionId: "d8f783af-2f3c-4ddf-975c-8d18402ea377",
     jobId: releaseJob.jobId,
     acknowledgeDuplicateEffects: true,
   });
@@ -1842,7 +2044,7 @@ test("web guards unknown retry and hold release with exact acknowledgement and r
     headers: authorized.headers,
     body: JSON.stringify({
       action: "retry",
-      interactionId: "abf783af-2f3c-4ddf-975c-8d18402ea3aa",
+      interactionId: "faf783af-2f3c-4ddf-975c-8d18402ea399",
       jobId: retryJob.jobId,
       acknowledgeDuplicateEffects: true,
     }),
