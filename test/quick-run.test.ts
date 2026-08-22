@@ -14,7 +14,9 @@ import {
 import {
   parseQuickRunIntent,
   quickRunDefinitionDocument,
+  QuickRunInteractions,
   submitQuickRun,
+  submitQuickRunSubmission,
   type QuickRunIntent,
 } from "../src/quick-run.js";
 import {
@@ -25,9 +27,11 @@ import {
 import {
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
+  requestQueueDefinitionDisable,
   requestQueueDefinitionInspect,
   requestQueueJobInspect,
   requestQueueJobList,
+  requestQueueScheduleInspect,
 } from "../src/protocol.js";
 import { QueueDiagnosticError } from "../src/diagnostic.js";
 
@@ -321,6 +325,163 @@ test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, 
   }
 });
 
+test("Quick Run schedules exact, relative, and cron commands through managed Definition and ordinary Schedule boundaries", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  const cases = [
+    {
+      timing: { mode: "at" as const, at: "2032-01-02T03:04:00Z" },
+      timeZone: "UTC",
+      latePolicy: "skip" as const,
+    },
+    {
+      timing: {
+        mode: "relative" as const,
+        delay: "1.25",
+        unit: "hours" as const,
+      },
+      timeZone: "America/Sao_Paulo",
+      latePolicy: "fire_once" as const,
+    },
+    {
+      timing: { mode: "cron" as const, cron: "0 9 * * 1-5" },
+      timeZone: "America/New_York",
+      latePolicy: "skip" as const,
+    },
+  ];
+  let managedDefinitionId: string | undefined;
+  for (const [index, schedule] of cases.entries()) {
+    const quickRunIntent = intent(current.root, {
+      label: `Scheduled command ${index}`,
+      ...schedule,
+      enable: true,
+    });
+    const interactions = new QuickRunInteractions(
+      10,
+      () => new Date("2030-01-01T00:00:30.001Z"),
+    );
+    const interaction = interactions.bind(quickRunIntent);
+    const result = await submitQuickRunSubmission(
+      current.env,
+      quickRunIntent,
+      undefined,
+      {},
+      interaction,
+    );
+    assert.equal(result.outcome, "schedule_applied_and_enabled");
+    assert.equal(result.schedule.status, "disabled");
+    assert.equal(result.definition.status, "enabled");
+    managedDefinitionId ??= result.definition.definitionId;
+    assert.equal(result.definition.definitionId, managedDefinitionId);
+    const inspection = await requestQueueScheduleInspect(
+      current.env,
+      result.schedule.scheduleId,
+    );
+    assert.equal(inspection.definitionId, managedDefinitionId);
+    assert.equal(inspection.label, `Scheduled command ${index}`);
+    assert.equal(inspection.latePolicy, schedule.latePolicy);
+    assert.deepEqual(inspection.triggerInput, {
+      executable: "/usr/bin/true",
+      argv: [],
+      cwd: current.root,
+    });
+    assert.equal(inspection.status, "enabled");
+    if (schedule.timing.mode === "relative") {
+      assert.equal(
+        result.relativeConversion?.convertedAt,
+        "2030-01-01T01:16:00.000Z",
+      );
+      assert.equal(inspection.at, result.relativeConversion?.convertedAt);
+    }
+    const replay = await submitQuickRunSubmission(
+      current.env,
+      quickRunIntent,
+      undefined,
+      {},
+      interaction,
+    );
+    if (replay.outcome === "job_accepted")
+      assert.fail("expected Schedule replay");
+    assert.equal(replay.schedule.scheduleId, result.schedule.scheduleId);
+    assert.equal(replay.schedule.revision, result.schedule.revision);
+  }
+});
+
+test("Quick Run reports durable disabled Schedule evidence when explicit enablement fails", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  const quickRunIntent = intent(current.root, {
+    timing: { mode: "at", at: "2032-01-02T03:04:00Z" },
+    timeZone: "UTC",
+    latePolicy: "fire_once",
+    enable: true,
+  });
+  const interaction = new QuickRunInteractions().bind(quickRunIntent);
+  const result = await submitQuickRunSubmission(
+    current.env,
+    quickRunIntent,
+    undefined,
+    {
+      afterScheduleApply: async () => {
+        await requestQueueDefinitionDisable(
+          current.env,
+          interaction.scheduleApply === undefined
+            ? assert.fail("Schedule apply must be retained before the seam.")
+            : (
+                await requestQueueScheduleInspect(
+                  current.env,
+                  interaction.scheduleApply.scheduleId,
+                )
+              ).definitionId,
+        );
+      },
+    },
+    interaction,
+  );
+  assert.equal(result.outcome, "partial_success");
+  if (result.outcome !== "partial_success") assert.fail("expected partial");
+  assert.equal(result.schedule.status, "disabled");
+  assert.equal(
+    result.enableDiagnostic?.code,
+    "SCHEDULE_DEFINITION_NOT_ENABLED",
+  );
+  const durable = await requestQueueScheduleInspect(
+    current.env,
+    result.schedule.scheduleId,
+  );
+  assert.equal(durable.status, "disabled");
+  assert.equal(durable.currentRevision, result.schedule.revision);
+});
+
+test("Quick Run rejects unsupported finite repetition and incomplete scheduling before Queue effects", async (t) => {
+  const current = await installation();
+  t.after(current.stop);
+  const before = await requestQueueJobList(current.env, 100);
+  assert.throws(
+    () =>
+      parseQuickRunIntent({
+        ...intent(current.root),
+        repeat: { count: 3, everyMinutes: 5 },
+      }),
+    (error: unknown) =>
+      error instanceof QueueDiagnosticError &&
+      error.diagnostic.code === "WEB_QUICK_RUN_INTENT_INVALID",
+  );
+  assert.throws(
+    () =>
+      parseQuickRunIntent({
+        ...intent(current.root),
+        timing: { mode: "cron", cron: "@daily" },
+        timeZone: "UTC",
+        latePolicy: "skip",
+        enable: true,
+      }),
+    QueueDiagnosticError,
+  );
+  const after = await requestQueueJobList(current.env, 100);
+  assert.equal(after.jobs.length, before.jobs.length);
+});
+
 test("Quick Run fails closed for observed duplicates and permits one selected late-race interaction before later refusal", async (t) => {
   const current = await installation();
   t.after(current.stop);
@@ -362,6 +523,7 @@ test("Quick Run fails closed for observed duplicates and permits one selected la
   releaseFirstSelection();
   const accepted = await first;
   assert.ok(accepted.job.jobId);
+  await waitForTerminal(current.env, accepted.job.jobId);
   await assert.rejects(
     submitQuickRun(current.env, intent(current.root)),
     (error: unknown) =>

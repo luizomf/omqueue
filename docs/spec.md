@@ -10,6 +10,11 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#145](https://github.com/luizomf/omqueue/issues/145) extends the primary
+  Quick Run command journey to ordinary durable exact, relative-to-exact, and
+  cron Schedules, with explicit time zone, Late policy, apply-then-enable
+  partial outcomes, interaction-stable replay, and linked managed Definition
+  evidence.
 - [#144](https://github.com/luizomf/omqueue/issues/144) makes Quick Run the
   primary Run journey through a packaged direct-execution launcher, strict
   command form, ordinary managed Definitions, fail-closed marker/key discovery,
@@ -194,9 +199,16 @@ observed duplicates, reconciles marker-preserving package payload drift through
 one current-base revision, readiness-checks and enables disabled managed
 Definitions, and leaves archived or unmarked Definitions untouched. Managed
 Definitions remain inspectable with 1 MiB Trigger input, 64 MiB Attempt Output,
-16 MiB Result, one Attempt, and no timeout. The browser preserves one Trigger
-Idempotency identity across retries and returns Job identity and initial state
-without waiting. Run also retains one explicit Advanced Trigger Definition lane
+16 MiB Result, one Attempt, and no timeout. The browser preserves one interaction identity across retries and returns Job
+identity and initial state without waiting. The same command form can instead
+apply one ordinary Schedule targeting the stable managed Definition identity:
+an exact ISO instant, a strict positive relative delay converted upward once to
+a visibly confirmed future whole-minute UTC instant, or numeric five-field cron
+with an explicit IANA zone and Late policy. Apply precedes optional explicit
+enablement; failed enablement reports the durable disabled Schedule identity and
+revision with the exact Queue repair action. Exact replay creates no additional
+Schedule identity or revision, and finite repeated one-time batches remain
+unavailable. Run also retains one explicit Advanced Trigger Definition lane
 over the production manual Trigger operation. It discovers enabled Definitions
 through bounded canonical pages,
 preserves exact JSON editor and optional Job Label input, binds one browser
@@ -519,11 +531,17 @@ instant.
   Secret, `.env`, PTY, interactive or binary input, application-specific
   forwarding, or executable-name denylist.
 - Preserve one browser interaction as the Trigger Idempotency identity across
-  exact Quick Run retries. Warn before submission that standard input is durable
-  Queue data unsuitable for Secrets, and return Job identity and initial state
-  without waiting. Keep managed identity, revision, status, readiness, limits,
-  Retry, timeout, and Concurrency key progressively inspectable after success or
-  failure.
+  exact immediate Quick Run retries. For scheduled Quick Run, retain the same
+  interaction across a relative-delay preview, ordinary Schedule apply, optional
+  explicit enablement, and transport replay. Target the stable managed Definition
+  identity rather than pinning its revision; return linked Schedule and managed
+  Definition identities plus immutable/current revision evidence. Failed
+  enablement returns durable disabled partial success and the exact Queue
+  diagnostic without rollback. Warn before submission that standard input is
+  durable Queue data unsuitable for Secrets, and return immediate Job identity
+  and initial state without waiting. Keep managed identity, revision, status,
+  readiness, limits, Retry, timeout, and Concurrency key progressively inspectable
+  after success or failure. Accept no finite repeated one-time batch.
 - Present Trigger Definition as the explicit Advanced lane within Run. Discover
   enabled stable Definition identities through bounded canonical Definition
   pages, accept one exact JSON input document and optional exact Label, and
@@ -582,7 +600,10 @@ instant.
 - **Browser Cancellation:** through the same attached console and real temporary Queue, cover waiting and active Cancellation, complete identity selection, confirmation copy, interaction replay and conflict, invalid terminal races, confirmed terminal evidence, daemon loss, closed request shape, and authorization or cross-origin rejection before Queue effects.
 - **Browser recovery:** through the same attached console and real temporary Queue, cover failed and unknown Manual Retry, Execution-hold release, interaction replay and deliberate new identity, acknowledgement omission, automatic and active blockers, Schedule overlap, invalid states, exact diagnostics, and refreshed immutable Attempt and hold evidence.
 - **Browser Quick Run:** through the same attached console and real temporary
-  Queue, cover first provisioning, restart reuse, duplicate refusal, late
+  Queue, cover immediate, exact one-time, strict relative conversion and visible
+  preview, cron, IANA zones, Late policy, apply/enable partial success, Schedule
+  replay, daemon downtime, unsupported finite repetition, first provisioning,
+  restart reuse, duplicate refusal, late
   competing creation followed by refusal, one Job per interaction, payload and
   package-location reconciliation, disabled and archived behavior, marker
   removal, distinct Concurrency keys, direct literal argv, canonical environment,

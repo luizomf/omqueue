@@ -1,12 +1,18 @@
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute } from "node:path";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
-import { QueueDiagnosticError } from "./diagnostic.js";
+import {
+  isQueueDiagnosticError,
+  QueueDiagnosticError,
+  type QueueDiagnostic,
+} from "./diagnostic.js";
 import type { DefinitionApplyDocument } from "./definition.js";
 import type {
   DefinitionApplyResult,
   DefinitionEnableResult,
   DefinitionInspectResult,
+  ScheduleApplyResult,
+  ScheduleEnableResult,
 } from "./definition-store.js";
 import type { DefinitionReadinessPage } from "./definition-readiness.js";
 import { DEFAULT_HOST_CONFIGURATION } from "./host-config.js";
@@ -16,12 +22,19 @@ import {
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
   requestQueueDefinitionReadiness,
+  requestQueueScheduleApply,
+  requestQueueScheduleEnable,
   requestQueueTrigger,
 } from "./protocol.js";
 import {
   QUICK_RUN_PACKAGE_MARKER,
   type QuickRunTriggerInput,
 } from "./quick-run-launcher.js";
+import {
+  resolveWebScheduleTiming,
+  type ScheduleTimingIntent,
+} from "./web-schedule-editor.js";
+import { parseScheduleApplyPayload } from "./schedule.js";
 import type { DurableJob } from "./trigger.js";
 
 const DISCOVERY_PAGE_LIMIT = 100;
@@ -43,10 +56,13 @@ export interface QuickRunIntent extends QuickRunTriggerInput {
   readonly interactionId: string;
   readonly label?: string;
   readonly concurrencyKey?: string;
+  readonly timing?: ScheduleTimingIntent;
+  readonly timeZone?: string;
+  readonly latePolicy?: "skip" | "fire_once";
+  readonly enable?: boolean;
 }
 
-export interface QuickRunResult {
-  readonly interactionId: string;
+interface QuickRunManagedEvidence {
   readonly provisioning: {
     readonly created: boolean;
     readonly reconciled: boolean;
@@ -54,19 +70,49 @@ export interface QuickRunResult {
   };
   readonly definition: DefinitionInspectResult;
   readonly readiness: DefinitionReadinessPage;
+}
+
+export interface QuickRunResult extends QuickRunManagedEvidence {
+  readonly interactionId: string;
+  readonly outcome: "job_accepted";
   readonly job: DurableJob;
 }
 
-interface QuickRunInteraction {
+export interface QuickRunScheduleResult extends QuickRunManagedEvidence {
+  readonly interactionId: string;
+  readonly outcome:
+    "schedule_applied" | "schedule_applied_and_enabled" | "partial_success";
+  readonly schedule: ScheduleApplyResult;
+  readonly enable?: ScheduleEnableResult;
+  readonly enableDiagnostic?: QueueDiagnostic;
+  readonly relativeConversion?: {
+    readonly delay: string;
+    readonly unit: "minutes" | "hours" | "days";
+    readonly convertedAt: string;
+    readonly rounding: "up_to_whole_minute";
+  };
+}
+
+export type QuickRunSubmissionResult = QuickRunResult | QuickRunScheduleResult;
+
+export interface QuickRunInteraction {
   readonly requestHash: string;
-  result?: QuickRunResult;
-  pending?: Promise<QuickRunResult>;
+  readonly resolvedTiming?: ReturnType<typeof resolveWebScheduleTiming>;
+  result?: QuickRunSubmissionResult;
+  pending?: Promise<QuickRunSubmissionResult>;
+  scheduleApply?: ScheduleApplyResult;
+  scheduleApplyPending?: Promise<ScheduleApplyResult>;
+  scheduleEnable?: ScheduleEnableResult;
+  scheduleEnablePending?: Promise<ScheduleEnableResult>;
 }
 
 export class QuickRunInteractions {
   readonly #interactions = new Map<string, QuickRunInteraction>();
 
-  constructor(private readonly maximum = 1_024) {}
+  constructor(
+    private readonly maximum = 1_024,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
 
   bind(intent: QuickRunIntent): QuickRunInteraction {
     const requestHash = hashUtf8(canonicalJson(intent));
@@ -94,7 +140,14 @@ export class QuickRunInteractions {
           "Finish current work, then restart 'omqueue web' before starting another Quick Run.",
       });
     }
-    const interaction = { requestHash };
+    const interaction: QuickRunInteraction = {
+      requestHash,
+      ...(intent.timing === undefined
+        ? {}
+        : {
+            resolvedTiming: resolveWebScheduleTiming(intent.timing, this.now()),
+          }),
+    };
     this.#interactions.set(intent.interactionId, interaction);
     return interaction;
   }
@@ -126,6 +179,10 @@ export function parseQuickRunIntent(value: unknown): QuickRunIntent {
     "stdin",
     "label",
     "concurrencyKey",
+    "timing",
+    "timeZone",
+    "latePolicy",
+    "enable",
   ]);
   const unknown = Object.keys(record).find((field) => !allowed.has(field));
   if (unknown !== undefined) {
@@ -202,6 +259,82 @@ export function parseQuickRunIntent(value: unknown): QuickRunIntent {
       "Enter a fixed Concurrency key or omit it.",
     );
   }
+  let timing: ScheduleTimingIntent | undefined;
+  if (record.timing !== undefined) {
+    if (
+      typeof record.timing !== "object" ||
+      record.timing === null ||
+      Array.isArray(record.timing)
+    ) {
+      return invalid(
+        "/timing",
+        "expected one scheduling mode",
+        "Choose exact, relative, or cron timing.",
+      );
+    }
+    const parsed = record.timing as Readonly<Record<string, unknown>>;
+    const mode = parsed.mode;
+    const allowedTiming =
+      mode === "at"
+        ? ["mode", "at"]
+        : mode === "relative"
+          ? ["mode", "delay", "unit"]
+          : mode === "cron"
+            ? ["mode", "cron"]
+            : [];
+    const unknownTiming = Object.keys(parsed).find(
+      (field) => !allowedTiming.includes(field),
+    );
+    if (
+      allowedTiming.length === 0 ||
+      unknownTiming !== undefined ||
+      (mode === "at" && typeof parsed.at !== "string") ||
+      (mode === "cron" && typeof parsed.cron !== "string") ||
+      (mode === "relative" &&
+        (typeof parsed.delay !== "string" ||
+          !/^\d+(?:\.\d+)?$/u.test(parsed.delay) ||
+          Number(parsed.delay) <= 0 ||
+          !["minutes", "hours", "days"].includes(String(parsed.unit))))
+    ) {
+      return invalid(
+        "/timing",
+        "expected exact ISO, strict positive relative delay, or numeric five-field cron timing",
+        "Correct the selected timing fields; finite repetition, natural language, seconds, names, and aliases are unavailable.",
+      );
+    }
+    timing = parsed as unknown as ScheduleTimingIntent;
+    if (
+      typeof record.timeZone !== "string" ||
+      (record.latePolicy !== "skip" && record.latePolicy !== "fire_once") ||
+      typeof record.enable !== "boolean"
+    ) {
+      return invalid(
+        "/timeZone",
+        "scheduled Quick Run requires an explicit time zone, Late policy, and enable choice",
+        "Choose an IANA time zone, Late policy, and whether to enable after durable apply.",
+      );
+    }
+    parseScheduleApplyPayload({
+      ...(record.label === undefined ? {} : { label: record.label }),
+      definitionId: "quick-run-validation",
+      triggerInput: {},
+      timeZone: record.timeZone,
+      latePolicy: record.latePolicy,
+      ...(timing.mode === "at" ? { at: timing.at } : {}),
+      ...(timing.mode === "cron" ? { cron: timing.cron } : {}),
+      ...(timing.mode === "relative" ? { at: "2030-01-01T00:00:00.000Z" } : {}),
+    });
+  } else if (
+    record.timeZone !== undefined ||
+    record.latePolicy !== undefined ||
+    record.enable !== undefined
+  ) {
+    return invalid(
+      "/timing",
+      "scheduling fields require a timing mode",
+      "Choose Run now, exact, relative, or cron timing.",
+    );
+  }
   return {
     interactionId: record.interactionId,
     executable: record.executable,
@@ -212,6 +345,16 @@ export function parseQuickRunIntent(value: unknown): QuickRunIntent {
     ...(record.concurrencyKey === undefined
       ? {}
       : { concurrencyKey: record.concurrencyKey as string }),
+    ...(timing === undefined ? {} : { timing }),
+    ...(record.timeZone === undefined
+      ? {}
+      : { timeZone: record.timeZone as string }),
+    ...(record.latePolicy === undefined
+      ? {}
+      : { latePolicy: record.latePolicy as "skip" | "fire_once" }),
+    ...(record.enable === undefined
+      ? {}
+      : { enable: record.enable as boolean }),
   };
 }
 
@@ -315,14 +458,18 @@ export interface QuickRunSubmissionOptions {
   readonly afterSelection?: (
     definition: DefinitionInspectResult,
   ) => Promise<void>;
+  /** Narrow deterministic seam for apply-success/enable-failure tests. */
+  readonly afterScheduleApply?: (
+    schedule: ScheduleApplyResult,
+  ) => Promise<void>;
 }
 
-export async function submitQuickRun(
+async function prepareQuickRunDefinition(
   env: NodeJS.ProcessEnv,
   intent: QuickRunIntent,
   launcherUrl?: URL,
   options: QuickRunSubmissionOptions = {},
-): Promise<QuickRunResult> {
+): Promise<QuickRunManagedEvidence> {
   const desired = quickRunDefinitionDocument(
     launcherUrl,
     intent.concurrencyKey,
@@ -387,23 +534,7 @@ export async function submitQuickRun(
       definition.definitionId,
     );
   }
-  const input: QuickRunTriggerInput = {
-    executable: intent.executable,
-    argv: intent.argv,
-    cwd: intent.cwd,
-    ...(intent.stdin === undefined ? {} : { stdin: intent.stdin }),
-  };
-  const job = await requestQueueTrigger(
-    env,
-    definition.definitionId,
-    intent.interactionId,
-    input,
-    undefined,
-    undefined,
-    intent.label,
-  );
   return {
-    interactionId: intent.interactionId,
     provisioning: {
       created,
       reconciled,
@@ -411,6 +542,147 @@ export async function submitQuickRun(
     },
     definition,
     readiness,
+  };
+}
+
+function quickRunInput(intent: QuickRunIntent): QuickRunTriggerInput {
+  return {
+    executable: intent.executable,
+    argv: intent.argv,
+    cwd: intent.cwd,
+    ...(intent.stdin === undefined ? {} : { stdin: intent.stdin }),
+  };
+}
+
+export async function submitQuickRunSubmission(
+  env: NodeJS.ProcessEnv,
+  intent: QuickRunIntent,
+  launcherUrl?: URL,
+  options: QuickRunSubmissionOptions = {},
+  interaction?: QuickRunInteraction,
+): Promise<QuickRunSubmissionResult> {
+  const managed = await prepareQuickRunDefinition(
+    env,
+    intent,
+    launcherUrl,
+    options,
+  );
+  if (intent.timing !== undefined) {
+    const resolvedTiming =
+      interaction?.resolvedTiming ??
+      resolveWebScheduleTiming(intent.timing, new Date());
+    const document = parseScheduleApplyPayload({
+      ...(intent.label === undefined ? {} : { label: intent.label }),
+      definitionId: managed.definition.definitionId,
+      triggerInput: quickRunInput(intent),
+      timeZone: intent.timeZone,
+      ...(resolvedTiming.at === undefined ? {} : { at: resolvedTiming.at }),
+      ...(resolvedTiming.cron === undefined
+        ? {}
+        : { cron: resolvedTiming.cron }),
+      latePolicy: intent.latePolicy,
+    });
+    let schedule: ScheduleApplyResult;
+    if (interaction?.scheduleApply !== undefined) {
+      schedule = interaction.scheduleApply;
+    } else {
+      const pending = requestQueueScheduleApply(env, document);
+      if (interaction !== undefined) interaction.scheduleApplyPending = pending;
+      try {
+        schedule = await pending;
+        if (interaction !== undefined) interaction.scheduleApply = schedule;
+      } finally {
+        if (interaction !== undefined) delete interaction.scheduleApplyPending;
+      }
+    }
+    await options.afterScheduleApply?.(schedule);
+    if (intent.enable !== true) {
+      return {
+        interactionId: intent.interactionId,
+        outcome: "schedule_applied",
+        ...managed,
+        schedule,
+        ...(resolvedTiming.relativeConversion === undefined
+          ? {}
+          : { relativeConversion: resolvedTiming.relativeConversion }),
+      };
+    }
+    try {
+      let enable = interaction?.scheduleEnable;
+      if (enable === undefined) {
+        const pending = requestQueueScheduleEnable(env, schedule.scheduleId);
+        if (interaction !== undefined)
+          interaction.scheduleEnablePending = pending;
+        try {
+          enable = await pending;
+          if (interaction !== undefined) interaction.scheduleEnable = enable;
+        } finally {
+          if (interaction !== undefined)
+            delete interaction.scheduleEnablePending;
+        }
+      }
+      return {
+        interactionId: intent.interactionId,
+        outcome: "schedule_applied_and_enabled",
+        ...managed,
+        schedule,
+        enable,
+        ...(resolvedTiming.relativeConversion === undefined
+          ? {}
+          : { relativeConversion: resolvedTiming.relativeConversion }),
+      };
+    } catch (error) {
+      if (!isQueueDiagnosticError(error)) throw error;
+      return {
+        interactionId: intent.interactionId,
+        outcome: "partial_success",
+        ...managed,
+        schedule,
+        enableDiagnostic: error.diagnostic,
+        ...(resolvedTiming.relativeConversion === undefined
+          ? {}
+          : { relativeConversion: resolvedTiming.relativeConversion }),
+      };
+    }
+  }
+  const job = await requestQueueTrigger(
+    env,
+    managed.definition.definitionId,
+    intent.interactionId,
+    quickRunInput(intent),
+    undefined,
+    undefined,
+    intent.label,
+  );
+  return {
+    interactionId: intent.interactionId,
+    outcome: "job_accepted",
+    ...managed,
     job,
   };
+}
+
+export async function submitQuickRun(
+  env: NodeJS.ProcessEnv,
+  intent: QuickRunIntent,
+  launcherUrl?: URL,
+  options: QuickRunSubmissionOptions = {},
+): Promise<QuickRunResult> {
+  const {
+    timing: _timing,
+    timeZone: _timeZone,
+    latePolicy: _latePolicy,
+    enable: _enable,
+    ...immediateIntent
+  } = intent;
+  const result = await submitQuickRunSubmission(
+    env,
+    immediateIntent,
+    launcherUrl,
+    options,
+  );
+  if (result.outcome !== "job_accepted") {
+    throw new Error("Immediate Quick Run unexpectedly produced a Schedule.");
+  }
+  return result;
 }

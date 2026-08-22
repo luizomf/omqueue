@@ -80,7 +80,7 @@ import {
 import {
   parseQuickRunIntent,
   QuickRunInteractions,
-  submitQuickRun,
+  submitQuickRunSubmission,
   type QuickRunIntent,
 } from "./quick-run.js";
 
@@ -1793,10 +1793,27 @@ const BROWSER_SCRIPT = `(() => {
     byId("quick-run-argv-empty").hidden = true;
     input.focus();
   }
+  function updateQuickRunTiming() {
+    const mode = byId("quick-run-timing").value;
+    byId("quick-run-at-field").hidden = mode !== "at";
+    byId("quick-run-relative-field").hidden = mode !== "relative";
+    byId("quick-run-cron-field").hidden = mode !== "cron";
+    byId("quick-run-schedule-options").hidden = mode === "now";
+    if (mode !== "relative") byId("quick-run-preview").hidden = true;
+    byId("quick-run-submit").textContent = mode === "now" ? "Run command" : "Schedule command";
+  }
   function quickRunFormIntent() {
     const label = byId("quick-run-label").value;
     const stdin = byId("quick-run-stdin").value;
     const concurrencyKey = byId("quick-run-concurrency").value;
+    const mode = byId("quick-run-timing").value;
+    const timing = mode === "at"
+      ? { mode: "at", at: byId("quick-run-at").value }
+      : mode === "relative"
+        ? { mode: "relative", delay: byId("quick-run-delay").value, unit: byId("quick-run-delay-unit").value }
+        : mode === "cron"
+          ? { mode: "cron", cron: byId("quick-run-cron").value }
+          : undefined;
     return {
       interactionId: crypto.randomUUID(),
       executable: byId("quick-run-executable").value,
@@ -1804,11 +1821,17 @@ const BROWSER_SCRIPT = `(() => {
       cwd: byId("quick-run-cwd").value,
       ...(stdin === "" ? {} : { stdin }),
       ...(label === "" ? {} : { label }),
-      ...(concurrencyKey === "" ? {} : { concurrencyKey })
+      ...(concurrencyKey === "" ? {} : { concurrencyKey }),
+      ...(timing === undefined ? {} : {
+        timing,
+        timeZone: byId("quick-run-zone").value,
+        latePolicy: byId("quick-run-late-policy").value,
+        enable: byId("quick-run-enable").checked
+      })
     };
   }
   function clearQuickRunErrors() {
-    for (const id of ["executable", "cwd", "stdin", "label", "concurrency"]) {
+    for (const id of ["executable", "cwd", "stdin", "label", "concurrency", "at", "delay", "cron", "zone", "late-policy"]) {
       byId("quick-run-" + id).removeAttribute("aria-invalid");
     }
     for (const input of document.querySelectorAll(".quick-run-argument")) input.removeAttribute("aria-invalid");
@@ -1819,7 +1842,8 @@ const BROWSER_SCRIPT = `(() => {
     clearQuickRunErrors();
     byId("quick-run-result").hidden = true;
     byId("quick-run-new").hidden = true;
-    byId("quick-run-submit").textContent = "Run command";
+    byId("quick-run-preview").hidden = true;
+    byId("quick-run-submit").textContent = byId("quick-run-timing").value === "now" ? "Run command" : "Schedule command";
     byId("quick-run-evidence").textContent = "No Quick Run interaction yet.";
     byId("quick-run-executable").focus();
   }
@@ -1828,21 +1852,57 @@ const BROWSER_SCRIPT = `(() => {
     const intent = pendingQuickRunIntent;
     const submit = byId("quick-run-submit");
     clearQuickRunErrors();
+    if (intent.timing?.mode === "relative" && !intent.previewed) {
+      submit.disabled = true;
+      submit.textContent = "Converting delay…";
+      try {
+        const response = await fetch("quick-run-preview", {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(intent, (key, value) => key === "previewed" ? undefined : value)
+        });
+        const preview = await response.json();
+        if (!response.ok || preview.ok !== true) throw preview;
+        intent.previewed = true;
+        byId("quick-run-preview").hidden = false;
+        byId("quick-run-preview-time").textContent = preview.relativeConversion.convertedAt;
+        byId("quick-run-preview-time").dateTime = preview.relativeConversion.convertedAt;
+        submit.textContent = "Confirm Schedule";
+        submit.focus();
+        return;
+      } catch (error) {
+        const diagnostic = error.diagnostic || { code: "WEB_QUICK_RUN_TRANSPORT_INTERRUPTED", message: "Timing preview was interrupted.", evidence: {}, nextAction: "Retry this unchanged preview." };
+        const notice = byId("quick-run-error");
+        notice.hidden = false;
+        notice.dataset.tone = "danger";
+        notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged.";
+        submit.textContent = "Retry timing preview";
+        return;
+      } finally {
+        submit.disabled = false;
+      }
+    }
     byId("quick-run-form").setAttribute("aria-busy", "true");
     submit.disabled = true;
-    submit.textContent = "Accepting without waiting…";
+    submit.textContent = intent.timing ? "Applying Schedule…" : "Accepting without waiting…";
     try {
       const response = await fetch("quick-run", {
         method: "POST",
         headers: { "Accept": "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify(intent)
+        body: JSON.stringify(intent, (key, value) => key === "previewed" ? undefined : value)
       });
       const body = await response.json();
       if (!response.ok || body.ok !== true) throw body;
+      const result = body.result;
+      const outcome = result.outcome || (result.job ? "job_accepted" : undefined);
       const notice = byId("quick-run-result");
       notice.hidden = false;
-      notice.dataset.tone = "success";
-      notice.textContent = "Accepted as Job " + body.result.job.jobId + " in initial state " + body.result.job.state + ". OMQueue did not wait for execution.";
+      notice.dataset.tone = outcome === "partial_success" ? "warning" : "success";
+      notice.textContent = outcome === "job_accepted"
+        ? "Accepted as Job " + result.job.jobId + " in initial state " + result.job.state + ". OMQueue did not wait for execution."
+        : outcome === "partial_success"
+          ? "Schedule " + result.schedule.scheduleId + " revision " + result.schedule.revision + " was durably applied but remains disabled. " + result.enableDiagnostic.code + ": " + result.enableDiagnostic.message + " " + result.enableDiagnostic.nextAction
+          : "Scheduled durably as Schedule " + result.schedule.scheduleId + " revision " + result.schedule.revision + (outcome === "schedule_applied_and_enabled" ? " and enabled for future Occurrences." : " and left disabled as requested.");
       byId("quick-run-evidence").textContent = JSON.stringify(body, null, 2);
       byId("quick-run-submit").textContent = "Replay accepted Quick Run";
       byId("quick-run-new").hidden = false;
@@ -1851,7 +1911,7 @@ const BROWSER_SCRIPT = `(() => {
       const diagnostic = error.diagnostic || { code: "WEB_QUICK_RUN_TRANSPORT_INTERRUPTED", message: "Browser transport was interrupted.", evidence: {}, nextAction: "Retry this unchanged Quick Run." };
       const path = String(diagnostic.evidence?.path || "");
       const argumentIndex = path.match(/^\\/argv\\/(\\d+)$/)?.[1];
-      const field = path.includes("executable") ? "executable" : path.includes("cwd") ? "cwd" : path.includes("stdin") ? "stdin" : path.includes("label") ? "label" : path.includes("concurrency") ? "concurrency" : undefined;
+      const field = path.includes("executable") ? "executable" : path.includes("cwd") ? "cwd" : path.includes("stdin") ? "stdin" : path.includes("label") ? "label" : path.includes("concurrency") ? "concurrency" : path.includes("timeZone") ? "zone" : path.includes("latePolicy") ? "late-policy" : path.includes("delay") ? "delay" : path.includes("cron") ? "cron" : path.includes("at") || path.includes("timing") ? "at" : undefined;
       if (field) byId("quick-run-" + field).setAttribute("aria-invalid", "true");
       if (argumentIndex !== undefined) document.querySelectorAll(".quick-run-argument")[Number(argumentIndex)]?.setAttribute("aria-invalid", "true");
       const notice = byId("quick-run-error");
@@ -2754,6 +2814,8 @@ const BROWSER_SCRIPT = `(() => {
     if (directScheduleId) void loadSchedule(directScheduleId);
   } else if (currentRoute === "run") {
     byId("quick-run-add-argument").addEventListener("click", () => addQuickRunArgument());
+    byId("quick-run-timing").addEventListener("change", updateQuickRunTiming);
+    updateQuickRunTiming();
     byId("quick-run-form").addEventListener("submit", (event) => {
       event.preventDefault();
       void submitQuickRunIntent();
@@ -3736,11 +3798,11 @@ function pageDocument(
         <header class="page-heading">
           <p class="eyebrow">Run</p>
           <h1 id="run-heading">Run a command</h1>
-          <p>Submit one structured, non-interactive command now and receive durable acceptance without waiting for execution.</p>
+          <p>Run one structured, non-interactive command now without waiting for execution, or schedule it durably for later.</p>
         </header>
         <section class="status-panel" data-state="current" aria-labelledby="quick-run-purpose">
           <p class="status-label">Quick Run</p>
-          <h2 id="quick-run-purpose">Run one command directly</h2>
+          <h2 id="quick-run-purpose">Choose the command and when it runs</h2>
           <p class="summary">Choose the executable and literal arguments separately. OMQueue never evaluates shell text or applies an executable-name denylist.</p>
           <p class="next-action"><strong>Next:</strong> Enter the command task. Managed Definition provisioning stays inspectable after acceptance or failure.</p>
         </section>
@@ -3751,13 +3813,21 @@ function pageDocument(
             <fieldset class="editor-section"><legend>Literal arguments</legend><div id="quick-run-argv" class="argv-fields"></div><p id="quick-run-argv-empty" class="empty-state">No arguments. Add fields only for arguments the executable should receive.</p><button id="quick-run-add-argument" class="button button--quiet" type="button">Add literal argument</button></fieldset>
             <div class="field"><label for="quick-run-cwd">Absolute working directory</label><input id="quick-run-cwd" required autocomplete="off" placeholder="/Users/me/project"></div>
             <div class="field"><label for="quick-run-stdin">Standard input <span aria-hidden="true">(optional)</span></label><textarea id="quick-run-stdin" spellcheck="false" aria-describedby="quick-run-stdin-help"></textarea><p id="quick-run-stdin-help" class="field-help"><strong>Standard input becomes durable Queue data. Do not enter Secrets.</strong> Quick Run accepts UTF-8 text only, not binary or interactive input.</p></div>
-            <div class="field"><label for="quick-run-label">Job Label <span aria-hidden="true">(optional)</span></label><input id="quick-run-label" autocomplete="off"><p class="field-help">Presentation only; it never selects or changes execution.</p></div>
+            <div class="field"><label for="quick-run-label">Label <span aria-hidden="true">(optional)</span></label><input id="quick-run-label" autocomplete="off"><p class="field-help">Labels the immediate Job or durable Schedule for presentation only; it never selects or changes execution.</p></div>
             <div class="field"><label for="quick-run-concurrency">Fixed Concurrency key <span aria-hidden="true">(optional)</span></label><input id="quick-run-concurrency" autocomplete="off"><p class="field-help">Jobs with the same exact fixed key do not run overlapping Attempts.</p></div>
+            <fieldset class="editor-section"><legend>When should it run?</legend>
+              <div class="field"><label for="quick-run-timing">Timing</label><select id="quick-run-timing"><option value="now">Now</option><option value="at">Once at an exact instant</option><option value="relative">Once after a relative delay</option><option value="cron">Repeatedly by cron</option></select></div>
+              <div id="quick-run-at-field" class="field" hidden><label for="quick-run-at">Exact ISO instant</label><input id="quick-run-at" autocomplete="off" placeholder="2030-01-15T14:30:00Z"><p class="field-help">Minute resolution with an explicit offset.</p></div>
+              <div id="quick-run-relative-field" class="field" hidden><label for="quick-run-delay">Positive delay</label><div class="argv-row"><input id="quick-run-delay" inputmode="decimal" autocomplete="off" placeholder="15"><select id="quick-run-delay-unit" aria-label="Relative delay unit"><option value="minutes">minutes</option><option value="hours">hours</option><option value="days">days</option></select></div><p class="field-help">Strict decimal delay; OMQueue rounds upward once and asks you to confirm the visible future whole-minute UTC instant.</p></div>
+              <p id="quick-run-preview" class="notice" data-tone="current" role="status" hidden>Canonical submission instant: <time id="quick-run-preview-time"></time> UTC. Confirm to create the Schedule; it will not run early.</p>
+              <div id="quick-run-cron-field" class="field" hidden><label for="quick-run-cron">Numeric five-field cron</label><input id="quick-run-cron" autocomplete="off" placeholder="0 9 * * 1-5"><p class="field-help">No seconds, names, aliases, natural language, or browser next-fire prediction.</p></div>
+              <div id="quick-run-schedule-options" hidden><div class="field"><label for="quick-run-zone">IANA time zone</label><input id="quick-run-zone" value="UTC" autocomplete="off" placeholder="America/Sao_Paulo"></div><div class="field"><label for="quick-run-late-policy">Late policy</label><select id="quick-run-late-policy"><option value="skip">Skip missed Occurrences</option><option value="fire_once">Fire once for the newest missed Occurrence</option></select></div><label class="checkbox-row"><input id="quick-run-enable" type="checkbox" checked> Enable after durable apply</label><p class="field-help">Apply happens first. If enablement fails, the disabled Schedule identity, revision, exact diagnostic, and repair action remain visible. Finite repeated one-time batches are unavailable.</p></div>
+            </fieldset>
             <div class="actions"><button id="quick-run-submit" class="button" type="submit">Run command</button><button id="quick-run-new" class="button button--quiet" type="button" hidden>Start another Quick Run</button></div>
           </form>
           <p id="quick-run-error" class="notice" data-tone="danger" role="alert" tabindex="-1" hidden></p>
           <p id="quick-run-result" class="notice" role="status" tabindex="-1" hidden></p>
-          <details class="evidence"><summary>Managed Definition, readiness, Idempotency, and Job evidence</summary><div class="evidence__body"><p>Complete Definition and Job identities, status, readiness, revision, fixed limits, Retry policy, Concurrency key, diagnostics, and interaction identity remain inspectable and copyable.</p><pre id="quick-run-evidence" class="technical-evidence" tabindex="0">No Quick Run interaction yet.</pre></div></details>
+          <details class="evidence"><summary>Managed Definition, Schedule or Job, and interaction evidence</summary><div class="evidence__body"><p>Complete Definition, Schedule, and Job identities; immutable and current revisions; status; readiness; fixed limits; Retry; no-timeout; Concurrency key; timing conversion; diagnostics; and interaction identity remain inspectable and copyable.</p><pre id="quick-run-evidence" class="technical-evidence" tabindex="0">No Quick Run interaction yet.</pre></div></details>
         </section>
         <details class="evidence advanced-run-lane">
           <summary>Advanced: Trigger an existing Job Definition</summary>
@@ -5121,6 +5191,50 @@ async function readQuickRunIntent(
   return parseQuickRunIntent(value);
 }
 
+async function handleQuickRunPreview(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  interactions: QuickRunInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+  try {
+    const intent = await readQuickRunIntent(request);
+    const interaction = interactions.bind(intent);
+    if (
+      intent.timing?.mode !== "relative" ||
+      interaction.resolvedTiming?.relativeConversion === undefined
+    ) {
+      throw new QueueDiagnosticError({
+        code: "WEB_QUICK_RUN_INTENT_INVALID",
+        message: "Quick Run timing preview requires a relative delay.",
+        evidence: { path: "/timing" },
+        nextAction: "Choose a positive relative delay and retry.",
+      });
+    }
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        interactionId: intent.interactionId,
+        relativeConversion: interaction.resolvedTiming.relativeConversion,
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+  }
+}
+
 async function handleQuickRunIntent(
   request: IncomingMessage,
   response: ServerResponse,
@@ -5146,7 +5260,13 @@ async function handleQuickRunIntent(
     return;
   }
   try {
-    interaction.pending ??= submitQuickRun(env, intent);
+    interaction.pending ??= submitQuickRunSubmission(
+      env,
+      intent,
+      undefined,
+      {},
+      interaction,
+    );
     try {
       interaction.result ??= await interaction.pending;
     } finally {
@@ -6139,6 +6259,7 @@ function createRequestHandler(
   const scheduleLifecyclePath = `${basePath}/schedule-lifecycle`;
   const runPath = `${basePath}/run`;
   const quickRunPath = `${basePath}/quick-run`;
+  const quickRunPreviewPath = `${basePath}/quick-run-preview`;
   const runDefinitionsDataPath = `${basePath}/run-definitions-data`;
   const triggerDefinitionPath = `${basePath}/trigger-definition`;
   const definitionsPath = `${basePath}/definitions`;
@@ -6239,6 +6360,26 @@ function createRequestHandler(
         origin,
         env,
         recoveryInteractions,
+      );
+      return;
+    }
+    if (target.pathname === quickRunPreviewPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleQuickRunPreview(
+        request,
+        response,
+        origin,
+        quickRunInteractions,
       );
       return;
     }

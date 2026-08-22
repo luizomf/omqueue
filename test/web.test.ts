@@ -6079,6 +6079,100 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.equal(invalidUtf8QuickRun.statusCode, 400);
   assert.match(invalidUtf8QuickRun.body, /not valid UTF-8 JSON/u);
 
+  const relativeQuickRunRequest = {
+    ...quickRunRequest,
+    interactionId: "14500000-0000-4000-8000-000000000001",
+    timing: { mode: "relative", delay: "1.25", unit: "hours" },
+    timeZone: "America/Sao_Paulo",
+    latePolicy: "fire_once",
+    enable: true,
+  };
+  const preview = await httpRequest(
+    new URL("quick-run-preview", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(relativeQuickRunRequest),
+    },
+  );
+  assert.equal(preview.statusCode, 200, preview.body);
+  const previewBody = JSON.parse(preview.body) as {
+    readonly relativeConversion: { readonly convertedAt: string };
+  };
+  assert.equal(
+    new Date(previewBody.relativeConversion.convertedAt).getUTCSeconds(),
+    0,
+  );
+  assert.ok(
+    Date.parse(previewBody.relativeConversion.convertedAt) > Date.now(),
+  );
+  const scheduledQuickRun = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(relativeQuickRunRequest),
+    },
+  );
+  assert.equal(scheduledQuickRun.statusCode, 200, scheduledQuickRun.body);
+  const scheduledBody = JSON.parse(scheduledQuickRun.body) as {
+    readonly result: {
+      readonly outcome: string;
+      readonly schedule: {
+        readonly scheduleId: string;
+        readonly revision: number;
+      };
+      readonly definition: {
+        readonly definitionId: string;
+        readonly currentRevision: number;
+      };
+      readonly relativeConversion: { readonly convertedAt: string };
+    };
+  };
+  assert.equal(scheduledBody.result.outcome, "schedule_applied_and_enabled");
+  assert.equal(
+    scheduledBody.result.relativeConversion.convertedAt,
+    previewBody.relativeConversion.convertedAt,
+  );
+  assert.equal(
+    scheduledBody.result.definition.definitionId,
+    quickRunBody.result.definition.definitionId,
+  );
+  const scheduledReplay = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(relativeQuickRunRequest),
+    },
+  );
+  assert.equal(scheduledReplay.statusCode, 200, scheduledReplay.body);
+  const replayBody = JSON.parse(scheduledReplay.body) as typeof scheduledBody;
+  assert.deepEqual(replayBody.result.schedule, scheduledBody.result.schedule);
+
+  const finiteRepeat = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({ ...quickRunRequest, repeat: { count: 3 } }),
+    },
+  );
+  assert.equal(finiteRepeat.statusCode, 400, finiteRepeat.body);
+  assert.match(finiteRepeat.body, /WEB_QUICK_RUN_INTENT_INVALID/u);
+  const unauthorizedPreview = await httpRequest(
+    new URL("quick-run-preview", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: { ...authorized.headers, Origin: "http://example.test" },
+      body: JSON.stringify({
+        ...relativeQuickRunRequest,
+        interactionId: "14500000-0000-4000-8000-000000000002",
+      }),
+    },
+  );
+  assert.equal(unauthorizedPreview.statusCode, 403);
+
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
   const script = await httpRequest(new URL(scriptPath, authorized.pageUrl), {
