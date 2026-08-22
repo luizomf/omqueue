@@ -6,15 +6,22 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { canonicalJson } from "./canonical-json.js";
 import {
   isQueueDiagnosticError,
   QueueDiagnosticError,
   type QueueDiagnostic,
 } from "./diagnostic.js";
 import {
+  parseDefinitionApplyPayload,
+  type DefinitionApplyDocument,
+} from "./definition.js";
+import type { DefinitionApplyResult } from "./definition-store.js";
+import {
   openQueueEventWatch,
   requestQueueEventCatchUp,
   requestQueueExecutionHoldRelease,
+  requestQueueDefinitionApply,
   requestQueueDefinitionExport,
   requestQueueDefinitionInspect,
   requestQueueDefinitionList,
@@ -26,6 +33,7 @@ import {
   requestQueueJobList,
   requestQueueJobRetry,
   requestQueueStatus,
+  PROTOCOL_FRAME_BYTES,
   type JobListResponse,
   type QueueEventWatchConnection,
   type QueueStatus,
@@ -50,6 +58,8 @@ const MAX_CANCELLATION_INTENT_BYTES = 4 * 1024;
 const MAX_CANCELLATION_INTERACTIONS = 1_024;
 const MAX_RECOVERY_INTENT_BYTES = 4 * 1024;
 const MAX_RECOVERY_INTERACTIONS = 1_024;
+const MAX_DEFINITION_APPLY_INTERACTIONS = 1_024;
+const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const INTERACTION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const PUBLIC_JOB_STATES = new Set<JobState>([
@@ -218,10 +228,21 @@ p { max-width: 68ch; }
 }
 .field { display: grid; gap: 0.35rem; min-width: 0; }
 .field label, .filter-legend { font-size: 0.85rem; font-weight: 750; color: #dce6f7; }
-.field input {
+.field input,
+.field textarea {
   width: 100%; min-height: 2.65rem; padding: 0.55rem 0.65rem;
   border: 1px solid #53627d; border-radius: 0.45rem; background: #090e1a; color: #f4f7fc;
+  font: inherit;
 }
+.field textarea { min-height: 7rem; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.field-help { margin: 0; color: #aab7cc; font-size: 0.82rem; }
+.field [aria-invalid="true"] { border-color: #ff7b72; box-shadow: 0 0 0 1px #ff7b72; }
+.definition-editor { margin-block: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
+.editor-section { margin: 1rem 0 0; padding: 1rem; border: 1px solid #33415d; border-radius: 0.6rem; }
+.editor-section legend { padding-inline: 0.45rem; font-weight: 800; }
+.editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.9rem; }
+.editor-fields .field--wide { grid-column: 1 / -1; }
+.editor-diagnostics { margin-top: 1rem; }
 .state-filters { grid-column: 1 / -1; margin: 0; padding: 0; border: 0; }
 .state-filter-options { display: flex; flex-wrap: wrap; gap: 0.45rem 0.9rem; margin-top: 0.4rem; }
 .state-filter-options label { white-space: nowrap; color: #c5d0e1; }
@@ -320,8 +341,8 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
   .primary-nav a { width: 100%; text-align: left; }
   .advanced-nav { align-items: stretch; flex-direction: column; margin: 0.35rem 0 0; padding: 0.65rem 0 0; border-left: 0; border-top: 1px solid #3f4d67; }
   .page { padding-block: 1.5rem 3rem; }
-  .grid, .detail-grid, .output-panes, .recovery-choices, .definition-contract { grid-template-columns: 1fr; }
-  .definition-contract .detail-card:first-child { grid-column: auto; }
+  .grid, .detail-grid, .output-panes, .recovery-choices, .definition-contract, .editor-fields { grid-template-columns: 1fr; }
+  .definition-contract .detail-card:first-child, .editor-fields .field--wide { grid-column: auto; }
   .definition-row { grid-template-columns: 1fr; }
   .jobs-toolbar { grid-template-columns: 1fr; }
   .state-filters { grid-column: auto; }
@@ -1127,6 +1148,22 @@ const BROWSER_SCRIPT = `(() => {
   let readinessCursor;
   let revisionCursor;
   let referenceCursor;
+  let selectedDefinitionInspection;
+  let pendingDefinitionApply;
+  const definitionFieldPaths = new Map([
+    ["/definitionId", { fieldId: "definition-editor-id", errorId: "definition-editor-id-error" }],
+    ["/baseRevision", { fieldId: "definition-editor-base", errorId: "definition-editor-base-error" }],
+    ["/command/executable", { fieldId: "definition-editor-executable", errorId: "definition-editor-executable-error" }],
+    ["/command/arguments", { fieldId: "definition-editor-arguments", errorId: "definition-editor-arguments-error" }],
+    ["/command/workingDirectory", { fieldId: "definition-editor-working-directory", errorId: "definition-editor-working-directory-error" }],
+    ["/triggerInputSchema", { fieldId: "definition-editor-schema", errorId: "definition-editor-schema-error" }],
+    ["/resourceLimits/triggerInputBytes", { fieldId: "definition-editor-trigger-limit", errorId: "definition-editor-trigger-limit-error" }],
+    ["/resourceLimits/attemptOutputBytes", { fieldId: "definition-editor-output-limit", errorId: "definition-editor-output-limit-error" }],
+    ["/resourceLimits/resultArtifactBytes", { fieldId: "definition-editor-result-limit", errorId: "definition-editor-result-limit-error" }],
+    ["/retryPolicy/maxAttempts", { fieldId: "definition-editor-max-attempts", errorId: "definition-editor-max-attempts-error" }],
+    ["/executionTimeoutMs", { fieldId: "definition-editor-timeout", errorId: "definition-editor-timeout-error" }],
+    ["/concurrencyKey", { fieldId: "definition-editor-concurrency", errorId: "definition-editor-concurrency-error" }]
+  ]);
   function definitionRow(definition) {
     const item = document.createElement("li");
     const button = document.createElement("button");
@@ -1262,6 +1299,7 @@ const BROWSER_SCRIPT = `(() => {
   function renderDefinition(body) {
     clearDefinitionErrors();
     const definition = body.inspection;
+    selectedDefinitionInspection = definition;
     selectedDefinitionId = definition.definitionId;
     selectedDefinitionRevision = definition.revision;
     const executableName = definition.command.executable.split("/").filter(Boolean).at(-1) || definition.command.executable;
@@ -1283,6 +1321,8 @@ const BROWSER_SCRIPT = `(() => {
     byId("definition-export-link").href = "definition-export?definitionId=" + encodeURIComponent(definition.definitionId) + "&revision=" + definition.revision;
     byId("definition-export-document").textContent = JSON.stringify(body.export.definition, null, 2);
     byId("definition-detail-evidence").textContent = JSON.stringify(body, null, 2);
+    const editButton = byId("definition-edit-current");
+    editButton.hidden = definition.revision !== definition.currentRevision || definition.status === "archived";
     renderReadiness(body.readiness);
     renderRevisionPage(body.revisions);
     renderReferences(body.references);
@@ -1322,6 +1362,201 @@ const BROWSER_SCRIPT = `(() => {
       detail.removeAttribute("aria-busy");
       detail.focus();
     }
+  }
+  function clearDefinitionFieldDiagnostics() {
+    for (const mapping of definitionFieldPaths.values()) {
+      const field = byId(mapping.fieldId);
+      field.removeAttribute("aria-invalid");
+      field.removeAttribute("aria-errormessage");
+      const message = byId(mapping.errorId);
+      message.hidden = true;
+      message.textContent = "";
+    }
+  }
+  function localDefinitionError(path, message) {
+    return {
+      diagnostic: {
+        code: "WEB_DEFINITION_APPLY_INTENT_INVALID",
+        message,
+        evidence: { path },
+        nextAction: "Correct the highlighted field and apply the Definition again."
+      }
+    };
+  }
+  function definitionDocumentFromForm() {
+    let argumentsValue;
+    let schemaValue;
+    try { argumentsValue = JSON.parse(byId("definition-editor-arguments").value); }
+    catch { throw localDefinitionError("/command/arguments", "Literal arguments must be one valid JSON array of strings."); }
+    try { schemaValue = JSON.parse(byId("definition-editor-schema").value); }
+    catch { throw localDefinitionError("/triggerInputSchema", "Trigger input schema must be valid JSON."); }
+    const identity = byId("definition-editor-id").value;
+    const base = byId("definition-editor-base").value;
+    const timeout = byId("definition-editor-timeout").value;
+    const concurrency = byId("definition-editor-concurrency").value;
+    return {
+      ...(identity === "" ? {} : { definitionId: identity }),
+      ...(base === "" ? {} : { baseRevision: Number(base) }),
+      command: {
+        executable: byId("definition-editor-executable").value,
+        arguments: argumentsValue,
+        workingDirectory: byId("definition-editor-working-directory").value
+      },
+      triggerInputSchema: schemaValue,
+      resourceLimits: {
+        triggerInputBytes: Number(byId("definition-editor-trigger-limit").value),
+        attemptOutputBytes: Number(byId("definition-editor-output-limit").value),
+        resultArtifactBytes: Number(byId("definition-editor-result-limit").value)
+      },
+      retryPolicy: { maxAttempts: Number(byId("definition-editor-max-attempts").value) },
+      ...(timeout === "" ? {} : { executionTimeoutMs: Number(timeout) }),
+      ...(concurrency === "" ? {} : { concurrencyKey: concurrency })
+    };
+  }
+  function diagnosticPaths(diagnostic) {
+    const findings = [
+      ...(diagnostic.readiness?.findings || []),
+      ...(diagnostic.protection?.findings || [])
+    ];
+    if (diagnostic.evidence?.path) findings.unshift(diagnostic);
+    return findings;
+  }
+  function renderDefinitionApplyDiagnostic(error, requestedCursor) {
+    clearDefinitionFieldDiagnostics();
+    const diagnostic = error.diagnostic || localDefinitionError("/", "Definition apply is unavailable.").diagnostic;
+    if (pendingDefinitionApply) {
+      pendingDefinitionApply.diagnosticPages.set(requestedCursor || "first", error);
+    }
+    const diagnosticPages = pendingDefinitionApply
+      ? [...pendingDefinitionApply.diagnosticPages.values()]
+      : [error];
+    const findingEntries = diagnosticPages.flatMap((page) => {
+      const sourceDiagnostic = page.diagnostic || localDefinitionError("/", "Definition apply is unavailable.").diagnostic;
+      return diagnosticPaths(sourceDiagnostic).map((finding) => ({ finding, sourceDiagnostic }));
+    });
+    const findings = findingEntries.map(({ finding }) => finding);
+    const fieldMessages = new Map();
+    for (const { finding, sourceDiagnostic } of findingEntries) {
+      const path = String(finding.evidence?.path || "");
+      const mappingEntry = [...definitionFieldPaths.entries()].find(([prefix]) => path === prefix || path.startsWith(prefix + "/")) ??
+        (sourceDiagnostic.protection?.findings.includes(finding)
+          ? ["/triggerInputSchema", definitionFieldPaths.get("/triggerInputSchema")]
+          : sourceDiagnostic.code === "DEFINITION_UPDATE_REJECTED"
+            ? ["/baseRevision", definitionFieldPaths.get("/baseRevision")]
+            : undefined);
+      const mapping = mappingEntry?.[1];
+      if (mapping) {
+        const field = byId(mapping.fieldId);
+        field.setAttribute("aria-invalid", "true");
+        field.setAttribute("aria-errormessage", mapping.errorId);
+        const messages = fieldMessages.get(mapping.errorId) || [];
+        messages.push((path || mappingEntry[0]) + ": " + finding.message + " " + finding.nextAction);
+        fieldMessages.set(mapping.errorId, messages);
+      }
+    }
+    for (const [errorId, messages] of fieldMessages) {
+      const message = byId(errorId);
+      message.hidden = false;
+      message.textContent = messages.join(" ");
+    }
+    byId("definition-apply-error").hidden = false;
+    byId("definition-apply-error").textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction;
+    byId("definition-apply-findings").replaceChildren(...findings.map(findingRow));
+    byId("definition-apply-evidence").textContent = JSON.stringify({ current: error, pages: diagnosticPages }, null, 2);
+    const cursor = diagnostic.protection?.nextCursor;
+    byId("definition-apply-next").hidden = !cursor;
+    byId("definition-apply-next").disabled = !cursor;
+    if (pendingDefinitionApply) pendingDefinitionApply.cursor = cursor;
+    const result = byId("definition-apply-result");
+    result.hidden = false;
+    result.dataset.tone = diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ? "warning" : "danger";
+    result.textContent = diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+      ? "Queue unavailable. Your complete input and interaction identity are preserved; retry when the daemon is reachable."
+      : "Definition was not changed. Correct the exact paths below or retry this preserved interaction.";
+    byId("definition-apply-submit").textContent = "Retry apply";
+  }
+  async function applyDefinition(cursor) {
+    const form = byId("definition-editor");
+    const submit = byId("definition-apply-submit");
+    let definition;
+    try { definition = definitionDocumentFromForm(); }
+    catch (error) { renderDefinitionApplyDiagnostic(error); return; }
+    const serialized = JSON.stringify(definition);
+    if (!pendingDefinitionApply || pendingDefinitionApply.serialized !== serialized) {
+      pendingDefinitionApply = { serialized, interactionId: crypto.randomUUID(), cursor: undefined, diagnosticPages: new Map() };
+    }
+    form.setAttribute("aria-busy", "true");
+    submit.disabled = true;
+    submit.textContent = "Applying…";
+    byId("definition-apply-result").hidden = true;
+    byId("definition-apply-error").hidden = true;
+    byId("definition-apply-next").hidden = true;
+    try {
+      const response = await fetch("definition-apply", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ interactionId: pendingDefinitionApply.interactionId, definition, ...(cursor ? { cursor } : {}) })
+      });
+      const body = await response.json();
+      if (!response.ok || body.ok !== true) throw body;
+      clearDefinitionFieldDiagnostics();
+      byId("definition-apply-findings").replaceChildren();
+      byId("definition-apply-evidence").textContent = JSON.stringify(body, null, 2);
+      byId("definition-editor-id").value = body.apply.definitionId;
+      byId("definition-editor-base").value = String(body.apply.revision);
+      const result = byId("definition-apply-result");
+      result.hidden = false;
+      result.dataset.tone = "success";
+      result.textContent = body.apply.created
+        ? "Created disabled Job Definition " + body.apply.definitionId + " at immutable revision " + body.apply.revision + "."
+        : body.apply.changed
+          ? "Created immutable revision " + body.apply.revision + " for " + body.apply.definitionId + "."
+          : "Already current at revision " + body.apply.revision + "; no duplicate revision was created.";
+      pendingDefinitionApply = undefined;
+      submit.textContent = "Apply Definition";
+      await loadDefinitions();
+      await loadDefinition(body.apply.definitionId, body.apply.revision);
+    } catch (error) {
+      renderDefinitionApplyDiagnostic(error, cursor);
+    } finally {
+      form.removeAttribute("aria-busy");
+      submit.disabled = false;
+    }
+  }
+  function fillDefinitionEditor(definition) {
+    byId("definition-editor").hidden = false;
+    byId("definition-editor-id").value = definition.definitionId;
+    byId("definition-editor-base").value = String(definition.currentRevision);
+    byId("definition-editor-executable").value = definition.command.executable;
+    byId("definition-editor-arguments").value = JSON.stringify(definition.command.arguments, null, 2);
+    byId("definition-editor-working-directory").value = definition.command.workingDirectory;
+    byId("definition-editor-schema").value = JSON.stringify(definition.triggerInputSchema, null, 2);
+    byId("definition-editor-trigger-limit").value = String(definition.resourceLimits.triggerInputBytes);
+    byId("definition-editor-output-limit").value = String(definition.resourceLimits.attemptOutputBytes);
+    byId("definition-editor-result-limit").value = String(definition.resourceLimits.resultArtifactBytes);
+    byId("definition-editor-max-attempts").value = String(definition.retryPolicy.maxAttempts);
+    byId("definition-editor-timeout").value = definition.executionTimeoutMs === null ? "" : String(definition.executionTimeoutMs);
+    byId("definition-editor-concurrency").value = definition.concurrencyKey === null ? "" : definition.concurrencyKey;
+    pendingDefinitionApply = undefined;
+    clearDefinitionFieldDiagnostics();
+    byId("definition-apply-result").hidden = true;
+    byId("definition-apply-error").hidden = true;
+    byId("definition-apply-findings").replaceChildren();
+    byId("definition-editor").scrollIntoView({ block: "start" });
+    byId("definition-editor-executable").focus();
+  }
+  function startDefinitionCreation() {
+    byId("definition-editor").hidden = false;
+    byId("definition-editor").reset();
+    byId("definition-editor-arguments").value = "[]";
+    byId("definition-editor-schema").value = "true";
+    pendingDefinitionApply = undefined;
+    clearDefinitionFieldDiagnostics();
+    byId("definition-apply-result").hidden = true;
+    byId("definition-apply-error").hidden = true;
+    byId("definition-apply-findings").replaceChildren();
+    byId("definition-editor").scrollIntoView({ block: "start" });
+    byId("definition-editor-executable").focus();
   }
   async function loadDefinitions(cursor) {
     const requestSequence = ++definitionListRequestSequence;
@@ -1469,6 +1704,17 @@ const BROWSER_SCRIPT = `(() => {
     byId("definition-readiness-next").addEventListener("click", () => void loadMoreDefinitionReadiness());
     byId("definition-references-next").addEventListener("click", () => void loadMoreDefinitionReferences());
     byId("definition-revisions-next").addEventListener("click", () => void loadMoreDefinitionRevisions());
+    byId("definition-create").addEventListener("click", startDefinitionCreation);
+    byId("definition-edit-current").addEventListener("click", () => {
+      if (selectedDefinitionInspection) fillDefinitionEditor(selectedDefinitionInspection);
+    });
+    byId("definition-editor").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void applyDefinition();
+    });
+    byId("definition-apply-next").addEventListener("click", () => {
+      if (pendingDefinitionApply?.cursor) void applyDefinition(pendingDefinitionApply.cursor);
+    });
     void loadDefinitions();
   }
 })();
@@ -1558,6 +1804,50 @@ class RecoveryInteractions {
       });
     }
     this.#intents.set(intent.interactionId, intent);
+  }
+}
+
+interface DefinitionApplyInteraction {
+  readonly documentHash: string;
+  result?: DefinitionApplyResult;
+  pending?: Promise<DefinitionApplyResult>;
+}
+
+class DefinitionApplyInteractions {
+  readonly #interactions = new Map<string, DefinitionApplyInteraction>();
+
+  bind(
+    interactionId: string,
+    document: DefinitionApplyDocument,
+  ): DefinitionApplyInteraction {
+    const documentHash = canonicalJson(document);
+    const existing = this.#interactions.get(interactionId);
+    if (existing !== undefined) {
+      if (existing.documentHash !== documentHash) {
+        throw new QueueDiagnosticError({
+          code: "WEB_DEFINITION_APPLY_INTENT_CONFLICT",
+          message:
+            "Definition apply interaction identity is already bound to different content.",
+          evidence: { interactionId },
+          nextAction:
+            "Retry the original unchanged Definition apply, or deliberately submit changed content with a new browser interaction identity.",
+        });
+      }
+      return existing;
+    }
+    if (this.#interactions.size >= MAX_DEFINITION_APPLY_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_DEFINITION_APPLY_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Definition apply interaction.",
+        evidence: { maximum: MAX_DEFINITION_APPLY_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another Definition apply.",
+      });
+    }
+    const interaction = { documentHash };
+    this.#interactions.set(interactionId, interaction);
+    return interaction;
   }
 }
 
@@ -2231,15 +2521,47 @@ function pageDocument(
         <header class="page-heading">
           <p class="eyebrow">Advanced</p>
           <h1 id="definitions-heading">Job Definitions</h1>
-          <p>Find and assess a reusable execution contract without changing its lifecycle or durable revisions.</p>
+          <p>Create or revise a reusable fixed execution contract, then assess its immutable Queue evidence without changing lifecycle.</p>
           <p class="freshness">Observed <time id="definitions-observed-at">No observation available</time></p>
         </header>
         <section class="status-panel" data-state="current" aria-labelledby="definition-library-purpose">
-          <p class="status-label">Read only</p>
-          <h2 id="definition-library-purpose">Assess what can run safely</h2>
-          <p class="summary">Discovery stays bounded and Queue-owned. Select one stable identity to inspect its fixed command, current administrative status, host readiness, and immutable history.</p>
-          <p class="next-action"><strong>Next:</strong> Select a stored Job Definition, or inspect an archived identity directly.</p>
+          <p class="status-label">Advanced workbench</p>
+          <h2 id="definition-library-purpose">Define exactly what may run</h2>
+          <p class="summary">Compose one structured executable contract. Applying stores configuration only: creation is disabled, identical content converges, and accepted changes become immutable revisions.</p>
+          <p class="next-action"><strong>Next:</strong> Start a new Definition, or select a current Definition and load it into the editor.</p>
+          <p><button id="definition-create" class="button" type="button">Create a Job Definition</button></p>
         </section>
+        <form id="definition-editor" class="panel definition-editor" aria-labelledby="definition-editor-heading" novalidate hidden>
+          <header class="detail-heading"><div><p class="eyebrow">Definition editor</p><h2 id="definition-editor-heading">Fixed execution contract</h2><p>Every supported apply field is explicit. This form never evaluates shell text, adds environment variables, or fetches external schemas.</p></div></header>
+          <fieldset class="editor-section"><legend>Immutable revision target</legend><div class="editor-fields">
+            <div class="field"><label for="definition-editor-id">Stable Definition identity <span aria-hidden="true">(optional for creation)</span></label><input id="definition-editor-id" autocomplete="off" aria-describedby="definition-editor-id-help"><p id="definition-editor-id-help" class="field-help">Leave both identity fields empty to create one disabled identity. Existing Definitions require the complete identity.</p><p id="definition-editor-id-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-base">Base revision <span aria-hidden="true">(required for revision)</span></label><input id="definition-editor-base" type="number" min="1" step="1" inputmode="numeric" aria-describedby="definition-editor-base-help"><p id="definition-editor-base-help" class="field-help">Use the current immutable revision. A stale different update is rejected without automatic rebase.</p><p id="definition-editor-base-error" class="field-help" data-tone="danger" hidden></p></div>
+          </div></fieldset>
+          <fieldset class="editor-section"><legend>Executable purpose</legend><div class="editor-fields">
+            <div class="field field--wide"><label for="definition-editor-executable">Executable</label><input id="definition-editor-executable" autocomplete="off" spellcheck="false" placeholder="/usr/bin/example or @tools/bin/example" aria-describedby="definition-editor-executable-help"><p id="definition-editor-executable-help" class="field-help">One executable path or Path-root reference—not shell command text.</p><p id="definition-editor-executable-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field field--wide"><label for="definition-editor-arguments">Literal argument vector</label><textarea id="definition-editor-arguments" spellcheck="false" aria-describedby="definition-editor-arguments-help">[]</textarea><p id="definition-editor-arguments-help" class="field-help">JSON array syntax, for example <code>["--mode", "batch"]</code>. Each item is passed literally.</p><p id="definition-editor-arguments-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field field--wide"><label for="definition-editor-working-directory">Working directory</label><input id="definition-editor-working-directory" autocomplete="off" spellcheck="false" placeholder="/srv/example or @work/example" aria-describedby="definition-editor-working-directory-help"><p id="definition-editor-working-directory-help" class="field-help">A direct path or Path-root reference. It is a portability alias, not containment.</p><p id="definition-editor-working-directory-error" class="field-help" data-tone="danger" hidden></p></div>
+          </div></fieldset>
+          <fieldset class="editor-section"><legend>Trigger input contract</legend><div class="editor-fields">
+            <div class="field field--wide"><label for="definition-editor-schema">Self-contained Trigger input schema</label><textarea id="definition-editor-schema" spellcheck="false" aria-describedby="definition-editor-schema-help">true</textarea><p id="definition-editor-schema-help" class="field-help">JSON Schema Draft 2020-12. Only internal references beginning with <code>#</code> are supported; input is never coerced or defaulted.</p><p id="definition-editor-schema-error" class="field-help" data-tone="danger" hidden></p></div>
+          </div></fieldset>
+          <fieldset class="editor-section"><legend>Resource limits</legend><div class="editor-fields">
+            <div class="field"><label for="definition-editor-trigger-limit">Trigger input bytes</label><input id="definition-editor-trigger-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Must not exceed the loaded Host ceiling.</p><p id="definition-editor-trigger-limit-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-output-limit">Combined Attempt Output bytes</label><input id="definition-editor-output-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Combined stdout and stderr ceiling per Attempt.</p><p id="definition-editor-output-limit-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-result-limit">Result artifact bytes</label><input id="definition-editor-result-limit" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Maximum optional opaque Result artifact size.</p><p id="definition-editor-result-limit-error" class="field-help" data-tone="danger" hidden></p></div>
+          </div></fieldset>
+          <fieldset class="editor-section"><legend>Retry and execution controls</legend><div class="editor-fields">
+            <div class="field"><label for="definition-editor-max-attempts">Maximum automatic Attempts</label><input id="definition-editor-max-attempts" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Use <code>1</code> to disable automatic Retry.</p><p id="definition-editor-max-attempts-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field"><label for="definition-editor-timeout">Execution timeout milliseconds <span aria-hidden="true">(optional)</span></label><input id="definition-editor-timeout" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">Leave empty for no Execution timeout.</p><p id="definition-editor-timeout-error" class="field-help" data-tone="danger" hidden></p></div>
+            <div class="field field--wide"><label for="definition-editor-concurrency">Literal Concurrency key <span aria-hidden="true">(optional)</span></label><input id="definition-editor-concurrency" autocomplete="off" aria-describedby="definition-editor-concurrency-help"><p id="definition-editor-concurrency-help" class="field-help">One fixed resource identity. Leave empty for no Concurrency key.</p><p id="definition-editor-concurrency-error" class="field-help" data-tone="danger" hidden></p></div>
+          </div></fieldset>
+          <p><strong>Apply never executes work or changes Definition lifecycle.</strong> A host-unready new or disabled revision may be staged, except above-ceiling limits. Enabled updates must remain ready and compatible with every enabled Schedule before mutation.</p>
+          <div class="actions"><button id="definition-apply-submit" class="button" type="submit">Apply Definition</button><button id="definition-apply-next" class="button button--quiet" type="button" hidden>Next compatibility blockers</button></div>
+          <p id="definition-apply-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <p id="definition-apply-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <ul id="definition-apply-findings" class="finding-list editor-diagnostics" aria-label="Definition apply diagnostics"></ul>
+          <details class="evidence"><summary>Interaction, immutable revision, and exact diagnostic evidence</summary><div class="evidence__body"><p>The complete browser interaction identity, stable Definition identity, revision, timestamps, diagnostic codes, bounded findings, exact paths, and continuation remain escaped and copyable.</p><pre id="definition-apply-evidence" class="technical-evidence" tabindex="0">No Definition apply interaction yet.</pre></div></details>
+        </form>
         <form id="definition-direct" class="panel jobs-toolbar">
           <div class="field"><label for="definition-direct-id">Inspect a stable identity directly</label><input id="definition-direct-id" autocomplete="off" placeholder="Complete Definition identity" aria-describedby="definition-direct-help"></div>
           <p id="definition-direct-help" class="metric-detail">Direct inspection includes archived Job Definitions omitted from normal discovery.</p>
@@ -2255,6 +2577,7 @@ function pageDocument(
         <article id="definition-detail" class="panel definition-detail" tabindex="-1" hidden aria-labelledby="definition-detail-title">
           <header class="detail-heading"><div><p class="eyebrow">Selected execution contract</p><h2 id="definition-detail-title">Select a Job Definition</h2><p id="definition-detail-status"></p></div><p class="freshness">Observed <time id="definition-detail-observed-at">No observation available</time></p></header>
           <p class="next-action"><strong>Next:</strong> <span id="definition-detail-action">Select one stable identity.</span></p>
+          <p><button id="definition-edit-current" class="button" type="button" hidden>Revise this current contract</button></p>
           <p id="definition-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
           <div id="definition-detail-content" hidden>
           <div class="definition-summary"><p>Definition identity <code id="definition-identity" class="copyable"></code></p><p>Exact selected revision <code id="definition-revision-identity" class="copyable"></code></p></div>
@@ -3104,6 +3427,168 @@ async function handleRecoveryIntent(
   }
 }
 
+interface DefinitionApplyIntent {
+  readonly interactionId: string;
+  readonly definition: DefinitionApplyDocument;
+  readonly cursor?: string;
+}
+
+async function readDefinitionApplyIntent(
+  request: IncomingMessage,
+): Promise<DefinitionApplyIntent> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > PROTOCOL_FRAME_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_DEFINITION_APPLY_INTENT_INVALID",
+        message: "Definition apply intent exceeds the browser request limit.",
+        evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
+        nextAction:
+          "Shorten the self-contained Definition apply fields to fit one bounded request.",
+      });
+    }
+    chunks.push(bytes);
+  }
+
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_APPLY_INTENT_INVALID",
+      message: "Definition apply intent is not valid JSON.",
+      evidence: { path: "/" },
+      nextAction: "Submit one ordinary Definition editor interaction.",
+    });
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_APPLY_INTENT_INVALID",
+      message: "Definition apply intent must be one structured object.",
+      evidence: { path: "/" },
+      nextAction: "Submit one ordinary Definition editor interaction.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  const permitted = new Set(["cursor", "definition", "interactionId"]);
+  if (
+    fields.some((field) => !permitted.has(field)) ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    !Object.hasOwn(record, "definition") ||
+    (record.cursor !== undefined &&
+      (typeof record.cursor !== "string" || record.cursor.length === 0))
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_APPLY_INTENT_INVALID",
+      message: "Definition apply intent has an invalid or unknown field.",
+      evidence: { path: "/", fields: fields.join(",") },
+      nextAction:
+        "Submit only one interaction identity, the complete Definition fields, and an optional Queue-issued continuation.",
+    });
+  }
+  const definition = parseDefinitionApplyPayload(record.definition);
+  return {
+    interactionId: record.interactionId,
+    definition,
+    ...(record.cursor === undefined ? {} : { cursor: record.cursor as string }),
+  };
+}
+
+async function handleDefinitionApplyIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: DefinitionApplyInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: DefinitionApplyIntent;
+  let interaction: DefinitionApplyInteraction;
+  try {
+    intent = await readDefinitionApplyIntent(request);
+    interaction = interactions.bind(intent.interactionId, intent.definition);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    let apply: DefinitionApplyResult;
+    if (intent.definition.definitionId === undefined) {
+      if (interaction.result !== undefined) {
+        apply = interaction.result;
+      } else {
+        interaction.pending ??= requestQueueDefinitionApply(
+          env,
+          intent.definition,
+          DEFINITION_APPLY_DIAGNOSTIC_LIMIT,
+          intent.cursor,
+        );
+        try {
+          apply = await interaction.pending;
+          interaction.result = apply;
+        } finally {
+          delete interaction.pending;
+        }
+      }
+    } else {
+      apply = await requestQueueDefinitionApply(
+        env,
+        intent.definition,
+        DEFINITION_APPLY_DIAGNOSTIC_LIMIT,
+        intent.cursor,
+      );
+    }
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        apply,
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+        ? 503
+        : diagnostic.code === "DEFINITION_NOT_FOUND"
+          ? 404
+          : diagnostic.code === "DEFINITION_APPLY_INVALID"
+            ? 400
+            : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        diagnostic,
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
 function createRequestHandler(
   expectedHost: string,
   origin: string,
@@ -3111,6 +3596,7 @@ function createRequestHandler(
   authority: WebAuthority,
   interactions: CancellationInteractions,
   recoveryInteractions: RecoveryInteractions,
+  definitionApplyInteractions: DefinitionApplyInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -3128,6 +3614,7 @@ function createRequestHandler(
   const definitionRevisionsDataPath = `${basePath}/definition-revisions-data`;
   const definitionReferencesDataPath = `${basePath}/definition-references-data`;
   const definitionExportPath = `${basePath}/definition-export`;
+  const definitionApplyPath = `${basePath}/definition-apply`;
   const jobDataPath = `${basePath}/job-data`;
   const outputEventsPath = `${basePath}/output-events`;
   const jobCancelPath = `${basePath}/job-cancel`;
@@ -3217,6 +3704,27 @@ function createRequestHandler(
         origin,
         env,
         recoveryInteractions,
+      );
+      return;
+    }
+    if (target.pathname === definitionApplyPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleDefinitionApplyIntent(
+        request,
+        response,
+        origin,
+        env,
+        definitionApplyInteractions,
       );
       return;
     }
@@ -3539,6 +4047,7 @@ export async function runLocalWebConsole(
   const observer = new DashboardObserver(options.env);
   const interactions = new CancellationInteractions();
   const recoveryInteractions = new RecoveryInteractions();
+  const definitionApplyInteractions = new DefinitionApplyInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -3557,6 +4066,7 @@ export async function runLocalWebConsole(
       authority,
       interactions,
       recoveryInteractions,
+      definitionApplyInteractions,
       observer,
       options.env,
     );

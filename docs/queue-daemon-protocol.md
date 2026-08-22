@@ -240,16 +240,41 @@ reference evidence by attempting a mutation or predicts later host drift.
 Export downloads only the selected revision's portable Definition apply payload,
 without local Definition identity, base revision, SQLite, files, paths discovered
 outside the document, or runtime evidence. The page also previews that raw
-portable document as untrusted text. It provides no Definition apply, enable,
-disable, archive, restore, or other lifecycle intent and creates no second live
-configuration source.
+portable document as untrusted text.
+
+The same Advanced destination provides one sectioned Definition editor over
+production `definition apply`. Its closed browser intent contains one interaction
+identity, the complete validated ordinary apply document, and only an optional
+Queue-issued protection cursor. Every supported command, literal argument,
+working-directory, self-contained Trigger schema, resource-limit, Retry,
+optional timeout, optional Concurrency-key, stable-identity, and base-revision
+field is explicit; there is no shell text, custom environment, external schema,
+or hidden Definition default. A new document returns one disabled stable identity
+at revision 1. Identified identical content converges, a current-base difference
+appends one immutable revision, and a stale difference fails without mutation or
+automatic rebase.
+
+The gateway binds the interaction identity to the complete canonical document
+before Queue contact. It retains a successful creation result for ambiguous HTTP
+replay, while identified replay retains the same document and uses ordinary
+Queue convergence. Reusing an interaction for changed content fails as
+`WEB_DEFINITION_APPLY_INTENT_CONFLICT`; a deliberate change receives a new
+identity. Enabled readiness and enabled-Schedule compatibility remain Queue-owned
+pre-mutation checks. Their bounded `readiness` or `protection` pages, exact paths,
+codes, evidence, repair actions, and continuation stay visible beside the
+relevant fields and under raw progressive evidence. Protection continuation
+replays the same document, interaction, limit, and Queue cursor. Local validation,
+readiness, compatibility, stale-base, and daemon failures preserve every form
+value. Successful apply refreshes canonical inspection and immutable history.
+The editor provides no enable, disable, archive, restore, or other lifecycle
+intent and creates no second live configuration source.
 
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Run, standalone Output, Startup-action, Definition apply,
-or Definition lifecycle route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule,
+Run, standalone Output, Startup-action, or Definition lifecycle route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser

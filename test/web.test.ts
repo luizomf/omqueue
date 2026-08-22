@@ -24,6 +24,7 @@ import {
   requestQueueDefinitionApply,
   requestQueueDefinitionArchive,
   requestQueueDefinitionEnable,
+  requestQueueDefinitionInspect,
   requestQueueDefinitionScheduleReferences,
   requestQueueEventCatchUp,
   requestQueueJobInspect,
@@ -93,6 +94,7 @@ interface PausedHttpStream {
 
 class BrowserTestElement {
   readonly dataset: Record<string, string> = {};
+  readonly attributes = new Map<string, string>();
   readonly children: BrowserTestElement[] = [];
   hidden = false;
   disabled = false;
@@ -106,8 +108,12 @@ class BrowserTestElement {
   className = "";
   type = "";
 
-  setAttribute(): void {}
-  removeAttribute(): void {}
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+  }
   replaceChildren(...children: BrowserTestElement[]): void {
     this.children.splice(0, this.children.length, ...children);
   }
@@ -116,6 +122,8 @@ class BrowserTestElement {
   }
   addEventListener(): void {}
   focus(): void {}
+  reset(): void {}
+  scrollIntoView(): void {}
   showModal(): void {
     this.modalOpen = true;
   }
@@ -202,6 +210,10 @@ interface DefinitionBrowserTestApi {
   loadMoreReadiness(): Promise<void>;
   loadMoreReferences(): Promise<void>;
   loadMoreRevisions(): Promise<void>;
+  applyDefinition(cursor?: string): Promise<void>;
+  fillDefinitionEditor(definition: unknown): void;
+  pendingApply():
+    { readonly interactionId: string; readonly cursor?: string } | undefined;
 }
 
 function definitionBrowserFixture(scriptBody: string): {
@@ -219,7 +231,10 @@ function definitionBrowserFixture(scriptBody: string): {
     loadDefinition,
     loadMoreReadiness: loadMoreDefinitionReadiness,
     loadMoreReferences: loadMoreDefinitionReferences,
-    loadMoreRevisions: loadMoreDefinitionRevisions
+    loadMoreRevisions: loadMoreDefinitionRevisions,
+    applyDefinition,
+    fillDefinitionEditor,
+    pendingApply() { return pendingDefinitionApply; }
   };
   return;
 ${marker}`,
@@ -237,6 +252,11 @@ ${marker}`,
   ): Promise<Readonly<Record<string, unknown>>> => {
     throw new Error(`Unexpected browser fetch: ${path}`);
   };
+  const interactionIds = [
+    "d8f783af-2f3c-4ddf-975c-8d18402ea377",
+    "e9f783af-2f3c-4ddf-975c-8d18402ea388",
+    "f9f783af-2f3c-4ddf-975c-8d18402ea399",
+  ];
   const context: Record<string, unknown> = {
     document: {
       getElementById: (id: string) => element(id),
@@ -244,10 +264,20 @@ ${marker}`,
       querySelectorAll: () => [],
     },
     location: { pathname: "/console/definitions" },
-    fetch: async (path: string) => ({
-      ok: true,
-      json: async () => fetchHandler(path),
-    }),
+    crypto: {
+      randomUUID: () => {
+        const identity = interactionIds.shift();
+        assert.ok(identity !== undefined);
+        return identity;
+      },
+    },
+    fetch: async (path: string) => {
+      const body = await fetchHandler(path);
+      return {
+        ok: body.ok !== false,
+        json: async () => body,
+      };
+    },
     URLSearchParams,
   };
   new Script(instrumented).runInNewContext(context);
@@ -944,7 +974,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /\.output-pane__content[^}]*overflow: auto/su);
   assert.match(
     stylesheet.body,
-    /\.output-panes, \.recovery-choices, \.definition-contract \{ grid-template-columns: 1fr/u,
+    /\.output-panes, \.recovery-choices, \.definition-contract, \.editor-fields \{ grid-template-columns: 1fr/u,
   );
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
@@ -1255,6 +1285,126 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.equal(
     definitionBrowser.elements.get("definition-detail-error")?.hidden,
     false,
+  );
+
+  const editorDefinition = definitionBody(
+    "definition-editor",
+    3,
+    "EDITOR_FINDING",
+  ).inspection as object;
+  definitionBrowser.api.fillDefinitionEditor(editorDefinition);
+  definitionBrowser.setFetch(async () => ({
+    ok: false,
+    interactionId: "d8f783af-2f3c-4ddf-975c-8d18402ea377",
+    diagnostic: {
+      code: "DEFINITION_NOT_READY",
+      message: "Candidate is not ready.",
+      evidence: {},
+      nextAction: "Correct every path.",
+      readiness: {
+        findings: [
+          {
+            code: "DEFINITION_EXECUTABLE_MISSING",
+            severity: "error",
+            message: "Executable is missing.",
+            evidence: { path: "/command/executable" },
+            nextAction: "Install it.",
+          },
+        ],
+      },
+    },
+  }));
+  await definitionBrowser.api.applyDefinition();
+  const preservedInteraction =
+    definitionBrowser.api.pendingApply()?.interactionId;
+  assert.equal(preservedInteraction, "d8f783af-2f3c-4ddf-975c-8d18402ea377");
+  assert.equal(
+    definitionBrowser.elements.get("definition-editor-executable")?.value,
+    "/tmp/definition-editor",
+  );
+  assert.equal(
+    definitionBrowser.elements
+      .get("definition-editor-executable")
+      ?.attributes.get("aria-invalid"),
+    "true",
+  );
+  assert.equal(
+    definitionBrowser.elements
+      .get("definition-editor-executable")
+      ?.attributes.get("aria-errormessage"),
+    "definition-editor-executable-error",
+  );
+  assert.match(
+    definitionBrowser.elements.get("definition-editor-executable-error")
+      ?.textContent ?? "",
+    /\/command\/executable.*Executable is missing/u,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-apply-result")?.hidden,
+    false,
+  );
+  await definitionBrowser.api.applyDefinition();
+  assert.equal(
+    definitionBrowser.api.pendingApply()?.interactionId,
+    preservedInteraction,
+  );
+  const executableField = definitionBrowser.elements.get(
+    "definition-editor-executable",
+  );
+  assert.ok(executableField !== undefined);
+  executableField.value = "/tmp/deliberately-changed";
+  await definitionBrowser.api.applyDefinition();
+  assert.equal(
+    definitionBrowser.api.pendingApply()?.interactionId,
+    "e9f783af-2f3c-4ddf-975c-8d18402ea388",
+  );
+
+  definitionBrowser.api.fillDefinitionEditor(editorDefinition);
+  let compatibilityPage = 0;
+  definitionBrowser.setFetch(async () => {
+    compatibilityPage += 1;
+    const first = compatibilityPage === 1;
+    return {
+      ok: false,
+      diagnostic: {
+        code: "SCHEDULE_INPUT_INCOMPATIBLE",
+        message: "Enabled Schedules are incompatible.",
+        evidence: {},
+        nextAction: "Correct every Trigger input path.",
+        protection: {
+          findings: [
+            {
+              code: first ? "FIRST_BLOCKER" : "SECOND_BLOCKER",
+              severity: "error",
+              message: first
+                ? "Recipient is required."
+                : "Subject is required.",
+              evidence: { path: first ? "/recipient" : "/subject" },
+              nextAction: "Revise the Trigger schema.",
+            },
+          ],
+          hasMore: first,
+          ...(first ? { nextCursor: "compatibility-page-2" } : {}),
+        },
+      },
+    };
+  });
+  await definitionBrowser.api.applyDefinition();
+  await definitionBrowser.api.applyDefinition("compatibility-page-2");
+  assert.equal(
+    definitionBrowser.elements.get("definition-apply-findings")?.children
+      .length,
+    2,
+  );
+  assert.match(
+    definitionBrowser.elements.get("definition-apply-evidence")?.textContent ??
+      "",
+    /FIRST_BLOCKER[\s\S]*SECOND_BLOCKER/u,
+  );
+  assert.match(
+    definitionBrowser.elements.get("definition-editor-schema-error")
+      ?.textContent ?? "",
+    /\/recipient[\s\S]*\/subject/u,
   );
 
   stream = await openDashboardStream(pageUrl, cookie);
@@ -3458,10 +3608,8 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   assert.match(page.body, /Advanced/u);
   assert.match(page.body, /Job Definitions/u);
   assert.match(page.body, /Inspect a stable identity directly/u);
-  assert.doesNotMatch(
-    page.body,
-    /definition apply|archive Definition|enable Definition/iu,
-  );
+  assert.match(page.body, /Definition editor|Apply Definition/u);
+  assert.doesNotMatch(page.body, /archive Definition|enable Definition/iu);
 
   const list = await httpRequest(
     new URL("definitions-data?limit=25", authorized.pageUrl),
@@ -3735,6 +3883,314 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 });
 
+test("Advanced Definition editor preserves apply convergence, immutable conflicts, readiness, compatibility, and browser interaction identity", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let daemonRunning = true;
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    if (daemonRunning) await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const applyUrl = new URL("definition-apply", authorized.pageUrl);
+  const apply = async (
+    interactionId: string,
+    definition: Readonly<Record<string, unknown>>,
+    cursor?: string,
+  ): Promise<HttpResult> =>
+    await httpRequest(applyUrl, {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({
+        interactionId,
+        definition,
+        ...(cursor === undefined ? {} : { cursor }),
+      }),
+    });
+  const completeDocument = {
+    command: {
+      executable: process.execPath,
+      arguments: ["-e", "process.exit(0)"],
+      workingDirectory: tmpdir(),
+    },
+    triggerInputSchema: true,
+    resourceLimits: {
+      triggerInputBytes: 1024,
+      attemptOutputBytes: 2048,
+      resultArtifactBytes: 4096,
+    },
+    retryPolicy: { maxAttempts: 1 },
+    executionTimeoutMs: 60_000,
+    concurrencyKey: "editor-resource",
+  } as const;
+
+  const page = await httpRequest(new URL("definitions", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /Advanced workbench/u);
+  assert.match(page.body, /Literal argument vector/u);
+  assert.match(page.body, /Self-contained Trigger input schema/u);
+  assert.match(page.body, /Trigger input bytes/u);
+  assert.match(page.body, /Maximum automatic Attempts/u);
+  assert.match(
+    page.body,
+    /visible|current immutable revision|stale different/u,
+  );
+  assert.match(page.body, /role="alert"/u);
+  assert.match(page.body, /aria-describedby/u);
+  assert.doesNotMatch(page.body, /<label[^>]*>\s*Shell|name="environment"/iu);
+
+  const concurrentInteraction = "10101010-1010-4010-8010-101010101010";
+  const [concurrentFirst, concurrentSecond] = await Promise.all([
+    apply(concurrentInteraction, completeDocument),
+    apply(concurrentInteraction, completeDocument),
+  ]);
+  assert.equal(concurrentFirst.statusCode, 200, concurrentFirst.body);
+  assert.equal(concurrentSecond.statusCode, 200, concurrentSecond.body);
+  assert.equal(
+    (
+      JSON.parse(concurrentFirst.body) as {
+        apply: { definitionId: string };
+      }
+    ).apply.definitionId,
+    (
+      JSON.parse(concurrentSecond.body) as {
+        apply: { definitionId: string };
+      }
+    ).apply.definitionId,
+  );
+
+  const createInteraction = "11111111-1111-4111-8111-111111111111";
+  const createdResponse = await apply(createInteraction, completeDocument);
+  assert.equal(createdResponse.statusCode, 200, createdResponse.body);
+  const createdBody = JSON.parse(createdResponse.body) as {
+    readonly apply: {
+      readonly definitionId: string;
+      readonly revision: number;
+      readonly status: string;
+      readonly created: boolean;
+      readonly changed: boolean;
+    };
+  };
+  assert.equal(createdBody.apply.status, "disabled");
+  assert.equal(createdBody.apply.revision, 1);
+  assert.equal(createdBody.apply.created, true);
+  assert.equal(createdBody.apply.changed, true);
+
+  const replayedCreation = await apply(createInteraction, completeDocument);
+  assert.equal(replayedCreation.statusCode, 200, replayedCreation.body);
+  assert.deepEqual(
+    (JSON.parse(replayedCreation.body) as { apply: unknown }).apply,
+    createdBody.apply,
+  );
+
+  const identityDocument = {
+    definitionId: createdBody.apply.definitionId,
+    baseRevision: 1,
+    ...completeDocument,
+  };
+  const converged = await apply(
+    "22222222-2222-4222-8222-222222222222",
+    identityDocument,
+  );
+  assert.equal(converged.statusCode, 200, converged.body);
+  assert.equal(
+    (JSON.parse(converged.body) as { apply: { changed: boolean } }).apply
+      .changed,
+    false,
+  );
+
+  const revisedDocument = {
+    ...identityDocument,
+    command: { ...completeDocument.command, arguments: ["--revision-two"] },
+  };
+  const revised = await apply(
+    "33333333-3333-4333-8333-333333333333",
+    revisedDocument,
+  );
+  assert.equal(revised.statusCode, 200, revised.body);
+  assert.equal(
+    (JSON.parse(revised.body) as { apply: { revision: number } }).apply
+      .revision,
+    2,
+  );
+
+  const stale = await apply("44444444-4444-4444-8444-444444444444", {
+    ...identityDocument,
+    command: { ...completeDocument.command, arguments: ["--stale"] },
+  });
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.match(stale.body, /DEFINITION_UPDATE_REJECTED/u);
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        createdBody.apply.definitionId,
+      )
+    ).revision,
+    2,
+  );
+
+  const staged = await apply("55555555-5555-4555-8555-555555555555", {
+    ...revisedDocument,
+    baseRevision: 2,
+    command: {
+      ...completeDocument.command,
+      executable: "/missing/staged-editor-executable",
+    },
+  });
+  assert.equal(staged.statusCode, 200, staged.body);
+  assert.equal(
+    (JSON.parse(staged.body) as { apply: { revision: number } }).apply.revision,
+    3,
+  );
+
+  const aboveCeiling = await apply("66666666-6666-4666-8666-666666666666", {
+    ...completeDocument,
+    resourceLimits: {
+      ...completeDocument.resourceLimits,
+      triggerInputBytes:
+        DEFAULT_HOST_CONFIGURATION.resources.triggerInputBytes + 1,
+    },
+  });
+  assert.equal(aboveCeiling.statusCode, 409, aboveCeiling.body);
+  assert.match(aboveCeiling.body, /DEFINITION_LIMIT_EXCEEDS_HOST/u);
+  assert.match(aboveCeiling.body, /\/resourceLimits\/triggerInputBytes/u);
+
+  const protectedCreation = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      ...completeDocument,
+      concurrencyKey: "protected-editor-resource",
+    }),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    protectedCreation.definitionId,
+  );
+  const enabledUnready = await apply("77777777-7777-4777-8777-777777777777", {
+    definitionId: protectedCreation.definitionId,
+    baseRevision: 1,
+    ...completeDocument,
+    command: {
+      ...completeDocument.command,
+      executable: "/missing/enabled-editor-executable",
+    },
+    concurrencyKey: "protected-editor-resource",
+  });
+  assert.equal(enabledUnready.statusCode, 409, enabledUnready.body);
+  assert.match(enabledUnready.body, /DEFINITION_NOT_READY/u);
+  assert.match(enabledUnready.body, /\/command\/executable/u);
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        protectedCreation.definitionId,
+      )
+    ).revision,
+    1,
+  );
+
+  for (let index = 0; index < 26; index += 1) {
+    const schedule = await requestQueueScheduleApply(installation.env, {
+      definitionId: protectedCreation.definitionId,
+      triggerInput: {},
+      timeZone: "UTC",
+      cron: `${index % 60} 3 * * *`,
+      latePolicy: "skip",
+    });
+    await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  }
+  const incompatibleDocument = {
+    definitionId: protectedCreation.definitionId,
+    baseRevision: 1,
+    ...completeDocument,
+    triggerInputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      required: ["subject"],
+      properties: { subject: { type: "string" } },
+    },
+    concurrencyKey: "protected-editor-resource",
+  };
+  const compatibilityInteraction = "88888888-8888-4888-8888-888888888888";
+  const firstBlockers = await apply(
+    compatibilityInteraction,
+    incompatibleDocument,
+  );
+  assert.equal(firstBlockers.statusCode, 409, firstBlockers.body);
+  const firstDiagnostic = (
+    JSON.parse(firstBlockers.body) as {
+      diagnostic: {
+        code: string;
+        protection: {
+          findings: readonly unknown[];
+          hasMore: boolean;
+          nextCursor?: string;
+        };
+      };
+    }
+  ).diagnostic;
+  assert.equal(firstDiagnostic.code, "SCHEDULE_INPUT_INCOMPATIBLE");
+  assert.equal(firstDiagnostic.protection.findings.length, 25);
+  assert.equal(firstDiagnostic.protection.hasMore, true);
+  assert.ok(firstDiagnostic.protection.nextCursor !== undefined);
+  const finalBlockers = await apply(
+    compatibilityInteraction,
+    incompatibleDocument,
+    firstDiagnostic.protection.nextCursor,
+  );
+  assert.equal(finalBlockers.statusCode, 409, finalBlockers.body);
+  const finalProtection = (
+    JSON.parse(finalBlockers.body) as {
+      diagnostic: {
+        protection: {
+          findings: readonly unknown[];
+          hasMore: boolean;
+          nextCursor?: string;
+        };
+      };
+    }
+  ).diagnostic.protection;
+  assert.equal(finalProtection.findings.length, 1);
+  assert.equal(finalProtection.hasMore, false);
+  assert.equal(finalProtection.nextCursor, undefined);
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        protectedCreation.definitionId,
+      )
+    ).revision,
+    1,
+  );
+
+  const interactionConflict = await apply(compatibilityInteraction, {
+    ...incompatibleDocument,
+    executionTimeoutMs: 30_000,
+  });
+  assert.equal(interactionConflict.statusCode, 400, interactionConflict.body);
+  assert.match(
+    interactionConflict.body,
+    /WEB_DEFINITION_APPLY_INTENT_CONFLICT/u,
+  );
+
+  await stopCommand(daemon);
+  daemonRunning = false;
+  const unavailable = await apply(
+    "99999999-9999-4999-8999-999999999999",
+    identityDocument,
+  );
+  assert.equal(unavailable.statusCode, 503, unavailable.body);
+  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+  assert.match(unavailable.body, /99999999-9999-4999-8999-999999999999/u);
+});
+
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
   const installation = await createInstallation();
   const first = startCommand(["web"], installation.env);
@@ -3970,6 +4426,68 @@ test("web security rejects independent and cross-origin requests before daemon-d
     /c25d5520-ed70-4949-b467-09521916a82f/u,
   );
 
+  const definitionApplyUrl = new URL("definition-apply", pageUrl);
+  const definitionApplyBody = JSON.stringify({
+    interactionId: "d35d5520-ed70-4949-b467-09521916a830",
+    definition: definitionDocument("daemon-down-editor"),
+  });
+  const unauthorizedDefinitionApply = await httpRequest(definitionApplyUrl, {
+    method: "POST",
+    headers: {
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: definitionApplyBody,
+  });
+  assert.equal(unauthorizedDefinitionApply.statusCode, 403);
+  const crossOriginDefinitionApply = await httpRequest(definitionApplyUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: "http://example.invalid",
+      "Sec-Fetch-Site": "cross-site",
+      "Content-Type": "application/json",
+    },
+    body: definitionApplyBody,
+  });
+  assert.equal(crossOriginDefinitionApply.statusCode, 403);
+  const malformedDefinitionApply = await httpRequest(definitionApplyUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      interactionId: "d35d5520-ed70-4949-b467-09521916a830",
+      definition: definitionDocument("daemon-down-editor"),
+      operation: "definition apply",
+    }),
+  });
+  assert.equal(malformedDefinitionApply.statusCode, 400);
+  assert.match(
+    malformedDefinitionApply.body,
+    /WEB_DEFINITION_APPLY_INTENT_INVALID/u,
+  );
+  const definitionApplyDaemonLoss = await httpRequest(definitionApplyUrl, {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: definitionApplyBody,
+  });
+  assert.equal(definitionApplyDaemonLoss.statusCode, 503);
+  assert.match(definitionApplyDaemonLoss.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+  assert.match(
+    definitionApplyDaemonLoss.body,
+    /d35d5520-ed70-4949-b467-09521916a830/u,
+  );
+
   const page = await httpRequest(pageUrl, {
     headers: {
       Cookie: cookie,
@@ -4053,6 +4571,10 @@ test("web security rejects independent and cross-origin requests before daemon-d
     crossOriginRecovery,
     malformedRecovery,
     recoveryDaemonLoss,
+    unauthorizedDefinitionApply,
+    crossOriginDefinitionApply,
+    malformedDefinitionApply,
+    definitionApplyDaemonLoss,
     page,
     rejectedEventOrigin,
   ]) {

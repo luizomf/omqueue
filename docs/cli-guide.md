@@ -206,8 +206,8 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Run, standalone Output, Startup-action, Definition
-apply, or Definition lifecycle route or form. Selected-Job Output observation
+and provides no Schedule, Run, standalone Output, Startup-action, or Definition
+lifecycle route or form. Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`
@@ -255,9 +255,42 @@ host drift.
 **Download portable JSON** returns only the selected revision's portable apply
 document. It excludes local Definition identity, base revision, private Queue
 files, and runtime evidence, and remains an inert document rather than another
-live source of truth. The browser exposes no apply, enable, disable, archive, or
-restore control. If the Queue daemon is unavailable, the attached shell remains
-available and the library reports exact `QUEUE_DAEMON_UNAVAILABLE` evidence.
+live source of truth.
+
+### Create or revise a Job Definition in the browser
+
+Choose **Create a Job Definition** for a new disabled identity, or inspect a
+current non-archived revision and choose **Revise this current contract**. The
+sectioned editor exposes every supported apply field: stable identity and base
+revision, executable, literal JSON argument vector, working directory,
+self-contained Draft 2020-12 Trigger schema, all three resource limits, maximum
+automatic Attempts, and optional Execution timeout and literal Concurrency key.
+It has no shell, custom environment, Secret, external-schema, or raw-protocol
+field, and it inserts no hidden Definition default.
+
+Creation leaves identity and base revision empty and returns one disabled stable
+identity at revision 1. Revision prefill carries the current identity and base.
+Identical identified content reports the current revision without duplication;
+a current-base difference creates exactly one immutable revision. A stale
+different update remains rejected without automatic rebase. Applying never
+executes work or changes Definition lifecycle.
+
+Enabled updates must remain host-ready and compatible with every enabled
+Schedule. Readiness, resource-ceiling, and Schedule compatibility rejection
+appears before mutation with exact field paths and repair actions. Use **Next
+compatibility blockers** to follow a Queue-issued bounded continuation; the same
+interaction, complete document, page limit, and cursor remain bound throughout.
+The raw evidence disclosure preserves exact identities, revisions, timestamps,
+codes, findings, and next actions.
+
+The form keeps every value after local validation, readiness, compatibility,
+stale-base, or daemon failure. **Retry apply** retains one browser interaction
+identity for unchanged content. A successful creation response is retained for
+ambiguous HTTP replay, while identified content relies on ordinary convergent
+Queue apply. Deliberately changing a value starts a new interaction rather than
+silently reusing an old intent. The browser exposes no enable, disable, archive,
+or restore control. If the Queue daemon is unavailable, the attached shell and
+entered form stay available with exact `QUEUE_DAEMON_UNAVAILABLE` evidence.
 
 ## Administer Job Definitions
 
