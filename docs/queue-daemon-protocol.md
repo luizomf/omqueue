@@ -90,7 +90,8 @@ progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
-only for the delivered Dashboard and Jobs destinations. Its reusable state language distinguishes
+only for the delivered Dashboard, Jobs, and Advanced Job Definitions
+destinations. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
 native keyboard controls, visible focus, accessible names, sufficient contrast,
@@ -205,12 +206,50 @@ after terminal observation requires **Start new observation**, whose own first
 inspection selects the then-latest Attempt. Observation success remains
 independent of Job outcome.
 
+The Advanced Job Definitions destination composes only production `definition
+list`, `definition inspect`, `definition revisions`, `definition readiness`,
+`definition schedule references`, and `definition export` reads. Discovery requests 25 identities by default and caps
+browser-requested pages at 100, below the protocol maximum. Each summary adds
+the current executable, host-readiness result and finding count, checked instant,
+and repair or inspection action to its stable identity, status, revision, and
+updated instant. Protocol pages shorten before the frame bound and continue from
+the last returned identity. The browser follows opaque Queue continuation without
+client sorting, and direct inspection by complete stable identity remains available
+for archived Definitions omitted from normal discovery.
+
+Selecting the current or one historical immutable revision returns its complete
+fixed command, Trigger input schema, resource limits, Retry policy, optional
+Execution timeout, optional Concurrency key, current administrative status,
+exact identity, and revision. Readiness and revision history remain independently
+bounded. Readiness continuation preserves exact diagnostic paths and actions and
+forwards Queue-issued source-bound cursors, so changed host or Definition evidence
+fails as `PROTOCOL_CURSOR_STALE`. The additive read-only `definition schedule references` operation selects one
+Definition revision and returns current Schedule references in deterministic
+Schedule-identity and finding-path order. A compatible Schedule contributes one
+reference entry; an incompatible Schedule contributes one entry for every exact
+bounded diagnostic finding. Each entry carries the complete Schedule identity,
+current revision and status, whether enabled transition protection is active,
+compatibility and finding counts, and the exact diagnostic code, path, schema
+path, evidence, and repair action when present. Pages are count- and protocol-frame
+bounded. Their opaque cursor binds the Definition identity, selected revision,
+effective limit, offset, and complete Definition/Schedule-source fingerprint;
+changed current Schedule reference, revision, status, or input fails as
+`PROTOCOL_CURSOR_STALE` rather than mixing evaluations. The gateway never probes
+reference evidence by attempting a mutation or predicts later host drift.
+
+Export downloads only the selected revision's portable Definition apply payload,
+without local Definition identity, base revision, SQLite, files, paths discovered
+outside the document, or runtime evidence. The page also previews that raw
+portable document as untrusted text. It provides no Definition apply, enable,
+disable, archive, restore, or other lifecycle intent and creates no second live
+configuration source.
+
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no
-Schedule, Definition, Run, standalone Output, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Run, standalone Output, Startup-action, Definition apply,
+or Definition lifecycle route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
@@ -369,8 +408,8 @@ list`, `job inspect`, `job cancel`, `job retry`,
 `output read`, `event catch-up`, and the
 Definition operations `definition apply`, `definition enable`, `definition
 disable`, `definition archive`, `definition restore`, `definition inspect`,
-`definition list`, `definition revisions`, `definition readiness`, and
-`definition export`, and the Schedule operations `schedule apply`, `schedule
+`definition list`, `definition revisions`, `definition readiness`, `definition
+schedule references`, and `definition export`, and the Schedule operations `schedule apply`, `schedule
 enable`, `schedule disable`, `schedule archive`, `schedule restore`, `schedule
 inspect`, `schedule list`, `schedule revisions`, and `schedule export`. `watch`
 uses its own dedicated acknowledged stream on a
@@ -496,9 +535,12 @@ identity fields; its human CLI form can be passed to `definition apply` in
 another Queue installation.
 
 `definition list` lists non-archived stable identities in ascending identity
-order together with each current revision and status. Archiving therefore
-removes a Definition from normal discovery; direct inspect, revision, readiness,
-and export operations remain available by stable identity. `definition
+order together with each current revision and status, current fixed executable,
+updated instant, and a current host-readiness summary with finding count, checked
+instant, and next action. Pages shorten before the protocol frame bound and
+continue from the last returned identity. Archiving therefore removes a Definition
+from normal discovery; direct inspect, revision, readiness, and export operations
+remain available by stable identity. `definition
 revisions` also requires
 `definitionId` and lists revision numbers in ascending order. Both accept an
 optional `limit` and opaque `cursor`. The limit defaults to 50 and is capped at 200. A cursor is bound to its operation and the complete query, including the

@@ -15,6 +15,12 @@ import {
   openQueueEventWatch,
   requestQueueEventCatchUp,
   requestQueueExecutionHoldRelease,
+  requestQueueDefinitionExport,
+  requestQueueDefinitionInspect,
+  requestQueueDefinitionList,
+  requestQueueDefinitionReadiness,
+  requestQueueDefinitionRevisions,
+  requestQueueDefinitionScheduleReferences,
   requestQueueJobCancel,
   requestQueueJobInspect,
   requestQueueJobList,
@@ -38,6 +44,8 @@ const CONSOLE_ID_BYTES = 16;
 const WATCH_RECONNECT_MS = 500;
 const DEFAULT_WEB_JOB_LIMIT = 25;
 const MAX_WEB_JOB_LIMIT = 100;
+const DEFAULT_WEB_DEFINITION_LIMIT = 25;
+const MAX_WEB_DEFINITION_LIMIT = 100;
 const MAX_CANCELLATION_INTENT_BYTES = 4 * 1024;
 const MAX_CANCELLATION_INTERACTIONS = 1_024;
 const MAX_RECOVERY_INTENT_BYTES = 4 * 1024;
@@ -91,7 +99,9 @@ a { color: inherit; }
 }
 .brand { margin: 0; font-size: 1.125rem; font-weight: 750; letter-spacing: 0.01em; }
 .brand span { color: #aab7cc; font-weight: 500; }
-.primary-nav { display: flex; gap: 0.25rem; }
+.primary-nav { display: flex; align-items: center; gap: 0.25rem; }
+.advanced-nav { display: flex; align-items: center; gap: 0.25rem; margin-left: 0.45rem; padding-left: 0.7rem; border-left: 1px solid #3f4d67; }
+.advanced-nav > span { color: #aab7cc; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
 .primary-nav a {
   display: inline-block;
   padding: 0.55rem 0.8rem;
@@ -242,7 +252,24 @@ p { max-width: 68ch; }
 .acknowledgement { display: flex; align-items: flex-start; gap: 0.65rem; margin-top: 1rem; font-weight: 650; }
 .acknowledgement input { flex: 0 0 auto; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; }
 .cancel-dialog .actions, .recovery-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
-.jobs-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
+.jobs-list, .definitions-list, .revision-list, .finding-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
+.definition-row {
+  width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0.8rem; align-items: center; padding: 1rem; text-align: left;
+  border: 1px solid #33415d; border-radius: 0.65rem; background: #151f34; color: inherit; font: inherit; cursor: pointer;
+}
+.definition-row:hover, .definition-row[aria-current="true"] { border-color: #8cc8ff; background: #1b2942; }
+.definition-purpose { min-width: 0; font-weight: 800; }
+.definition-purpose small, .definition-action { display: block; margin-top: 0.25rem; color: #aab7cc; font-size: 0.82rem; font-weight: 500; }
+.definition-status { padding: 0.18rem 0.55rem; border: 1px solid #53627d; border-radius: 999px; font-size: 0.82rem; font-weight: 750; text-transform: capitalize; }
+.definition-summary { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; color: #c5d0e1; }
+.definition-summary p { margin: 0; }
+.definition-detail { margin-top: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); scroll-margin-top: 1rem; }
+.definition-contract { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.8rem; margin-block: 1rem; }
+.definition-contract .detail-card:first-child { grid-column: span 2; }
+.revision-button { width: 100%; display: flex; justify-content: space-between; gap: 1rem; padding: 0.7rem; border: 1px solid #53627d; border-radius: 0.45rem; background: #10182a; color: inherit; font: inherit; cursor: pointer; }
+.finding { padding: 0.85rem; border-left: 0.3rem solid #ff7b72; background: #10182a; }
+.finding p { margin: 0.35rem 0; }
 .job-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(7rem, 0.7fr));
   gap: 0.8rem; align-items: center; padding: 0.95rem 1rem; text-align: left;
@@ -289,10 +316,13 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
 :focus-visible { outline: 3px solid #8cc8ff; outline-offset: 3px; }
 @media (max-width: 42rem) {
   .shell-header__inner { align-items: flex-start; flex-direction: column; gap: 0.75rem; padding-block: 1rem; }
-  .primary-nav { width: 100%; }
-  .primary-nav a { width: 100%; text-align: center; }
+  .primary-nav { width: 100%; align-items: stretch; flex-direction: column; }
+  .primary-nav a { width: 100%; text-align: left; }
+  .advanced-nav { align-items: stretch; flex-direction: column; margin: 0.35rem 0 0; padding: 0.65rem 0 0; border-left: 0; border-top: 1px solid #3f4d67; }
   .page { padding-block: 1.5rem 3rem; }
-  .grid, .detail-grid, .output-panes, .recovery-choices { grid-template-columns: 1fr; }
+  .grid, .detail-grid, .output-panes, .recovery-choices, .definition-contract { grid-template-columns: 1fr; }
+  .definition-contract .detail-card:first-child { grid-column: auto; }
+  .definition-row { grid-template-columns: 1fr; }
   .jobs-toolbar { grid-template-columns: 1fr; }
   .state-filters { grid-column: auto; }
   .job-row { grid-template-columns: 1fr 1fr; }
@@ -318,7 +348,10 @@ const BROWSER_SCRIPT = `(() => {
   const evidence = byId("technical-evidence");
   const dashboardView = byId("dashboard-view");
   const jobsView = byId("jobs-view");
-  const currentRoute = location.pathname.endsWith("/jobs") ? "jobs" : "dashboard";
+  const definitionsView = byId("definitions-view");
+  const currentRoute = location.pathname.endsWith("/jobs")
+    ? "jobs"
+    : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
 
   function setText(id, value) { byId(id).textContent = value; }
   function timeText(value) { return value || "No observation available"; }
@@ -1086,8 +1119,308 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
 
+  let definitionListCursor;
+  let definitionListRequestSequence = 0;
+  let definitionRequestSequence = 0;
+  let selectedDefinitionId;
+  let selectedDefinitionRevision;
+  let readinessCursor;
+  let revisionCursor;
+  let referenceCursor;
+  function definitionRow(definition) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "definition-row";
+    button.dataset.definitionId = definition.definitionId;
+    button.setAttribute("aria-label", "Inspect Job Definition " + definition.definitionId);
+    const purpose = document.createElement("span");
+    purpose.className = "definition-purpose";
+    const executableName = definition.commandExecutable.split("/").filter(Boolean).at(-1) || definition.commandExecutable;
+    purpose.textContent = "Runs " + executableName;
+    const identity = document.createElement("code");
+    identity.className = "copyable";
+    identity.textContent = definition.definitionId;
+    const freshness = document.createElement("time");
+    freshness.dateTime = definition.updatedAt;
+    freshness.title = definition.updatedAt;
+    freshness.textContent = "Updated " + relativeAge(definition.updatedAt);
+    const action = document.createElement("span");
+    action.className = "definition-action";
+    action.textContent = definition.readiness.ready
+      ? "Next: inspect the fixed contract and immutable history."
+      : "Next: inspect " + definition.readiness.findingCount + " readiness finding" + (definition.readiness.findingCount === 1 ? "." : "s.");
+    purpose.append(identity, freshness, action);
+    const status = document.createElement("span");
+    status.className = "definition-status";
+    status.textContent = definition.status + " · " + (definition.readiness.ready ? "ready" : "needs repair");
+    const revision = document.createElement("span");
+    revision.textContent = "Current revision " + definition.currentRevision;
+    button.append(purpose, status, revision);
+    button.addEventListener("click", () => void loadDefinition(definition.definitionId));
+    item.append(button);
+    return item;
+  }
+  function findingRow(finding) {
+    const item = document.createElement("li");
+    item.className = "finding";
+    const heading = document.createElement("strong");
+    heading.textContent = finding.code;
+    const message = document.createElement("p");
+    message.textContent = finding.message;
+    const path = document.createElement("code");
+    path.className = "copyable";
+    path.textContent = String(finding.evidence.path || "Exact path unavailable");
+    const action = document.createElement("p");
+    action.textContent = "Next: " + finding.nextAction;
+    item.append(heading, message, path, action);
+    return item;
+  }
+  function renderReadiness(readiness, append = false) {
+    byId("definition-readiness-error").hidden = true;
+    byId("definition-readiness-error").textContent = "";
+    byId("definition-readiness-state").textContent = readiness.ready ? "Ready on this host" : "Needs host repair";
+    byId("definition-readiness-summary").textContent = readiness.ready
+      ? "The selected immutable revision is ready under the current loaded Host configuration and observed host paths."
+      : readiness.findings.length + " readiness finding" + (readiness.findings.length === 1 ? "" : "s") + " on this bounded page.";
+    const findings = byId("definition-findings");
+    const rows = readiness.findings.map(findingRow);
+    if (append) findings.append(...rows); else findings.replaceChildren(...rows);
+    byId("definition-findings-empty").hidden = !readiness.ready;
+    readinessCursor = readiness.nextCursor;
+    byId("definition-readiness-next").disabled = !readiness.hasMore;
+    byId("definition-readiness-evidence").textContent = JSON.stringify(readiness, null, 2);
+  }
+  function renderRevisionPage(page, append = false) {
+    byId("definition-revisions-error").hidden = true;
+    byId("definition-revisions-error").textContent = "";
+    const list = byId("definition-revisions");
+    const rows = page.revisions.map((revision) => {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "revision-button";
+      button.setAttribute("aria-label", "Inspect immutable revision " + revision.revision);
+      const label = document.createElement("strong");
+      label.textContent = "Revision " + revision.revision + (revision.revision === selectedDefinitionRevision ? " · selected" : "");
+      const created = document.createElement("time");
+      created.dateTime = revision.createdAt;
+      created.textContent = revision.createdAt;
+      button.append(label, created);
+      button.addEventListener("click", () => void loadDefinition(selectedDefinitionId, revision.revision));
+      item.append(button);
+      return item;
+    });
+    if (append) list.append(...rows); else list.replaceChildren(...rows);
+    revisionCursor = page.nextCursor;
+    byId("definition-revisions-next").disabled = !page.hasMore;
+    byId("definition-revisions-evidence").textContent = JSON.stringify(page, null, 2);
+  }
+  function renderReferences(page, append = false) {
+    byId("definition-references-error").hidden = true;
+    byId("definition-references-error").textContent = "";
+    const list = byId("definition-references");
+    const rows = page.references.map((reference) => {
+      const item = document.createElement("li");
+      item.className = "finding";
+      const heading = document.createElement("strong");
+      heading.textContent = "Schedule " + reference.scheduleId;
+      const state = document.createElement("p");
+      state.textContent = reference.scheduleStatus + " · revision " + reference.scheduleRevision + " · " + (reference.compatible ? "compatible" : "not compatible");
+      const protection = document.createElement("p");
+      protection.textContent = reference.protectionActive ? "Compatibility protection is active for this enabled reference." : "This reference is not enabled; enablement will recheck compatibility.";
+      const finding = reference.finding;
+      const diagnostic = document.createElement("p");
+      diagnostic.textContent = finding
+        ? finding.code + ": " + finding.message
+        : "No compatibility finding for this current Schedule revision.";
+      const path = document.createElement("code");
+      path.className = "copyable";
+      path.textContent = finding ? String(finding.evidence.path || "Exact path unavailable") : "No compatibility finding path";
+      const action = document.createElement("p");
+      action.textContent = "Next: " + reference.nextAction;
+      item.append(heading, state, protection, diagnostic, path, action);
+      return item;
+    });
+    if (append) list.append(...rows); else list.replaceChildren(...rows);
+    byId("definition-references-empty").hidden = page.references.length !== 0;
+    referenceCursor = page.nextCursor;
+    byId("definition-references-next").disabled = !page.hasMore;
+    byId("definition-references-evidence").textContent = JSON.stringify(page, null, 2);
+  }
+  function clearDefinitionErrors() {
+    for (const id of [
+      "definition-detail-error",
+      "definition-readiness-error",
+      "definition-references-error",
+      "definition-revisions-error",
+    ]) {
+      byId(id).hidden = true;
+      byId(id).textContent = "";
+    }
+  }
+  function renderDefinition(body) {
+    clearDefinitionErrors();
+    const definition = body.inspection;
+    selectedDefinitionId = definition.definitionId;
+    selectedDefinitionRevision = definition.revision;
+    const executableName = definition.command.executable.split("/").filter(Boolean).at(-1) || definition.command.executable;
+    byId("definition-detail-title").textContent = executableName + " execution contract";
+    byId("definition-detail-status").textContent = definition.status + " · " + (definition.revision === definition.currentRevision ? "current revision" : "historical revision");
+    byId("definition-detail-action").textContent = body.readiness.ready
+      ? definition.status === "enabled" ? "This execution contract is ready for eligible Triggers." : "Review readiness and use the CLI for any deliberate lifecycle administration."
+      : body.readiness.findings[0]?.nextAction || "Continue the bounded readiness findings.";
+    setTime("definition-detail-observed-at", body.observedAt);
+    byId("definition-command-purpose").textContent = "Runs " + definition.command.executable + " with " + definition.command.arguments.length + " fixed argument" + (definition.command.arguments.length === 1 ? "" : "s") + ".";
+    byId("definition-command-evidence").textContent = JSON.stringify(definition.command, null, 2);
+    byId("definition-schema").textContent = JSON.stringify(definition.triggerInputSchema, null, 2);
+    byId("definition-limits").textContent = JSON.stringify(definition.resourceLimits, null, 2);
+    byId("definition-retry").textContent = JSON.stringify(definition.retryPolicy, null, 2);
+    byId("definition-timeout").textContent = definition.executionTimeoutMs === null ? "No execution timeout" : definition.executionTimeoutMs + " ms";
+    byId("definition-concurrency").textContent = definition.concurrencyKey === null ? "No Concurrency key" : definition.concurrencyKey;
+    byId("definition-identity").textContent = definition.definitionId;
+    byId("definition-revision-identity").textContent = String(definition.revision);
+    byId("definition-export-link").href = "definition-export?definitionId=" + encodeURIComponent(definition.definitionId) + "&revision=" + definition.revision;
+    byId("definition-export-document").textContent = JSON.stringify(body.export.definition, null, 2);
+    byId("definition-detail-evidence").textContent = JSON.stringify(body, null, 2);
+    renderReadiness(body.readiness);
+    renderRevisionPage(body.revisions);
+    renderReferences(body.references);
+    document.querySelectorAll(".definition-row").forEach((row) => {
+      if (row.dataset.definitionId === definition.definitionId) row.setAttribute("aria-current", "true");
+      else row.removeAttribute("aria-current");
+    });
+  }
+  async function loadDefinition(definitionId, revision) {
+    const requestSequence = ++definitionRequestSequence;
+    const detail = byId("definition-detail");
+    selectedDefinitionId = undefined;
+    selectedDefinitionRevision = undefined;
+    readinessCursor = undefined;
+    revisionCursor = undefined;
+    referenceCursor = undefined;
+    detail.hidden = false;
+    detail.setAttribute("aria-busy", "true");
+    byId("definition-detail-content").hidden = true;
+    byId("definition-detail-title").textContent = "Loading execution contract…";
+    byId("definition-detail-status").textContent = "Waiting for one revision-pinned Queue observation.";
+    clearDefinitionErrors();
+    const parameters = new URLSearchParams({ definitionId });
+    if (revision) parameters.set("revision", String(revision));
+    try {
+      const body = await fetchJson("definition-data?" + parameters.toString());
+      if (requestSequence !== definitionRequestSequence) return;
+      renderDefinition(body);
+      byId("definition-detail-content").hidden = false;
+      detail.removeAttribute("aria-busy");
+      detail.focus();
+    } catch (error) {
+      if (requestSequence !== definitionRequestSequence) return;
+      byId("definition-detail-error").hidden = false;
+      byId("definition-detail-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Definition inspection is unavailable.";
+      byId("definition-detail-evidence").textContent = JSON.stringify(error, null, 2);
+      detail.removeAttribute("aria-busy");
+      detail.focus();
+    }
+  }
+  async function loadDefinitions(cursor) {
+    const requestSequence = ++definitionListRequestSequence;
+    const view = definitionsView;
+    view.setAttribute("aria-busy", "true");
+    byId("definitions-loading").hidden = false;
+    byId("definitions-error").hidden = true;
+    const parameters = new URLSearchParams({ limit: "25" });
+    if (cursor) parameters.set("cursor", cursor);
+    try {
+      const body = await fetchJson("definitions-data?" + parameters.toString());
+      if (requestSequence !== definitionListRequestSequence) return;
+      definitionListCursor = body.page.nextCursor;
+      byId("definitions-list").replaceChildren(...body.page.definitions.map(definitionRow));
+      byId("definitions-empty").hidden = body.page.definitions.length !== 0;
+      byId("definitions-next").disabled = !body.page.hasMore;
+      byId("definitions-page-status").textContent = body.page.definitions.length + " Job Definitions on this bounded page";
+      byId("definitions-page-evidence").textContent = JSON.stringify(body, null, 2);
+      setTime("definitions-observed-at", body.observedAt);
+    } catch (error) {
+      if (requestSequence !== definitionListRequestSequence) return;
+      byId("definitions-list").replaceChildren();
+      byId("definitions-next").disabled = true;
+      byId("definitions-error").hidden = false;
+      byId("definitions-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Job Definitions are unavailable.";
+      byId("definitions-page-evidence").textContent = JSON.stringify(error, null, 2);
+    } finally {
+      if (requestSequence === definitionListRequestSequence) {
+        byId("definitions-loading").hidden = true;
+        view.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function selectedDefinitionMatches(requestSequence, definitionId, revision) {
+    return requestSequence === definitionRequestSequence &&
+      definitionId === selectedDefinitionId &&
+      revision === selectedDefinitionRevision;
+  }
+  async function loadMoreDefinitionReadiness() {
+    if (!selectedDefinitionId || !selectedDefinitionRevision || !readinessCursor) return;
+    const requestSequence = definitionRequestSequence;
+    const definitionId = selectedDefinitionId;
+    const revision = selectedDefinitionRevision;
+    const cursor = readinessCursor;
+    byId("definition-readiness-next").disabled = true;
+    try {
+      const parameters = new URLSearchParams({ definitionId, revision: String(revision), limit: "25", cursor });
+      const body = await fetchJson("definition-readiness-data?" + parameters.toString());
+      if (!selectedDefinitionMatches(requestSequence, definitionId, revision)) return;
+      renderReadiness(body.readiness, true);
+    } catch (error) {
+      if (!selectedDefinitionMatches(requestSequence, definitionId, revision)) return;
+      byId("definition-readiness-error").hidden = false;
+      byId("definition-readiness-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Readiness continuation is unavailable.";
+      byId("definition-readiness-evidence").textContent = JSON.stringify(error, null, 2);
+    }
+  }
+  async function loadMoreDefinitionReferences() {
+    if (!selectedDefinitionId || !selectedDefinitionRevision || !referenceCursor) return;
+    const requestSequence = definitionRequestSequence;
+    const definitionId = selectedDefinitionId;
+    const revision = selectedDefinitionRevision;
+    const cursor = referenceCursor;
+    byId("definition-references-next").disabled = true;
+    try {
+      const parameters = new URLSearchParams({ definitionId, revision: String(revision), limit: "25", cursor });
+      const body = await fetchJson("definition-references-data?" + parameters.toString());
+      if (!selectedDefinitionMatches(requestSequence, definitionId, revision)) return;
+      renderReferences(body.references, true);
+    } catch (error) {
+      if (!selectedDefinitionMatches(requestSequence, definitionId, revision)) return;
+      byId("definition-references-error").hidden = false;
+      byId("definition-references-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Schedule reference continuation is unavailable.";
+      byId("definition-references-evidence").textContent = JSON.stringify(error, null, 2);
+    }
+  }
+  async function loadMoreDefinitionRevisions() {
+    if (!selectedDefinitionId || !selectedDefinitionRevision || !revisionCursor) return;
+    const requestSequence = definitionRequestSequence;
+    const definitionId = selectedDefinitionId;
+    const revision = selectedDefinitionRevision;
+    const cursor = revisionCursor;
+    byId("definition-revisions-next").disabled = true;
+    try {
+      const parameters = new URLSearchParams({ definitionId, limit: "25", cursor });
+      const body = await fetchJson("definition-revisions-data?" + parameters.toString());
+      if (!selectedDefinitionMatches(requestSequence, definitionId, revision)) return;
+      renderRevisionPage(body.revisions, true);
+    } catch (error) {
+      if (!selectedDefinitionMatches(requestSequence, definitionId, revision)) return;
+      byId("definition-revisions-error").hidden = false;
+      byId("definition-revisions-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Revision continuation is unavailable.";
+    }
+  }
+
   dashboardView.hidden = currentRoute !== "dashboard";
   jobsView.hidden = currentRoute !== "jobs";
+  definitionsView.hidden = currentRoute !== "definitions";
   document.querySelectorAll(".primary-nav a").forEach((link) => link.removeAttribute("aria-current"));
   byId(currentRoute + "-nav").setAttribute("aria-current", "page");
   if (currentRoute === "dashboard") {
@@ -1110,7 +1443,7 @@ const BROWSER_SCRIPT = `(() => {
       } catch {}
     };
     void loadRecentJobs();
-  } else {
+  } else if (currentRoute === "jobs") {
     byId("job-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadJobs(); });
     byId("jobs-next").addEventListener("click", () => void loadJobs(listCursor));
     byId("jobs-restart").addEventListener("click", () => void loadJobs());
@@ -1125,6 +1458,18 @@ const BROWSER_SCRIPT = `(() => {
     });
     byId("recovery-confirm").addEventListener("click", () => void submitRecovery());
     void loadJobs();
+  } else {
+    byId("definition-direct").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const definitionId = byId("definition-direct-id").value;
+      if (definitionId !== "") void loadDefinition(definitionId);
+    });
+    byId("definitions-next").addEventListener("click", () => void loadDefinitions(definitionListCursor));
+    byId("definitions-restart").addEventListener("click", () => void loadDefinitions());
+    byId("definition-readiness-next").addEventListener("click", () => void loadMoreDefinitionReadiness());
+    byId("definition-references-next").addEventListener("click", () => void loadMoreDefinitionReferences());
+    byId("definition-revisions-next").addEventListener("click", () => void loadMoreDefinitionRevisions());
+    void loadDefinitions();
   }
 })();
 `;
@@ -1708,14 +2053,18 @@ class DashboardObserver {
   }
 }
 
-function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
+function pageDocument(
+  basePath: string,
+  route: "dashboard" | "jobs" | "definitions",
+): string {
   const dashboard = route === "dashboard";
+  const definitions = route === "definitions";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${dashboard ? "Dashboard" : "Jobs"} — OMQueue</title>
+    <title>${dashboard ? "Dashboard" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
     <script src="${basePath}/app.js" defer></script>
   </head>
@@ -1725,7 +2074,8 @@ function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
         <p class="brand">OMQueue <span>Operator console</span></p>
         <nav class="primary-nav" aria-label="Primary navigation">
           <a id="dashboard-nav" href="${basePath}/"${dashboard ? ' aria-current="page"' : ""}>Dashboard</a>
-          <a id="jobs-nav" href="${basePath}/jobs"${dashboard ? "" : ' aria-current="page"'}>Jobs</a>
+          <a id="jobs-nav" href="${basePath}/jobs"${route === "jobs" ? ' aria-current="page"' : ""}>Jobs</a>
+          <span class="advanced-nav"><span>Advanced</span><a id="definitions-nav" href="${basePath}/definitions"${definitions ? ' aria-current="page"' : ""}>Job Definitions</a></span>
         </nav>
       </div>
     </header>
@@ -1876,6 +2226,67 @@ function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
           <details class="evidence"><summary>Complete Job, recovery, revision, and artifact evidence</summary><div class="evidence__body"><p>The complete supported <code>job inspect</code> response remains escaped, inspectable, and copyable.</p><pre id="job-detail-evidence" class="technical-evidence" tabindex="0">Select a Job to load inspection evidence.</pre></div></details>
         </article>
       </section>
+
+      <section id="definitions-view" class="route-view"${definitions ? "" : " hidden"} aria-labelledby="definitions-heading">
+        <header class="page-heading">
+          <p class="eyebrow">Advanced</p>
+          <h1 id="definitions-heading">Job Definitions</h1>
+          <p>Find and assess a reusable execution contract without changing its lifecycle or durable revisions.</p>
+          <p class="freshness">Observed <time id="definitions-observed-at">No observation available</time></p>
+        </header>
+        <section class="status-panel" data-state="current" aria-labelledby="definition-library-purpose">
+          <p class="status-label">Read only</p>
+          <h2 id="definition-library-purpose">Assess what can run safely</h2>
+          <p class="summary">Discovery stays bounded and Queue-owned. Select one stable identity to inspect its fixed command, current administrative status, host readiness, and immutable history.</p>
+          <p class="next-action"><strong>Next:</strong> Select a stored Job Definition, or inspect an archived identity directly.</p>
+        </section>
+        <form id="definition-direct" class="panel jobs-toolbar">
+          <div class="field"><label for="definition-direct-id">Inspect a stable identity directly</label><input id="definition-direct-id" autocomplete="off" placeholder="Complete Definition identity" aria-describedby="definition-direct-help"></div>
+          <p id="definition-direct-help" class="metric-detail">Direct inspection includes archived Job Definitions omitted from normal discovery.</p>
+          <div class="actions"><button class="button" type="submit">Inspect identity</button><button id="definitions-restart" class="button button--quiet" type="button">Restart discovery</button></div>
+        </form>
+        <p id="definitions-loading" class="loading-state" aria-busy="true">Loading a bounded Job Definition page.</p>
+        <p id="definitions-error" class="notice" data-tone="danger" role="alert" hidden></p>
+        <p id="definitions-empty" class="empty-state" hidden><strong>No active library entries.</strong> No enabled or disabled Job Definitions are currently discoverable. Archived identities remain available through direct inspection.</p>
+        <ul id="definitions-list" class="definitions-list" aria-label="Discoverable Job Definitions"></ul>
+        <div class="pagination"><p id="definitions-page-status">No page loaded</p><button id="definitions-next" class="button" type="button" disabled>Next Definition page</button></div>
+        <details class="evidence"><summary>Exact discovery and continuation evidence</summary><div class="evidence__body"><p>Complete stable identities, statuses, current revisions, timestamps, the opaque continuation, and exact next action remain copyable.</p><pre id="definitions-page-evidence" class="technical-evidence" tabindex="0">Waiting for bounded Definition discovery.</pre></div></details>
+
+        <article id="definition-detail" class="panel definition-detail" tabindex="-1" hidden aria-labelledby="definition-detail-title">
+          <header class="detail-heading"><div><p class="eyebrow">Selected execution contract</p><h2 id="definition-detail-title">Select a Job Definition</h2><p id="definition-detail-status"></p></div><p class="freshness">Observed <time id="definition-detail-observed-at">No observation available</time></p></header>
+          <p class="next-action"><strong>Next:</strong> <span id="definition-detail-action">Select one stable identity.</span></p>
+          <p id="definition-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <div id="definition-detail-content" hidden>
+          <div class="definition-summary"><p>Definition identity <code id="definition-identity" class="copyable"></code></p><p>Exact selected revision <code id="definition-revision-identity" class="copyable"></code></p></div>
+          <div class="definition-contract">
+            <section class="detail-card"><h3>Executable purpose</h3><p id="definition-command-purpose"></p><details><summary>Fixed executable, literal arguments, and working directory</summary><pre id="definition-command-evidence" class="technical-evidence" tabindex="0"></pre></details></section>
+            <section class="detail-card"><h3>Execution controls</h3><p id="definition-timeout"></p><p id="definition-concurrency" class="copyable"></p></section>
+            <section class="detail-card"><h3>Resource limits</h3><pre id="definition-limits" class="technical-evidence" tabindex="0"></pre></section>
+            <section class="detail-card"><h3>Retry policy</h3><pre id="definition-retry" class="technical-evidence" tabindex="0"></pre></section>
+          </div>
+          <details class="evidence"><summary>Trigger input schema</summary><div class="evidence__body"><p>The complete self-contained Draft 2020-12 document is rendered as untrusted text.</p><pre id="definition-schema" class="technical-evidence" tabindex="0"></pre></div></details>
+          <header class="section-heading"><h3 id="definition-readiness-state">Readiness</h3><p id="definition-readiness-summary">Waiting for current host evidence.</p></header>
+          <p id="definition-readiness-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <p id="definition-findings-empty" class="empty-state" hidden>No readiness findings. This selected revision is ready under the observed host state.</p>
+          <ul id="definition-findings" class="finding-list" aria-label="Bounded readiness findings"></ul>
+          <div class="pagination"><p>Findings preserve exact paths and repair actions.</p><button id="definition-readiness-next" class="button" type="button" disabled>Next readiness findings</button></div>
+          <details class="evidence"><summary>Readiness source and continuation evidence</summary><div class="evidence__body"><p>A changed Definition or host source makes this Queue-issued cursor stale instead of mixing evaluations.</p><pre id="definition-readiness-evidence" class="technical-evidence" tabindex="0"></pre></div></details>
+          <header class="section-heading"><h3>Schedule reference safety</h3><p>Current Schedule references are evaluated against this selected Definition revision through one bounded canonical Queue read.</p></header>
+          <p id="definition-references-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <p id="definition-references-empty" class="empty-state" hidden>No current Schedule revision references this Definition identity.</p>
+          <ul id="definition-references" class="finding-list" aria-label="Bounded Schedule compatibility references"></ul>
+          <div class="pagination"><p>Enabled references carry active transition protection; disabled or archived references are rechecked on enablement.</p><button id="definition-references-next" class="button" type="button" disabled>Next Schedule references</button></div>
+          <details class="evidence"><summary>Schedule compatibility and continuation evidence</summary><div class="evidence__body"><p>Complete Schedule identities, current revisions, status, compatibility result, first exact finding path, repair action, and opaque continuation remain copyable.</p><pre id="definition-references-evidence" class="technical-evidence" tabindex="0"></pre></div></details>
+          <header class="section-heading"><h3>Immutable revision history</h3><p>Select a historical revision to assess the exact contract retained by the Queue.</p></header>
+          <p id="definition-revisions-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <ul id="definition-revisions" class="revision-list" aria-label="Immutable Definition revisions"></ul>
+          <div class="pagination"><p>Revision identities and creation instants remain exact.</p><button id="definition-revisions-next" class="button" type="button" disabled>Next revision page</button></div>
+          <details class="evidence"><summary>Revision continuation evidence</summary><div class="evidence__body"><pre id="definition-revisions-evidence" class="technical-evidence" tabindex="0"></pre></div></details>
+          <section class="detail-card section-heading"><h3>Portable export</h3><p>Download the selected immutable revision as one portable apply document. It contains no local installation identity, private files, or live source authority.</p><p><a id="definition-export-link" class="button" href="#" download>Download portable JSON</a></p><details><summary>Preview raw portable document</summary><pre id="definition-export-document" class="technical-evidence" tabindex="0"></pre></details></section>
+          <details class="evidence"><summary>Complete selected Definition evidence</summary><div class="evidence__body"><p>Exact status, identity, revision, timestamps, readiness, continuation, and export evidence remain escaped and copyable.</p><pre id="definition-detail-evidence" class="technical-evidence" tabindex="0"></pre></div></details>
+          </div>
+        </article>
+      </section>
     </main>
   </body>
 </html>
@@ -2023,6 +2434,201 @@ function parseJobListQuery(target: URL): {
     ...(concurrencyKey === undefined ? {} : { concurrencyKey }),
     ...(label === undefined ? {} : { label }),
   };
+}
+
+function parseDefinitionQuery(
+  target: URL,
+  options: {
+    readonly identity: boolean;
+    readonly revision: boolean;
+    readonly cursor: boolean;
+  },
+): {
+  readonly definitionId?: string;
+  readonly revision?: number;
+  readonly limit: number;
+  readonly cursor?: string;
+} {
+  const supported = new Set(["limit"]);
+  if (options.identity) supported.add("definitionId");
+  if (options.revision) supported.add("revision");
+  if (options.cursor) supported.add("cursor");
+  for (const name of new Set(target.searchParams.keys())) {
+    if (!supported.has(name)) {
+      throw new QueueDiagnosticError({
+        code: "WEB_DEFINITION_QUERY_INVALID",
+        message: "Job Definition browser query contains an unknown field.",
+        evidence: { field: name },
+        nextAction:
+          "Use only the delivered stable identity, revision, bounded limit, and continuation fields.",
+      });
+    }
+    if (target.searchParams.getAll(name).length > 1) {
+      throw new QueueDiagnosticError({
+        code: "WEB_DEFINITION_QUERY_INVALID",
+        message: "Job Definition browser query contains a repeated field.",
+        evidence: { field: name },
+        nextAction: "Submit each supported Job Definition field exactly once.",
+      });
+    }
+  }
+  const rawLimit = singleQueryValue(target, "limit");
+  const limit =
+    rawLimit === undefined ? DEFAULT_WEB_DEFINITION_LIMIT : Number(rawLimit);
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_WEB_DEFINITION_LIMIT
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_QUERY_INVALID",
+      message:
+        "Job Definition browser page limit is outside its bounded range.",
+      evidence: {
+        limit: rawLimit ?? "omitted",
+        maximum: MAX_WEB_DEFINITION_LIMIT,
+      },
+      nextAction: `Use a whole-number limit from 1 through ${MAX_WEB_DEFINITION_LIMIT}.`,
+    });
+  }
+  const definitionId = singleQueryValue(target, "definitionId");
+  if (
+    options.identity &&
+    (definitionId === undefined || definitionId.length === 0)
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_QUERY_INVALID",
+      message: "Job Definition inspection is missing its stable identity.",
+      evidence: {},
+      nextAction:
+        "Select a discoverable Job Definition or enter one complete archived identity.",
+    });
+  }
+  const rawRevision = singleQueryValue(target, "revision");
+  const revision = rawRevision === undefined ? undefined : Number(rawRevision);
+  if (
+    revision !== undefined &&
+    (!Number.isSafeInteger(revision) || revision < 1)
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_DEFINITION_QUERY_INVALID",
+      message: "Job Definition revision must be a positive whole number.",
+      evidence: { revision: rawRevision ?? "omitted" },
+      nextAction: "Select one immutable revision returned by the Queue.",
+    });
+  }
+  const cursor = singleQueryValue(target, "cursor");
+  return {
+    limit,
+    ...(definitionId === undefined ? {} : { definitionId }),
+    ...(revision === undefined ? {} : { revision }),
+    ...(cursor === undefined ? {} : { cursor }),
+  };
+}
+
+async function definitionListProjection(env: NodeJS.ProcessEnv, target: URL) {
+  const query = parseDefinitionQuery(target, {
+    identity: false,
+    revision: false,
+    cursor: true,
+  });
+  const page = await requestQueueDefinitionList(env, query.limit, query.cursor);
+  return { observedAt: new Date().toISOString(), page };
+}
+
+async function definitionProjection(env: NodeJS.ProcessEnv, target: URL) {
+  const query = parseDefinitionQuery(target, {
+    identity: true,
+    revision: true,
+    cursor: false,
+  });
+  const definitionId = query.definitionId as string;
+  const inspection = await requestQueueDefinitionInspect(
+    env,
+    definitionId,
+    query.revision,
+  );
+  const selectedRevision = inspection.revision;
+  const [readiness, revisions, references, exported] = await Promise.all([
+    requestQueueDefinitionReadiness(
+      env,
+      definitionId,
+      selectedRevision,
+      query.limit,
+    ),
+    requestQueueDefinitionRevisions(env, definitionId, query.limit),
+    requestQueueDefinitionScheduleReferences(
+      env,
+      definitionId,
+      selectedRevision,
+      query.limit,
+    ),
+    requestQueueDefinitionExport(env, definitionId, selectedRevision),
+  ]);
+  return {
+    observedAt: new Date().toISOString(),
+    inspection,
+    readiness,
+    revisions,
+    references,
+    export: exported,
+  };
+}
+
+async function definitionReadinessProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+) {
+  const query = parseDefinitionQuery(target, {
+    identity: true,
+    revision: true,
+    cursor: true,
+  });
+  const readiness = await requestQueueDefinitionReadiness(
+    env,
+    query.definitionId as string,
+    query.revision,
+    query.limit,
+    query.cursor,
+  );
+  return { observedAt: new Date().toISOString(), readiness };
+}
+
+async function definitionReferencesProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+) {
+  const query = parseDefinitionQuery(target, {
+    identity: true,
+    revision: true,
+    cursor: true,
+  });
+  const references = await requestQueueDefinitionScheduleReferences(
+    env,
+    query.definitionId as string,
+    query.revision,
+    query.limit,
+    query.cursor,
+  );
+  return { observedAt: new Date().toISOString(), references };
+}
+
+async function definitionRevisionsProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+) {
+  const query = parseDefinitionQuery(target, {
+    identity: true,
+    revision: false,
+    cursor: true,
+  });
+  const revisions = await requestQueueDefinitionRevisions(
+    env,
+    query.definitionId as string,
+    query.limit,
+    query.cursor,
+  );
+  return { observedAt: new Date().toISOString(), revisions };
 }
 
 async function jobListProjection(
@@ -2515,6 +3121,13 @@ function createRequestHandler(
   const eventPath = `${basePath}/events`;
   const jobsPath = `${basePath}/jobs`;
   const jobsDataPath = `${basePath}/jobs-data`;
+  const definitionsPath = `${basePath}/definitions`;
+  const definitionsDataPath = `${basePath}/definitions-data`;
+  const definitionDataPath = `${basePath}/definition-data`;
+  const definitionReadinessDataPath = `${basePath}/definition-readiness-data`;
+  const definitionRevisionsDataPath = `${basePath}/definition-revisions-data`;
+  const definitionReferencesDataPath = `${basePath}/definition-references-data`;
+  const definitionExportPath = `${basePath}/definition-export`;
   const jobDataPath = `${basePath}/job-data`;
   const outputEventsPath = `${basePath}/output-events`;
   const jobCancelPath = `${basePath}/job-cancel`;
@@ -2619,6 +3232,108 @@ function createRequestHandler(
       return;
     }
 
+    if (target.pathname === definitionsDataPath) {
+      try {
+        const projection = await definitionListProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === definitionDataPath) {
+      try {
+        const projection = await definitionProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === definitionReadinessDataPath) {
+      try {
+        const projection = await definitionReadinessProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === definitionReferencesDataPath) {
+      try {
+        const projection = await definitionReferencesProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === definitionRevisionsDataPath) {
+      try {
+        const projection = await definitionRevisionsProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === definitionExportPath) {
+      try {
+        const query = parseDefinitionQuery(target, {
+          identity: true,
+          revision: true,
+          cursor: false,
+        });
+        const exported = await requestQueueDefinitionExport(
+          env,
+          query.definitionId as string,
+          query.revision,
+        );
+        send(
+          request,
+          response,
+          200,
+          `${JSON.stringify(exported.definition, null, 2)}\n`,
+          "application/json; charset=utf-8",
+          {
+            "Content-Disposition": `attachment; filename="omqueue-definition-r${exported.revision}.json"`,
+          },
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
     if (target.pathname === jobsDataPath) {
       try {
         const projection = await jobListProjection(env, target);
@@ -2715,7 +3430,11 @@ function createRequestHandler(
       response.once("close", unsubscribe);
       return;
     }
-    if (target.pathname !== rootPath && target.pathname !== jobsPath) {
+    if (
+      target.pathname !== rootPath &&
+      target.pathname !== jobsPath &&
+      target.pathname !== definitionsPath
+    ) {
       send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
       return;
     }
@@ -2726,7 +3445,11 @@ function createRequestHandler(
       200,
       pageDocument(
         basePath,
-        target.pathname === jobsPath ? "jobs" : "dashboard",
+        target.pathname === jobsPath
+          ? "jobs"
+          : target.pathname === definitionsPath
+            ? "definitions"
+            : "dashboard",
       ),
       "text/html; charset=utf-8",
     );

@@ -77,10 +77,10 @@ Stopping the command removes all bootstrap and session authority immediately.
 There is no explicit port, remote-binding, or persistent-startup option.
 
 The self-contained application shell and stylesheet ship with OMQueue and use no
-CDN or external frontend. Delivered navigation contains Dashboard and Jobs. The
-accepted future hierarchy also includes Run, Schedules, System, and Advanced
-Definitions, but no undelivered destination, placeholder, or inert control is
-rendered.
+CDN or external frontend. Delivered navigation contains Dashboard, Jobs, and an explicitly Advanced Job
+Definitions destination. The accepted future hierarchy also includes Run,
+Schedules, and System, but no undelivered destination, placeholder, or inert
+control is rendered.
 
 The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
 acknowledged `watch` through the owner-private Queue protocol. Initial
@@ -206,9 +206,10 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Definition, Run, standalone Output, or Startup-action
-route or form. Selected-Job Output observation uses only supported bounded Queue
-reads; guarded Cancellation and recovery use only the production `job cancel`,
+and provides no Schedule, Run, standalone Output, Startup-action, Definition
+apply, or Definition lifecycle route or form. Selected-Job Output observation
+uses only supported bounded Queue reads; guarded Cancellation and recovery use
+only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`
 operations.
 Strict Host, Origin, session, same-site, method, media-type, and closed-body
@@ -219,6 +220,44 @@ process-session cookie protect its local authority.
 Use `omqueue web --json` when a launcher needs the same single authorized URL in
 bounded structured startup output. The command still remains attached and does
 not auto-open a browser.
+
+### Inspect Advanced Job Definitions in the browser
+
+Open **Advanced → Job Definitions** to browse canonical pages of current enabled
+and disabled Definitions. **Next Definition page** follows only the Queue-issued
+opaque continuation; **Restart discovery** deliberately starts again. Rows lead
+with the current executable purpose, administrative status, readiness, freshness,
+and inspection action while retaining the complete stable identity and current
+revision without inspecting private files.
+
+Select a row, or enter a complete identity under **Inspect a stable identity
+directly**. Direct inspection works for archived Definitions omitted from normal
+discovery. The selected current or historical immutable revision leads with its
+fixed executable purpose, current administrative status, readiness, freshness,
+and one next action. Fixed literal arguments, working directory, complete Trigger
+input schema, resource limits, Retry policy, Execution timeout, Concurrency key,
+identity, revision, and raw evidence remain copyable under progressive
+disclosure. Documents and diagnostics are inserted only as untrusted text.
+
+Readiness findings retain exact paths and repair actions in bounded pages.
+Continuation follows the Queue-issued cursor; changed Definition or host source
+evidence fails as `PROTOCOL_CURSOR_STALE` instead of mixing evaluations.
+Revision history is also bounded and each selection requests that exact immutable
+revision. The Schedule reference panel uses bounded production `definition
+schedule references` pages to show each current Schedule identity and revision,
+its administrative status, whether transition protection is active, compatibility
+with the selected Definition revision, and every exact bounded Trigger finding
+with its path and repair action. Continuation is byte- and count-bounded and fails
+as `PROTOCOL_CURSOR_STALE` if any current Schedule reference, revision, status, or
+input changes between pages. It performs no transition and does not predict future
+host drift.
+
+**Download portable JSON** returns only the selected revision's portable apply
+document. It excludes local Definition identity, base revision, private Queue
+files, and runtime evidence, and remains an inert document rather than another
+live source of truth. The browser exposes no apply, enable, disable, archive, or
+restore control. If the Queue daemon is unavailable, the attached shell remains
+available and the library reports exact `QUEUE_DAEMON_UNAVAILABLE` evidence.
 
 ## Administer Job Definitions
 
