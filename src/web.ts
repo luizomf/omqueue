@@ -21,7 +21,11 @@ import {
   type QueueEventWatchConnection,
   type QueueStatus,
 } from "./protocol.js";
-import { followJobOutput, type OutputFollowWritable } from "./output-follow.js";
+import {
+  followJobOutput,
+  OutputFollowIncompleteError,
+  type OutputFollowWritable,
+} from "./output-follow.js";
 import type { JobInspection, JobState } from "./trigger.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
@@ -574,6 +578,8 @@ const BROWSER_SCRIPT = `(() => {
     outputEvidence.jobId = jobId;
     outputEvidence.state = "idle";
     outputEvidence.streams = { stdout: {}, stderr: {} };
+    delete outputEvidence.terminal;
+    delete outputEvidence.completion;
     for (const stream of ["stdout", "stderr"]) {
       byId("output-" + stream).textContent = "No bytes observed yet.";
       byId("output-" + stream + "-cursor").textContent = "0 bytes observed";
@@ -609,13 +615,30 @@ const BROWSER_SCRIPT = `(() => {
     byId("output-attempt-context").textContent = "Following Attempt " + chunk.attemptNumber + ". Attempts are observed in order; stdout and stderr timing is independent.";
     byId("output-follow-evidence").textContent = JSON.stringify(outputEvidence, null, 2);
   }
-  function finishOutput(event) {
-    outputSource?.close();
+  function refreshObservedLifecycle(completion, observedAt) {
+    if (!completion || completion.inspection.job.jobId !== selectedOutputJobId) return;
+    const inspection = completion.inspection;
+    const job = inspection.job;
+    byId("job-detail-summary").textContent = job.state.replace("_", " ") + " · " + relativeAge(job.createdAt);
+    byId("job-detail-action").textContent = jobAction(job, inspection);
+    byId("attempt-history").replaceChildren(...inspection.attempts.map(attemptCard));
+    byId("no-attempts").hidden = inspection.attempts.length !== 0;
+    byId("job-detail-evidence").textContent = JSON.stringify({ observedAt, inspection }, null, 2);
+    setTime("job-detail-observed-at", observedAt);
+    outputEvidence.completion = completion.attempts;
+  }
+  function finishOutput(source, event) {
+    if (source !== outputSource) return;
+    source.close();
     outputSource = undefined;
     byId("output-start").disabled = false;
     byId("output-start").textContent = "Start new observation";
     byId("output-stop").disabled = true;
-    outputEvidence.terminal = event;
+    outputEvidence.terminal = {
+      state: event.state, jobId: event.jobId, observedAt: event.observedAt,
+      ...(event.diagnostic ? { diagnostic: event.diagnostic } : {})
+    };
+    refreshObservedLifecycle(event.completion, event.observedAt);
     if (event.state === "complete") {
       setOutputState("complete", "Output observation complete", "All proven terminal totals for the observed Attempts were drained.", "A later Manual Retry requires a new observation.");
     } else if (event.state === "incomplete") {
@@ -632,20 +655,21 @@ const BROWSER_SCRIPT = `(() => {
     byId("output-start").disabled = true;
     byId("output-stop").disabled = false;
     setOutputState("following", "Following live Output", "Waiting for a current Attempt or bounded Output bytes.", "Keep this observation open until completion, or stop it without changing Queue work.");
-    outputSource = new EventSource("output-events?jobId=" + encodeURIComponent(selectedOutputJobId));
-    outputSource.addEventListener("output-chunk", (event) => {
+    const source = new EventSource("output-events?jobId=" + encodeURIComponent(selectedOutputJobId));
+    outputSource = source;
+    source.addEventListener("output-chunk", (event) => {
+      if (outputSource !== source) return;
       try { appendOutputChunk(JSON.parse(event.data).output); }
-      catch { finishOutput({ state: "disconnected" }); }
+      catch { finishOutput(source, { state: "disconnected" }); }
     });
-    outputSource.addEventListener("output-end", (event) => {
-      try { finishOutput(JSON.parse(event.data)); }
-      catch { finishOutput({ state: "disconnected" }); }
+    source.addEventListener("output-end", (event) => {
+      if (outputSource !== source) return;
+      try { finishOutput(source, JSON.parse(event.data)); }
+      catch { finishOutput(source, { state: "disconnected" }); }
     });
-    outputSource.onerror = () => {
-      if (!outputSource) return;
-      outputSource.close();
-      outputSource = undefined;
-      finishOutput({ state: "disconnected" });
+    source.onerror = () => {
+      if (outputSource !== source) return;
+      finishOutput(source, { state: "disconnected" });
     };
   }
   function stopOutput() {
@@ -1677,12 +1701,19 @@ async function observeJobOutput(
 ): Promise<void> {
   const sink = outputEventWritable(response);
   try {
-    await followJobOutput(env, { stdout: sink, stderr: sink }, jobId, "json");
-    if (!response.destroyed) {
+    const completion = await followJobOutput(
+      env,
+      { stdout: sink, stderr: sink },
+      jobId,
+      "json",
+      { observeProcessSignals: false },
+    );
+    if (!response.destroyed && completion !== undefined) {
       await writeOutputEnd(response, {
         state: "complete",
         jobId,
         observedAt: new Date().toISOString(),
+        completion,
       });
     }
   } catch (error) {
@@ -1700,6 +1731,9 @@ async function observeJobOutput(
         jobId,
         observedAt: new Date().toISOString(),
         diagnostic,
+        ...(error instanceof OutputFollowIncompleteError
+          ? { completion: error.completion }
+          : {}),
       });
     }
   } finally {

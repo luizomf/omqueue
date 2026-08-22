@@ -144,8 +144,12 @@ progressive disclosure. This presentation bound does not change the Queue
 artifact or the exact bytes already transported.
 
 A succeeded, final failed, or cancelled Job reports browser observation
-completion only after all observed proven terminal totals drain. An unresolved
-`unknown` drains its current snapshots and ends explicitly with
+completion only after all observed proven terminal totals drain. Its terminal
+frame carries the frozen final Job inspection plus each observed Attempt's
+independent cursor and proven terminal total, so the selected lifecycle,
+Attempt history, and progressive technical evidence refresh together without
+including a later Manual Retry. An unresolved `unknown` drains its current
+snapshots and ends explicitly with
 `OUTPUT_FOLLOW_INCOMPLETE`; it never claims complete Output. Queue daemon loss
 ends explicitly and is not automatically reconnected. A Manual Retry accepted
 after terminal observation requires **Start new observation**, whose own first
@@ -159,7 +163,9 @@ reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It has no
 Schedule, Definition, Run, standalone Output, effectful Job, or Startup-action
 route or form. The selected-Job Output resource is a narrowed bounded
-presentation, not a raw protocol proxy or new Queue operation.
+presentation, not a raw protocol proxy or new Queue operation. Browser
+observations use request-scoped disconnect handling and do not install another
+set of process-wide signal handlers per tab.
 
 ## Startup database migration gate
 

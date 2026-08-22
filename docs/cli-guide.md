@@ -146,7 +146,10 @@ text to keep the browser bounded; this does not change retained Queue artifacts
 or bytes already transported.
 
 Keep the observation open until it reports that all proven terminal totals were
-drained. `OUTPUT_FOLLOW_INCOMPLETE` means an unresolved unknown Job could not
+drained. At that point the selected Job lifecycle and Attempt history refresh
+from the same frozen terminal observation, while progressive evidence preserves
+each observed stream cursor and proven total. `OUTPUT_FOLLOW_INCOMPLETE` means
+an unresolved unknown Job could not
 prove complete Output. Queue daemon loss ends the observation explicitly and
 does not reconnect automatically. **Stop observation** disconnects only the
 browser view and never changes Queue work. A Manual Retry accepted after a

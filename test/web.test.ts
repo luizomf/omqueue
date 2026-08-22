@@ -59,6 +59,13 @@ interface HttpResult {
   readonly body: string;
 }
 
+interface PausedHttpStream {
+  readonly response: import("node:http").IncomingMessage;
+  resume(): void;
+  result(): Promise<HttpResult>;
+  close(): Promise<void>;
+}
+
 interface DashboardProjection {
   readonly phase: "loading" | "current" | "stale" | "unavailable";
   readonly status: null | {
@@ -271,6 +278,49 @@ async function disconnectHttpStream(
   });
 }
 
+async function openPausedHttpStream(
+  url: URL,
+  headers: Readonly<Record<string, string>>,
+): Promise<PausedHttpStream> {
+  return await new Promise((resolve, reject) => {
+    const outbound = request(url, { headers, agent: false });
+    outbound.once("error", reject);
+    outbound.once("response", (response) => {
+      const chunks: Buffer[] = [];
+      let resultResolve!: (result: HttpResult) => void;
+      let resultReject!: (error: Error) => void;
+      const result = new Promise<HttpResult>((resolveResult, rejectResult) => {
+        resultResolve = resolveResult;
+        resultReject = rejectResult;
+      });
+      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      response.once("error", resultReject);
+      response.once("end", () =>
+        resultResolve({
+          statusCode: response.statusCode ?? 0,
+          headers: response.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }),
+      );
+      response.pause();
+      resolve({
+        response,
+        resume: () => response.resume(),
+        result: async () => await result,
+        close: async () => {
+          if (response.destroyed) return;
+          await new Promise<void>((resolveClose) => {
+            response.once("close", resolveClose);
+            outbound.destroy();
+            response.destroy();
+          });
+        },
+      });
+    });
+    outbound.end();
+  });
+}
+
 async function httpRequest(
   url: URL | string,
   options: {
@@ -467,6 +517,23 @@ interface OutputEvent {
   readonly data: {
     readonly state?: string;
     readonly diagnostic?: { readonly code: string };
+    readonly completion?: {
+      readonly inspection: Awaited<ReturnType<typeof requestQueueJobInspect>>;
+      readonly attempts: ReadonlyArray<{
+        readonly attemptId: string;
+        readonly attemptNumber: number;
+        readonly streams: Readonly<
+          Record<
+            "stdout" | "stderr",
+            {
+              readonly artifactId: string;
+              readonly cursor: number;
+              readonly terminalTotal: number;
+            }
+          >
+        >;
+      }>;
+    };
     readonly output?: {
       readonly attemptId: string;
       readonly attemptNumber: number;
@@ -665,7 +732,10 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(script.body, /MAX_OUTPUT_PANE_CHARACTERS = 262144/u);
   assert.match(script.body, /pane\.textContent = content/u);
   assert.match(script.body, /Base64 bytes; not decoded as text/u);
-  assert.match(script.body, /outputSource\.close\(\)/u);
+  assert.match(script.body, /source\.close\(\)/u);
+  assert.match(script.body, /outputSource !== source/u);
+  assert.match(script.body, /delete outputEvidence\.terminal/u);
+  assert.match(script.body, /refreshObservedLifecycle/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",
@@ -1445,6 +1515,20 @@ const { once } = require("node:events");
   assert.equal(events[0]?.event, "output-start");
   assert.equal(events.at(-1)?.event, "output-end");
   assert.equal(events.at(-1)?.data.state, "complete");
+  const completion = events.at(-1)?.data.completion;
+  assert.equal(completion?.inspection.job.state, "succeeded");
+  assert.deepEqual(
+    completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [1, 2],
+  );
+  assert.ok(
+    completion?.attempts.every(
+      (attempt) =>
+        attempt.streams.stdout.cursor ===
+          attempt.streams.stdout.terminalTotal &&
+        attempt.streams.stderr.cursor === attempt.streams.stderr.terminalTotal,
+    ),
+  );
   const chunks = events.flatMap((event) =>
     event.event === "output-chunk" && event.data.output !== undefined
       ? [event.data.output]
@@ -1500,9 +1584,156 @@ const { once } = require("node:events");
     [...new Set(terminalChunks.map((chunk) => chunk.attemptNumber))],
     [2],
   );
+  const terminalEvents = outputEvents(terminalObservation.body);
+  assert.equal(terminalEvents.at(-1)?.data.state, "complete");
+  assert.deepEqual(
+    terminalEvents
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [2],
+  );
+
+  const retryDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(
+      'process.stdout.write("manual-retry-output"); process.exit(17)',
+    ),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    retryDefinition.definitionId,
+  );
+  const retryJob = await requestQueueTrigger(
+    installation.env,
+    retryDefinition.definitionId,
+    "web-output-after-terminal-retry",
+    null,
+  );
+  await waitForJobState(installation.env, retryJob.jobId, "failed");
+  const beforeRetry = outputEvents(
+    (
+      await httpRequest(
+        new URL(
+          `output-events?jobId=${encodeURIComponent(retryJob.jobId)}`,
+          pageUrl,
+        ),
+        { headers: apiHeaders },
+      )
+    ).body,
+  );
+  assert.deepEqual(
+    beforeRetry
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [1],
+  );
+  await requestQueueJobRetry(
+    installation.env,
+    retryJob.jobId,
+    "web-output-after-terminal-retry-key",
+  );
+  await waitForJobState(installation.env, retryJob.jobId, "failed");
+  let retryInspection = await requestQueueJobInspect(
+    installation.env,
+    retryJob.jobId,
+  );
+  while (retryInspection.attempts.length < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    retryInspection = await requestQueueJobInspect(
+      installation.env,
+      retryJob.jobId,
+    );
+  }
+  const afterRetry = outputEvents(
+    (
+      await httpRequest(
+        new URL(
+          `output-events?jobId=${encodeURIComponent(retryJob.jobId)}`,
+          pageUrl,
+        ),
+        { headers: apiHeaders },
+      )
+    ).body,
+  );
+  assert.deepEqual(
+    afterRetry
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [2],
+  );
+});
+
+test("web Output observation stops cursor progress under browser sink backpressure and drains after resume", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  let stream: PausedHttpStream | undefined;
+  t.after(async () => {
+    if (stream !== undefined) await stream.close();
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  web = startCommand(["web"], installation.env);
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const apiHeaders = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+  };
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument(
+      'process.stdout.write("x".repeat(2_000_000))',
+      { attemptOutputBytes: 3_000_000 },
+    ),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-output-backpressure",
+    null,
+  );
+  stream = await openPausedHttpStream(
+    new URL(`output-events?jobId=${encodeURIComponent(job.jobId)}`, pageUrl),
+    apiHeaders,
+  );
+  await waitForJobState(installation.env, job.jobId, "succeeded");
+  await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(
-    outputEvents(terminalObservation.body).at(-1)?.data.state,
-    "complete",
+    stream.response.complete,
+    false,
+    "paused browser sink accepted the complete observation",
+  );
+  stream.resume();
+  const response = await stream.result();
+  stream = undefined;
+  const events = outputEvents(response.body);
+  const stdout = Buffer.concat(
+    events.flatMap((event) =>
+      event.data.output?.stream === "stdout"
+        ? [outputPayloadBytes(event.data.output.payload)]
+        : [],
+    ),
+  );
+  assert.equal(stdout.length, 2_000_000);
+  assert.equal(events.at(-1)?.data.state, "complete");
+  assert.equal(
+    events.at(-1)?.data.completion?.attempts[0]?.streams.stdout.cursor,
+    2_000_000,
   );
 });
 
@@ -1621,6 +1852,13 @@ test("web Output observation drains unknown snapshots and reports explicit incom
     events.at(-1)?.data.diagnostic?.code,
     "OUTPUT_FOLLOW_INCOMPLETE",
   );
+  assert.equal(events.at(-1)?.data.completion?.inspection.job.state, "unknown");
+  assert.deepEqual(
+    events
+      .at(-1)
+      ?.data.completion?.attempts.map((attempt) => attempt.attemptNumber),
+    [1],
+  );
 });
 
 test("web Output observation reports daemon loss without reconnecting and releases disconnected clients", async (t) => {
@@ -1628,7 +1866,9 @@ test("web Output observation reports daemon loss without reconnecting and releas
   const daemon = startCommand(["daemon", "run"], installation.env);
   let daemonRunning = true;
   let web: RunningCommand | undefined;
+  let concurrentStreams: PausedHttpStream[] = [];
   t.after(async () => {
+    await Promise.all(concurrentStreams.map(async (stream) => stream.close()));
     if (web !== undefined) await stopCommand(web);
     if (daemonRunning) await stopCommand(daemon);
     await rm(installation.root, { recursive: true, force: true });
@@ -1671,6 +1911,24 @@ test("web Output observation reports daemon loss without reconnecting and releas
     null,
   );
   await waitForJobState(installation.env, job.jobId, "queued");
+  concurrentStreams = await Promise.all(
+    Array.from(
+      { length: 12 },
+      async () =>
+        await openPausedHttpStream(
+          new URL(
+            `output-events?jobId=${encodeURIComponent(job.jobId)}`,
+            pageUrl,
+          ),
+          apiHeaders,
+        ),
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.ok(concurrentStreams.every((stream) => !stream.response.complete));
+  assert.doesNotMatch(web.output.stderr, /MaxListenersExceededWarning/u);
+  await Promise.all(concurrentStreams.map(async (stream) => stream.close()));
+  concurrentStreams = [];
   await disconnectHttpStream(
     new URL(`output-events?jobId=${encodeURIComponent(job.jobId)}`, pageUrl),
     apiHeaders,

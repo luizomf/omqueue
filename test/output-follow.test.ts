@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
+import { followJobOutput } from "../src/output-follow.js";
 import type { ClaimedAttempt } from "../src/definition-store.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
@@ -403,6 +404,54 @@ function cliContext(
     apply: applyHostConfiguration,
   };
 }
+
+test("embedded Output observations avoid process-global signal listeners", async (t) => {
+  const installation = await createInstallation((value) => {
+    (value.dispatcher as { capacity: number }).capacity = 1;
+  });
+  const daemon = await startDaemon(installation);
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const blockerDefinition = await createDefinition(installation, "hold", 1);
+  const blocker = await requestQueueTrigger(
+    installation.env,
+    blockerDefinition,
+    "embedded-follow-blocker",
+    null,
+  );
+  await waitForState(installation, blocker.jobId, "running", 1);
+  const target = await requestQueueTrigger(
+    installation.env,
+    blockerDefinition,
+    "embedded-follow-target",
+    null,
+  );
+  const before = {
+    sigint: process.listenerCount("SIGINT"),
+    sigterm: process.listenerCount("SIGTERM"),
+  };
+  const sinks = Array.from({ length: 12 }, () => new ControlledWritable());
+  const observations = sinks.map((sink) =>
+    followJobOutput(
+      installation.env,
+      { stdout: sink, stderr: new ControlledWritable() },
+      target.jobId,
+      "json",
+      { observeProcessSignals: false },
+    ),
+  );
+  await delay(75);
+  assert.equal(process.listenerCount("SIGINT"), before.sigint);
+  assert.equal(process.listenerCount("SIGTERM"), before.sigterm);
+  sinks.forEach((sink) => sink.emit("close"));
+  assert.deepEqual(await Promise.all(observations), Array(12).fill(undefined));
+  await releaseJob(installation, target.jobId);
+  await releaseJob(installation, blocker.jobId);
+  await waitForState(installation, blocker.jobId, "succeeded", 1);
+  await waitForState(installation, target.jobId, "succeeded", 1);
+});
 
 test("output follow waits before claim and drains arbitrary binary automatic-Retry Output exactly", async (t) => {
   const installation = await createInstallation((value) => {
