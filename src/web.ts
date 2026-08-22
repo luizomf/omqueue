@@ -787,6 +787,8 @@ const BROWSER_SCRIPT = `(() => {
       : "Cancel Job";
   }
   async function loadJob(jobId, button) {
+    const preserveCancellationEvidence = selectedInspection?.job.jobId === jobId &&
+      (cancellationEvidence !== undefined || pendingCancellationIntent?.jobId === jobId);
     const requestSequence = ++inspectionRequestSequence;
     outputSource?.close();
     outputSource = undefined;
@@ -809,9 +811,11 @@ const BROWSER_SCRIPT = `(() => {
       if (requestSequence !== inspectionRequestSequence) return;
       renderInspection(body);
       resetOutput(body.inspection.job.jobId);
-      cancellationEvidence = undefined;
-      byId("cancel-result").hidden = true;
-      byId("cancel-evidence").textContent = "No Cancellation requested from this selected Job view.";
+      if (!preserveCancellationEvidence) {
+        cancellationEvidence = undefined;
+        byId("cancel-result").hidden = true;
+        byId("cancel-evidence").textContent = "No Cancellation requested from this selected Job view.";
+      }
       detail.removeAttribute("aria-busy");
       detail.focus();
     } catch (error) {

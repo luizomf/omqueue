@@ -741,6 +741,11 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(script.body, /pendingCancellationIntent/u);
   assert.match(script.body, /refreshCancellation/u);
   assert.match(script.body, /\.\.\.cancellationEvidence,\s+terminalRefresh:/u);
+  assert.match(
+    script.body,
+    /selectedInspection\?\.job\.jobId === jobId &&\s+\(cancellationEvidence !== undefined \|\| pendingCancellationIntent\?\.jobId === jobId\)/u,
+  );
+  assert.match(script.body, /if \(!preserveCancellationEvidence\)/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",

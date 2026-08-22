@@ -191,10 +191,13 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Definition, Run, standalone Output, effectful Job, or
-Startup-action route or form. The selected-Job observation uses only supported
-bounded Queue reads. Strict Host and Origin checks, cross-site and non-read-method rejection,
-no permissive CORS, a restrictive Content Security Policy, and a path-scoped
+and provides no Schedule, Definition, Run, standalone Output, Manual Retry,
+Execution-hold release, or Startup-action route or form. Selected-Job Output
+observation uses only supported bounded Queue reads; guarded Cancellation uses
+only the production `job cancel` operation and refreshed `job inspect` evidence.
+Strict Host, Origin, session, same-site, method, media-type, and closed-body
+checks reject unauthorized or unsupported mutation requests before Queue effects.
+No permissive CORS, a restrictive Content Security Policy, and a path-scoped
 process-session cookie protect its local authority.
 
 Use `omqueue web --json` when a launcher needs the same single authorized URL in
