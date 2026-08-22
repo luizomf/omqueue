@@ -23,6 +23,10 @@ import type {
   DefinitionEnableResult,
   DefinitionRestoreResult,
   ScheduleApplyResult,
+  ScheduleArchiveResult,
+  ScheduleDisableResult,
+  ScheduleEnableResult,
+  ScheduleRestoreResult,
 } from "./definition-store.js";
 import {
   openQueueEventWatch,
@@ -44,8 +48,11 @@ import {
   requestQueueJobList,
   requestQueueJobRetry,
   requestQueueScheduleApply,
+  requestQueueScheduleArchive,
+  requestQueueScheduleDisable,
   requestQueueScheduleEnable,
   requestQueueScheduleInspect,
+  requestQueueScheduleRestore,
   requestQueueScheduleList,
   requestQueueStatus,
   requestQueueTrigger,
@@ -89,6 +96,7 @@ const MAX_DEFINITION_APPLY_INTERACTIONS = 1_024;
 const MAX_DEFINITION_LIFECYCLE_INTERACTIONS = 1_024;
 const MAX_TRIGGER_INTERACTIONS = 1_024;
 const MAX_SCHEDULE_APPLY_INTERACTIONS = 1_024;
+const MAX_SCHEDULE_LIFECYCLE_INTERACTIONS = 1_024;
 const TRIGGER_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
@@ -301,25 +309,27 @@ p { max-width: 68ch; }
 .button:disabled { cursor: not-allowed; opacity: 0.55; }
 .cancel-action,
 .recovery-action,
-.definition-lifecycle { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
-.cancel-action p, .recovery-action p, .definition-lifecycle p { margin: 0.35rem 0; }
+.definition-lifecycle,
+.schedule-lifecycle { margin-block: 1rem; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #10182a; }
+.cancel-action p, .recovery-action p, .definition-lifecycle p, .schedule-lifecycle p { margin: 0.35rem 0; }
 .recovery-action { border-left: 0.3rem solid #f4bd50; }
-.definition-lifecycle { border-left: 0.3rem solid #8cc8ff; }
-.definition-lifecycle__actions { margin-top: 1rem; }
+.definition-lifecycle, .schedule-lifecycle { border-left: 0.3rem solid #8cc8ff; }
+.definition-lifecycle__actions, .schedule-lifecycle__actions { margin-top: 1rem; }
 .recovery-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; margin-top: 1rem; }
 .recovery-choice { min-width: 0; padding: 1rem; border: 1px solid #53627d; border-radius: 0.6rem; background: #151f34; }
 .recovery-choice h4 { margin: 0 0 0.4rem; font-size: 1rem; }
 .recovery-choice p { color: #c5d0e1; }
 .cancel-dialog,
 .recovery-dialog,
-.definition-lifecycle-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
-.cancel-dialog::backdrop, .recovery-dialog::backdrop, .definition-lifecycle-dialog::backdrop { background: rgb(3 7 18 / 78%); }
-.cancel-dialog__body, .recovery-dialog__body, .definition-lifecycle-dialog__body { padding: 1.25rem; }
-.cancel-dialog__body h2, .recovery-dialog__body h2, .definition-lifecycle-dialog__body h2 { margin-top: 0; }
-.cancel-warning, .recovery-warning, .definition-lifecycle-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
+.definition-lifecycle-dialog,
+.schedule-lifecycle-dialog { width: min(36rem, calc(100% - 2rem)); padding: 0; border: 1px solid #ff7b72; border-radius: 0.8rem; background: #151f34; color: #e8edf7; }
+.cancel-dialog::backdrop, .recovery-dialog::backdrop, .definition-lifecycle-dialog::backdrop, .schedule-lifecycle-dialog::backdrop { background: rgb(3 7 18 / 78%); }
+.cancel-dialog__body, .recovery-dialog__body, .definition-lifecycle-dialog__body, .schedule-lifecycle-dialog__body { padding: 1.25rem; }
+.cancel-dialog__body h2, .recovery-dialog__body h2, .definition-lifecycle-dialog__body h2, .schedule-lifecycle-dialog__body h2 { margin-top: 0; }
+.cancel-warning, .recovery-warning, .definition-lifecycle-warning, .schedule-lifecycle-warning { padding: 0.8rem; border-left: 0.3rem solid #f4bd50; background: #241f19; }
 .acknowledgement { display: flex; align-items: flex-start; gap: 0.65rem; margin-top: 1rem; font-weight: 650; }
 .acknowledgement input { flex: 0 0 auto; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; }
-.cancel-dialog .actions, .recovery-dialog .actions, .definition-lifecycle-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
+.cancel-dialog .actions, .recovery-dialog .actions, .definition-lifecycle-dialog .actions, .schedule-lifecycle-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
 .jobs-list, .schedules-list, .definitions-list, .revision-list, .finding-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
 .schedule-row {
   width: 100%; display: grid; grid-template-columns: minmax(12rem, 1.4fr) minmax(12rem, 1fr) minmax(8rem, 0.7fr) minmax(10rem, 1fr);
@@ -1336,10 +1346,144 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
     byId("schedule-edit-current").hidden =
       schedule.status === "completed" || schedule.status === "archived";
+    renderScheduleLifecycle(schedule);
+  }
+  function renderScheduleLifecycle(schedule) {
+    const status = schedule.status;
+    byId("schedule-lifecycle").hidden = false;
+    byId("schedule-enable").hidden = status !== "disabled";
+    byId("schedule-disable").hidden = status !== "enabled";
+    byId("schedule-archive").hidden = status !== "enabled" && status !== "disabled";
+    byId("schedule-restore").hidden = status !== "archived";
+    byId("schedule-lifecycle-summary").textContent = status === "enabled"
+      ? "Future Occurrences are enabled. Disable or archive to stop only future Occurrences; accepted Jobs and Execution holds remain unchanged."
+      : status === "disabled"
+        ? "No future Occurrence can be accepted. Enable checks the current Definition status and every known Trigger-input blocker before effects."
+        : status === "archived"
+          ? "This Schedule is outside normal discovery. Restore preserves its identity and history and always returns it disabled."
+          : "This one-time Schedule is completed. Its Occurrence and any accepted Job remain available for inspection; no lifecycle action is valid.";
+  }
+  function scheduleLifecycleCopy(action) {
+    if (action === "enable") return {
+      title: "Allow future Occurrences?",
+      summary: "OMQueue will check that the current Definition is enabled and the stored Trigger input remains compatible before allowing future Occurrences.",
+      warning: "This does not create a Job immediately or change an existing Job. A later accepted Job may produce external effects.",
+      confirm: "Enable future Occurrences"
+    };
+    if (action === "disable") return {
+      title: "Stop future Occurrences?",
+      summary: "OMQueue will prevent this Schedule from accepting future Occurrences.",
+      warning: "Accepted Jobs and Execution holds continue unchanged. Use separate Job Cancellation for an accepted Job; Cancellation does not roll back completed or external effects.",
+      confirm: "Disable future Occurrences"
+    };
+    if (action === "archive") return {
+      title: "Archive this Schedule?",
+      summary: "OMQueue will stop future Occurrences and remove this identity from normal discovery while preserving revisions, Occurrences, Jobs, and direct inspection.",
+      warning: "Accepted Jobs and Execution holds continue unchanged. Use separate Job Cancellation when intended; archiving never rolls back Schedule-produced effects.",
+      confirm: "Archive Schedule"
+    };
+    return {
+      title: "Restore this Schedule?",
+      summary: "OMQueue will return this identity to normal discovery as disabled while preserving revisions, Occurrences, and Jobs.",
+      warning: "Restore never enables future Occurrences. Review current Definition compatibility, then enable separately when ready.",
+      confirm: "Restore as disabled"
+    };
+  }
+  function openScheduleLifecycle(action) {
+    if (!selectedScheduleInspection) return;
+    const scheduleId = selectedScheduleInspection.scheduleId;
+    const status = selectedScheduleInspection.status;
+    const valid = (action === "enable" && status === "disabled") ||
+      (action === "disable" && status === "enabled") ||
+      (action === "archive" && (status === "enabled" || status === "disabled")) ||
+      (action === "restore" && status === "archived");
+    if (!valid) return;
+    if (!pendingScheduleLifecycle || pendingScheduleLifecycle.scheduleId !== scheduleId || pendingScheduleLifecycle.action !== action) {
+      pendingScheduleLifecycle = { interactionId: crypto.randomUUID(), scheduleId, action };
+    }
+    const copy = scheduleLifecycleCopy(action);
+    byId("schedule-lifecycle-dialog-title").textContent = copy.title;
+    byId("schedule-lifecycle-dialog-summary").textContent = copy.summary;
+    byId("schedule-lifecycle-warning").textContent = copy.warning;
+    byId("schedule-lifecycle-identity").textContent = scheduleId;
+    byId("schedule-lifecycle-confirm").textContent = copy.confirm;
+    byId("schedule-lifecycle-confirm").className = action === "archive" ? "button button--danger" : "button";
+    byId("schedule-lifecycle-dialog").showModal();
+  }
+  function clearScheduleLifecycleOutcome(message) {
+    const notice = byId("schedule-lifecycle-result");
+    notice.hidden = true;
+    notice.textContent = "";
+    byId("schedule-lifecycle-findings").replaceChildren();
+    byId("schedule-lifecycle-evidence").textContent = message;
+  }
+  function renderScheduleLifecycleResult(result) {
+    if (!result.schedule) {
+      clearScheduleDetailEvidence("No authoritative selected Schedule evidence is available.");
+      const diagnostic = result.refreshDiagnostic || result.diagnostic;
+      byId("schedule-detail-title").textContent = "Selected Schedule evidence is unavailable";
+      byId("schedule-detail-summary").textContent = diagnostic.message;
+      byId("schedule-detail-action").textContent = diagnostic.nextAction;
+    }
+    const findings = result.diagnostic?.validation?.findings || [];
+    byId("schedule-lifecycle-findings").replaceChildren(...findings.map(findingRow));
+    byId("schedule-lifecycle-evidence").textContent = JSON.stringify(result, null, 2);
+    const notice = byId("schedule-lifecycle-result");
+    notice.hidden = false;
+    notice.dataset.tone = result.ok ? (result.refreshDiagnostic ? "warning" : "success") : result.diagnostic?.code === "QUEUE_DAEMON_UNAVAILABLE" ? "warning" : "danger";
+    if (result.ok) {
+      notice.textContent = result.refreshDiagnostic
+        ? "The Schedule lifecycle result was accepted, but authoritative refreshed evidence is unavailable. " + result.refreshDiagnostic.nextAction
+        : result.statusChangedAfterLifecycle
+          ? "This interaction returned " + result.lifecycle.status + ", but current refreshed status is " + result.statusChangedAfterLifecycle.refreshedStatus + ". Use the refreshed controls below."
+          : result.lifecycle.changed
+            ? "Schedule status is now " + result.lifecycle.status + ". Future Occurrence controls and exact Queue evidence are refreshed below."
+            : "Schedule was already " + result.lifecycle.status + ". No duplicate lifecycle event was created; authoritative evidence is refreshed below.";
+    } else {
+      notice.textContent = result.diagnostic.code + ": " + result.diagnostic.message + " " + result.diagnostic.nextAction;
+    }
+    if (result.schedule) renderScheduleDetail(result.schedule);
+    if (result.ok || (result.diagnostic?.code !== "QUEUE_DAEMON_UNAVAILABLE" && result.diagnostic?.code !== "WEB_SCHEDULE_LIFECYCLE_RESPONSE_LOST")) pendingScheduleLifecycle = undefined;
+    notice.focus();
+  }
+  async function submitScheduleLifecycle() {
+    if (!pendingScheduleLifecycle) return;
+    const intent = pendingScheduleLifecycle;
+    const confirm = byId("schedule-lifecycle-confirm");
+    confirm.disabled = true;
+    confirm.textContent = "Updating status…";
+    try {
+      const response = await fetch("schedule-lifecycle", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(intent)
+      });
+      const result = await response.json();
+      byId("schedule-lifecycle-dialog").close();
+      renderScheduleLifecycleResult(result);
+      if (result.ok) void loadSchedules(undefined, true);
+    } catch {
+      byId("schedule-lifecycle-dialog").close();
+      renderScheduleLifecycleResult({
+        ok: false,
+        interactionId: intent.interactionId,
+        diagnostic: {
+          code: "WEB_SCHEDULE_LIFECYCLE_RESPONSE_LOST",
+          message: "The Schedule lifecycle response was lost; no rollback is assumed.",
+          evidence: { action: intent.action, scheduleId: intent.scheduleId },
+          nextAction: "Retry this same lifecycle request to preserve its interaction identity."
+        }
+      });
+    } finally {
+      confirm.disabled = false;
+      confirm.textContent = scheduleLifecycleCopy(intent.action).confirm;
+    }
   }
   function clearScheduleDetailEvidence(message) {
     selectedScheduleInspection = undefined;
     byId("schedule-edit-current").hidden = true;
+    byId("schedule-lifecycle").hidden = true;
+    for (const id of ["schedule-enable", "schedule-disable", "schedule-archive", "schedule-restore"]) byId(id).hidden = true;
     setTime("schedule-detail-observed-at", "");
     byId("schedule-overview").replaceChildren();
     byId("schedule-trigger-input").textContent = message;
@@ -1348,6 +1492,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-occurrence-empty").hidden = true;
     byId("schedule-occurrence-evidence").textContent = message;
     byId("schedule-detail-evidence").textContent = message;
+    clearScheduleLifecycleOutcome(message);
   }
   async function loadSchedule(scheduleId, button) {
     const requestSequence = ++scheduleInspectionRequestSequence;
@@ -1379,9 +1524,9 @@ const BROWSER_SCRIPT = `(() => {
       detail.removeAttribute("aria-busy");
     }
   }
-  async function loadSchedules(cursor) {
+  async function loadSchedules(cursor, preserveSelectedDetail = false) {
     const requestSequence = ++scheduleListRequestSequence;
-    scheduleInspectionRequestSequence += 1;
+    if (!preserveSelectedDetail) scheduleInspectionRequestSequence += 1;
     schedulesView.setAttribute("aria-busy", "true");
     byId("schedules-loading").hidden = false;
     byId("schedules-error").hidden = true;
@@ -1391,7 +1536,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedules-page-status").textContent = "Loading a bounded Schedule page";
     byId("schedules-page-evidence").textContent = "Loading current bounded Schedule evidence.";
     setTime("schedules-observed-at", "");
-    byId("schedule-detail").hidden = true;
+    if (!preserveSelectedDetail) byId("schedule-detail").hidden = true;
     const parameters = new URLSearchParams({ limit: "25" });
     const statuses = [...document.querySelectorAll('input[name="schedule-status"]:checked')].map((input) => input.value);
     const label = byId("schedule-label-filter").value;
@@ -1424,6 +1569,7 @@ const BROWSER_SCRIPT = `(() => {
   }
 
   let pendingScheduleApply;
+  let pendingScheduleLifecycle;
   let selectedScheduleInspection;
   function scheduleEditorValues() {
     const mode = byId("schedule-editor-mode").value;
@@ -2477,6 +2623,11 @@ const BROWSER_SCRIPT = `(() => {
       event.preventDefault();
       void applyScheduleFromEditor();
     });
+    byId("schedule-enable").addEventListener("click", () => openScheduleLifecycle("enable"));
+    byId("schedule-disable").addEventListener("click", () => openScheduleLifecycle("disable"));
+    byId("schedule-archive").addEventListener("click", () => openScheduleLifecycle("archive"));
+    byId("schedule-restore").addEventListener("click", () => openScheduleLifecycle("restore"));
+    byId("schedule-lifecycle-confirm").addEventListener("click", () => void submitScheduleLifecycle());
     byId("schedule-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadSchedules(); });
     byId("schedules-next").addEventListener("click", () => void loadSchedules(scheduleListCursor));
     byId("schedules-restart").addEventListener("click", () => void loadSchedules());
@@ -2696,6 +2847,73 @@ class TriggerInteractions {
       labelSha256,
     };
     this.#interactions.set(intent.interactionId, interaction);
+    return interaction;
+  }
+}
+
+type ScheduleLifecycleAction = "enable" | "disable" | "archive" | "restore";
+
+interface ScheduleLifecycleIntent {
+  readonly interactionId: string;
+  readonly scheduleId: string;
+  readonly action: ScheduleLifecycleAction;
+}
+
+type ScheduleLifecycleResult =
+  | ScheduleEnableResult
+  | ScheduleDisableResult
+  | ScheduleArchiveResult
+  | ScheduleRestoreResult;
+
+interface ScheduleLifecycleInteraction {
+  readonly scheduleId: string;
+  readonly action: ScheduleLifecycleAction;
+  result?: ScheduleLifecycleResult;
+  pending?: Promise<ScheduleLifecycleResult>;
+}
+
+class ScheduleLifecycleInteractions {
+  readonly #intents = new Map<string, ScheduleLifecycleInteraction>();
+
+  bind(intent: ScheduleLifecycleIntent): ScheduleLifecycleInteraction {
+    const existing = this.#intents.get(intent.interactionId);
+    if (existing !== undefined) {
+      if (
+        existing.scheduleId !== intent.scheduleId ||
+        existing.action !== intent.action
+      ) {
+        throw new QueueDiagnosticError({
+          code: "WEB_SCHEDULE_LIFECYCLE_INTENT_CONFLICT",
+          message:
+            "Schedule lifecycle interaction identity is already bound to another action or identity.",
+          evidence: {
+            interactionId: intent.interactionId,
+            scheduleId: intent.scheduleId,
+            action: intent.action,
+            boundScheduleId: existing.scheduleId,
+            boundAction: existing.action,
+          },
+          nextAction:
+            "Retry the original unchanged Schedule lifecycle request, or deliberately confirm a new action with a new interaction identity.",
+        });
+      }
+      return existing;
+    }
+    if (this.#intents.size >= MAX_SCHEDULE_LIFECYCLE_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_SCHEDULE_LIFECYCLE_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Schedule lifecycle interaction.",
+        evidence: { maximum: MAX_SCHEDULE_LIFECYCLE_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another Schedule lifecycle action.",
+      });
+    }
+    const interaction = {
+      scheduleId: intent.scheduleId,
+      action: intent.action,
+    };
+    this.#intents.set(intent.interactionId, interaction);
     return interaction;
   }
 }
@@ -3592,6 +3810,31 @@ function pageDocument(
         <article id="schedule-detail" class="panel schedule-detail" tabindex="-1" hidden aria-labelledby="schedule-detail-title">
           <header class="detail-heading"><div><p class="eyebrow">Selected Schedule</p><h2 id="schedule-detail-title">Select a Schedule</h2><p id="schedule-detail-summary"></p></div><p class="freshness">Observed <time id="schedule-detail-observed-at">No observation available</time></p></header>
           <p class="next-action"><strong>Next:</strong> <span id="schedule-detail-action">Select one stable Schedule identity.</span></p>
+          <section id="schedule-lifecycle" class="schedule-lifecycle" aria-labelledby="schedule-lifecycle-heading" hidden>
+            <p class="eyebrow">Future Occurrence administration</p>
+            <h3 id="schedule-lifecycle-heading">Choose what may happen later</h3>
+            <p id="schedule-lifecycle-summary"></p>
+            <p><strong>Schedule status never Cancels or rewrites an accepted Job or Execution hold.</strong> Use separate Job Cancellation when intended; neither action rolls back completed or external effects.</p>
+            <div class="actions schedule-lifecycle__actions">
+              <button id="schedule-enable" class="button" type="button" hidden>Enable future Occurrences</button>
+              <button id="schedule-disable" class="button" type="button" hidden>Disable future Occurrences</button>
+              <button id="schedule-archive" class="button button--danger" type="button" hidden>Archive Schedule</button>
+              <button id="schedule-restore" class="button" type="button" hidden>Restore as disabled</button>
+            </div>
+          </section>
+          <p id="schedule-lifecycle-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <ul id="schedule-lifecycle-findings" class="finding-list" aria-label="Schedule lifecycle blockers"></ul>
+          <details class="evidence"><summary>Lifecycle interaction, blocker, and refreshed evidence</summary><div class="evidence__body"><p>The complete Schedule and browser interaction identities, exact lifecycle or no-op result, current revision, diagnostics, findings, timestamps, repair actions, and authoritative refreshed Queue evidence remain copyable.</p><pre id="schedule-lifecycle-evidence" class="technical-evidence" tabindex="0">No Schedule lifecycle action requested.</pre></div></details>
+          <dialog id="schedule-lifecycle-dialog" class="schedule-lifecycle-dialog" aria-labelledby="schedule-lifecycle-dialog-title">
+            <div class="schedule-lifecycle-dialog__body">
+              <p class="eyebrow">Future Occurrence action</p>
+              <h2 id="schedule-lifecycle-dialog-title">Confirm Schedule status</h2>
+              <p id="schedule-lifecycle-dialog-summary"></p>
+              <p id="schedule-lifecycle-warning" class="schedule-lifecycle-warning"></p>
+              <p>Complete Schedule identity: <code id="schedule-lifecycle-identity" class="copyable"></code></p>
+              <div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep current status</button></form><button id="schedule-lifecycle-confirm" class="button" type="button">Confirm status change</button></div>
+            </div>
+          </dialog>
           <p><button id="schedule-edit-current" class="button" type="button" hidden>Revise this current Schedule</button></p>
           <p id="schedule-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
           <div id="schedule-overview" class="detail-grid"></div>
@@ -4179,6 +4422,18 @@ async function scheduleListProjection(env: NodeJS.ProcessEnv, target: URL) {
   return { observedAt: new Date().toISOString(), page };
 }
 
+async function scheduleProjectionForIdentity(
+  env: NodeJS.ProcessEnv,
+  scheduleId: string,
+) {
+  const inspection = await requestQueueScheduleInspect(env, scheduleId);
+  const definition = await requestQueueDefinitionInspect(
+    env,
+    inspection.definitionId,
+  );
+  return { observedAt: new Date().toISOString(), inspection, definition };
+}
+
 async function scheduleInspectionProjection(
   env: NodeJS.ProcessEnv,
   target: URL,
@@ -4203,12 +4458,7 @@ async function scheduleInspectionProjection(
         "Select one Schedule from the bounded page or enter one complete archived identity.",
     });
   }
-  const inspection = await requestQueueScheduleInspect(env, scheduleId);
-  const definition = await requestQueueDefinitionInspect(
-    env,
-    inspection.definitionId,
-  );
-  return { observedAt: new Date().toISOString(), inspection, definition };
+  return await scheduleProjectionForIdentity(env, scheduleId);
 }
 
 async function jobListProjection(
@@ -4376,7 +4626,8 @@ function sendJobDiagnostic(
           diagnostic.code === "QUEUE_RECOVERING"
         ? 503
         : diagnostic.code === "IDEMPOTENCY_CONFLICT" ||
-            diagnostic.code === "WEB_SCHEDULE_APPLY_INTENT_CONFLICT"
+            diagnostic.code === "WEB_SCHEDULE_APPLY_INTENT_CONFLICT" ||
+            diagnostic.code === "WEB_SCHEDULE_LIFECYCLE_INTENT_CONFLICT"
           ? 409
           : 400;
   send(
@@ -4836,6 +5087,191 @@ async function handleTriggerIntent(
         observedAt: new Date().toISOString(),
         interactionId: intent.interactionId,
         diagnostic,
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
+async function readScheduleLifecycleIntent(
+  request: IncomingMessage,
+): Promise<ScheduleLifecycleIntent> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_CANCELLATION_INTENT_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_SCHEDULE_LIFECYCLE_INTENT_INVALID",
+        message: "Schedule lifecycle intent exceeds the browser request limit.",
+        evidence: { maximumBytes: MAX_CANCELLATION_INTENT_BYTES },
+        nextAction:
+          "Select the Schedule again and confirm one lifecycle action.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_LIFECYCLE_INTENT_INVALID",
+      message: "Schedule lifecycle intent is not valid JSON.",
+      evidence: {},
+      nextAction: "Select the Schedule again and confirm one lifecycle action.",
+    });
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_LIFECYCLE_INTENT_INVALID",
+      message: "Schedule lifecycle intent must be one structured object.",
+      evidence: {},
+      nextAction: "Select the Schedule again and confirm one lifecycle action.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  const actions = new Set<ScheduleLifecycleAction>([
+    "enable",
+    "disable",
+    "archive",
+    "restore",
+  ]);
+  if (
+    fields.length !== 3 ||
+    fields[0] !== "action" ||
+    fields[1] !== "interactionId" ||
+    fields[2] !== "scheduleId" ||
+    typeof record.action !== "string" ||
+    !actions.has(record.action as ScheduleLifecycleAction) ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    typeof record.scheduleId !== "string" ||
+    record.scheduleId.length === 0
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_LIFECYCLE_INTENT_INVALID",
+      message: "Schedule lifecycle intent has an invalid or unknown field.",
+      evidence: { fields: fields.join(",") },
+      nextAction:
+        "Submit one complete Schedule identity, interaction identity, and valid lifecycle action.",
+    });
+  }
+  return {
+    interactionId: record.interactionId,
+    scheduleId: record.scheduleId,
+    action: record.action as ScheduleLifecycleAction,
+  };
+}
+
+async function handleScheduleLifecycleIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: ScheduleLifecycleInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: ScheduleLifecycleIntent;
+  let interaction: ScheduleLifecycleInteraction;
+  try {
+    intent = await readScheduleLifecycleIntent(request);
+    interaction = interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    let lifecycle: ScheduleLifecycleResult;
+    if (interaction.result !== undefined) {
+      lifecycle = interaction.result;
+    } else if (interaction.pending !== undefined) {
+      lifecycle = await interaction.pending;
+    } else {
+      interaction.pending =
+        intent.action === "enable"
+          ? requestQueueScheduleEnable(env, intent.scheduleId)
+          : intent.action === "disable"
+            ? requestQueueScheduleDisable(env, intent.scheduleId)
+            : intent.action === "archive"
+              ? requestQueueScheduleArchive(env, intent.scheduleId)
+              : requestQueueScheduleRestore(env, intent.scheduleId);
+      try {
+        lifecycle = await interaction.pending;
+        interaction.result = lifecycle;
+      } finally {
+        delete interaction.pending;
+      }
+    }
+    let schedule;
+    let refreshDiagnostic: QueueDiagnostic | undefined;
+    try {
+      schedule = await scheduleProjectionForIdentity(env, intent.scheduleId);
+    } catch (error) {
+      refreshDiagnostic = asDiagnostic(error);
+    }
+    const statusChangedAfterLifecycle =
+      schedule !== undefined && schedule.inspection.status !== lifecycle.status
+        ? {
+            lifecycleStatus: lifecycle.status,
+            refreshedStatus: schedule.inspection.status,
+          }
+        : undefined;
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        action: intent.action,
+        lifecycle,
+        ...(schedule === undefined ? {} : { schedule }),
+        ...(statusChangedAfterLifecycle === undefined
+          ? {}
+          : { statusChangedAfterLifecycle }),
+        ...(refreshDiagnostic === undefined ? {} : { refreshDiagnostic }),
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    const schedule =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+      diagnostic.code === "SCHEDULE_NOT_FOUND"
+        ? undefined
+        : await scheduleProjectionForIdentity(env, intent.scheduleId).catch(
+            () => undefined,
+          );
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+        ? 503
+        : diagnostic.code === "SCHEDULE_NOT_FOUND"
+          ? 404
+          : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        action: intent.action,
+        diagnostic,
+        ...(schedule === undefined ? {} : { schedule }),
       }),
       "application/json; charset=utf-8",
     );
@@ -5437,6 +5873,7 @@ function createRequestHandler(
   definitionLifecycleInteractions: DefinitionLifecycleInteractions,
   triggerInteractions: TriggerInteractions,
   scheduleInteractions: WebScheduleInteractions,
+  scheduleLifecycleInteractions: ScheduleLifecycleInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -5451,6 +5888,7 @@ function createRequestHandler(
   const schedulesDataPath = `${basePath}/schedules-data`;
   const scheduleDataPath = `${basePath}/schedule-data`;
   const scheduleApplyPath = `${basePath}/schedule-apply`;
+  const scheduleLifecyclePath = `${basePath}/schedule-lifecycle`;
   const runPath = `${basePath}/run`;
   const runDefinitionsDataPath = `${basePath}/run-definitions-data`;
   const triggerDefinitionPath = `${basePath}/trigger-definition`;
@@ -5594,6 +6032,27 @@ function createRequestHandler(
         origin,
         env,
         scheduleInteractions,
+      );
+      return;
+    }
+    if (target.pathname === scheduleLifecyclePath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleScheduleLifecycleIntent(
+        request,
+        response,
+        origin,
+        env,
+        scheduleLifecycleInteractions,
       );
       return;
     }
@@ -6040,6 +6499,7 @@ export async function runLocalWebConsole(
   const scheduleInteractions = new WebScheduleInteractions(
     MAX_SCHEDULE_APPLY_INTERACTIONS,
   );
+  const scheduleLifecycleInteractions = new ScheduleLifecycleInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -6062,6 +6522,7 @@ export async function runLocalWebConsole(
       definitionLifecycleInteractions,
       triggerInteractions,
       scheduleInteractions,
+      scheduleLifecycleInteractions,
       observer,
       options.env,
     );

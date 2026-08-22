@@ -30,11 +30,14 @@ import {
   requestQueueDefinitionScheduleReferences,
   requestQueueEventCatchUp,
   requestQueueJobInspect,
+  requestQueueJobList,
   requestQueueJobRetry,
   requestQueueScheduleApply,
   requestQueueScheduleArchive,
+  requestQueueScheduleDisable,
   requestQueueScheduleEnable,
   requestQueueScheduleInspect,
+  requestQueueScheduleRestore,
   requestQueueStatus,
   requestQueueTrigger,
   requestStartupRemovalPreflight,
@@ -206,6 +209,55 @@ ${marker}`,
     setFetch(handler): void {
       fetchHandler = handler;
     },
+  };
+}
+
+interface ScheduleLifecycleBrowserTestApi {
+  setSchedule(schedule: Readonly<Record<string, unknown>>): void;
+  renderResult(result: Readonly<Record<string, unknown>>): void;
+  clearDetail(message: string): void;
+  selectedScheduleId(): string | undefined;
+}
+
+function scheduleLifecycleBrowserFixture(scriptBody: string): {
+  readonly api: ScheduleLifecycleBrowserTestApi;
+  readonly elements: Map<string, BrowserTestElement>;
+} {
+  const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
+  assert.equal(scriptBody.includes(marker), true);
+  const instrumented = scriptBody.replace(
+    marker,
+    `  globalThis.scheduleLifecycleBrowserTest = {
+    setSchedule(schedule) { selectedScheduleInspection = schedule; renderScheduleLifecycle(schedule); },
+    renderResult: renderScheduleLifecycleResult,
+    clearDetail: clearScheduleDetailEvidence,
+    selectedScheduleId() { return selectedScheduleInspection?.scheduleId; }
+  };
+  return;
+${marker}`,
+  );
+  const elements = new Map<string, BrowserTestElement>();
+  const element = (id: string): BrowserTestElement => {
+    const existing = elements.get(id);
+    if (existing !== undefined) return existing;
+    const created = new BrowserTestElement();
+    elements.set(id, created);
+    return created;
+  };
+  const context: Record<string, unknown> = {
+    document: {
+      getElementById: (id: string) => element(id),
+    },
+    location: { pathname: "/console/schedules" },
+    crypto: { randomUUID: () => "a0000000-0000-4000-8000-000000000001" },
+    fetch: async () => {
+      throw new Error("Unexpected browser fetch.");
+    },
+  };
+  new Script(instrumented).runInNewContext(context);
+  return {
+    api: context.scheduleLifecycleBrowserTest as ScheduleLifecycleBrowserTestApi,
+    elements,
   };
 }
 
@@ -1239,6 +1291,46 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     "c7f783af-2f3c-4ddf-975c-8d18402ea366",
   );
   assert.equal(browser.api.pendingIntent()?.action, "release_hold");
+
+  const scheduleBrowser = scheduleLifecycleBrowserFixture(script.body);
+  scheduleBrowser.api.setSchedule({
+    scheduleId: "schedule-stale-authority",
+    status: "enabled",
+  });
+  assert.equal(scheduleBrowser.elements.get("schedule-disable")?.hidden, false);
+  scheduleBrowser.api.renderResult({
+    ok: false,
+    interactionId: "a0000000-0000-4000-8000-000000000001",
+    diagnostic: {
+      code: "QUEUE_DAEMON_UNAVAILABLE",
+      message: "Queue unavailable.",
+      nextAction: "Restore Queue service, then retry unchanged.",
+    },
+  });
+  assert.equal(scheduleBrowser.api.selectedScheduleId(), undefined);
+  assert.equal(
+    scheduleBrowser.elements.get("schedule-lifecycle")?.hidden,
+    true,
+  );
+  assert.equal(scheduleBrowser.elements.get("schedule-disable")?.hidden, true);
+  assert.equal(
+    scheduleBrowser.elements.get("schedule-lifecycle-result")?.hidden,
+    false,
+  );
+  assert.match(
+    scheduleBrowser.elements.get("schedule-lifecycle-evidence")?.textContent ??
+      "",
+    /QUEUE_DAEMON_UNAVAILABLE/u,
+  );
+  scheduleBrowser.api.clearDetail("Loading another selected Schedule.");
+  assert.equal(
+    scheduleBrowser.elements.get("schedule-lifecycle-result")?.hidden,
+    true,
+  );
+  assert.equal(
+    scheduleBrowser.elements.get("schedule-lifecycle-evidence")?.textContent,
+    "Loading another selected Schedule.",
+  );
 
   for (const state of [
     "current",
@@ -2536,6 +2628,425 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
   });
   assert.equal(closedShape.statusCode, 400);
   assert.match(closedShape.body, /WEB_SCHEDULE_APPLY_INTENT_INVALID/u);
+});
+
+test("Schedule lifecycle preserves compatibility, completed and existing Job evidence, stable no-ops, restore, and browser authority", async (t) => {
+  const installation = await createInstallation(
+    "oq-",
+    undefined,
+    (configuration) => {
+      Object.assign(
+        configuration.supervision as {
+          leaseHeartbeatMs: number;
+          leaseStaleAfterMs: number;
+          reconciliationWindowMs: number;
+        },
+        {
+          leaseHeartbeatMs: 20,
+          leaseStaleAfterMs: 40,
+          reconciliationWindowMs: 40,
+        },
+      );
+    },
+  );
+  const clock = new ControlledClock();
+  const controller = new AbortController();
+  let ready!: () => void;
+  const daemonReady = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    attemptRunnerOptions: {
+      afterClaim: async () => {
+        throw new Error("controlled crash before supervisor launch");
+      },
+    },
+    onReady: ready,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await daemonReady;
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const lifecycleUrl = new URL("schedule-lifecycle", authorized.pageUrl);
+  const lifecycle = async (
+    interactionId: string,
+    scheduleId: string,
+    action: "enable" | "disable" | "archive" | "restore",
+    headers = authorized.headers,
+  ): Promise<HttpResult> =>
+    await httpRequest(lifecycleUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ interactionId, scheduleId, action }),
+    });
+
+  const page = await httpRequest(new URL("schedules", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  assert.equal(page.statusCode, 200, page.body);
+  assert.match(page.body, /Future Occurrence administration/u);
+  assert.match(page.body, /separate Job Cancellation/u);
+  assert.match(
+    page.body,
+    /never Cancels or rewrites an accepted Job or Execution hold/u,
+  );
+  assert.match(
+    page.body,
+    /Lifecycle interaction, blocker, and refreshed evidence/u,
+  );
+  assert.match(
+    page.body,
+    /<dialog[^>]+aria-labelledby="schedule-lifecycle-dialog-title"/u,
+  );
+  assert.doesNotMatch(page.body, /<button[^>]*>Delete Schedule</u);
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  assert.match(
+    script.body,
+    /schedule-enable["']\)\.hidden = status !== ["']disabled/u,
+  );
+  assert.match(
+    script.body,
+    /schedule-disable["']\)\.hidden = status !== ["']enabled/u,
+  );
+  assert.match(
+    script.body,
+    /schedule-restore["']\)\.hidden = status !== ["']archived/u,
+  );
+  assert.match(
+    script.body,
+    /This one-time Schedule is completed[\s\S]*no lifecycle action is valid/u,
+  );
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      ...executableDefinitionDocument("process.exit(0)"),
+      triggerInputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: { subject: { type: "string" } },
+        required: ["subject"],
+        additionalProperties: false,
+      },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+
+  const drifted = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { subject: "ready" },
+    timeZone: "UTC",
+    cron: "0 6 * * *",
+    latePolicy: "skip",
+  });
+  await requestQueueDefinitionDisable(
+    installation.env,
+    definition.definitionId,
+  );
+  const drift = await lifecycle(
+    "b0000000-0000-4000-8000-000000000001",
+    drifted.scheduleId,
+    "enable",
+  );
+  assert.equal(drift.statusCode, 409, drift.body);
+  const driftBody = JSON.parse(drift.body) as {
+    diagnostic: { code: string };
+    schedule: { inspection: { scheduleId: string; status: string } };
+  };
+  assert.equal(driftBody.diagnostic.code, "SCHEDULE_DEFINITION_NOT_ENABLED");
+  assert.equal(driftBody.schedule.inspection.scheduleId, drifted.scheduleId);
+  assert.equal(driftBody.schedule.inspection.status, "disabled");
+
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const incompatible = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { subject: 42 },
+    timeZone: "UTC",
+    cron: "5 6 * * *",
+    latePolicy: "skip",
+  });
+  const blocked = await lifecycle(
+    "b0000000-0000-4000-8000-000000000002",
+    incompatible.scheduleId,
+    "enable",
+  );
+  assert.equal(blocked.statusCode, 409, blocked.body);
+  const blockedBody = JSON.parse(blocked.body) as {
+    diagnostic: {
+      code: string;
+      validation: { findings: readonly { evidence: { path: string } }[] };
+    };
+  };
+  assert.equal(blockedBody.diagnostic.code, "SCHEDULE_TRIGGER_INPUT_INVALID");
+  assert.equal(
+    blockedBody.diagnostic.validation.findings[0]?.evidence.path,
+    "/subject",
+  );
+
+  const recurringDue =
+    Math.floor(clock.now().getTime() / 60_000) * 60_000 + 60_000;
+  const recurringDueDate = new Date(recurringDue);
+  const recurring = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { subject: "recurring" },
+    timeZone: "UTC",
+    cron: `${recurringDueDate.getUTCMinutes()} ${recurringDueDate.getUTCHours()} * * *`,
+    latePolicy: "skip",
+  });
+  const enableInteraction = "b0000000-0000-4000-8000-000000000003";
+  const enabled = await lifecycle(
+    enableInteraction,
+    recurring.scheduleId,
+    "enable",
+  );
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  const enabledBody = JSON.parse(enabled.body) as {
+    lifecycle: { changed: boolean; status: string };
+  };
+  assert.equal(enabledBody.lifecycle.changed, true);
+  assert.equal(enabledBody.lifecycle.status, "enabled");
+  const replay = await lifecycle(
+    enableInteraction,
+    recurring.scheduleId,
+    "enable",
+  );
+  assert.deepEqual(
+    (JSON.parse(replay.body) as { lifecycle: unknown }).lifecycle,
+    enabledBody.lifecycle,
+  );
+  const noOp = await lifecycle(
+    "b0000000-0000-4000-8000-000000000004",
+    recurring.scheduleId,
+    "enable",
+  );
+  assert.equal(
+    (JSON.parse(noOp.body) as { lifecycle: { changed: boolean } }).lifecycle
+      .changed,
+    false,
+  );
+
+  clock.advance(recurringDue - clock.now().getTime());
+  let heldScheduleJob:
+    Awaited<ReturnType<typeof requestQueueJobInspect>> | undefined;
+  for (
+    let attempt = 0;
+    attempt < 100 && heldScheduleJob === undefined;
+    attempt += 1
+  ) {
+    const jobs = await requestQueueJobList(installation.env, 50);
+    for (const job of jobs.jobs) {
+      const inspection = await requestQueueJobInspect(
+        installation.env,
+        job.jobId,
+      );
+      if (
+        inspection.job.origin.kind === "schedule" &&
+        inspection.job.origin.scheduleId === recurring.scheduleId &&
+        inspection.job.state === "unknown" &&
+        inspection.executionHold?.status === "active"
+      ) {
+        heldScheduleJob = inspection;
+        break;
+      }
+    }
+    if (heldScheduleJob === undefined) {
+      clock.advance(20);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  assert.ok(heldScheduleJob !== undefined);
+  const preservedJobId = heldScheduleJob.job.jobId;
+  const preservedHold = heldScheduleJob.executionHold;
+
+  const disabled = await lifecycle(
+    "b0000000-0000-4000-8000-000000000005",
+    recurring.scheduleId,
+    "disable",
+  );
+  assert.equal(disabled.statusCode, 200, disabled.body);
+  const afterDisable = await requestQueueJobInspect(
+    installation.env,
+    preservedJobId,
+  );
+  assert.equal(afterDisable.job.state, "unknown");
+  assert.deepEqual(afterDisable.executionHold, preservedHold);
+
+  const reenabled = await lifecycle(
+    "b0000000-0000-4000-8000-000000000012",
+    recurring.scheduleId,
+    "enable",
+  );
+  assert.equal(reenabled.statusCode, 200, reenabled.body);
+  const archived = await lifecycle(
+    "b0000000-0000-4000-8000-000000000006",
+    recurring.scheduleId,
+    "archive",
+  );
+  assert.equal(archived.statusCode, 200, archived.body);
+  const afterArchive = await requestQueueJobInspect(
+    installation.env,
+    preservedJobId,
+  );
+  assert.equal(afterArchive.job.state, "unknown");
+  assert.deepEqual(afterArchive.executionHold, preservedHold);
+  const archivedInspection = await requestQueueScheduleInspect(
+    installation.env,
+    recurring.scheduleId,
+  );
+  assert.equal(archivedInspection.status, "archived");
+  assert.equal(archivedInspection.revision, recurring.revision);
+  const restored = await lifecycle(
+    "b0000000-0000-4000-8000-000000000007",
+    recurring.scheduleId,
+    "restore",
+  );
+  assert.equal(restored.statusCode, 200, restored.body);
+  assert.equal(
+    (JSON.parse(restored.body) as { lifecycle: { status: string } }).lifecycle
+      .status,
+    "disabled",
+  );
+  assert.equal(
+    (await requestQueueScheduleRestore(installation.env, recurring.scheduleId))
+      .changed,
+    false,
+  );
+  const staleReplay = await lifecycle(
+    enableInteraction,
+    recurring.scheduleId,
+    "enable",
+  );
+  const staleReplayBody = JSON.parse(staleReplay.body) as {
+    lifecycle: { status: string };
+    schedule: { inspection: { status: string } };
+    statusChangedAfterLifecycle: {
+      lifecycleStatus: string;
+      refreshedStatus: string;
+    };
+  };
+  assert.equal(staleReplayBody.lifecycle.status, "enabled");
+  assert.equal(staleReplayBody.schedule.inspection.status, "disabled");
+  assert.deepEqual(staleReplayBody.statusChangedAfterLifecycle, {
+    lifecycleStatus: "enabled",
+    refreshedStatus: "disabled",
+  });
+
+  const now = clock.now().getTime();
+  const due = Math.ceil(now / 60_000) * 60_000 + 60_000;
+  const oneTime = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { subject: "existing Job" },
+    timeZone: "UTC",
+    at: new Date(due).toISOString(),
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, oneTime.scheduleId);
+  clock.advance(due - now);
+  let completed = await requestQueueScheduleInspect(
+    installation.env,
+    oneTime.scheduleId,
+  );
+  for (
+    let attempt = 0;
+    completed.status !== "completed" && attempt < 100;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    completed = await requestQueueScheduleInspect(
+      installation.env,
+      oneTime.scheduleId,
+    );
+  }
+  assert.equal(completed.status, "completed");
+  const jobId = completed.completion?.occurrence.jobId;
+  assert.ok(jobId !== null && jobId !== undefined);
+  const completedDisable = await lifecycle(
+    "b0000000-0000-4000-8000-000000000008",
+    oneTime.scheduleId,
+    "disable",
+  );
+  assert.equal(completedDisable.statusCode, 200, completedDisable.body);
+  assert.deepEqual(
+    (
+      JSON.parse(completedDisable.body) as {
+        lifecycle: { status: string; changed: boolean };
+      }
+    ).lifecycle,
+    {
+      scheduleId: oneTime.scheduleId,
+      revision: oneTime.revision,
+      status: "completed",
+      changed: false,
+    },
+  );
+  const completedArchive = await lifecycle(
+    "b0000000-0000-4000-8000-000000000009",
+    oneTime.scheduleId,
+    "archive",
+  );
+  assert.equal(completedArchive.statusCode, 409, completedArchive.body);
+  assert.match(completedArchive.body, /SCHEDULE_COMPLETED/u);
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, oneTime.scheduleId))
+      .status,
+    "completed",
+  );
+  assert.notEqual(
+    (await requestQueueJobInspect(installation.env, jobId)).job.state,
+    "cancelled",
+  );
+
+  const unauthorized = await lifecycle(
+    "b0000000-0000-4000-8000-000000000010",
+    recurring.scheduleId,
+    "enable",
+    {
+      Origin: authorized.pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+  );
+  assert.equal(unauthorized.statusCode, 403);
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, recurring.scheduleId))
+      .status,
+    "disabled",
+  );
+  const malformed = await httpRequest(lifecycleUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      interactionId: "b0000000-0000-4000-8000-000000000011",
+      scheduleId: recurring.scheduleId,
+      action: "enable",
+      label: "must not select effects",
+    }),
+  });
+  assert.equal(malformed.statusCode, 400);
+  assert.match(malformed.body, /WEB_SCHEDULE_LIFECYCLE_INTENT_INVALID/u);
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, recurring.scheduleId))
+      .status,
+    "disabled",
+  );
+  const conflict = await lifecycle(
+    enableInteraction,
+    drifted.scheduleId,
+    "enable",
+  );
+  assert.equal(conflict.statusCode, 409, conflict.body);
+  assert.match(conflict.body, /WEB_SCHEDULE_LIFECYCLE_INTENT_CONFLICT/u);
+
+  await requestQueueScheduleDisable(installation.env, drifted.scheduleId);
 });
 
 test("Schedules Dashboard discovery uses exactly one bounded Queue list request", async (t) => {
