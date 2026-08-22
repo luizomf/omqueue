@@ -328,7 +328,8 @@ function reachablePresentation(status: QueueStatus): StatusPresentation {
       label: "Current",
       heading: "Queue is ready",
       summary: "OMQueue is reachable and its reported systems are healthy.",
-      nextAction: "No action is needed. Keep this console open to check again.",
+      nextAction:
+        "No action is needed. Refresh this Dashboard when you want updated status.",
     },
     recovering: {
       state: "recovering",
