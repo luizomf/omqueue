@@ -217,11 +217,16 @@ export function parseWebScheduleApplyIntent(
   };
 }
 
-function resolveIntent(
-  intent: WebScheduleApplyIntent,
+export function resolveWebScheduleTiming(
+  timing: ScheduleTimingIntent,
   now: Date,
-): Pick<WebScheduleInteraction, "document" | "relativeConversion"> {
-  const timing = intent.schedule.timing;
+): {
+  readonly at?: string;
+  readonly cron?: string;
+  readonly relativeConversion?: NonNullable<
+    WebScheduleInteraction["relativeConversion"]
+  >;
+} {
   let at: string | undefined;
   let relativeConversion: WebScheduleInteraction["relativeConversion"];
   if (timing.mode === "at") at = timing.at;
@@ -248,6 +253,18 @@ function resolveIntent(
       rounding: "up_to_whole_minute",
     };
   }
+  return {
+    ...(at === undefined ? {} : { at }),
+    ...(timing.mode === "cron" ? { cron: timing.cron } : {}),
+    ...(relativeConversion === undefined ? {} : { relativeConversion }),
+  };
+}
+
+function resolveIntent(
+  intent: WebScheduleApplyIntent,
+  now: Date,
+): Pick<WebScheduleInteraction, "document" | "relativeConversion"> {
+  const resolvedTiming = resolveWebScheduleTiming(intent.schedule.timing, now);
   const triggerInput = parseTriggerInputDocument(intent.schedule.inputDocument);
   const document = parseScheduleApplyPayload({
     ...(intent.schedule.scheduleId === undefined
@@ -262,13 +279,15 @@ function resolveIntent(
     definitionId: intent.schedule.definitionId,
     triggerInput,
     timeZone: intent.schedule.timeZone,
-    ...(at === undefined ? {} : { at }),
-    ...(timing.mode === "cron" ? { cron: timing.cron } : {}),
+    ...(resolvedTiming.at === undefined ? {} : { at: resolvedTiming.at }),
+    ...(resolvedTiming.cron === undefined ? {} : { cron: resolvedTiming.cron }),
     latePolicy: intent.schedule.latePolicy,
   });
   return {
     document,
-    ...(relativeConversion === undefined ? {} : { relativeConversion }),
+    ...(resolvedTiming.relativeConversion === undefined
+      ? {}
+      : { relativeConversion: resolvedTiming.relativeConversion }),
   };
 }
 

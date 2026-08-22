@@ -257,7 +257,7 @@ Use `omqueue web --json` when a launcher needs the same single authorized URL in
 bounded structured startup output. The command still remains attached and does
 not auto-open a browser.
 
-### Run one command now with Quick Run
+### Run or schedule one command with Quick Run
 
 Open **Run** for the primary **Quick Run** journey. Enter one target executable,
 add each literal argument in its own field, and provide an absolute working
@@ -295,13 +295,31 @@ bounded discovery is not an atomic cross-console uniqueness claim: a late
 competing console may create another candidate after one identity was selected,
 and that selected interaction may finish once, but later discovery refuses.
 
-One deliberate click creates one Trigger Idempotency identity and preserves it
-through exact browser transport retries. A changed or deliberate repeated
-command requires **Start another Quick Run**. Success returns the stable Job
-identity and initial state immediately without waiting for Dispatch or
-completion. Expand the evidence to inspect the Definition identity, revision,
-status, readiness, limits, Retry policy, timeout absence, Concurrency key,
-interaction identity, Job identity, and exact diagnostics.
+Choose **Now** to create an immediate Job, or choose an ordinary durable
+Schedule: one exact ISO instant, one strict positive relative delay, or numeric
+five-field cron. Every Schedule uses an explicit IANA time zone and `skip` or
+`fire_once` Late policy. Relative timing is rounded upward once and shown as a
+future whole-minute UTC instant for confirmation before Queue submission. Cron
+accepts five numeric fields only; seconds, names, aliases, natural language,
+next-fire prediction, and finite repeated one-time batches are unavailable.
+
+Scheduled Quick Run applies one ordinary Schedule targeting the stable managed
+Definition identity, then enables it only when requested. If enablement fails,
+the result is partial success: the disabled Schedule identity and immutable
+revision remain durable alongside the exact Queue diagnostic and repair action;
+nothing is rolled back. An unavailable or ambiguous enable response does not
+claim that the Schedule stayed disabled; retry the same interaction so the Queue
+can return its authoritative idempotent state. Expand evidence to inspect
+complete Schedule and managed Definition identities, immutable/current revisions,
+fixed limits, Retry, timeout absence, Concurrency key, canonical timing, and
+Trigger input.
+
+One deliberate interaction remains stable through relative preview, apply,
+optional enablement, and exact browser transport retries. Replay creates neither
+another Job nor another Schedule identity or revision. A changed or deliberate
+repeated command requires **Start another Quick Run**. Immediate success returns
+the stable Job identity and initial state without waiting for Dispatch or
+completion.
 
 ### Trigger an existing Job Definition from Run
 

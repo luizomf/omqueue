@@ -476,12 +476,31 @@ canonical Command environment fields, and directly spawns the target. It does
 not inherit other launcher environment entries. The browser warns that standard
 input is durable Queue data unsuitable for Secrets.
 
-One deliberate browser interaction is also the manual Trigger Idempotency key.
-Exact transport replay returns the same Job; changed content conflicts, and a
-new deliberate run requires a new interaction. Success returns the Job identity
-and initial state without waiting. The response keeps managed Definition
-identity, revision, status, readiness, fixed limits, Retry, timeout, Concurrency
-key, and exact diagnostics inspectable.
+One deliberate browser interaction is also the manual Trigger Idempotency key
+for an immediate run. Exact transport replay returns the same Job; changed
+content conflicts, and a new deliberate run requires a new interaction. Success
+returns the Job identity and initial state without waiting.
+
+The same closed intent may instead carry exact ISO, strict positive relative, or
+numeric five-field cron timing plus an explicit IANA time zone, Late policy, and
+post-apply enable choice. Relative timing is resolved once under the interaction,
+rounded upward to a future whole-minute UTC instant, and returned by the narrowed
+`quick-run-preview` intent before Queue effects. The gateway applies one ordinary
+Schedule targeting the stable managed Definition identity and passes the launcher
+Trigger input unchanged. It then explicitly enables only when requested.
+
+The interaction retains the first Schedule apply and enable result. Exact
+transport replay therefore cannot create another Schedule identity or immutable
+revision. A deterministic enablement rejection is successful durable apply with
+a disabled Schedule identity/revision plus the exact Queue diagnostic and next
+action; the gateway never rolls it back or replaces it with generic failure. An
+unavailable or otherwise ambiguous enable response remains an unavailable request
+rather than claiming disabled state; exact interaction replay resolves the
+Queue's idempotent current result. Finite repeated one-time batches and unknown
+scheduling fields are rejected before Queue contact. The response keeps complete
+Schedule and managed Definition identities,
+immutable/current revision evidence, status, readiness, fixed limits, Retry,
+timeout, Concurrency key, canonical timing, and diagnostics inspectable.
 
 ### Trigger an enabled Definition from Run
 

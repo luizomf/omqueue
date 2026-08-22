@@ -354,6 +354,20 @@ ${marker}`,
     "quick-run-stdin",
     "quick-run-label",
     "quick-run-concurrency",
+    "quick-run-timing",
+    "quick-run-at",
+    "quick-run-at-field",
+    "quick-run-relative-field",
+    "quick-run-delay",
+    "quick-run-delay-unit",
+    "quick-run-cron",
+    "quick-run-cron-field",
+    "quick-run-zone",
+    "quick-run-late-policy",
+    "quick-run-enable",
+    "quick-run-schedule-options",
+    "quick-run-preview",
+    "quick-run-preview-time",
     "quick-run-form",
     "quick-run-submit",
     "quick-run-new",
@@ -5983,6 +5997,14 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.match(page.body, /Literal arguments/u);
   assert.match(page.body, /Absolute working directory/u);
   assert.match(page.body, /durable Queue data.*Do not enter Secrets/isu);
+  assert.match(page.body, /<legend>When should it run\?<\/legend>/u);
+  assert.match(page.body, /Once at an exact instant/u);
+  assert.match(page.body, /Once after a relative delay/u);
+  assert.match(page.body, /Repeatedly by cron/u);
+  assert.match(page.body, /IANA time zone/u);
+  assert.match(page.body, /Late policy/u);
+  assert.match(page.body, /id="quick-run-preview"[^>]*role="status"/u);
+  assert.match(page.body, /Finite repeated one-time batches are unavailable/u);
   assert.match(page.body, /Advanced: Trigger an existing Job Definition/u);
   assert.match(page.body, /Enabled Job Definition/u);
   assert.match(page.body, /Trigger input \(JSON\)/u);
@@ -6079,6 +6101,156 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.equal(invalidUtf8QuickRun.statusCode, 400);
   assert.match(invalidUtf8QuickRun.body, /not valid UTF-8 JSON/u);
 
+  const relativeQuickRunRequest = {
+    ...quickRunRequest,
+    interactionId: "14500000-0000-4000-8000-000000000001",
+    timing: { mode: "relative", delay: "1.25", unit: "hours" },
+    timeZone: "America/Sao_Paulo",
+    latePolicy: "fire_once",
+    enable: true,
+  };
+  const preview = await httpRequest(
+    new URL("quick-run-preview", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(relativeQuickRunRequest),
+    },
+  );
+  assert.equal(preview.statusCode, 200, preview.body);
+  const previewBody = JSON.parse(preview.body) as {
+    readonly relativeConversion: { readonly convertedAt: string };
+  };
+  assert.equal(
+    new Date(previewBody.relativeConversion.convertedAt).getUTCSeconds(),
+    0,
+  );
+  assert.ok(
+    Date.parse(previewBody.relativeConversion.convertedAt) > Date.now(),
+  );
+  const scheduledQuickRun = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(relativeQuickRunRequest),
+    },
+  );
+  assert.equal(scheduledQuickRun.statusCode, 200, scheduledQuickRun.body);
+  const scheduledBody = JSON.parse(scheduledQuickRun.body) as {
+    readonly result: {
+      readonly outcome: string;
+      readonly schedule: {
+        readonly scheduleId: string;
+        readonly revision: number;
+      };
+      readonly definition: {
+        readonly definitionId: string;
+        readonly currentRevision: number;
+      };
+      readonly relativeConversion: { readonly convertedAt: string };
+    };
+  };
+  assert.equal(scheduledBody.result.outcome, "schedule_applied_and_enabled");
+  assert.equal(
+    scheduledBody.result.relativeConversion.convertedAt,
+    previewBody.relativeConversion.convertedAt,
+  );
+  assert.equal(
+    scheduledBody.result.definition.definitionId,
+    quickRunBody.result.definition.definitionId,
+  );
+  const scheduledReplay = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify(relativeQuickRunRequest),
+    },
+  );
+  assert.equal(scheduledReplay.statusCode, 200, scheduledReplay.body);
+  const replayBody = JSON.parse(scheduledReplay.body) as typeof scheduledBody;
+  assert.deepEqual(replayBody.result.schedule, scheduledBody.result.schedule);
+
+  const exactScheduled = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({
+        ...quickRunRequest,
+        interactionId: "14500000-0000-4000-8000-000000000003",
+        timing: { mode: "at", at: "2032-01-02T03:04:00Z" },
+        timeZone: "UTC",
+        latePolicy: "skip",
+        enable: false,
+      }),
+    },
+  );
+  assert.equal(exactScheduled.statusCode, 200, exactScheduled.body);
+  const exactBody = JSON.parse(exactScheduled.body) as typeof scheduledBody;
+  assert.equal(exactBody.result.outcome, "schedule_applied");
+  const exactInspection = await requestQueueScheduleInspect(
+    installation.env,
+    exactBody.result.schedule.scheduleId,
+  );
+  assert.equal(exactInspection.at, "2032-01-02T03:04:00.000Z");
+  assert.equal(exactInspection.status, "disabled");
+  assert.equal(
+    exactInspection.definitionId,
+    quickRunBody.result.definition.definitionId,
+  );
+
+  const cronScheduled = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({
+        ...quickRunRequest,
+        interactionId: "14500000-0000-4000-8000-000000000004",
+        timing: { mode: "cron", cron: "0 9 * * 1-5" },
+        timeZone: "America/New_York",
+        latePolicy: "fire_once",
+        enable: true,
+      }),
+    },
+  );
+  assert.equal(cronScheduled.statusCode, 200, cronScheduled.body);
+  const cronBody = JSON.parse(cronScheduled.body) as typeof scheduledBody;
+  assert.equal(cronBody.result.outcome, "schedule_applied_and_enabled");
+  const cronInspection = await requestQueueScheduleInspect(
+    installation.env,
+    cronBody.result.schedule.scheduleId,
+  );
+  assert.equal(cronInspection.cron, "0 9 * * 1,2,3,4,5");
+  assert.equal(cronInspection.timeZone, "America/New_York");
+  assert.equal(cronInspection.latePolicy, "fire_once");
+  assert.equal(cronInspection.status, "enabled");
+
+  const finiteRepeat = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({ ...quickRunRequest, repeat: { count: 3 } }),
+    },
+  );
+  assert.equal(finiteRepeat.statusCode, 400, finiteRepeat.body);
+  assert.match(finiteRepeat.body, /WEB_QUICK_RUN_INTENT_INVALID/u);
+  const unauthorizedPreview = await httpRequest(
+    new URL("quick-run-preview", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: { ...authorized.headers, Origin: "http://example.test" },
+      body: JSON.stringify({
+        ...relativeQuickRunRequest,
+        interactionId: "14500000-0000-4000-8000-000000000002",
+      }),
+    },
+  );
+  assert.equal(unauthorizedPreview.statusCode, 403);
+
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);
   const script = await httpRequest(new URL(scriptPath, authorized.pageUrl), {
@@ -6173,6 +6345,73 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.equal(
     browser.api.pendingQuickRunIntent()?.interactionId,
     secondQuickRunIntent?.interactionId,
+  );
+
+  const scheduleBrowser = triggerBrowserFixture(script.body);
+  const scheduleElement = (id: string): BrowserTestElement => {
+    const selected = scheduleBrowser.elements.get(id);
+    assert.ok(selected !== undefined, id);
+    return selected;
+  };
+  scheduleElement("quick-run-executable").value = "/usr/bin/true";
+  scheduleElement("quick-run-cwd").value = installation.root;
+  scheduleElement("quick-run-timing").value = "relative";
+  scheduleElement("quick-run-delay").value = "invalid";
+  scheduleElement("quick-run-delay-unit").value = "minutes";
+  scheduleElement("quick-run-zone").value = "UTC";
+  scheduleElement("quick-run-late-policy").value = "skip";
+  scheduleElement("quick-run-enable").checked = true;
+  scheduleBrowser.setFetch(async () => ({
+    ok: false,
+    diagnostic: {
+      code: "WEB_QUICK_RUN_INTENT_INVALID",
+      message: "Quick Run intent is invalid.",
+      evidence: { path: "/timing/delay" },
+      nextAction: "Enter a positive decimal delay.",
+    },
+  }));
+  await scheduleBrowser.api.submitQuickRun();
+  assert.equal(scheduleElement("quick-run-new").hidden, false);
+  assert.match(
+    scheduleElement("quick-run-error").textContent,
+    /Start another Quick Run before previewing corrected timing/u,
+  );
+  scheduleElement("quick-run-delay").value = "15";
+  await scheduleBrowser.api.submitQuickRun();
+  const rejectedPreviewBodies = scheduleBrowser.requests
+    .filter(({ path }) => path === "quick-run-preview")
+    .map(({ body }) => body);
+  assert.equal(rejectedPreviewBodies[0], rejectedPreviewBodies[1]);
+
+  scheduleBrowser.api.startNewQuickRun();
+  scheduleBrowser.setFetch(async () => ({
+    ok: true,
+    relativeConversion: { convertedAt: "2030-01-01T00:15:00.000Z" },
+  }));
+  await scheduleBrowser.api.submitQuickRun();
+  assert.equal(scheduleElement("quick-run-preview").hidden, false);
+  assert.equal(
+    scheduleElement("quick-run-preview-time").textContent,
+    "2030-01-01T00:15:00.000Z",
+  );
+  scheduleBrowser.setFetch(async () => ({
+    ok: true,
+    result: {
+      outcome: "partial_success",
+      schedule: { scheduleId: "schedule-browser-partial", revision: 1 },
+      definition: { definitionId: "definition-browser-managed" },
+      enableDiagnostic: {
+        code: "SCHEDULE_DEFINITION_NOT_ENABLED",
+        message: "Schedule requires an enabled current Definition.",
+        nextAction: "Enable the Definition, then retry.",
+      },
+    },
+  }));
+  await scheduleBrowser.api.submitQuickRun();
+  assert.equal(scheduleElement("quick-run-result").dataset.tone, "warning");
+  assert.match(
+    scheduleElement("quick-run-result").textContent,
+    /durably applied but remains disabled.*SCHEDULE_DEFINITION_NOT_ENABLED/iu,
   );
 
   browserElement("trigger-definition").value = enabled.definitionId;
@@ -6597,6 +6836,26 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   });
   assert.equal(arbitraryForwarding.statusCode, 400);
   assert.match(arbitraryForwarding.body, /WEB_TRIGGER_INTENT_INVALID/u);
+
+  await stopCommand(daemon);
+  const unavailableSchedule = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({
+        ...quickRunRequest,
+        interactionId: "14500000-0000-4000-8000-000000000005",
+        timing: { mode: "at", at: "2032-01-02T03:04:00Z" },
+        timeZone: "UTC",
+        latePolicy: "skip",
+        enable: true,
+      }),
+    },
+  );
+  assert.equal(unavailableSchedule.statusCode, 503, unavailableSchedule.body);
+  assert.match(unavailableSchedule.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+  assert.doesNotMatch(unavailableSchedule.body, /partial_success/u);
 });
 
 test("Run Trigger Definition preserves its interaction while Queue Startup recovery rejects admission", async (t) => {
