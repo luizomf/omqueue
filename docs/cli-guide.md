@@ -241,9 +241,9 @@ effects.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and exposes only the selected identity-bound Schedule lifecycle intents described
-above, not a raw Queue operation, Quick Run, standalone Output, or Startup-action
-route or form. Selected-Job Output observation
+and exposes only the selected identity-bound task intents described above, not a
+raw Queue operation, standalone Output, or Startup-action route or form.
+Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`

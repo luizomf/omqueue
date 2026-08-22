@@ -725,7 +725,7 @@ async function httpRequest(
   options: {
     readonly method?: string;
     readonly headers?: Readonly<Record<string, string>>;
-    readonly body?: string;
+    readonly body?: string | Uint8Array;
   } = {},
 ): Promise<HttpResult> {
   return await new Promise((resolve, reject) => {
@@ -6029,6 +6029,22 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.equal(unsupportedQuickRun.statusCode, 400);
   assert.match(unsupportedQuickRun.body, /WEB_QUICK_RUN_INTENT_INVALID/u);
   assert.match(unsupportedQuickRun.body, /environment/u);
+  const invalidUtf8QuickRun = await httpRequest(
+    new URL("quick-run", authorized.pageUrl),
+    {
+      method: "POST",
+      headers: authorized.headers,
+      body: Buffer.concat([
+        Buffer.from(
+          `{"interactionId":"14400000-0000-4000-8000-000000000002","executable":"`,
+        ),
+        Buffer.from([0xff]),
+        Buffer.from(`","argv":[],"cwd":"/"}`),
+      ]),
+    },
+  );
+  assert.equal(invalidUtf8QuickRun.statusCode, 400);
+  assert.match(invalidUtf8QuickRun.body, /not valid UTF-8 JSON/u);
 
   const scriptPath = page.body.match(/src="([^"]+\/app\.js)"/u)?.[1];
   assert.ok(scriptPath !== undefined);

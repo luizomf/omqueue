@@ -6,6 +6,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { TextDecoder } from "node:util";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import {
   isQueueDiagnosticError,
@@ -108,6 +109,7 @@ const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
 const INTERACTION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const PUBLIC_JOB_STATES = new Set<JobState>([
   "queued",
   "running",
@@ -1809,6 +1811,7 @@ const BROWSER_SCRIPT = `(() => {
     for (const id of ["executable", "cwd", "stdin", "label", "concurrency"]) {
       byId("quick-run-" + id).removeAttribute("aria-invalid");
     }
+    for (const input of document.querySelectorAll(".quick-run-argument")) input.removeAttribute("aria-invalid");
     byId("quick-run-error").hidden = true;
   }
   function startNewQuickRun() {
@@ -1847,12 +1850,14 @@ const BROWSER_SCRIPT = `(() => {
     } catch (error) {
       const diagnostic = error.diagnostic || { code: "WEB_QUICK_RUN_TRANSPORT_INTERRUPTED", message: "Browser transport was interrupted.", evidence: {}, nextAction: "Retry this unchanged Quick Run." };
       const path = String(diagnostic.evidence?.path || "");
+      const argumentIndex = path.match(/^\\/argv\\/(\\d+)$/)?.[1];
       const field = path.includes("executable") ? "executable" : path.includes("cwd") ? "cwd" : path.includes("stdin") ? "stdin" : path.includes("label") ? "label" : path.includes("concurrency") ? "concurrency" : undefined;
       if (field) byId("quick-run-" + field).setAttribute("aria-invalid", "true");
+      if (argumentIndex !== undefined) document.querySelectorAll(".quick-run-argument")[Number(argumentIndex)]?.setAttribute("aria-invalid", "true");
       const notice = byId("quick-run-error");
       notice.hidden = false;
       notice.dataset.tone = diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" || diagnostic.code === "QUEUE_RECOVERING" ? "warning" : "danger";
-      notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged.";
+      notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged. Use Start another Quick Run before submitting corrected or changed work.";
       byId("quick-run-evidence").textContent = JSON.stringify(error, null, 2);
       byId("quick-run-submit").textContent = "Retry same Quick Run";
       byId("quick-run-new").hidden = false;
@@ -5102,7 +5107,9 @@ async function readQuickRunIntent(
   }
   let value: unknown;
   try {
-    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    value = JSON.parse(
+      FATAL_UTF8_DECODER.decode(Buffer.concat(chunks)),
+    ) as unknown;
   } catch {
     throw new QueueDiagnosticError({
       code: "WEB_QUICK_RUN_INTENT_INVALID",
