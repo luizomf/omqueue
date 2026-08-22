@@ -389,7 +389,10 @@ function definitionDocument(label: string) {
 
 function executableDefinitionDocument(
   script: string,
-  options: { readonly concurrencyKey?: string } = {},
+  options: {
+    readonly concurrencyKey?: string;
+    readonly attemptOutputBytes?: number;
+  } = {},
 ) {
   return parseDefinitionApplyPayload({
     command: {
@@ -400,7 +403,7 @@ function executableDefinitionDocument(
     triggerInputSchema: true,
     resourceLimits: {
       triggerInputBytes: 1024,
-      attemptOutputBytes: 2048,
+      attemptOutputBytes: options.attemptOutputBytes ?? 2048,
       resultArtifactBytes: 4096,
     },
     retryPolicy: { maxAttempts: 1 },
@@ -570,6 +573,12 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     /byId\("jobs-list"\)\.replaceChildren\(\);\s+byId\("jobs-next"\)\.disabled = true;/u,
   );
   assert.match(script.body, /"No current Job page"/u);
+  assert.match(
+    script.body,
+    /output\.availability === "available" && output\.totalBytes > 2048/u,
+  );
+  assert.match(script.body, /requestSequence !== inspectionRequestSequence/u);
+  assert.match(script.body, /requestSequence !== listRequestSequence/u);
   assert.doesNotMatch(script.body, /innerHTML|insertAdjacentHTML/u);
   for (const state of [
     "current",
@@ -1122,7 +1131,8 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   const failingDefinition = await requestQueueDefinitionApply(
     installation.env,
     executableDefinitionDocument(
-      'process.stdout.write("<output & evidence>"); process.stderr.write("diagnostic > text"); process.exit(1)',
+      'process.stdout.write("<output & evidence>" + "x".repeat(3000)); process.stderr.write("diagnostic > text"); process.exit(1)',
+      { attemptOutputBytes: 8192 },
     ),
   );
   await requestQueueDefinitionEnable(
@@ -1180,7 +1190,17 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
           readonly code: string;
           readonly diagnostic: string;
         };
-        readonly output: { readonly stdout: { readonly first: unknown } };
+        readonly output: {
+          readonly stdout: {
+            readonly totalBytes: number;
+            readonly omittedBytes: number;
+            readonly first: unknown;
+            readonly tail: {
+              readonly encoding: string;
+              readonly text?: string;
+            };
+          };
+        };
       }>;
     };
   };
@@ -1197,6 +1217,12 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
     detailBody.inspection.attempts[1]?.outcome?.code,
     "COMMAND_EXITED_NONZERO",
   );
+  const stdout = detailBody.inspection.attempts[1]?.output.stdout;
+  assert.ok(stdout !== undefined);
+  assert.equal(stdout.totalBytes, 3019);
+  assert.equal(stdout.omittedBytes, 0);
+  assert.equal(stdout.tail.encoding, "utf8");
+  assert.equal(stdout.tail.text?.length, 971);
   assert.match(detail.body, /<output & evidence>/u);
 
   const wrongContinuation = new URL("jobs-data?limit=1&state=failed", pageUrl);

@@ -213,9 +213,10 @@ p { max-width: 68ch; }
 .job-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(7rem, 0.7fr));
   gap: 0.8rem; align-items: center; padding: 0.95rem 1rem; text-align: left;
-  border: 1px solid #33415d; border-radius: 0.65rem; background: #151f34; color: inherit; font: inherit; cursor: pointer;
+  border: 1px solid #33415d; border-radius: 0.65rem; background: #151f34; color: inherit; font: inherit;
 }
-.job-row:hover, .job-row[aria-current="true"] { border-color: #8cc8ff; background: #1b2942; }
+button.job-row { cursor: pointer; }
+button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8ff; background: #1b2942; }
 .job-label { min-width: 0; font-weight: 800; }
 .job-label small, .job-cell small { display: block; margin-top: 0.2rem; color: #aab7cc; font-weight: 500; }
 .job-state { font-weight: 750; text-transform: capitalize; }
@@ -498,9 +499,14 @@ const BROWSER_SCRIPT = `(() => {
     return body;
   }
   let recentLoading = false;
+  let recentRefreshPending = false;
   async function loadRecentJobs() {
     const list = byId("recent-jobs-list");
-    if (!list || recentLoading) return;
+    if (!list) return;
+    if (recentLoading) {
+      recentRefreshPending = true;
+      return;
+    }
     recentLoading = true;
     try {
       const body = await fetchJson("jobs-data?limit=6");
@@ -516,7 +522,13 @@ const BROWSER_SCRIPT = `(() => {
       byId("recent-jobs-error").hidden = false;
       byId("recent-jobs-error").textContent = "Recent Jobs are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Reload this page.");
       byId("recent-jobs-evidence").textContent = JSON.stringify(error, null, 2);
-    } finally { recentLoading = false; }
+    } finally {
+      recentLoading = false;
+      if (recentRefreshPending) {
+        recentRefreshPending = false;
+        void loadRecentJobs();
+      }
+    }
   }
   function previewText(payload) {
     return payload.encoding === "utf8" ? payload.text : "Base64: " + payload.base64;
@@ -556,22 +568,33 @@ const BROWSER_SCRIPT = `(() => {
       tail.className = "technical-evidence output-preview";
       tail.textContent = previewText(output.tail);
       details.append(summary, copyable("Artifact identity", output.artifactId), copyable("SHA-256", output.sha256 || "pending"), first);
-      if (output.omittedBytes > 0) details.append(document.createTextNode(output.omittedBytes + " bytes omitted between previews."), tail);
+      if (output.omittedBytes > 0) details.append(document.createTextNode(output.omittedBytes + " bytes omitted between previews."));
+      if (output.availability === "available" && output.totalBytes > 2048) details.append(tail);
       card.append(details);
     }
     if (attempt.result) card.append(copyable("Result artifact", attempt.result.artifactId), copyable("Result availability", attempt.result.availability), copyable("Result SHA-256", attempt.result.sha256));
     else { const none = document.createElement("p"); none.textContent = "No Result artifact."; card.append(none); }
     return card;
   }
+  let inspectionRequestSequence = 0;
   async function loadJob(jobId, button) {
+    const requestSequence = ++inspectionRequestSequence;
     const detail = byId("job-detail");
     detail.hidden = false;
     detail.setAttribute("aria-busy", "true");
     byId("job-detail-title").textContent = "Loading selected Job…";
+    byId("job-detail-summary").textContent = "Waiting for supported Queue inspection evidence.";
+    byId("job-detail-action").textContent = "Wait for the selected Job inspection to complete.";
+    byId("job-snapshot").replaceChildren();
+    byId("attempt-history").replaceChildren();
+    byId("no-attempts").hidden = true;
+    byId("job-detail-evidence").textContent = "Loading selected Job evidence.";
+    setTime("job-detail-observed-at", "");
     document.querySelectorAll(".job-row[aria-current]").forEach((row) => row.removeAttribute("aria-current"));
     button.setAttribute("aria-current", "true");
     try {
       const body = await fetchJson("job-data?jobId=" + encodeURIComponent(jobId));
+      if (requestSequence !== inspectionRequestSequence) return;
       const inspection = body.inspection;
       const job = inspection.job;
       byId("job-detail-title").textContent = job.label === undefined ? "(unnamed)" : job.label;
@@ -593,6 +616,7 @@ const BROWSER_SCRIPT = `(() => {
       detail.removeAttribute("aria-busy");
       detail.focus();
     } catch (error) {
+      if (requestSequence !== inspectionRequestSequence) return;
       byId("job-detail-title").textContent = "Selected Job is unavailable";
       byId("job-detail-summary").textContent = error.diagnostic ? error.diagnostic.message : "The Job could not be loaded.";
       byId("job-detail-action").textContent = error.diagnostic ? error.diagnostic.nextAction : "Reload the Jobs page.";
@@ -601,7 +625,10 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
   let listCursor;
+  let listRequestSequence = 0;
   async function loadJobs(cursor) {
+    const requestSequence = ++listRequestSequence;
+    inspectionRequestSequence += 1;
     const view = jobsView;
     view.setAttribute("aria-busy", "true");
     byId("jobs-loading").hidden = false;
@@ -621,6 +648,7 @@ const BROWSER_SCRIPT = `(() => {
     if (cursor) parameters.set("cursor", cursor);
     try {
       const body = await fetchJson("jobs-data?" + parameters.toString());
+      if (requestSequence !== listRequestSequence) return;
       listCursor = body.page.nextCursor;
       byId("jobs-list").replaceChildren(...body.page.jobs.map((job) => makeJobRow(job, true)));
       byId("jobs-empty").hidden = body.page.jobs.length !== 0;
@@ -629,13 +657,16 @@ const BROWSER_SCRIPT = `(() => {
       setTime("jobs-observed-at", body.observedAt);
       byId("jobs-page-status").textContent = body.page.jobs.length + " Jobs on this bounded page";
     } catch (error) {
+      if (requestSequence !== listRequestSequence) return;
       byId("jobs-error").hidden = false;
       byId("jobs-error").textContent = (error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Jobs are unavailable. Reload this page.");
       byId("jobs-page-status").textContent = "No current Job page";
       byId("jobs-page-evidence").textContent = JSON.stringify(error, null, 2);
     } finally {
-      byId("jobs-loading").hidden = true;
-      view.removeAttribute("aria-busy");
+      if (requestSequence === listRequestSequence) {
+        byId("jobs-loading").hidden = true;
+        view.removeAttribute("aria-busy");
+      }
     }
   }
 
