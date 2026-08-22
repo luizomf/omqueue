@@ -10,6 +10,11 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#138](https://github.com/luizomf/omqueue/issues/138) adds a sectioned
+  Advanced Definition editor for complete ordinary apply documents, preserving
+  disabled creation, convergent replay, immutable current-base revisions,
+  stale rejection, readiness and enabled-Schedule protection, exact bounded
+  diagnostics, and browser interaction identity without lifecycle actions.
 - [#137](https://github.com/luizomf/omqueue/issues/137) adds the Advanced,
   read-only Job Definitions browser library through bounded canonical discovery,
   immutable revision inspection, host readiness, and portable export evidence.
@@ -142,8 +147,11 @@ for uncertain recovery. The Queue daemon remains Unix-socket-only and never
 hosts HTTP or browser authority. An explicitly Advanced Job Definitions
 library adds bounded discovery and direct archived inspection, selection of
 current or immutable historical revisions, bounded readiness and revision
-continuation, and portable export without adding lifecycle mutation or another
-durable source.
+continuation, and portable export. Its Advanced editor creates disabled
+Definitions or revises the current immutable contract through ordinary
+convergent apply documents, with exact pre-mutation readiness and enabled
+Schedule compatibility evidence and no lifecycle mutation or second durable
+source.
 
 ## User Stories
 
@@ -306,7 +314,11 @@ durable source.
 157. As an operator, I want browser recovery rejection and success to refresh exact Attempt, hold, blocker, diagnostic, identity, and next-action evidence, so that the selected Job remains actionable without private-state reconstruction.
 158. As an advanced operator, I want bounded Job Definition discovery and direct archived inspection, so that I can find reusable execution contracts without private-state discovery.
 159. As an advanced operator, I want current and historical revisions to show their complete fixed command, Trigger schema, limits, Retry policy, timeout, Concurrency key, exact identity, and current host readiness, so that immutable execution authority stays assessable.
-160. As an advanced operator, I want bounded readiness and revision continuation plus portable export, so that exact repair paths, changed-source cursor failure, and reusable documents remain available without browser mutation or a second source of truth.
+160. As an advanced operator, I want bounded readiness and revision continuation plus portable export, so that exact repair paths, changed-source cursor failure, and reusable documents remain available without private-state discovery or a second source of truth.
+161. As an advanced operator, I want a sectioned form for every supported Definition apply field, so that I can create or revise a fixed executable contract without composing raw Queue requests, shell text, custom environment, external schema references, or hidden defaults.
+162. As an advanced operator, I want browser creation to return one disabled stable identity and revision while identical apply replay converges, so that an ambiguous browser response cannot create duplicate durable configuration.
+163. As an advanced operator, I want a current-base different edit to append one immutable revision and a stale different edit to preserve my input while failing without mutation or automatic rebase, so that concurrent administration remains explicit.
+164. As an advanced operator, I want enabled readiness and enabled-Schedule compatibility blockers shown at exact form paths through bounded continuation before mutation, so that every deterministic repair remains available without weakening Queue protection.
 
 ## Implementation Decisions
 
@@ -380,7 +392,8 @@ durable source.
 - Report completion only after proven terminal Output totals drain, carrying the frozen final Job inspection and each observed Attempt's independent cursor and terminal total so selected lifecycle and progressive evidence refresh together. End unresolved `unknown` as `OUTPUT_FOLLOW_INCOMPLETE`, end Queue daemon loss explicitly without automatic reconnect, and require a new observation for any Manual Retry accepted after terminal observation. A stopped or disconnected browser observation never changes the Job, and request-scoped observations do not install process-wide signal handlers per browser connection.
 - Lead Job rows with the exact Label or `(unnamed)`, public state, relative age with the exact instant available, concise latest outcome, and a lifecycle-valid read-only next-action description. Keep complete identities, hashes, revisions, timestamps, diagnostics, and continuation evidence escaped and copyable through native progressive disclosure.
 - Keep the shell keyboard accessible with logical headings, visible focus, accessible names, sufficient contrast, reduced-motion support, and a narrow layout without page-level horizontal scrolling. Render arbitrary values only as escaped untrusted text.
-- Render explicit Queue, Jobs, and Job Definition unavailability without reading SQLite, artifacts, runtime entries, logs, or process state. Resolve the Advanced Job Definitions library only through production `definition list`, `definition inspect`, `definition revisions`, `definition readiness`, `definition schedule references`, and `definition export`. Definition discovery adds current executable purpose, readiness, freshness, and next-action evidence to stable identity and status while shortening before the protocol frame bound. Pin every selected current inspection to the revision first observed before composing readiness, reference, and export reads. Preserve bounded opaque continuation, direct archived identity access, exact current or historical revision content, every bounded Schedule-compatibility finding and repair path, changed readiness or reference-source failure, and portable documents without installation identity. Provide no Definition apply or lifecycle mutation, Schedule, Run, standalone Output, or Startup-action route or form.
+- Render explicit Queue, Jobs, and Job Definition unavailability without reading SQLite, artifacts, runtime entries, logs, or process state. Resolve the Advanced Job Definitions library through production `definition list`, `definition inspect`, `definition revisions`, `definition readiness`, `definition schedule references`, `definition export`, and ordinary `definition apply`. Definition discovery adds current executable purpose, readiness, freshness, and next-action evidence to stable identity and status while shortening before the protocol frame bound. Pin every selected current inspection to the revision first observed before composing readiness, reference, and export reads. Preserve bounded opaque continuation, direct archived identity access, exact current or historical revision content, every bounded Schedule-compatibility finding and repair path, changed readiness or reference-source failure, and portable documents without installation identity.
+- Present Definition apply as one semantic, keyboard-accessible Advanced workbench rather than raw protocol JSON. Expose every supported command, Trigger schema, resource-limit, Retry, optional timeout, optional Concurrency-key, stable-identity, and base-revision field explicitly; add no shell, custom environment, external schema, or implicit value. Bind one browser interaction identity to the complete validated apply document before Queue contact. Cache a successful creation result for ambiguous replay and rely on canonical apply convergence for identified content; changed content requires a new interaction. Preserve all form input after local, readiness, Schedule-compatibility, stale-base, or daemon rejection. Continue protection pages with the same interaction, document, limit, and Queue cursor, render exact paths beside their fields, and keep complete evidence copyable. Refresh the canonical library and selected immutable revision only after durable success. Provide no Definition lifecycle mutation, Schedule, Run, standalone Output, or Startup-action route or form.
 - Use one UTF-8 NDJSON frame per ordinary request/response, cap frames at 2 MiB, and use a dedicated acknowledged stream for `watch` events and heartbeats.
 - Version the protocol with an integer major on every request; preserve field meaning and evolve additively within one major.
 - Provide deterministic opaque cursor pagination for lists and byte-bounded Diagnostic pages for validation, blockers, and checks.
@@ -425,7 +438,7 @@ durable source.
 - **Local web status:** invoke the real attached CLI against temporary XDG roots and a real foreground Queue, then exercise its loopback HTTP boundary for bootstrap exchange, one-session cookies, shared tabs, exact Host and Origin enforcement, cross-site and mutation rejection, CSP and CORS policy, bundled assets, current/recovering/degraded/partial/stale/unavailable presentation, independent health dimensions, task hierarchy, progressive exact evidence, keyboard and narrow-layout structure, escaped untrusted values, live updates, bounded browser backpressure, disconnect/reconnect, cursor expiry, daemon-source change, complete resynchronization, absent later-feature routes, ephemeral-port collision avoidance, and authority loss on process exit.
 - **Browser Cancellation:** through the same attached console and real temporary Queue, cover waiting and active Cancellation, complete identity selection, confirmation copy, interaction replay and conflict, invalid terminal races, confirmed terminal evidence, daemon loss, closed request shape, and authorization or cross-origin rejection before Queue effects.
 - **Browser recovery:** through the same attached console and real temporary Queue, cover failed and unknown Manual Retry, Execution-hold release, interaction replay and deliberate new identity, acknowledgement omission, automatic and active blockers, Schedule overlap, invalid states, exact diagnostics, and refreshed immutable Attempt and hold evidence.
-- **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, and the absence of apply or lifecycle mutation.
+- **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, complete apply shape, disabled creation, ambiguous creation replay, identified convergence, current-base immutable revision, stale rejection, disabled host-unready staging, enabled readiness rejection, resource ceilings, complete bounded enabled-Schedule incompatibility, preserved input and interaction identity, and the absence of lifecycle mutation.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
 ## Out of Scope
@@ -447,7 +460,7 @@ durable source.
 - Queue interpretation of wrapper-specific Trigger input or `bq` command rendering.
 - Output-offset Queue events, a new Output streaming protocol, historical Attempt replay, configurable follow polling, automatic follow reconnection, or cross-stream byte ordering.
 - Bulk Cancellation, bulk recovery, bulk Schedule administration, other effectful lifecycle operations, or direct client access to SQLite, artifact files, runtime files, or process discovery.
-- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), and read-only Advanced Job Definitions library in these amendments.
+- A TUI, Electron application, desktop package, persistent web service, multiple independent browser sessions, or browser routes and forms beyond the delivered attached task-first Dashboard, Jobs journey (including selected-Job Cancellation, recovery, and Output observation), and Advanced Job Definitions library and apply editor in these amendments.
 - Unrelated CPU, query, index, or migration work tracked by #92 except explicit conflict coordination with this amendment.
 
 ## Further Notes
