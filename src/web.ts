@@ -6,7 +6,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
-import { canonicalJson } from "./canonical-json.js";
+import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import {
   isQueueDiagnosticError,
   QueueDiagnosticError,
@@ -43,6 +43,7 @@ import {
   requestQueueJobList,
   requestQueueJobRetry,
   requestQueueStatus,
+  requestQueueTrigger,
   PROTOCOL_FRAME_BYTES,
   type JobListResponse,
   type QueueEventWatchConnection,
@@ -53,7 +54,12 @@ import {
   OutputFollowIncompleteError,
   type OutputFollowWritable,
 } from "./output-follow.js";
-import type { JobInspection, JobState } from "./trigger.js";
+import {
+  parseTriggerInputDocument,
+  type DurableJob,
+  type JobInspection,
+  type JobState,
+} from "./trigger.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const SESSION_COOKIE = "omqueue_session";
@@ -70,6 +76,8 @@ const MAX_RECOVERY_INTENT_BYTES = 4 * 1024;
 const MAX_RECOVERY_INTERACTIONS = 1_024;
 const MAX_DEFINITION_APPLY_INTERACTIONS = 1_024;
 const MAX_DEFINITION_LIFECYCLE_INTERACTIONS = 1_024;
+const MAX_TRIGGER_INTERACTIONS = 1_024;
+const TRIGGER_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_LIFECYCLE_DIAGNOSTIC_LIMIT = 25;
 const INTERACTION_ID_PATTERN =
@@ -250,6 +258,13 @@ p { max-width: 68ch; }
 .field-help { margin: 0; color: #aab7cc; font-size: 0.82rem; }
 .field [aria-invalid="true"] { border-color: #ff7b72; box-shadow: 0 0 0 1px #ff7b72; }
 .definition-editor { margin-block: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
+.run-lane { margin-block: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
+.run-form { display: grid; gap: 1rem; margin-top: 1rem; }
+.run-form select {
+  width: 100%; min-height: 2.65rem; padding: 0.55rem 0.65rem;
+  border: 1px solid #53627d; border-radius: 0.45rem; background: #090e1a; color: #f4f7fc; font: inherit;
+}
+.trigger-findings { margin-top: 1rem; }
 .editor-section { margin: 1rem 0 0; padding: 1rem; border: 1px solid #33415d; border-radius: 0.6rem; }
 .editor-section legend { padding-inline: 0.45rem; font-weight: 800; }
 .editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.9rem; }
@@ -386,9 +401,12 @@ const BROWSER_SCRIPT = `(() => {
   const dashboardView = byId("dashboard-view");
   const jobsView = byId("jobs-view");
   const definitionsView = byId("definitions-view");
+  const runView = byId("run-view");
   const currentRoute = location.pathname.endsWith("/jobs")
     ? "jobs"
-    : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
+    : location.pathname.endsWith("/run")
+      ? "run"
+      : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
 
   function setText(id, value) { byId(id).textContent = value; }
   function timeText(value) { return value || "No observation available"; }
@@ -1156,6 +1174,175 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
 
+  let runDefinitionCursor;
+  let runDefinitionRequestSequence = 0;
+  let pendingTriggerIntent;
+  function triggerFindingRow(finding) {
+    const item = findingRow(finding);
+    const schemaPath = finding.evidence?.schemaPath;
+    if (schemaPath) {
+      const code = document.createElement("code");
+      code.className = "copyable";
+      code.textContent = "Schema path: " + schemaPath;
+      item.append(code);
+    }
+    return item;
+  }
+  function clearTriggerDiagnostic() {
+    for (const id of ["trigger-input", "trigger-label"]) {
+      byId(id).removeAttribute("aria-invalid");
+      byId(id).removeAttribute("aria-errormessage");
+    }
+    byId("trigger-input-error").hidden = true;
+    byId("trigger-input-error").textContent = "";
+    byId("trigger-label-error").hidden = true;
+    byId("trigger-label-error").textContent = "";
+  }
+  function renderTriggerDiagnostic(result, requestedCursor) {
+    clearTriggerDiagnostic();
+    if (pendingTriggerIntent && result.diagnostic?.validation) {
+      pendingTriggerIntent.pages.set(requestedCursor || "first", result);
+    }
+    const pages = pendingTriggerIntent ? [...pendingTriggerIntent.pages.values()] : [];
+    const findings = pages.flatMap((page) => page.diagnostic?.validation?.findings || []);
+    const diagnostic = result.diagnostic || {
+      code: "WEB_TRIGGER_RESPONSE_INVALID",
+      message: "Trigger response is unavailable.",
+      evidence: {},
+      nextAction: "Retry the same preserved Trigger interaction."
+    };
+    const currentFindings = diagnostic.validation?.findings || [];
+    const labelFailure = diagnostic.evidence?.path === "/label";
+    const inputFailure = !labelFailure;
+    if (inputFailure) {
+      byId("trigger-input").setAttribute("aria-invalid", "true");
+      byId("trigger-input").setAttribute("aria-errormessage", "trigger-input-error");
+      byId("trigger-input-error").hidden = false;
+      const paths = currentFindings.map((finding) => String(finding.evidence?.path || "/"));
+      byId("trigger-input-error").textContent = paths.length
+        ? "Rejected paths: " + paths.join(", ")
+        : String(diagnostic.evidence?.path || "/") + ": " + diagnostic.message;
+    } else {
+      byId("trigger-label").setAttribute("aria-invalid", "true");
+      byId("trigger-label").setAttribute("aria-errormessage", "trigger-label-error");
+      byId("trigger-label-error").hidden = false;
+      byId("trigger-label-error").textContent = "/label: " + diagnostic.message + " " + diagnostic.nextAction;
+    }
+    byId("trigger-findings").replaceChildren(...findings.map(triggerFindingRow));
+    byId("trigger-evidence").textContent = JSON.stringify({ current: result, validationPages: pages }, null, 2);
+    const cursor = diagnostic.validation?.nextCursor;
+    byId("trigger-next").hidden = !cursor;
+    byId("trigger-next").disabled = !cursor;
+    if (pendingTriggerIntent) pendingTriggerIntent.cursor = cursor;
+    const notice = byId("trigger-result");
+    notice.hidden = false;
+    notice.dataset.tone = diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" || diagnostic.code === "QUEUE_RECOVERING" ? "warning" : "danger";
+    notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your exact input is unchanged.";
+    byId("trigger-submit").textContent = "Retry same Trigger";
+    byId("trigger-new").hidden = false;
+    notice.focus();
+  }
+  function renderTriggerSuccess(body) {
+    clearTriggerDiagnostic();
+    byId("trigger-findings").replaceChildren();
+    byId("trigger-next").hidden = true;
+    byId("trigger-evidence").textContent = JSON.stringify(body, null, 2);
+    const notice = byId("trigger-result");
+    notice.hidden = false;
+    notice.dataset.tone = "success";
+    notice.textContent = "Accepted asynchronously as Job " + body.job.jobId + " in initial state " + body.job.state + ". OMQueue did not wait for execution.";
+    byId("trigger-submit").textContent = "Replay accepted Trigger";
+    byId("trigger-new").hidden = false;
+    notice.focus();
+  }
+  async function submitTrigger(cursor) {
+    const definitionId = byId("trigger-definition").value;
+    const inputDocument = byId("trigger-input").value;
+    const label = byId("trigger-label").value;
+    if (!pendingTriggerIntent) {
+      pendingTriggerIntent = {
+        interactionId: crypto.randomUUID(), definitionId, inputDocument,
+        ...(label === "" ? {} : { label }), pages: new Map(), cursor: undefined
+      };
+    }
+    const intent = pendingTriggerIntent;
+    const submit = byId("trigger-submit");
+    byId("trigger-form").setAttribute("aria-busy", "true");
+    submit.disabled = true;
+    submit.textContent = "Submitting without waiting…";
+    try {
+      const response = await fetch("trigger-definition", {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          interactionId: intent.interactionId,
+          definitionId,
+          inputDocument,
+          ...(label === "" ? {} : { label }),
+          ...(cursor ? { cursor } : {})
+        })
+      });
+      const body = await response.json();
+      if (!response.ok || body.ok !== true) throw body;
+      renderTriggerSuccess(body);
+    } catch (error) {
+      renderTriggerDiagnostic(error, cursor);
+    } finally {
+      byId("trigger-form").removeAttribute("aria-busy");
+      submit.disabled = false;
+    }
+  }
+  function startNewTrigger() {
+    pendingTriggerIntent = undefined;
+    clearTriggerDiagnostic();
+    byId("trigger-result").hidden = true;
+    byId("trigger-findings").replaceChildren();
+    byId("trigger-next").hidden = true;
+    byId("trigger-new").hidden = true;
+    byId("trigger-submit").textContent = "Trigger Job";
+    byId("trigger-evidence").textContent = "No Trigger interaction yet.";
+    byId("trigger-input").focus();
+  }
+  async function loadRunDefinitions(cursor) {
+    const requestSequence = ++runDefinitionRequestSequence;
+    byId("trigger-definition-loading").hidden = false;
+    byId("trigger-definition-error").hidden = true;
+    const parameters = new URLSearchParams({ limit: "25" });
+    if (cursor) parameters.set("cursor", cursor);
+    try {
+      const body = await fetchJson("run-definitions-data?" + parameters.toString());
+      if (requestSequence !== runDefinitionRequestSequence) return;
+      runDefinitionCursor = body.page.nextCursor;
+      const select = byId("trigger-definition");
+      const prior = select.value;
+      const options = body.page.definitions.map((definition) => {
+        const option = document.createElement("option");
+        option.value = definition.definitionId;
+        option.textContent = definition.commandExecutable + " · revision " + definition.currentRevision + " · " + definition.definitionId;
+        return option;
+      });
+      select.replaceChildren(...options);
+      if (options.some((option) => option.value === prior)) select.value = prior;
+      byId("trigger-definition-empty").hidden = options.length !== 0;
+      select.disabled = options.length === 0;
+      byId("trigger-submit").disabled = options.length === 0;
+      byId("trigger-definitions-next").disabled = !body.page.hasMore;
+      byId("trigger-definition-evidence").textContent = JSON.stringify(body, null, 2);
+      setTime("run-definitions-observed-at", body.observedAt);
+    } catch (error) {
+      if (requestSequence !== runDefinitionRequestSequence) return;
+      byId("trigger-definition").replaceChildren();
+      byId("trigger-definition").disabled = true;
+      byId("trigger-submit").disabled = true;
+      byId("trigger-definitions-next").disabled = true;
+      byId("trigger-definition-error").hidden = false;
+      byId("trigger-definition-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Enabled Definitions are unavailable.";
+      byId("trigger-definition-evidence").textContent = JSON.stringify(error, null, 2);
+    } finally {
+      if (requestSequence === runDefinitionRequestSequence) byId("trigger-definition-loading").hidden = true;
+    }
+  }
+
   let definitionListCursor;
   let definitionListRequestSequence = 0;
   let definitionRequestSequence = 0;
@@ -1798,6 +1985,7 @@ const BROWSER_SCRIPT = `(() => {
   }
 
   dashboardView.hidden = currentRoute !== "dashboard";
+  runView.hidden = currentRoute !== "run";
   jobsView.hidden = currentRoute !== "jobs";
   definitionsView.hidden = currentRoute !== "definitions";
   document.querySelectorAll(".primary-nav a").forEach((link) => link.removeAttribute("aria-current"));
@@ -1837,6 +2025,18 @@ const BROWSER_SCRIPT = `(() => {
     });
     byId("recovery-confirm").addEventListener("click", () => void submitRecovery());
     void loadJobs();
+  } else if (currentRoute === "run") {
+    byId("trigger-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitTrigger();
+    });
+    byId("trigger-next").addEventListener("click", () => {
+      if (pendingTriggerIntent?.cursor) void submitTrigger(pendingTriggerIntent.cursor);
+    });
+    byId("trigger-new").addEventListener("click", startNewTrigger);
+    byId("trigger-definitions-next").addEventListener("click", () => void loadRunDefinitions(runDefinitionCursor));
+    byId("trigger-definitions-restart").addEventListener("click", () => void loadRunDefinitions());
+    void loadRunDefinitions();
   } else {
     byId("definition-direct").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -1956,6 +2156,84 @@ class RecoveryInteractions {
       });
     }
     this.#intents.set(intent.interactionId, intent);
+  }
+}
+
+interface TriggerIntent {
+  readonly interactionId: string;
+  readonly definitionId: string;
+  readonly inputDocument: string;
+  readonly label?: string;
+  readonly cursor?: string;
+}
+
+interface TriggerInteraction {
+  readonly definitionId: string;
+  readonly requestHash: string;
+  readonly inputDocumentSha256: string;
+  readonly labelSha256: string;
+  job?: DurableJob;
+}
+
+class TriggerInteractions {
+  readonly #interactions = new Map<string, TriggerInteraction>();
+
+  bind(intent: TriggerIntent): TriggerInteraction {
+    const inputDocumentSha256 = hashUtf8(intent.inputDocument);
+    const labelSha256 =
+      intent.label === undefined ? "absent" : hashUtf8(intent.label);
+    const requestHash = hashUtf8(
+      canonicalJson({
+        definitionId: intent.definitionId,
+        inputDocumentSha256,
+        labelSha256,
+      }),
+    );
+    const existing = this.#interactions.get(intent.interactionId);
+    if (existing !== undefined) {
+      if (
+        existing.definitionId !== intent.definitionId ||
+        existing.requestHash !== requestHash
+      ) {
+        throw new QueueDiagnosticError({
+          code: "IDEMPOTENCY_CONFLICT",
+          message:
+            "Trigger Idempotency identity is already bound to a different browser request.",
+          evidence: {
+            requestedDefinitionId: intent.definitionId,
+            originalDefinitionId: existing.definitionId,
+            requestedInputDocumentSha256: inputDocumentSha256,
+            originalInputDocumentSha256: existing.inputDocumentSha256,
+            requestedLabelSha256: labelSha256,
+            originalLabelSha256: existing.labelSha256,
+            ...(existing.job === undefined
+              ? {}
+              : { originalJobId: existing.job.jobId }),
+          },
+          nextAction:
+            "Retry the original Definition, Trigger input, and Label, or explicitly start a new Trigger interaction for changed work.",
+        });
+      }
+      return existing;
+    }
+    if (this.#interactions.size >= MAX_TRIGGER_INTERACTIONS) {
+      throw new QueueDiagnosticError({
+        code: "WEB_TRIGGER_INTENT_LIMIT_REACHED",
+        message:
+          "This attached console cannot retain another Trigger interaction.",
+        evidence: { maximum: MAX_TRIGGER_INTERACTIONS },
+        nextAction:
+          "Finish current work, then restart 'omqueue web' before starting another Trigger.",
+      });
+    }
+    const interaction = {
+      definitionId: intent.definitionId,
+      requestHash,
+      inputDocumentSha256,
+      labelSha256,
+    };
+    this.#interactions.set(intent.interactionId, interaction);
+    return interaction;
   }
 }
 
@@ -2570,16 +2848,17 @@ class DashboardObserver {
 
 function pageDocument(
   basePath: string,
-  route: "dashboard" | "jobs" | "definitions",
+  route: "dashboard" | "run" | "jobs" | "definitions",
 ): string {
   const dashboard = route === "dashboard";
+  const run = route === "run";
   const definitions = route === "definitions";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${dashboard ? "Dashboard" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
+    <title>${dashboard ? "Dashboard" : run ? "Run · Trigger Definition" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
     <script src="${basePath}/app.js" defer></script>
   </head>
@@ -2589,6 +2868,7 @@ function pageDocument(
         <p class="brand">OMQueue <span>Operator console</span></p>
         <nav class="primary-nav" aria-label="Primary navigation">
           <a id="dashboard-nav" href="${basePath}/"${dashboard ? ' aria-current="page"' : ""}>Dashboard</a>
+          <a id="run-nav" href="${basePath}/run"${run ? ' aria-current="page"' : ""}>Run</a>
           <a id="jobs-nav" href="${basePath}/jobs"${route === "jobs" ? ' aria-current="page"' : ""}>Jobs</a>
           <span class="advanced-nav"><span>Advanced</span><a id="definitions-nav" href="${basePath}/definitions"${definitions ? ' aria-current="page"' : ""}>Job Definitions</a></span>
         </nav>
@@ -2640,7 +2920,41 @@ function pageDocument(
       </details>
       </section>
 
-      <section id="jobs-view" class="route-view"${dashboard ? " hidden" : ""} aria-labelledby="jobs-heading">
+      <section id="run-view" class="route-view"${run ? "" : " hidden"} aria-labelledby="run-heading">
+        <header class="page-heading">
+          <p class="eyebrow">Run · Advanced lane</p>
+          <h1 id="run-heading">Trigger a reusable Definition</h1>
+          <p>Select an enabled execution contract, provide its exact JSON input and an optional Job Label, then receive durable acceptance without waiting for execution.</p>
+          <p class="freshness">Enabled Definitions observed <time id="run-definitions-observed-at">No observation available</time></p>
+        </header>
+        <section class="status-panel" data-state="current" aria-labelledby="trigger-purpose">
+          <p class="status-label">Trigger Definition</p>
+          <h2 id="trigger-purpose">Run validated reusable work</h2>
+          <p class="summary">OMQueue validates your JSON against the selected current immutable revision. It never changes the fixed executable, evaluates shell text, or rewrites your input.</p>
+          <p class="next-action"><strong>Next:</strong> Choose one enabled Definition and enter the JSON value it expects.</p>
+        </section>
+        <section class="panel run-lane" aria-labelledby="trigger-form-heading">
+          <h2 id="trigger-form-heading">Submit one asynchronous Job</h2>
+          <p>A successful submission returns the durable Job identity and initial state immediately. Execution continues independently.</p>
+          <p id="trigger-definition-loading" class="loading-state" aria-busy="true">Loading enabled Job Definitions.</p>
+          <p id="trigger-definition-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <p id="trigger-definition-empty" class="empty-state" hidden><strong>No enabled Definitions on this bounded page.</strong> Enable a ready Definition in Advanced, or continue canonical discovery when another page is available.</p>
+          <form id="trigger-form" class="run-form" novalidate>
+            <div class="field"><label for="trigger-definition">Enabled Job Definition</label><select id="trigger-definition" required aria-describedby="trigger-definition-help" disabled></select><p id="trigger-definition-help" class="field-help">The complete stable identity selects the effect; presentation text never does.</p></div>
+            <div class="field"><label for="trigger-input">Trigger input (JSON)</label><textarea id="trigger-input" required spellcheck="false" aria-describedby="trigger-input-help">{}</textarea><p id="trigger-input-help" class="field-help">Enter exactly one JSON value. Validation never coerces types, inserts defaults, removes fields, or rewrites this editor.</p><p id="trigger-input-error" class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field"><label for="trigger-label">Job Label <span aria-hidden="true">(optional)</span></label><input id="trigger-label" autocomplete="off" aria-describedby="trigger-label-help"><p id="trigger-label-help" class="field-help">Up to 256 UTF-8 bytes of nonblank text, preserved exactly. A Label does not select or alter execution.</p><p id="trigger-label-error" class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <p><strong>This lane submits only validated Trigger input.</strong> It cannot edit the Definition command or forward arbitrary Queue operations.</p>
+            <div class="actions"><button id="trigger-submit" class="button" type="submit" disabled>Trigger Job</button><button id="trigger-next" class="button button--quiet" type="button" hidden>Next validation findings</button><button id="trigger-new" class="button button--quiet" type="button" hidden>Start a new Trigger</button></div>
+          </form>
+          <p id="trigger-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <ul id="trigger-findings" class="finding-list trigger-findings" aria-label="Trigger input validation findings"></ul>
+          <div class="pagination"><p>Enabled selection follows bounded canonical Definition discovery.</p><div class="actions"><button id="trigger-definitions-restart" class="button button--quiet" type="button">Restart enabled discovery</button><button id="trigger-definitions-next" class="button" type="button" disabled>Next Definition page</button></div></div>
+          <details class="evidence"><summary>Enabled Definition selection and continuation evidence</summary><div class="evidence__body"><p>Stable identities, current revisions, status, freshness, opaque continuation, and exact next action remain copyable.</p><pre id="trigger-definition-evidence" class="technical-evidence" tabindex="0">Waiting for enabled Definition discovery.</pre></div></details>
+          <details class="evidence"><summary>Trigger Idempotency, revision, validation, and Job evidence</summary><div class="evidence__body"><p>The interaction-stable Idempotency identity, captured Definition revision, exact diagnostic paths, codes, evidence, cursor, next actions, and durable Job result remain inspectable and copyable.</p><pre id="trigger-evidence" class="technical-evidence" tabindex="0">No Trigger interaction yet.</pre></div></details>
+        </section>
+      </section>
+
+      <section id="jobs-view" class="route-view"${route === "jobs" ? "" : " hidden"} aria-labelledby="jobs-heading">
         <header class="page-heading">
           <p class="eyebrow">Jobs</p>
           <h1 id="jobs-heading">Browse Jobs</h1>
@@ -3110,6 +3424,25 @@ async function definitionListProjection(env: NodeJS.ProcessEnv, target: URL) {
   return { observedAt: new Date().toISOString(), page };
 }
 
+async function runDefinitionListProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+) {
+  const projection = await definitionListProjection(env, target);
+  return {
+    observedAt: projection.observedAt,
+    page: {
+      ...projection.page,
+      definitions: projection.page.definitions.filter(
+        (definition) => definition.status === "enabled",
+      ),
+      nextAction: projection.page.hasMore
+        ? projection.page.nextAction
+        : "No further canonical Definition page is available; every enabled Definition on this discovery journey has been considered.",
+    },
+  };
+}
+
 async function definitionProjectionForIdentity(
   env: NodeJS.ProcessEnv,
   definitionId: string,
@@ -3372,9 +3705,12 @@ function sendJobDiagnostic(
   const statusCode =
     diagnostic.code === "JOB_NOT_FOUND"
       ? 404
-      : diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE"
+      : diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+          diagnostic.code === "QUEUE_RECOVERING"
         ? 503
-        : 400;
+        : diagnostic.code === "IDEMPOTENCY_CONFLICT"
+          ? 409
+          : 400;
   send(
     request,
     response,
@@ -3680,6 +4016,158 @@ async function handleRecoveryIntent(
         interactionId: intent.interactionId,
         diagnostic,
         ...(inspection === undefined ? {} : { inspection }),
+      }),
+      "application/json; charset=utf-8",
+    );
+  }
+}
+
+async function readTriggerIntent(
+  request: IncomingMessage,
+): Promise<TriggerIntent> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > PROTOCOL_FRAME_BYTES) {
+      throw new QueueDiagnosticError({
+        code: "WEB_TRIGGER_INTENT_INVALID",
+        message: "Trigger intent exceeds the bounded browser request limit.",
+        evidence: { maximumBytes: PROTOCOL_FRAME_BYTES },
+        nextAction:
+          "Shorten the Trigger input to fit one bounded browser request.",
+      });
+    }
+    chunks.push(bytes);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new QueueDiagnosticError({
+      code: "WEB_TRIGGER_INTENT_INVALID",
+      message: "Trigger intent is not valid JSON.",
+      evidence: { path: "/" },
+      nextAction: "Submit one ordinary Trigger Definition interaction.",
+    });
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new QueueDiagnosticError({
+      code: "WEB_TRIGGER_INTENT_INVALID",
+      message: "Trigger intent must be one structured object.",
+      evidence: { path: "/" },
+      nextAction: "Submit one ordinary Trigger Definition interaction.",
+    });
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const fields = Object.keys(record).sort();
+  const permitted = new Set([
+    "cursor",
+    "definitionId",
+    "inputDocument",
+    "interactionId",
+    "label",
+  ]);
+  if (
+    fields.some((field) => !permitted.has(field)) ||
+    typeof record.interactionId !== "string" ||
+    !INTERACTION_ID_PATTERN.test(record.interactionId) ||
+    typeof record.definitionId !== "string" ||
+    record.definitionId.length === 0 ||
+    typeof record.inputDocument !== "string" ||
+    (record.label !== undefined && typeof record.label !== "string") ||
+    (record.cursor !== undefined &&
+      (typeof record.cursor !== "string" || record.cursor.length === 0))
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_TRIGGER_INTENT_INVALID",
+      message: "Trigger intent has an invalid or unknown field.",
+      evidence: { path: "/", fields: fields.join(",") },
+      nextAction:
+        "Submit only one interaction identity, stable enabled Definition identity, exact JSON input document, optional Label, and optional Queue-issued validation cursor.",
+    });
+  }
+  return {
+    interactionId: record.interactionId,
+    definitionId: record.definitionId,
+    inputDocument: record.inputDocument,
+    ...(record.label === undefined ? {} : { label: record.label as string }),
+    ...(record.cursor === undefined ? {} : { cursor: record.cursor as string }),
+  };
+}
+
+async function handleTriggerIntent(
+  request: IncomingMessage,
+  response: ServerResponse,
+  origin: string,
+  env: NodeJS.ProcessEnv,
+  interactions: TriggerInteractions,
+): Promise<void> {
+  if (
+    request.headers.origin !== origin ||
+    request.headers["sec-fetch-site"] !== "same-origin" ||
+    request.headers["content-type"] !== "application/json"
+  ) {
+    send(request, response, 403, "Forbidden.\n", "text/plain; charset=utf-8");
+    return;
+  }
+
+  let intent: TriggerIntent;
+  let interaction: TriggerInteraction;
+  try {
+    intent = await readTriggerIntent(request);
+    interaction = interactions.bind(intent);
+  } catch (error) {
+    sendJobDiagnostic(request, response, error);
+    return;
+  }
+
+  try {
+    const input = parseTriggerInputDocument(intent.inputDocument);
+    const job = await requestQueueTrigger(
+      env,
+      intent.definitionId,
+      intent.interactionId,
+      input,
+      TRIGGER_DIAGNOSTIC_LIMIT,
+      intent.cursor,
+      intent.label,
+    );
+    interaction.job = job;
+    send(
+      request,
+      response,
+      200,
+      JSON.stringify({
+        ok: true,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        job,
+      }),
+      "application/json; charset=utf-8",
+    );
+  } catch (error) {
+    const diagnostic = asDiagnostic(error);
+    const statusCode =
+      diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+      diagnostic.code === "QUEUE_RECOVERING"
+        ? 503
+        : diagnostic.code === "DEFINITION_NOT_FOUND"
+          ? 404
+          : diagnostic.code === "TRIGGER_INPUT_MALFORMED" ||
+              diagnostic.code === "TRIGGER_LABEL_INVALID"
+            ? 400
+            : 409;
+    send(
+      request,
+      response,
+      statusCode,
+      JSON.stringify({
+        ok: false,
+        observedAt: new Date().toISOString(),
+        interactionId: intent.interactionId,
+        diagnostic,
       }),
       "application/json; charset=utf-8",
     );
@@ -4092,6 +4580,7 @@ function createRequestHandler(
   recoveryInteractions: RecoveryInteractions,
   definitionApplyInteractions: DefinitionApplyInteractions,
   definitionLifecycleInteractions: DefinitionLifecycleInteractions,
+  triggerInteractions: TriggerInteractions,
   observer: DashboardObserver,
   env: NodeJS.ProcessEnv,
 ): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
@@ -4102,6 +4591,9 @@ function createRequestHandler(
   const eventPath = `${basePath}/events`;
   const jobsPath = `${basePath}/jobs`;
   const jobsDataPath = `${basePath}/jobs-data`;
+  const runPath = `${basePath}/run`;
+  const runDefinitionsDataPath = `${basePath}/run-definitions-data`;
+  const triggerDefinitionPath = `${basePath}/trigger-definition`;
   const definitionsPath = `${basePath}/definitions`;
   const definitionsDataPath = `${basePath}/definitions-data`;
   const definitionDataPath = `${basePath}/definition-data`;
@@ -4203,6 +4695,27 @@ function createRequestHandler(
       );
       return;
     }
+    if (target.pathname === triggerDefinitionPath) {
+      if (request.method !== "POST") {
+        send(
+          request,
+          response,
+          405,
+          "Method not allowed.\n",
+          "text/plain; charset=utf-8",
+          { Allow: "POST" },
+        );
+        return;
+      }
+      await handleTriggerIntent(
+        request,
+        response,
+        origin,
+        env,
+        triggerInteractions,
+      );
+      return;
+    }
     if (target.pathname === definitionLifecyclePath) {
       if (request.method !== "POST") {
         send(
@@ -4257,6 +4770,21 @@ function createRequestHandler(
       return;
     }
 
+    if (target.pathname === runDefinitionsDataPath) {
+      try {
+        const projection = await runDefinitionListProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
     if (target.pathname === definitionsDataPath) {
       try {
         const projection = await definitionListProjection(env, target);
@@ -4457,6 +4985,7 @@ function createRequestHandler(
     }
     if (
       target.pathname !== rootPath &&
+      target.pathname !== runPath &&
       target.pathname !== jobsPath &&
       target.pathname !== definitionsPath
     ) {
@@ -4472,9 +5001,11 @@ function createRequestHandler(
         basePath,
         target.pathname === jobsPath
           ? "jobs"
-          : target.pathname === definitionsPath
-            ? "definitions"
-            : "dashboard",
+          : target.pathname === runPath
+            ? "run"
+            : target.pathname === definitionsPath
+              ? "definitions"
+              : "dashboard",
       ),
       "text/html; charset=utf-8",
     );
@@ -4566,6 +5097,7 @@ export async function runLocalWebConsole(
   const recoveryInteractions = new RecoveryInteractions();
   const definitionApplyInteractions = new DefinitionApplyInteractions();
   const definitionLifecycleInteractions = new DefinitionLifecycleInteractions();
+  const triggerInteractions = new TriggerInteractions();
   let server: Server | undefined;
   try {
     server = createServer({ maxHeaderSize: 16 * 1024 });
@@ -4586,6 +5118,7 @@ export async function runLocalWebConsole(
       recoveryInteractions,
       definitionApplyInteractions,
       definitionLifecycleInteractions,
+      triggerInteractions,
       observer,
       options.env,
     );

@@ -77,10 +77,11 @@ Stopping the command removes all bootstrap and session authority immediately.
 There is no explicit port, remote-binding, or persistent-startup option.
 
 The self-contained application shell and stylesheet ship with OMQueue and use no
-CDN or external frontend. Delivered navigation contains Dashboard, Jobs, and an explicitly Advanced Job
-Definitions destination. The accepted future hierarchy also includes Run,
-Schedules, and System, but no undelivered destination, placeholder, or inert
-control is rendered.
+CDN or external frontend. Delivered navigation contains Dashboard, Run, Jobs,
+and an explicitly Advanced Job Definitions destination. Run currently contains
+only the explicit Advanced Trigger Definition lane. The accepted future
+hierarchy also includes Schedules and System, but no undelivered destination,
+placeholder, or inert control is rendered.
 
 The Dashboard uses only production Queue `status`, bounded `event catch-up`, and
 acknowledged `watch` through the owner-private Queue protocol. Initial
@@ -206,8 +207,8 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Run, standalone Output, or Startup-action route or
-form. Selected-Job Output observation
+and provides no Schedule, Quick Run, standalone Output, or Startup-action route
+or form. Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`
@@ -220,6 +221,38 @@ process-session cookie protect its local authority.
 Use `omqueue web --json` when a launcher needs the same single authorized URL in
 bounded structured startup output. The command still remains attached and does
 not auto-open a browser.
+
+### Trigger an existing Job Definition from Run
+
+Open **Run** for the explicit Advanced **Trigger Definition** lane. Select one
+stable enabled Job Definition from bounded canonical discovery, enter exactly
+one JSON value, and optionally supply a Job Label. The complete identity selects
+the effect; the Label never does. This lane cannot edit the Definition command,
+evaluate shell text, or forward an arbitrary Queue operation.
+
+The JSON editor preserves your text after malformed input, schema rejection,
+oversized input, a disabled-Definition race, Startup recovery, Queue
+unavailability, or transport loss. OMQueue validates against the selected
+current immutable revision without coercing types, inserting defaults, removing
+fields, or rewriting input. Every returned input path, schema path, code,
+keyword, evidence item, cursor, and next action appears beside the editor and in
+copyable progressive evidence. Choose **Next validation findings** to continue a
+bounded rejection with the exact same request.
+
+The first deliberate submission creates one Trigger Idempotency identity and
+keeps it for exact transport retries and validation continuation. Exact replay
+returns the original durable Job even after a later Definition revision. If the
+Definition, input, or Label changes under that interaction, OMQueue reports
+`IDEMPOTENCY_CONFLICT` rather than silently creating another Job or key. Choose
+**Start a new Trigger** explicitly for deliberately changed or repeated work;
+the form values remain available.
+
+Successful submission reports the stable Job identity, captured Definition
+revision, and initial `queued` state immediately. It does not wait for Dispatch,
+an Attempt, or completion. Expand **Trigger Idempotency, revision, validation,
+and Job evidence** to inspect and copy the complete interaction identity,
+revision, exact timestamps, diagnostics, continuation, input and snapshot
+digests, Label, and durable Job result.
 
 ### Inspect Advanced Job Definitions in the browser
 

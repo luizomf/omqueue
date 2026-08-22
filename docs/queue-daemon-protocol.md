@@ -46,9 +46,10 @@ later or concurrently attached console.
 
 Before any Queue contact, the HTTP adapter requires the exact loopback Host,
 rejects any present nonmatching Origin and browser request identified as
-cross-site, and permits only safe reads of the Dashboard and Jobs documents,
-bundled stylesheet and script, same-origin live event stream, and closed bounded
-Job list or selected-inspection resources. It exposes no permissive CORS, stores
+cross-site, and permits only safe reads of the Dashboard, Run, and Jobs documents,
+bundled stylesheet and script, same-origin live event stream, closed bounded
+Job list or selected-inspection resources, and the closed Trigger Definition
+intent described below. It exposes no permissive CORS, stores
 no response in caches, and sends a restrictive Content Security Policy that
 allows only its bundled same-origin stylesheet, script, and connection while
 disabling forms, objects, frames, media, fonts, and images. Browser isolation,
@@ -90,8 +91,9 @@ progressive-disclosure control.
 
 The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
 Schedules, System, and Advanced Definitions hierarchy while rendering navigation
-only for the delivered Dashboard, Jobs, and Advanced Job Definitions
-destinations. Its reusable state language distinguishes
+only for the delivered Dashboard, Run, Jobs, and Advanced Job Definitions
+destinations. Run currently contains only the explicit Advanced Trigger
+Definition lane; it does not fabricate the deferred primary Quick Run lane. Its reusable state language distinguishes
 loading, empty, current, stale, partial, unavailable, success, warning, and
 dangerous states without color alone or optimistic truth. Logical headings,
 native keyboard controls, visible focus, accessible names, sufficient contrast,
@@ -321,12 +323,70 @@ refresh diagnostic is reported honestly.
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Run, standalone Output, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Quick Run, standalone Output, or Startup-action route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
 observations use request-scoped disconnect handling and do not install another
 set of process-wide signal handlers per tab.
+
+### Trigger an enabled Definition from Run
+
+The **Run** destination currently provides one explicit Advanced **Trigger
+Definition** lane. It discovers stable enabled Definition identities through
+bounded production `definition list` pages and follows only their Queue-issued
+opaque continuation. A canonical page may contain no enabled rows while still
+having another page; the browser reports that state and allows continuation. A
+Definition disabled after selection remains a normal Queue race and is rejected
+without a Job. Labels and row positions never select effects.
+
+The form accepts exactly one JSON Trigger input document and one optional Job
+Label. The gateway parses the document as strict unambiguous JSON, including
+rejecting duplicate object fields, but does not trim, normalize, default,
+coerce, remove, or rewrite the editor text. It sends the resulting exact JSON
+value and exact Label presence or value only through the production manual
+`trigger` operation. The Definition's fixed executable, literal arguments,
+working directory, and other immutable execution controls cannot be edited from
+this lane. There is no shell field or arbitrary Queue-protocol forwarding.
+
+One deliberate browser submission creates one random interaction identity. The
+gateway binds that identity, before Queue contact, to the first complete stable
+Definition identity, exact JSON document text, and exact Label absence or value. It uses
+the same identity as the production Trigger Idempotency key for every exact
+transport retry and every Queue-issued validation continuation. Exact replay
+therefore returns the original Job even after a later Definition revision. A
+changed Definition, input, or Label under that interaction returns
+`IDEMPOTENCY_CONFLICT` and creates no Job; the browser never silently mints a
+replacement key. **Start a new Trigger** explicitly ends that browser
+interaction while preserving the current form values for deliberate new work.
+Rejected validation, oversized input, disabled races, Startup recovery, and
+Queue unavailability retain the existing interaction for exact retry.
+
+The gateway fixes the effective validation finding limit at 25. Every
+`TRIGGER_INPUT_INVALID` page retains complete summary counts, exact bounded
+input and schema paths, keywords, codes, evidence, cursor, and next action.
+**Next validation findings** repeats the same request, Label, Definition,
+interaction identity, limit, and Queue cursor. The browser accumulates and
+highlights every returned path beside the unchanged JSON editor and preserves
+all pages as escaped, copyable technical evidence. Malformed JSON, invalid
+Labels, input limits, stale validation sources, and Idempotency conflicts retain
+their exact Queue diagnostics rather than becoming generic form errors.
+
+Successful submission returns the durable compact Job immediately, including
+its stable Job and Definition identities, captured immutable Definition
+revision, initial `queued` state, exact timestamps, optional Label, Trigger-input
+bytes and digest, and Definition snapshot digest. The gateway and browser do not
+wait for Dispatch, Attempt start, or execution completion. Complete interaction,
+Idempotency, validation, revision, diagnostic, and Job evidence remains under
+progressive disclosure.
+
+The mutation uses one closed JSON-only same-origin browser shape containing only
+the interaction identity, stable Definition identity, exact JSON document text,
+optional Label, and optional Queue-issued validation cursor. Session, exact
+Host, Origin, same-site, method, media-type, shape, and 2 MiB body checks all
+run before Queue contact. Unauthorized, cross-origin, malformed, unknown-field,
+and arbitrary-operation requests fail without consuming an Idempotency identity
+or creating a Job.
 
 ## Startup database migration gate
 
