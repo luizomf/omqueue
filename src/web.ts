@@ -6495,6 +6495,36 @@ interface SystemProjection {
   };
 }
 
+function sanitizeStartupBrowserEvidence<T>(
+  value: T,
+  retryAction?: StartupAction,
+): T {
+  const sanitize = (candidate: unknown): unknown => {
+    if (Array.isArray(candidate)) return candidate.map(sanitize);
+    if (typeof candidate === "object" && candidate !== null) {
+      return Object.fromEntries(
+        Object.entries(candidate)
+          .filter(([key]) => !["output", "stdout", "stderr"].includes(key))
+          .map(([key, nested]) => [key, sanitize(nested)]),
+      );
+    }
+    if (
+      typeof candidate === "string" &&
+      /(?:\/bin\/launchctl|\/usr\/bin\/systemctl|\blaunchctl\b|\bsystemctl\b)/u.test(
+        candidate,
+      )
+    ) {
+      const retry =
+        retryAction === undefined
+          ? "refresh System and choose the lifecycle-valid Startup action"
+          : `refresh System, then retry ${retryAction === "start" ? "Start" : "Restart"}`;
+      return `Inspect the identified platform service in an owner-local terminal, resolve the reported service error, ${retry}.`;
+    }
+    return candidate;
+  };
+  return sanitize(value) as T;
+}
+
 function startupObservationFingerprint(
   startup: StartupStatusResult | null,
   startupDiagnostic: QueueDiagnostic | null,
@@ -6614,13 +6644,19 @@ async function systemProjection(
   } catch (error) {
     startupDiagnostic = asDiagnostic(error);
   }
+  const browserStartup = sanitizeStartupBrowserEvidence(startup);
+  const browserStartupDiagnostic =
+    sanitizeStartupBrowserEvidence(startupDiagnostic);
   return {
     observedAt: new Date().toISOString(),
     queueStatus,
     queueDiagnostic,
-    startup,
-    startupDiagnostic,
-    startupActions: startupActionAvailability(startup, startupDiagnostic),
+    startup: browserStartup,
+    startupDiagnostic: browserStartupDiagnostic,
+    startupActions: startupActionAvailability(
+      browserStartup,
+      browserStartupDiagnostic,
+    ),
   };
 }
 
@@ -6694,6 +6730,50 @@ class StartupControlInteractions {
   }
 }
 
+function assertUniqueJsonObjectFields(text: string): void {
+  const stack: Array<
+    | { readonly type: "array" }
+    | {
+        readonly type: "object";
+        readonly keys: Set<string>;
+        expectingKey: boolean;
+      }
+  > = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const token = text[index];
+    if (token === '"') {
+      const start = index;
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\") {
+          index += 2;
+          continue;
+        }
+        if (text[index] === '"') break;
+        index += 1;
+      }
+      const frame = stack.at(-1);
+      if (frame?.type === "object" && frame.expectingKey) {
+        const key = JSON.parse(text.slice(start, index + 1)) as string;
+        if (frame.keys.has(key)) throw new Error(`duplicate field ${key}`);
+        frame.keys.add(key);
+        frame.expectingKey = false;
+      }
+      continue;
+    }
+    if (token === "{") {
+      stack.push({ type: "object", keys: new Set(), expectingKey: true });
+    } else if (token === "[") {
+      stack.push({ type: "array" });
+    } else if (token === "}" || token === "]") {
+      stack.pop();
+    } else if (token === ",") {
+      const frame = stack.at(-1);
+      if (frame?.type === "object") frame.expectingKey = true;
+    }
+  }
+}
+
 async function readStartupControlIntent(
   request: IncomingMessage,
 ): Promise<StartupControlIntent> {
@@ -6712,9 +6792,11 @@ async function readStartupControlIntent(
     }
     chunks.push(bytes);
   }
+  const text = Buffer.concat(chunks).toString("utf8");
   let value: unknown;
   try {
-    value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    assertUniqueJsonObjectFields(text);
+    value = JSON.parse(text) as unknown;
   } catch {
     throw new QueueDiagnosticError({
       code: "WEB_STARTUP_INTENT_INVALID",
@@ -6873,7 +6955,10 @@ async function handleStartupControlIntent(
           projection,
         };
       } catch (error) {
-        const diagnostic = asDiagnostic(error);
+        const diagnostic = sanitizeStartupBrowserEvidence(
+          asDiagnostic(error),
+          intent.action,
+        );
         const projection = await systemProjection(
           env,
           readQueueStatus,
