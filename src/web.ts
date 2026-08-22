@@ -42,6 +42,8 @@ import {
   requestQueueJobInspect,
   requestQueueJobList,
   requestQueueJobRetry,
+  requestQueueScheduleInspect,
+  requestQueueScheduleList,
   requestQueueStatus,
   requestQueueTrigger,
   PROTOCOL_FRAME_BYTES,
@@ -70,6 +72,8 @@ const DEFAULT_WEB_JOB_LIMIT = 25;
 const MAX_WEB_JOB_LIMIT = 100;
 const DEFAULT_WEB_DEFINITION_LIMIT = 25;
 const MAX_WEB_DEFINITION_LIMIT = 100;
+const DEFAULT_WEB_SCHEDULE_LIMIT = 25;
+const MAX_WEB_SCHEDULE_LIMIT = 100;
 const MAX_CANCELLATION_INTENT_BYTES = 4 * 1024;
 const MAX_CANCELLATION_INTERACTIONS = 1_024;
 const MAX_RECOVERY_INTENT_BYTES = 4 * 1024;
@@ -238,7 +242,8 @@ p { max-width: 68ch; }
   color: #dce6f7;
   font: 0.82rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
 }
-.jobs-toolbar {
+.jobs-toolbar,
+.schedules-toolbar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.85rem;
@@ -304,7 +309,22 @@ p { max-width: 68ch; }
 .acknowledgement { display: flex; align-items: flex-start; gap: 0.65rem; margin-top: 1rem; font-weight: 650; }
 .acknowledgement input { flex: 0 0 auto; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; }
 .cancel-dialog .actions, .recovery-dialog .actions, .definition-lifecycle-dialog .actions { margin-top: 1.25rem; justify-content: flex-end; }
-.jobs-list, .definitions-list, .revision-list, .finding-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
+.jobs-list, .schedules-list, .definitions-list, .revision-list, .finding-list { display: grid; gap: 0.65rem; margin: 0; padding: 0; list-style: none; }
+.schedule-row {
+  width: 100%; display: grid; grid-template-columns: minmax(12rem, 1.4fr) minmax(12rem, 1fr) minmax(8rem, 0.7fr) minmax(10rem, 1fr);
+  gap: 0.8rem; align-items: center; padding: 0.95rem 1rem; text-align: left;
+  border: 1px solid #33415d; border-radius: 0.65rem; background: #151f34; color: inherit; font: inherit;
+}
+button.schedule-row { cursor: pointer; }
+button.schedule-row:hover, button.schedule-row[aria-current="true"] { border-color: #8cc8ff; background: #1b2942; }
+.schedule-label { min-width: 0; font-weight: 800; }
+.schedule-label small, .schedule-cell small { display: block; margin-top: 0.2rem; color: #aab7cc; font-weight: 500; }
+.schedule-status { font-weight: 750; text-transform: capitalize; }
+.schedule-status::before { content: "● "; color: #8cc8ff; }
+.schedule-status[data-status="completed"]::before { color: #72dda9; }
+.schedule-status[data-status="disabled"], .schedule-status[data-status="archived"] { color: #c5d0e1; }
+.schedule-detail { margin-top: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); scroll-margin-top: 1rem; }
+.schedule-timing { font-weight: 700; }
 .definition-row {
   width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 0.8rem; align-items: center; padding: 1rem; text-align: left;
@@ -375,16 +395,17 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
   .grid, .detail-grid, .output-panes, .recovery-choices, .definition-contract, .editor-fields { grid-template-columns: 1fr; }
   .definition-contract .detail-card:first-child, .editor-fields .field--wide { grid-column: auto; }
   .definition-row { grid-template-columns: 1fr; }
-  .jobs-toolbar { grid-template-columns: 1fr; }
+  .jobs-toolbar, .schedules-toolbar { grid-template-columns: 1fr; }
   .state-filters { grid-column: auto; }
-  .job-row { grid-template-columns: 1fr 1fr; }
+  .job-row, .schedule-row { grid-template-columns: 1fr 1fr; }
+  .schedule-label { grid-column: 1 / -1; }
   .job-label { grid-column: 1 / -1; }
   .job-action { grid-column: 1 / -1; }
   .pagination, .detail-heading { align-items: stretch; flex-direction: column; }
 }
 @media (max-width: 28rem) {
-  .job-row { grid-template-columns: 1fr; }
-  .job-label, .job-action { grid-column: auto; }
+  .job-row, .schedule-row { grid-template-columns: 1fr; }
+  .job-label, .job-action, .schedule-label { grid-column: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
@@ -400,13 +421,16 @@ const BROWSER_SCRIPT = `(() => {
   const evidence = byId("technical-evidence");
   const dashboardView = byId("dashboard-view");
   const jobsView = byId("jobs-view");
+  const schedulesView = byId("schedules-view");
   const definitionsView = byId("definitions-view");
   const runView = byId("run-view");
   const currentRoute = location.pathname.endsWith("/jobs")
     ? "jobs"
-    : location.pathname.endsWith("/run")
-      ? "run"
-      : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
+    : location.pathname.endsWith("/schedules")
+      ? "schedules"
+      : location.pathname.endsWith("/run")
+        ? "run"
+        : location.pathname.endsWith("/definitions") ? "definitions" : "dashboard";
 
   function setText(id, value) { byId(id).textContent = value; }
   function timeText(value) { return value || "No observation available"; }
@@ -557,6 +581,7 @@ const BROWSER_SCRIPT = `(() => {
     }
     evidence.textContent = JSON.stringify(projection, null, 2);
     void loadRecentJobs();
+    void loadRecentSchedules();
   }
 
   function relativeAge(value) {
@@ -667,6 +692,75 @@ const BROWSER_SCRIPT = `(() => {
       }
     }
   }
+  function scheduleTiming(schedule) {
+    return schedule.at ? "Once at " + schedule.at : "Cron " + schedule.cron;
+  }
+  function scheduleAction(schedule) {
+    if (schedule.status === "enabled") return "Future Occurrences remain enabled; inspect timing and input.";
+    if (schedule.status === "disabled") return "No future Occurrence will be accepted until separately enabled.";
+    if (schedule.status === "completed") return schedule.completion?.occurrence.jobId
+      ? "Open completed Job " + schedule.completion.occurrence.jobId + "."
+      : "Inspect the completed Occurrence evidence.";
+    return "Archived from normal discovery; inspect this stable identity directly.";
+  }
+  function makeScheduleRow(schedule, select) {
+    const item = document.createElement("li");
+    const row = document.createElement(select ? "button" : "article");
+    if (select) row.type = "button";
+    row.className = "schedule-row";
+    row.dataset.scheduleId = schedule.scheduleId;
+    if (select) row.setAttribute("aria-label", "Inspect " + (schedule.label === undefined ? "unnamed Schedule" : schedule.label));
+    const label = document.createElement("span");
+    label.className = "schedule-label";
+    label.textContent = schedule.label === undefined ? "(unnamed)" : schedule.label;
+    const identity = document.createElement("small");
+    identity.textContent = "Schedule " + schedule.scheduleId;
+    label.append(identity);
+    const timing = document.createElement("span");
+    timing.className = "schedule-cell schedule-timing";
+    timing.textContent = scheduleTiming(schedule);
+    const zone = document.createElement("small");
+    zone.textContent = schedule.timeZone + " · Late policy " + schedule.latePolicy;
+    timing.append(zone);
+    const status = document.createElement("span");
+    status.className = "schedule-status";
+    status.dataset.status = schedule.status;
+    status.textContent = schedule.status;
+    const action = document.createElement("span");
+    action.className = "schedule-cell";
+    action.textContent = scheduleAction(schedule);
+    const definition = document.createElement("small");
+    definition.textContent = "Definition " + schedule.definitionId;
+    action.append(definition);
+    row.append(label, timing, status, action);
+    if (select) row.addEventListener("click", () => void loadSchedule(schedule.scheduleId, row));
+    item.append(row);
+    return item;
+  }
+  let recentSchedulesLoading = false;
+  async function loadRecentSchedules() {
+    const list = byId("recent-schedules-list");
+    if (!list || recentSchedulesLoading) return;
+    recentSchedulesLoading = true;
+    try {
+      const body = await fetchJson("schedules-data?limit=6");
+      list.replaceChildren(...body.page.schedules.map((schedule) => makeScheduleRow(schedule, false)));
+      byId("recent-schedules-empty").hidden = body.page.schedules.length !== 0;
+      byId("recent-schedules-error").hidden = true;
+      byId("recent-schedules-evidence").textContent = JSON.stringify(body, null, 2);
+      setTime("recent-schedules-observed-at", body.observedAt);
+    } catch (error) {
+      list.replaceChildren();
+      byId("recent-schedules-empty").hidden = true;
+      byId("recent-schedules-error").hidden = false;
+      byId("recent-schedules-error").textContent = "Schedules are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Reload this page.");
+      byId("recent-schedules-evidence").textContent = JSON.stringify(error, null, 2);
+      setTime("recent-schedules-observed-at", "");
+    } finally {
+      recentSchedulesLoading = false;
+    }
+  }
+
   const MAX_OUTPUT_PANE_CHARACTERS = 262144;
   let outputSource;
   let selectedOutputJobId;
@@ -1170,6 +1264,106 @@ const BROWSER_SCRIPT = `(() => {
       if (requestSequence === listRequestSequence) {
         byId("jobs-loading").hidden = true;
         view.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  let scheduleListCursor;
+  let scheduleListRequestSequence = 0;
+  let scheduleInspectionRequestSequence = 0;
+  function renderScheduleDetail(body) {
+    const schedule = body.inspection;
+    byId("schedule-detail-title").textContent = schedule.label === undefined ? "(unnamed)" : schedule.label;
+    byId("schedule-detail-summary").textContent = schedule.status + " · " + scheduleTiming(schedule) + " · " + schedule.timeZone;
+    byId("schedule-detail-action").textContent = scheduleAction(schedule);
+    setTime("schedule-detail-observed-at", body.observedAt);
+    const overview = byId("schedule-overview");
+    overview.replaceChildren(
+      copyable("Schedule identity", schedule.scheduleId),
+      copyable("Selected immutable revision", schedule.revision),
+      copyable("Current revision", schedule.currentRevision),
+      copyable("Status", schedule.status),
+      copyable("Definition identity", schedule.definitionId),
+      copyable("Timing", scheduleTiming(schedule)),
+      copyable("Time zone", schedule.timeZone),
+      copyable("Late policy", schedule.latePolicy),
+      copyable("Created", schedule.createdAt)
+    );
+    byId("schedule-trigger-input").textContent = JSON.stringify(schedule.triggerInput, null, 2);
+    byId("schedule-definition-command").textContent = JSON.stringify(body.definition.command, null, 2);
+    byId("schedule-definition-revision").textContent = "Definition revision " + body.definition.revision + " was loaded for this selected Schedule view.";
+    byId("schedule-occurrence-empty").hidden = schedule.completion !== null;
+    byId("schedule-occurrence-evidence").textContent = JSON.stringify(schedule.completion, null, 2);
+    byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
+  }
+  async function loadSchedule(scheduleId, button) {
+    const requestSequence = ++scheduleInspectionRequestSequence;
+    const detail = byId("schedule-detail");
+    detail.hidden = false;
+    detail.setAttribute("aria-busy", "true");
+    byId("schedule-detail-title").textContent = "Loading selected Schedule…";
+    byId("schedule-detail-summary").textContent = "Waiting for immutable Schedule and Definition evidence.";
+    byId("schedule-detail-action").textContent = "Wait for this selected inspection to complete.";
+    byId("schedule-overview").replaceChildren();
+    byId("schedule-trigger-input").textContent = "Loading Trigger input.";
+    byId("schedule-definition-command").textContent = "Loading fixed Definition command.";
+    byId("schedule-occurrence-evidence").textContent = "Loading Occurrence evidence.";
+    byId("schedule-detail-error").hidden = true;
+    document.querySelectorAll(".schedule-row[aria-current]").forEach((row) => row.removeAttribute("aria-current"));
+    if (button) button.setAttribute("aria-current", "true");
+    try {
+      const body = await fetchJson("schedule-data?scheduleId=" + encodeURIComponent(scheduleId));
+      if (requestSequence !== scheduleInspectionRequestSequence) return;
+      renderScheduleDetail(body);
+      detail.removeAttribute("aria-busy");
+      detail.focus();
+    } catch (error) {
+      if (requestSequence !== scheduleInspectionRequestSequence) return;
+      byId("schedule-detail-title").textContent = "Selected Schedule is unavailable";
+      byId("schedule-detail-summary").textContent = error.diagnostic ? error.diagnostic.message : "The Schedule could not be loaded.";
+      byId("schedule-detail-action").textContent = error.diagnostic ? error.diagnostic.nextAction : "Reload Schedules.";
+      byId("schedule-detail-error").hidden = false;
+      byId("schedule-detail-error").textContent = byId("schedule-detail-summary").textContent;
+      byId("schedule-detail-evidence").textContent = JSON.stringify(error, null, 2);
+      detail.removeAttribute("aria-busy");
+    }
+  }
+  async function loadSchedules(cursor) {
+    const requestSequence = ++scheduleListRequestSequence;
+    scheduleInspectionRequestSequence += 1;
+    schedulesView.setAttribute("aria-busy", "true");
+    byId("schedules-loading").hidden = false;
+    byId("schedules-error").hidden = true;
+    byId("schedules-empty").hidden = true;
+    byId("schedules-list").replaceChildren();
+    byId("schedules-next").disabled = true;
+    byId("schedule-detail").hidden = true;
+    const parameters = new URLSearchParams({ limit: "25" });
+    const statuses = [...document.querySelectorAll('input[name="schedule-status"]:checked')].map((input) => input.value);
+    const label = byId("schedule-label-filter").value;
+    if (statuses.length) parameters.set("status", statuses.join(","));
+    if (label !== "") parameters.set("label", label);
+    if (cursor) parameters.set("cursor", cursor);
+    try {
+      const body = await fetchJson("schedules-data?" + parameters.toString());
+      if (requestSequence !== scheduleListRequestSequence) return;
+      scheduleListCursor = body.page.nextCursor;
+      byId("schedules-list").replaceChildren(...body.page.schedules.map((schedule) => makeScheduleRow(schedule, true)));
+      byId("schedules-empty").hidden = body.page.schedules.length !== 0;
+      byId("schedules-next").disabled = !body.page.hasMore;
+      byId("schedules-page-status").textContent = body.page.schedules.length + " Schedules on this bounded page";
+      byId("schedules-page-evidence").textContent = JSON.stringify(body, null, 2);
+      setTime("schedules-observed-at", body.observedAt);
+    } catch (error) {
+      if (requestSequence !== scheduleListRequestSequence) return;
+      byId("schedules-error").hidden = false;
+      byId("schedules-error").textContent = error.diagnostic ? error.diagnostic.message + " " + error.diagnostic.nextAction : "Schedules are unavailable.";
+      byId("schedules-page-status").textContent = "No current Schedule page";
+      byId("schedules-page-evidence").textContent = JSON.stringify(error, null, 2);
+    } finally {
+      if (requestSequence === scheduleListRequestSequence) {
+        byId("schedules-loading").hidden = true;
+        schedulesView.removeAttribute("aria-busy");
       }
     }
   }
@@ -1987,6 +2181,7 @@ const BROWSER_SCRIPT = `(() => {
   dashboardView.hidden = currentRoute !== "dashboard";
   runView.hidden = currentRoute !== "run";
   jobsView.hidden = currentRoute !== "jobs";
+  schedulesView.hidden = currentRoute !== "schedules";
   definitionsView.hidden = currentRoute !== "definitions";
   document.querySelectorAll(".primary-nav a").forEach((link) => link.removeAttribute("aria-current"));
   byId(currentRoute + "-nav").setAttribute("aria-current", "page");
@@ -2010,6 +2205,7 @@ const BROWSER_SCRIPT = `(() => {
       } catch {}
     };
     void loadRecentJobs();
+    void loadRecentSchedules();
   } else if (currentRoute === "jobs") {
     byId("job-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadJobs(); });
     byId("jobs-next").addEventListener("click", () => void loadJobs(listCursor));
@@ -2025,6 +2221,16 @@ const BROWSER_SCRIPT = `(() => {
     });
     byId("recovery-confirm").addEventListener("click", () => void submitRecovery());
     void loadJobs();
+  } else if (currentRoute === "schedules") {
+    byId("schedule-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadSchedules(); });
+    byId("schedules-next").addEventListener("click", () => void loadSchedules(scheduleListCursor));
+    byId("schedules-restart").addEventListener("click", () => void loadSchedules());
+    byId("schedule-direct").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const scheduleId = byId("schedule-direct-id").value;
+      if (scheduleId !== "") void loadSchedule(scheduleId);
+    });
+    void loadSchedules();
   } else if (currentRoute === "run") {
     byId("trigger-form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -2848,17 +3054,18 @@ class DashboardObserver {
 
 function pageDocument(
   basePath: string,
-  route: "dashboard" | "run" | "jobs" | "definitions",
+  route: "dashboard" | "run" | "jobs" | "schedules" | "definitions",
 ): string {
   const dashboard = route === "dashboard";
   const run = route === "run";
+  const schedules = route === "schedules";
   const definitions = route === "definitions";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${dashboard ? "Dashboard" : run ? "Run · Trigger Definition" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
+    <title>${dashboard ? "Dashboard" : run ? "Run · Trigger Definition" : schedules ? "Schedules" : definitions ? "Advanced Job Definitions" : "Jobs"} — OMQueue</title>
     <link rel="stylesheet" href="${basePath}/style.css">
     <script src="${basePath}/app.js" defer></script>
   </head>
@@ -2870,6 +3077,7 @@ function pageDocument(
           <a id="dashboard-nav" href="${basePath}/"${dashboard ? ' aria-current="page"' : ""}>Dashboard</a>
           <a id="run-nav" href="${basePath}/run"${run ? ' aria-current="page"' : ""}>Run</a>
           <a id="jobs-nav" href="${basePath}/jobs"${route === "jobs" ? ' aria-current="page"' : ""}>Jobs</a>
+          <a id="schedules-nav" href="${basePath}/schedules"${schedules ? ' aria-current="page"' : ""}>Schedules</a>
           <span class="advanced-nav"><span>Advanced</span><a id="definitions-nav" href="${basePath}/definitions"${definitions ? ' aria-current="page"' : ""}>Job Definitions</a></span>
         </nav>
       </div>
@@ -2908,6 +3116,16 @@ function pageDocument(
         <summary>Recent Job pagination evidence</summary>
         <div class="evidence__body"><pre id="recent-jobs-evidence" class="technical-evidence" tabindex="0">Waiting for recent Jobs.</pre></div>
       </details>
+      <header class="section-heading">
+        <h2>Schedules</h2>
+        <p>Bounded canonical timing and lifecycle evidence; no per-row inspection or browser next-fire prediction.</p>
+        <p class="dimension-freshness">Observed <time id="recent-schedules-observed-at">No observation available</time></p>
+      </header>
+      <p id="recent-schedules-error" class="notice" data-tone="danger" hidden></p>
+      <p id="recent-schedules-empty" class="empty-state" hidden><strong>No discoverable Schedules.</strong> Archived identities remain available by direct inspection.</p>
+      <ul id="recent-schedules-list" class="schedules-list" aria-label="Dashboard Schedules"></ul>
+      <p><a class="button" href="${basePath}/schedules">Browse and inspect Schedules</a></p>
+      <details class="evidence"><summary>Schedule pagination evidence</summary><div class="evidence__body"><pre id="recent-schedules-evidence" class="technical-evidence" tabindex="0">Waiting for bounded Schedule evidence.</pre></div></details>
       <details class="evidence">
         <summary>Technical evidence, freshness, and resynchronization</summary>
         <div class="evidence__body">
@@ -3053,6 +3271,52 @@ function pageDocument(
             <details class="evidence"><summary>Output byte, artifact, range, encoding, and terminal evidence</summary><div class="evidence__body"><p>Each pane keeps its own byte cursor. Payloads remain explicitly tagged UTF-8 or Base64 and are inserted only as text.</p><pre id="output-follow-evidence" class="technical-evidence" tabindex="0">No observation started.</pre></div></details>
           </section>
           <details class="evidence"><summary>Complete Job, recovery, revision, and artifact evidence</summary><div class="evidence__body"><p>The complete supported <code>job inspect</code> response remains escaped, inspectable, and copyable.</p><pre id="job-detail-evidence" class="technical-evidence" tabindex="0">Select a Job to load inspection evidence.</pre></div></details>
+        </article>
+      </section>
+
+      <section id="schedules-view" class="route-view"${schedules ? "" : " hidden"} aria-labelledby="schedules-heading">
+        <header class="page-heading">
+          <p class="eyebrow">Schedules</p>
+          <h1 id="schedules-heading">See what runs later</h1>
+          <p>Scan exact timing and future Occurrence status, then inspect one immutable Schedule without predicting its next fire.</p>
+          <p class="freshness">Observed <time id="schedules-observed-at">No observation available</time></p>
+        </header>
+        <section class="status-panel" data-state="current" aria-labelledby="schedule-purpose">
+          <p class="status-label">Read-only Schedule administration</p>
+          <h2 id="schedule-purpose">Understand future work and completed one-time runs</h2>
+          <p class="summary">Schedule status controls future Occurrences only. A Job already accepted by the Queue keeps its immutable execution and requires separate Job administration.</p>
+          <p class="next-action"><strong>Next:</strong> Filter canonical summaries or inspect one complete stable identity.</p>
+        </section>
+        <form id="schedule-filters" class="panel schedules-toolbar">
+          <div class="field"><label for="schedule-label-filter">Exact Label</label><input id="schedule-label-filter" autocomplete="off" placeholder="Morning report"><p class="field-help">Exact and case-sensitive; duplicate Labels keep distinct identities.</p></div>
+          <fieldset class="state-filters"><legend class="filter-legend">Status (any selected status matches)</legend><div class="state-filter-options">
+            <label><input type="checkbox" name="schedule-status" value="enabled"> enabled</label>
+            <label><input type="checkbox" name="schedule-status" value="disabled"> disabled</label>
+            <label><input type="checkbox" name="schedule-status" value="completed"> completed</label>
+          </div></fieldset>
+          <div class="actions"><button class="button" type="submit">Apply filters</button><button id="schedules-restart" class="button button--quiet" type="button">Restart discovery</button></div>
+        </form>
+        <form id="schedule-direct" class="panel schedules-toolbar">
+          <div class="field"><label for="schedule-direct-id">Inspect a stable identity directly</label><input id="schedule-direct-id" autocomplete="off" placeholder="Complete Schedule identity"><p class="field-help">Direct inspection includes archived Schedules excluded from normal discovery.</p></div>
+          <div class="actions"><button class="button" type="submit">Inspect identity</button></div>
+        </form>
+        <p id="schedules-loading" class="loading-state" aria-busy="true">Loading a bounded Schedule page.</p>
+        <p id="schedules-error" class="notice" data-tone="danger" role="alert" hidden></p>
+        <p id="schedules-empty" class="empty-state" hidden><strong>No matching Schedules.</strong> Change an exact filter or inspect a known archived identity.</p>
+        <ul id="schedules-list" class="schedules-list" aria-label="Filtered Schedules"></ul>
+        <div class="pagination"><p id="schedules-page-status">No page loaded</p><button id="schedules-next" class="button" type="button" disabled>Next Schedule page</button></div>
+        <details class="evidence"><summary>Exact filters and opaque continuation evidence</summary><div class="evidence__body"><p>The server-issued cursor and exact continuation action remain copyable; the browser does not construct or interpret them.</p><pre id="schedules-page-evidence" class="technical-evidence" tabindex="0">Waiting for bounded Schedule discovery.</pre></div></details>
+        <article id="schedule-detail" class="panel schedule-detail" tabindex="-1" hidden aria-labelledby="schedule-detail-title">
+          <header class="detail-heading"><div><p class="eyebrow">Selected Schedule</p><h2 id="schedule-detail-title">Select a Schedule</h2><p id="schedule-detail-summary"></p></div><p class="freshness">Observed <time id="schedule-detail-observed-at">No observation available</time></p></header>
+          <p class="next-action"><strong>Next:</strong> <span id="schedule-detail-action">Select one stable Schedule identity.</span></p>
+          <p id="schedule-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
+          <div id="schedule-overview" class="detail-grid"></div>
+          <div class="detail-grid">
+            <section class="detail-card"><h3>Exact Trigger input</h3><p>Captured unchanged in this immutable Schedule revision.</p><pre id="schedule-trigger-input" class="technical-evidence" tabindex="0"></pre></section>
+            <section class="detail-card"><h3>Fixed Definition command</h3><p id="schedule-definition-revision"></p><pre id="schedule-definition-command" class="technical-evidence" tabindex="0"></pre></section>
+          </div>
+          <section class="detail-card"><h3>Occurrence evidence</h3><p id="schedule-occurrence-empty" class="empty-state">No completed one-time Occurrence is linked by this Schedule inspection. Recurring next-fire timing is not predicted here.</p><pre id="schedule-occurrence-evidence" class="technical-evidence" tabindex="0">No selected Occurrence evidence.</pre></section>
+          <details class="evidence"><summary>Complete Schedule, revision, Definition, Trigger, and Occurrence evidence</summary><div class="evidence__body"><p>Complete identities, exact timestamps, immutable revision, Trigger input, command, completion links, diagnostics, and raw selected evidence remain escaped and copyable.</p><pre id="schedule-detail-evidence" class="technical-evidence" tabindex="0">Select one Schedule to load detail.</pre></div></details>
         </article>
       </section>
 
@@ -3324,6 +3588,79 @@ function parseJobListQuery(target: URL): {
   };
 }
 
+function scheduleQueryValue(target: URL, name: string): string | undefined {
+  const values = target.searchParams.getAll(name);
+  if (values.length > 1) {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_QUERY_INVALID",
+      message: "Schedules browser query contains a repeated field.",
+      evidence: { field: name },
+      nextAction: "Submit each supported Schedule filter exactly once.",
+    });
+  }
+  return values[0];
+}
+
+function parseScheduleListQuery(target: URL): {
+  readonly limit: number;
+  readonly cursor?: string;
+  readonly status?: string;
+  readonly label?: string;
+} {
+  const supported = new Set(["limit", "cursor", "status", "label"]);
+  for (const name of target.searchParams.keys()) {
+    if (!supported.has(name)) {
+      throw new QueueDiagnosticError({
+        code: "WEB_SCHEDULE_QUERY_INVALID",
+        message: "Schedules browser query contains an unknown field.",
+        evidence: { field: name },
+        nextAction:
+          "Use only the delivered status, exact Label, bounded limit, and continuation fields.",
+      });
+    }
+  }
+  const rawLimit = scheduleQueryValue(target, "limit");
+  const limit =
+    rawLimit === undefined ? DEFAULT_WEB_SCHEDULE_LIMIT : Number(rawLimit);
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_WEB_SCHEDULE_LIMIT
+  ) {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_QUERY_INVALID",
+      message: "Schedules browser page limit is outside its bounded range.",
+      evidence: {
+        limit: rawLimit ?? "omitted",
+        maximum: MAX_WEB_SCHEDULE_LIMIT,
+      },
+      nextAction: `Use a whole-number limit from 1 through ${MAX_WEB_SCHEDULE_LIMIT}.`,
+    });
+  }
+  const status = scheduleQueryValue(target, "status");
+  if (status !== undefined) {
+    const accepted = new Set(["enabled", "disabled", "completed"]);
+    const statuses = status.split(",");
+    if (statuses.some((entry) => !accepted.has(entry))) {
+      throw new QueueDiagnosticError({
+        code: "WEB_SCHEDULE_QUERY_INVALID",
+        message:
+          "Schedules browser status filter contains an unsupported status.",
+        evidence: { status },
+        nextAction: "Select only enabled, disabled, or completed and retry.",
+      });
+    }
+  }
+  const cursor = scheduleQueryValue(target, "cursor");
+  const label = scheduleQueryValue(target, "label");
+  return {
+    limit,
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(status === undefined ? {} : { status }),
+    ...(label === undefined ? {} : { label }),
+  };
+}
+
 function parseDefinitionQuery(
   target: URL,
   options: {
@@ -3546,6 +3883,50 @@ async function definitionRevisionsProjection(
   return { observedAt: new Date().toISOString(), revisions };
 }
 
+async function scheduleListProjection(env: NodeJS.ProcessEnv, target: URL) {
+  const query = parseScheduleListQuery(target);
+  const page = await requestQueueScheduleList(
+    env,
+    query.limit,
+    query.cursor,
+    query.status,
+    query.label,
+  );
+  return { observedAt: new Date().toISOString(), page };
+}
+
+async function scheduleInspectionProjection(
+  env: NodeJS.ProcessEnv,
+  target: URL,
+) {
+  const names = [...target.searchParams.keys()];
+  if (names.length !== 1 || names[0] !== "scheduleId") {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_QUERY_INVALID",
+      message: "Schedule inspection requires exactly one stable identity.",
+      evidence: { fields: names.join(",") },
+      nextAction:
+        "Select one Schedule from the bounded page or enter one complete archived identity.",
+    });
+  }
+  const scheduleId = scheduleQueryValue(target, "scheduleId");
+  if (scheduleId === undefined || scheduleId.length === 0) {
+    throw new QueueDiagnosticError({
+      code: "WEB_SCHEDULE_QUERY_INVALID",
+      message: "Schedule inspection is missing its stable identity.",
+      evidence: {},
+      nextAction:
+        "Select one Schedule from the bounded page or enter one complete archived identity.",
+    });
+  }
+  const inspection = await requestQueueScheduleInspect(env, scheduleId);
+  const definition = await requestQueueDefinitionInspect(
+    env,
+    inspection.definitionId,
+  );
+  return { observedAt: new Date().toISOString(), inspection, definition };
+}
+
 async function jobListProjection(
   env: NodeJS.ProcessEnv,
   target: URL,
@@ -3703,7 +4084,9 @@ function sendJobDiagnostic(
 ): void {
   const diagnostic = asDiagnostic(error);
   const statusCode =
-    diagnostic.code === "JOB_NOT_FOUND"
+    diagnostic.code === "JOB_NOT_FOUND" ||
+    diagnostic.code === "SCHEDULE_NOT_FOUND" ||
+    diagnostic.code === "DEFINITION_NOT_FOUND"
       ? 404
       : diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
           diagnostic.code === "QUEUE_RECOVERING"
@@ -4591,6 +4974,9 @@ function createRequestHandler(
   const eventPath = `${basePath}/events`;
   const jobsPath = `${basePath}/jobs`;
   const jobsDataPath = `${basePath}/jobs-data`;
+  const schedulesPath = `${basePath}/schedules`;
+  const schedulesDataPath = `${basePath}/schedules-data`;
+  const scheduleDataPath = `${basePath}/schedule-data`;
   const runPath = `${basePath}/run`;
   const runDefinitionsDataPath = `${basePath}/run-definitions-data`;
   const triggerDefinitionPath = `${basePath}/trigger-definition`;
@@ -4887,6 +5273,36 @@ function createRequestHandler(
       }
       return;
     }
+    if (target.pathname === schedulesDataPath) {
+      try {
+        const projection = await scheduleListProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
+    if (target.pathname === scheduleDataPath) {
+      try {
+        const projection = await scheduleInspectionProjection(env, target);
+        send(
+          request,
+          response,
+          200,
+          JSON.stringify({ ok: true, ...projection }),
+          "application/json; charset=utf-8",
+        );
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+      }
+      return;
+    }
     if (target.pathname === jobsDataPath) {
       try {
         const projection = await jobListProjection(env, target);
@@ -4987,6 +5403,7 @@ function createRequestHandler(
       target.pathname !== rootPath &&
       target.pathname !== runPath &&
       target.pathname !== jobsPath &&
+      target.pathname !== schedulesPath &&
       target.pathname !== definitionsPath
     ) {
       send(request, response, 404, "Not found.\n", "text/plain; charset=utf-8");
@@ -5001,11 +5418,13 @@ function createRequestHandler(
         basePath,
         target.pathname === jobsPath
           ? "jobs"
-          : target.pathname === runPath
-            ? "run"
-            : target.pathname === definitionsPath
-              ? "definitions"
-              : "dashboard",
+          : target.pathname === schedulesPath
+            ? "schedules"
+            : target.pathname === runPath
+              ? "run"
+              : target.pathname === definitionsPath
+                ? "definitions"
+                : "dashboard",
       ),
       "text/html; charset=utf-8",
     );

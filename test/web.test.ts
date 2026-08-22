@@ -31,7 +31,9 @@ import {
   requestQueueJobInspect,
   requestQueueJobRetry,
   requestQueueScheduleApply,
+  requestQueueScheduleArchive,
   requestQueueScheduleEnable,
+  requestQueueScheduleInspect,
   requestQueueStatus,
   requestQueueTrigger,
   requestStartupRemovalPreflight,
@@ -1050,7 +1052,8 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.doesNotMatch(page.body, /<unsafe/u);
   assert.match(page.body, />Jobs<\/a>/u);
   assert.match(page.body, />Run<\/a>/u);
-  assert.doesNotMatch(page.body, />\s*(Schedules|System)\s*</u);
+  assert.match(page.body, />Schedules<\/a>/u);
+  assert.doesNotMatch(page.body, />\s*System\s*</u);
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.match(page.body, /<script src="[^"]+\/app\.js" defer><\/script>/u);
   assert.match(page.body, /Stop this Job/u);
@@ -1963,6 +1966,217 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
     resynchronized.synchronization.discontinuity?.code,
     "EVENT_CURSOR_EXPIRED",
   );
+});
+
+test("Schedules browser preserves bounded filters, continuation, canonical summaries, and selected detail", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock();
+  const controller = new AbortController();
+  let ready!: () => void;
+  const daemonReady = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    onReady: ready,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    controller.abort();
+    await daemon.catch(() => undefined);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await daemonReady;
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.exit(0)"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const recurring = await requestQueueScheduleApply(installation.env, {
+    label: "Shared Schedule Label",
+    definitionId: definition.definitionId,
+    triggerInput: { kind: "recurring", unsafe: "<input>" },
+    timeZone: "America/Sao_Paulo",
+    cron: "15 9 * * *",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleEnable(installation.env, recurring.scheduleId);
+  const duplicate = await requestQueueScheduleApply(installation.env, {
+    label: "Shared Schedule Label",
+    definitionId: definition.definitionId,
+    triggerInput: { kind: "duplicate" },
+    timeZone: "UTC",
+    cron: "0 12 * * 1-5",
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, duplicate.scheduleId);
+  const archived = await requestQueueScheduleApply(installation.env, {
+    label: "Archived direct identity",
+    definitionId: definition.definitionId,
+    triggerInput: { archived: true },
+    timeZone: "UTC",
+    cron: "0 0 1 1 *",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleArchive(installation.env, archived.scheduleId);
+  const now = clock.now().getTime();
+  const due = Math.ceil(now / 60_000) * 60_000 + 60_000;
+  const oneTime = await requestQueueScheduleApply(installation.env, {
+    label: "Completed once",
+    definitionId: definition.definitionId,
+    triggerInput: { kind: "one-time" },
+    timeZone: "UTC",
+    at: new Date(due).toISOString(),
+    latePolicy: "fire_once",
+  });
+  await requestQueueScheduleEnable(installation.env, oneTime.scheduleId);
+  clock.advance(due - now);
+  let completed = await requestQueueScheduleInspect(
+    installation.env,
+    oneTime.scheduleId,
+  );
+  for (
+    let attempt = 0;
+    completed.status !== "completed" && attempt < 100;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    completed = await requestQueueScheduleInspect(
+      installation.env,
+      oneTime.scheduleId,
+    );
+  }
+  assert.equal(completed.status, "completed");
+  assert.ok(completed.completion?.occurrence.occurrenceId !== undefined);
+
+  const empty = await httpRequest(
+    new URL(
+      "schedules-data?status=disabled&label=No%20match",
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(empty.statusCode, 200);
+  assert.deepEqual(
+    (JSON.parse(empty.body) as { page: { schedules: unknown[] } }).page
+      .schedules,
+    [],
+  );
+
+  const filteredUrl = new URL("schedules-data", authorized.pageUrl);
+  filteredUrl.searchParams.set("limit", "1");
+  filteredUrl.searchParams.set("status", "enabled");
+  filteredUrl.searchParams.set("label", "Shared Schedule Label");
+  const first = await httpRequest(filteredUrl, { headers: authorized.headers });
+  assert.equal(first.statusCode, 200, first.body);
+  const firstBody = JSON.parse(first.body) as {
+    page: {
+      schedules: Array<Record<string, unknown>>;
+      hasMore: boolean;
+      nextCursor?: string;
+    };
+  };
+  assert.equal(firstBody.page.schedules.length, 1);
+  assert.equal(firstBody.page.hasMore, true);
+  assert.ok(firstBody.page.nextCursor !== undefined);
+  assert.equal(firstBody.page.schedules[0]?.label, "Shared Schedule Label");
+  assert.equal(firstBody.page.schedules[0]?.status, "enabled");
+  assert.equal(
+    Object.hasOwn(firstBody.page.schedules[0] ?? {}, "triggerInput"),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(firstBody.page.schedules[0] ?? {}, "command"),
+    false,
+  );
+
+  const continuation = new URL(filteredUrl);
+  continuation.searchParams.set("cursor", firstBody.page.nextCursor);
+  const secondBody = JSON.parse(
+    (await httpRequest(continuation, { headers: authorized.headers })).body,
+  ) as { page: { schedules: Array<{ scheduleId: string }> } };
+  assert.equal(secondBody.page.schedules.length, 1);
+  assert.notEqual(
+    secondBody.page.schedules[0]?.scheduleId,
+    firstBody.page.schedules[0]?.scheduleId,
+  );
+
+  const mismatch = new URL(continuation);
+  mismatch.searchParams.set("status", "completed");
+  const rejected = await httpRequest(mismatch, { headers: authorized.headers });
+  assert.equal(rejected.statusCode, 400);
+  assert.match(rejected.body, /PROTOCOL_CURSOR_MISMATCH/u);
+
+  const completedPage = await httpRequest(
+    new URL("schedules-data?status=completed", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  const completedSummary = (
+    JSON.parse(completedPage.body) as {
+      page: { schedules: Array<Record<string, unknown>> };
+    }
+  ).page.schedules[0];
+  assert.equal(completedSummary?.scheduleId, oneTime.scheduleId);
+  assert.ok(completedSummary?.completion !== null);
+
+  const recurringDetail = await httpRequest(
+    new URL(
+      `schedule-data?scheduleId=${encodeURIComponent(recurring.scheduleId)}`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(recurringDetail.statusCode, 200, recurringDetail.body);
+  const detailBody = JSON.parse(recurringDetail.body) as {
+    inspection: {
+      revision: number;
+      triggerInput: unknown;
+      completion: unknown;
+    };
+    definition: { definitionId: string; revision: number; command: unknown };
+  };
+  assert.equal(detailBody.inspection.revision, 1);
+  assert.deepEqual(detailBody.inspection.triggerInput, {
+    kind: "recurring",
+    unsafe: "<input>",
+  });
+  assert.equal(detailBody.inspection.completion, null);
+  assert.equal(detailBody.definition.definitionId, definition.definitionId);
+  assert.ok(detailBody.definition.command !== undefined);
+
+  const archivedDetail = await httpRequest(
+    new URL(
+      `schedule-data?scheduleId=${encodeURIComponent(archived.scheduleId)}`,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(archivedDetail.statusCode, 200, archivedDetail.body);
+  assert.equal(
+    (JSON.parse(archivedDetail.body) as { inspection: { status: string } })
+      .inspection.status,
+    "archived",
+  );
+
+  const badQuery = await httpRequest(
+    new URL("schedules-data?operation=schedule%20archive", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(badQuery.statusCode, 400);
+  assert.match(badQuery.body, /WEB_SCHEDULE_QUERY_INVALID/u);
+
+  controller.abort();
+  await daemon;
+  const unavailable = await httpRequest(
+    new URL("schedules-data?limit=1", authorized.pageUrl),
+    { headers: authorized.headers },
+  );
+  assert.equal(unavailable.statusCode, 503);
+  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 });
 
 test("Jobs browser preserves bounded filters and continuation and inspects complete read-only evidence", async (t) => {
@@ -5718,7 +5932,13 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.equal(runRoute.statusCode, 200);
   assert.match(runRoute.body, /Trigger a reusable Definition/u);
 
-  for (const route of ["schedules", "output", "startup"]) {
+  const schedulesRoute = await httpRequest(new URL("schedules", pageUrl), {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(schedulesRoute.statusCode, 200);
+  assert.match(schedulesRoute.body, /See what runs later/u);
+
+  for (const route of ["output", "startup"]) {
     const rejectedRoute = await httpRequest(new URL(route, pageUrl), {
       headers: { Cookie: cookie, Origin: pageUrl.origin },
     });
