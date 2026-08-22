@@ -59,6 +59,37 @@ Configuration changes are not live-reloaded. Restart an installed daemon with
 operation. See [user startup adapters](startup-adapter.md) for installation and
 safe removal details.
 
+## Open the local status console
+
+Launch the optional browser status view in a separate attached process:
+
+```sh
+omqueue web
+```
+
+The command binds only IPv4 loopback on an operating-system-selected ephemeral
+port and prints one bounded authorized URL. It does not open a browser. Keep the
+process attached and navigate to that exact URL. The first valid navigation
+exchanges its high-entropy, one-time, in-memory bootstrap capability for the
+process's only HttpOnly SameSite=Strict browser session cookie. Tabs sharing
+that cookie share the session; a second independent browser session is rejected.
+Stopping the command removes all bootstrap and session authority immediately.
+There is no explicit port, remote-binding, or persistent-startup option.
+
+The self-contained page and stylesheet ship with OMQueue and use no CDN or
+external frontend. The page reports only Queue status through the production
+owner-private Queue protocol. It remains available when the Queue daemon is
+down and explicitly reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite,
+artifacts, runtime files, logs, or process state. The web listener is separate
+from the Queue daemon and provides no Job, Schedule, Definition, Run, Output, or
+Startup-action route or form. Strict Host and Origin checks, cross-site and
+non-read-method rejection, no permissive CORS, a restrictive Content Security
+Policy, and a path-scoped process-session cookie protect its local authority.
+
+Use `omqueue web --json` when a launcher needs the same single authorized URL in
+bounded structured startup output. The command still remains attached and does
+not auto-open a browser.
+
 ## Administer Job Definitions
 
 Apply a portable Definition document, check its host readiness, and enable it

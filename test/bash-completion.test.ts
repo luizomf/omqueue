@@ -191,8 +191,14 @@ test("loaded Bash completion stays static while completing grammar, values, and 
 
     const topLevel = await complete(["omqueue", ""], 1);
     assert.ok(topLevel.includes("definition"));
+    assert.ok(topLevel.includes("web"));
     assert.ok(topLevel.includes("completion"));
     assert.ok(topLevel.includes("--json"));
+
+    const webOptions = await complete(["omqueue", "web", "--"], 2);
+    assert.ok(webOptions.includes("--json"));
+    assert.ok(webOptions.includes("--help"));
+    assert.equal(webOptions.includes("--cursor"), false);
 
     const definitionOperations = await complete(
       ["omqueue", "definition", ""],

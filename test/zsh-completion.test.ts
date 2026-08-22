@@ -210,6 +210,8 @@ exit 93
       completeInZsh(parent, scriptPath, line, env);
 
     assert.equal(await complete("omqueue def"), "omqueue definition ");
+    assert.equal(await complete("omqueue we"), "omqueue web ");
+    assert.equal(await complete("omqueue web --js"), "omqueue web --json ");
     assert.equal(
       await complete("omqueue definition rea"),
       "omqueue definition readiness ",

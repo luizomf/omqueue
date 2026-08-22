@@ -76,6 +76,7 @@ import type {
   OutputReadResult,
   OutputView,
 } from "./output.js";
+import { runLocalWebConsole } from "./web.js";
 import {
   parseTriggerInputDocument,
   type TriggerValidationPage,
@@ -99,6 +100,7 @@ export interface CliContext {
     cursor?: string,
   ) => Promise<QueueCheckPage>;
   readonly runDaemon?: typeof runForegroundDaemon;
+  readonly runWeb?: typeof runLocalWebConsole;
   readonly startupStart?: (
     env: NodeJS.ProcessEnv,
   ) => Promise<StartupStartResult>;
@@ -142,6 +144,7 @@ Observe:
   check        Run comprehensive Queue diagnostics
   watch        Stream live Queue events
   event        Catch up on retained Queue events
+  web          Launch the secured attached local status console
 
 Manage work:
   definition   Manage immutable Job Definitions
@@ -166,6 +169,28 @@ Run 'omqueue <command> --help' for contextual help.
 }
 
 const CONTEXTUAL_HELP: Readonly<Record<string, string>> = {
+  web: `Launch the secured attached local status console.
+
+Usage:
+  omqueue web [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --json   Startup output is stable JSON; help stays human text.
+
+The process binds a collision-free ephemeral port on IPv4 loopback, prints one
+bounded authorized local URL, and stays attached until SIGINT or SIGTERM. The
+first valid browser navigation exchanges its one-time in-memory bootstrap
+capability for the process's one HttpOnly SameSite=Strict browser session.
+Tabs sharing that cookie share the session; an independent session is rejected.
+
+The bundled status-only page contacts the Queue only through the production
+owner-private Queue protocol and explicitly reports when the Queue is unavailable.
+The listener provides no remote binding, port option, auto-open, persistent
+startup, Queue mutation, or later console routes.
+`,
   completion: `Print a static offline shell-completion script.
 
 Usage:
@@ -3063,6 +3088,20 @@ export async function runCli(
         }
       }
       throw usageDiagnostic("completion");
+    }
+
+    if (positional.length === 1 && positional[0] === "web") {
+      await (context.runWeb ?? runLocalWebConsole)({
+        env: context.env,
+        onReady: ({ url }) => {
+          if (json) {
+            renderJson(context.io, { ok: true, operation: "web", url });
+          } else {
+            context.io.stdout.write(`Web console: ${url}\n`);
+          }
+        },
+      });
+      return 0;
     }
 
     if (positional.length === 1 && positional[0] === "status") {

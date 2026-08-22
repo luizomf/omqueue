@@ -85,7 +85,7 @@ _omqueue_zsh() {
   fi
 
   if (( position == 0 )); then
-    top_level="status check watch event definition schedule trigger job output daemon startup config"
+    top_level="status check watch event definition schedule trigger job output web daemon startup config"
     if [[ "$has_json" == false ]]; then
       top_level="$top_level completion --json"
     fi
@@ -195,7 +195,7 @@ _omqueue_zsh() {
   fi
 
   case "$command $operation" in
-    "status "|"daemon run"|"startup start"|"startup restart")
+    "status "|"web "*|"daemon run"|"startup start"|"startup restart")
       _omqueue_zsh_options "--json --help"
       ;;
     "check "|"event catch-up"|"definition list"|"startup remove")
