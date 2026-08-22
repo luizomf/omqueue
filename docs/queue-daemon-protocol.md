@@ -266,15 +266,62 @@ relevant fields and under raw progressive evidence. Protection continuation
 replays the same document, interaction, limit, and Queue cursor. Local validation,
 readiness, compatibility, stale-base, and daemon failures preserve every form
 value. Successful apply refreshes canonical inspection and immutable history.
-The editor provides no enable, disable, archive, restore, or other lifecycle
-intent and creates no second live configuration source.
+The editor creates no second live configuration source and does not combine an
+apply with a lifecycle transition.
+
+A selected Definition separately exposes only the action admitted by its current
+administrative status: **Allow future Triggers** and **Archive from discovery**
+while disabled, **Prevent future Triggers** and Archive while enabled, or
+**Restore as disabled** while archived. Immutable revision selection does not
+change the complete stable identity targeted by the action. Every action opens a
+native guarded confirmation
+that shows the complete stable Definition identity and explains the boundary
+between future Trigger admission and already accepted Jobs. Definition status
+never Cancels or rewrites an accepted Job.
+
+The browser submits one JSON-only closed-shape intent containing one interaction
+identity, complete Definition identity, and exact `enable`, `disable`, `archive`,
+or `restore` action. Archive additionally carries the fixed effective finding
+limit of 25 and, only for continuation, the Queue-issued cursor. The gateway
+binds the interaction before Queue contact to its first action, Definition
+identity, and archive limit. Concurrent copies share one in-flight Queue request,
+and the first successful lifecycle result is retained for every later transport
+replay, so an intervening status change cannot make the same interaction perform
+a second transition. A changed target, action, or limit fails as
+`WEB_DEFINITION_LIFECYCLE_INTENT_CONFLICT`. A deliberate new interaction against
+the requested status receives the Queue's ordinary stable no-op. The gateway
+composes only production `definition enable`, `definition disable`, `definition
+archive`, or `definition restore`; it is not a raw protocol proxy.
+
+Enable freshly checks the current revision's readiness. `DEFINITION_NOT_READY`
+keeps status disabled and presents every finding on the bounded page with exact
+path and repair action; the selected Definition's ordinary readiness continuation
+remains available for later pages. Disable prevents future manual and
+Schedule-produced Triggers only. Archive removes normal discovery while
+preserving identity, revisions, history, direct inspection, references, and
+accepted Jobs. Every enabled Schedule reference rejects archive atomically as
+`DEFINITION_IN_USE`; **Next archive blockers** repeats the same interaction,
+action, identity, effective limit, and Queue cursor until the bounded diagnostic
+is complete. No Schedule is changed. Restore returns archived state to disabled
+without readiness or hidden enablement.
+
+Every actual transition, retained replay, and stable no-op returns the exact
+Queue lifecycle result plus a fresh canonical Definition projection. Rejection
+returns the exact Queue diagnostic and, when still inspectable, refreshed
+canonical status, readiness, references, revisions, and export evidence. When a
+concurrent later transition makes refreshed status differ from the retained
+lifecycle result, the response carries both statuses and the browser explicitly
+leads with the refreshed current controls rather than announcing stale success.
+No result is presented as fabricated rollback, Job Cancellation, or a generic
+browser error. If the transition succeeds but the subsequent refresh becomes
+unavailable, the exact lifecycle result remains successful and the separate
+refresh diagnostic is reported honestly.
 
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule,
-Run, standalone Output, Startup-action, or Definition lifecycle route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Run, standalone Output, or Startup-action route or form.
 The selected-Job Cancellation, recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser

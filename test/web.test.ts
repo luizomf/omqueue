@@ -207,6 +207,8 @@ ${marker}`,
 
 interface DefinitionBrowserTestApi {
   loadDefinition(definitionId: string, revision?: number): Promise<void>;
+  setLifecycle(definition: unknown): void;
+  renderLifecycleResult(result: unknown): void;
   loadMoreReadiness(): Promise<void>;
   loadMoreReferences(): Promise<void>;
   loadMoreRevisions(): Promise<void>;
@@ -229,6 +231,8 @@ function definitionBrowserFixture(scriptBody: string): {
     marker,
     `  globalThis.definitionBrowserTest = {
     loadDefinition,
+    setLifecycle(definition) { selectedDefinitionInspection = definition; renderDefinitionLifecycle(definition); },
+    renderLifecycleResult: renderDefinitionLifecycleResult,
     loadMoreReadiness: loadMoreDefinitionReadiness,
     loadMoreReferences: loadMoreDefinitionReferences,
     loadMoreRevisions: loadMoreDefinitionRevisions,
@@ -1141,6 +1145,80 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
   assert.match(stylesheet.body, /empty-state/u);
 
   const definitionBrowser = definitionBrowserFixture(script.body);
+  definitionBrowser.api.setLifecycle({
+    definitionId: "definition-actions",
+    revision: 2,
+    currentRevision: 2,
+    status: "disabled",
+  });
+  assert.equal(
+    definitionBrowser.elements.get("definition-enable")?.hidden,
+    false,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-disable")?.hidden,
+    true,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-archive")?.hidden,
+    false,
+  );
+  definitionBrowser.api.setLifecycle({
+    definitionId: "definition-actions",
+    revision: 2,
+    currentRevision: 2,
+    status: "enabled",
+  });
+  assert.equal(
+    definitionBrowser.elements.get("definition-enable")?.hidden,
+    true,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-disable")?.hidden,
+    false,
+  );
+  definitionBrowser.api.setLifecycle({
+    definitionId: "definition-actions",
+    revision: 2,
+    currentRevision: 2,
+    status: "archived",
+  });
+  assert.equal(
+    definitionBrowser.elements.get("definition-restore")?.hidden,
+    false,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-archive")?.hidden,
+    true,
+  );
+  definitionBrowser.api.setLifecycle({
+    definitionId: "definition-actions",
+    revision: 1,
+    currentRevision: 2,
+    status: "enabled",
+  });
+  assert.equal(
+    definitionBrowser.elements.get("definition-lifecycle")?.hidden,
+    false,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-disable")?.hidden,
+    false,
+  );
+  definitionBrowser.api.renderLifecycleResult({
+    ok: true,
+    lifecycle: { status: "disabled", changed: true },
+    statusChangedAfterLifecycle: {
+      lifecycleStatus: "disabled",
+      refreshedStatus: "enabled",
+    },
+  });
+  assert.match(
+    definitionBrowser.elements.get("definition-lifecycle-result")
+      ?.textContent ?? "",
+    /returned disabled.*current refreshed status is enabled.*another lifecycle transition/u,
+  );
+
   const definitionBody = (
     definitionId: string,
     revision: number,
@@ -1236,6 +1314,14 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     throw new Error(`Unexpected Definition browser path: ${path}`);
   });
   const loadingFirst = definitionBrowser.api.loadDefinition("definition-a", 1);
+  assert.equal(
+    definitionBrowser.elements.get("definition-lifecycle")?.hidden,
+    true,
+  );
+  assert.equal(
+    definitionBrowser.elements.get("definition-disable")?.hidden,
+    true,
+  );
   const loadingSecond = definitionBrowser.api.loadDefinition("definition-b", 2);
   secondSelection.resolve(definitionBody("definition-b", 2, "B_FINDING"));
   await loadingSecond;
@@ -3609,7 +3695,9 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   assert.match(page.body, /Job Definitions/u);
   assert.match(page.body, /Inspect a stable identity directly/u);
   assert.match(page.body, /Definition editor|Apply Definition/u);
-  assert.doesNotMatch(page.body, /archive Definition|enable Definition/iu);
+  assert.match(page.body, /Allow future Triggers/u);
+  assert.match(page.body, /Archive from discovery/u);
+  assert.match(page.body, /Definition status never Cancels/u);
 
   const list = await httpRequest(
     new URL("definitions-data?limit=25", authorized.pageUrl),
@@ -4189,6 +4277,377 @@ test("Advanced Definition editor preserves apply convergence, immutable conflict
   assert.equal(unavailable.statusCode, 503, unavailable.body);
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
   assert.match(unavailable.body, /99999999-9999-4999-8999-999999999999/u);
+});
+
+test("Advanced Definition lifecycle preserves readiness, Schedule references, accepted Jobs, no-ops, authorization, and races", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const lifecycleUrl = new URL("definition-lifecycle", authorized.pageUrl);
+  const lifecycle = async (
+    interactionId: string,
+    definitionId: string,
+    action: "enable" | "disable" | "archive" | "restore",
+    cursor?: string,
+  ): Promise<HttpResult> =>
+    await httpRequest(lifecycleUrl, {
+      method: "POST",
+      headers: authorized.headers,
+      body: JSON.stringify({
+        interactionId,
+        definitionId,
+        action,
+        ...(action === "archive"
+          ? { limit: 25, ...(cursor === undefined ? {} : { cursor }) }
+          : {}),
+      }),
+    });
+
+  const executable = join(installation.root, "definition-lifecycle-command");
+  await writeFile(executable, "#!/bin/sh\nexit 0\n", "utf8");
+  await chmod(executable, 0o700);
+  const readyDocument = parseDefinitionApplyPayload({
+    ...definitionDocument("lifecycle"),
+    command: { executable, arguments: [], workingDirectory: tmpdir() },
+  });
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    readyDocument,
+  );
+
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const concurrentEnable = await lifecycle(
+    "a0000000-0000-4000-8000-000000000001",
+    definition.definitionId,
+    "enable",
+  );
+  assert.equal(concurrentEnable.statusCode, 200, concurrentEnable.body);
+  const concurrentEnableBody = JSON.parse(concurrentEnable.body) as {
+    lifecycle: { changed: boolean; status: string };
+    definition: { inspection: { status: string; definitionId: string } };
+  };
+  assert.equal(concurrentEnableBody.lifecycle.changed, false);
+  assert.equal(concurrentEnableBody.lifecycle.status, "enabled");
+  assert.equal(
+    concurrentEnableBody.definition.inspection.definitionId,
+    definition.definitionId,
+  );
+
+  const accepted = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "web-definition-lifecycle-accepted-job",
+    {},
+  );
+  const disableInteraction = "a0000000-0000-4000-8000-000000000002";
+  const [disabled, concurrentDisable] = await Promise.all([
+    lifecycle(disableInteraction, definition.definitionId, "disable"),
+    lifecycle(disableInteraction, definition.definitionId, "disable"),
+  ]);
+  assert.equal(disabled.statusCode, 200, disabled.body);
+  assert.equal(concurrentDisable.statusCode, 200, concurrentDisable.body);
+  const disabledBody = JSON.parse(disabled.body) as {
+    lifecycle: { changed: boolean; status: string };
+  };
+  const concurrentDisableBody = JSON.parse(concurrentDisable.body) as {
+    lifecycle: { changed: boolean; status: string };
+  };
+  assert.deepEqual(concurrentDisableBody.lifecycle, disabledBody.lifecycle);
+  assert.deepEqual(disabledBody.lifecycle, {
+    definitionId: definition.definitionId,
+    revision: definition.revision,
+    status: "disabled",
+    changed: true,
+  });
+  const acceptedAfterDisable = await requestQueueJobInspect(
+    installation.env,
+    accepted.jobId,
+  );
+  assert.notEqual(acceptedAfterDisable.job.state, "cancelled");
+  assert.equal(
+    acceptedAfterDisable.job.definitionRevision,
+    definition.revision,
+  );
+
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const replayAfterInterveningEnable = await lifecycle(
+    disableInteraction,
+    definition.definitionId,
+    "disable",
+  );
+  assert.equal(
+    replayAfterInterveningEnable.statusCode,
+    200,
+    replayAfterInterveningEnable.body,
+  );
+  const replayBody = JSON.parse(replayAfterInterveningEnable.body) as {
+    lifecycle: { changed: boolean; status: string };
+    definition: { inspection: { status: string } };
+    statusChangedAfterLifecycle: {
+      lifecycleStatus: string;
+      refreshedStatus: string;
+    };
+  };
+  assert.deepEqual(replayBody.lifecycle, disabledBody.lifecycle);
+  assert.equal(replayBody.definition.inspection.status, "enabled");
+  assert.deepEqual(replayBody.statusChangedAfterLifecycle, {
+    lifecycleStatus: "disabled",
+    refreshedStatus: "enabled",
+  });
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        definition.definitionId,
+      )
+    ).status,
+    "enabled",
+  );
+
+  const disabledAgain = await lifecycle(
+    "a0000000-0000-4000-8000-000000000003",
+    definition.definitionId,
+    "disable",
+  );
+  assert.equal(disabledAgain.statusCode, 200, disabledAgain.body);
+  const deliberateNoOp = await lifecycle(
+    "a0000000-0000-4000-8000-000000000004",
+    definition.definitionId,
+    "disable",
+  );
+  assert.equal(deliberateNoOp.statusCode, 200, deliberateNoOp.body);
+  assert.equal(
+    (JSON.parse(deliberateNoOp.body) as { lifecycle: { changed: boolean } })
+      .lifecycle.changed,
+    false,
+  );
+
+  await rm(executable);
+  const readinessDrift = await lifecycle(
+    "a0000000-0000-4000-8000-000000000005",
+    definition.definitionId,
+    "enable",
+  );
+  assert.equal(readinessDrift.statusCode, 409, readinessDrift.body);
+  const readinessBody = JSON.parse(readinessDrift.body) as {
+    diagnostic: {
+      code: string;
+      readiness: { findings: readonly { code: string }[] };
+    };
+    definition: { inspection: { status: string } };
+  };
+  assert.equal(readinessBody.diagnostic.code, "DEFINITION_NOT_READY");
+  assert.equal(
+    readinessBody.diagnostic.readiness.findings.some(
+      ({ code }) => code === "DEFINITION_EXECUTABLE_MISSING",
+    ),
+    true,
+  );
+  assert.equal(readinessBody.definition.inspection.status, "disabled");
+
+  const restoredDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("archive and restore"),
+  );
+  const archiveSuccessInteraction = "a0000000-0000-4000-8000-000000000006";
+  const archived = await lifecycle(
+    archiveSuccessInteraction,
+    restoredDefinition.definitionId,
+    "archive",
+  );
+  assert.equal(archived.statusCode, 200, archived.body);
+  const archivedBody = JSON.parse(archived.body) as {
+    lifecycle: { changed: boolean; status: string };
+    definition: { inspection: { status: string } };
+  };
+  assert.equal(archivedBody.definition.inspection.status, "archived");
+  const repeatedArchive = await lifecycle(
+    archiveSuccessInteraction,
+    restoredDefinition.definitionId,
+    "archive",
+  );
+  assert.equal(repeatedArchive.statusCode, 200, repeatedArchive.body);
+  assert.deepEqual(
+    (JSON.parse(repeatedArchive.body) as { lifecycle: unknown }).lifecycle,
+    archivedBody.lifecycle,
+  );
+  const archiveNoOp = await lifecycle(
+    "a0000000-0000-4000-8000-000000000007",
+    restoredDefinition.definitionId,
+    "archive",
+  );
+  assert.equal(archiveNoOp.statusCode, 200, archiveNoOp.body);
+  assert.equal(
+    (JSON.parse(archiveNoOp.body) as { lifecycle: { changed: boolean } })
+      .lifecycle.changed,
+    false,
+  );
+  const restoreSuccessInteraction = "a0000000-0000-4000-8000-000000000008";
+  const restored = await lifecycle(
+    restoreSuccessInteraction,
+    restoredDefinition.definitionId,
+    "restore",
+  );
+  assert.equal(restored.statusCode, 200, restored.body);
+  const restoredBody = JSON.parse(restored.body) as {
+    lifecycle: { changed: boolean; status: string };
+    definition: { inspection: { status: string; currentRevision: number } };
+  };
+  assert.equal(restoredBody.lifecycle.changed, true);
+  assert.equal(restoredBody.lifecycle.status, "disabled");
+  assert.equal(restoredBody.definition.inspection.status, "disabled");
+  assert.equal(
+    restoredBody.definition.inspection.currentRevision,
+    restoredDefinition.revision,
+  );
+  const repeatedRestore = await lifecycle(
+    restoreSuccessInteraction,
+    restoredDefinition.definitionId,
+    "restore",
+  );
+  assert.equal(repeatedRestore.statusCode, 200, repeatedRestore.body);
+  assert.deepEqual(
+    (JSON.parse(repeatedRestore.body) as { lifecycle: unknown }).lifecycle,
+    restoredBody.lifecycle,
+  );
+  const restoreNoOp = await lifecycle(
+    "a0000000-0000-4000-8000-000000000009",
+    restoredDefinition.definitionId,
+    "restore",
+  );
+  assert.equal(restoreNoOp.statusCode, 200, restoreNoOp.body);
+  assert.equal(
+    (JSON.parse(restoreNoOp.body) as { lifecycle: { changed: boolean } })
+      .lifecycle.changed,
+    false,
+  );
+
+  const protectedDefinition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument("archive protection"),
+  );
+  await requestQueueDefinitionEnable(
+    installation.env,
+    protectedDefinition.definitionId,
+  );
+  for (let index = 0; index < 26; index += 1) {
+    const schedule = await requestQueueScheduleApply(installation.env, {
+      definitionId: protectedDefinition.definitionId,
+      triggerInput: {},
+      timeZone: "UTC",
+      cron: `${index} 4 * * *`,
+      latePolicy: "skip",
+    });
+    await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  }
+  const archiveInteraction = "a0000000-0000-4000-8000-000000000010";
+  const firstBlockers = await lifecycle(
+    archiveInteraction,
+    protectedDefinition.definitionId,
+    "archive",
+  );
+  assert.equal(firstBlockers.statusCode, 409, firstBlockers.body);
+  const firstBlockersBody = JSON.parse(firstBlockers.body) as {
+    diagnostic: {
+      code: string;
+      protection: {
+        findings: readonly unknown[];
+        hasMore: boolean;
+        nextCursor?: string;
+      };
+    };
+    definition: { inspection: { status: string } };
+  };
+  assert.equal(firstBlockersBody.diagnostic.code, "DEFINITION_IN_USE");
+  assert.equal(firstBlockersBody.diagnostic.protection.findings.length, 25);
+  assert.equal(firstBlockersBody.diagnostic.protection.hasMore, true);
+  assert.ok(firstBlockersBody.diagnostic.protection.nextCursor !== undefined);
+  assert.equal(firstBlockersBody.definition.inspection.status, "enabled");
+  const lastBlocker = await lifecycle(
+    archiveInteraction,
+    protectedDefinition.definitionId,
+    "archive",
+    firstBlockersBody.diagnostic.protection.nextCursor,
+  );
+  assert.equal(lastBlocker.statusCode, 409, lastBlocker.body);
+  const lastBlockerBody = JSON.parse(lastBlocker.body) as {
+    diagnostic: {
+      protection: { findings: readonly unknown[]; hasMore: boolean };
+    };
+  };
+  assert.equal(lastBlockerBody.diagnostic.protection.findings.length, 1);
+  assert.equal(lastBlockerBody.diagnostic.protection.hasMore, false);
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        protectedDefinition.definitionId,
+      )
+    ).status,
+    "enabled",
+  );
+
+  const malformed = await httpRequest(lifecycleUrl, {
+    method: "POST",
+    headers: authorized.headers,
+    body: JSON.stringify({
+      interactionId: "a0000000-0000-4000-8000-000000000011",
+      definitionId: protectedDefinition.definitionId,
+      action: "disable",
+      operation: "definition disable",
+    }),
+  });
+  assert.equal(malformed.statusCode, 400);
+  assert.match(malformed.body, /WEB_DEFINITION_LIFECYCLE_INTENT_INVALID/u);
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        protectedDefinition.definitionId,
+      )
+    ).status,
+    "enabled",
+  );
+
+  const unauthorized = await httpRequest(lifecycleUrl, {
+    method: "POST",
+    headers: {
+      Origin: authorized.pageUrl.origin,
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      interactionId: "a0000000-0000-4000-8000-000000000012",
+      definitionId: protectedDefinition.definitionId,
+      action: "disable",
+    }),
+  });
+  assert.equal(unauthorized.statusCode, 403);
+  assert.equal(
+    (
+      await requestQueueDefinitionInspect(
+        installation.env,
+        protectedDefinition.definitionId,
+      )
+    ).status,
+    "enabled",
+  );
+
+  const conflict = await lifecycle(
+    "a0000000-0000-4000-8000-000000000001",
+    restoredDefinition.definitionId,
+    "disable",
+  );
+  assert.equal(conflict.statusCode, 400, conflict.body);
+  assert.match(conflict.body, /WEB_DEFINITION_LIFECYCLE_INTENT_CONFLICT/u);
 });
 
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {

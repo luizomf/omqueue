@@ -206,8 +206,8 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Run, standalone Output, Startup-action, or Definition
-lifecycle route or form. Selected-Job Output observation
+and provides no Schedule, Run, standalone Output, or Startup-action route or
+form. Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
 `job retry`, `job execution-hold release`, and refreshed `job inspect`
@@ -288,9 +288,47 @@ stale-base, or daemon failure. **Retry apply** retains one browser interaction
 identity for unchanged content. A successful creation response is retained for
 ambiguous HTTP replay, while identified content relies on ordinary convergent
 Queue apply. Deliberately changing a value starts a new interaction rather than
-silently reusing an old intent. The browser exposes no enable, disable, archive,
-or restore control. If the Queue daemon is unavailable, the attached shell and
-entered form stay available with exact `QUEUE_DAEMON_UNAVAILABLE` evidence.
+silently reusing an old intent. Applying never combines content revision with a lifecycle change. If the Queue
+daemon is unavailable, the attached shell and entered form stay available with
+exact `QUEUE_DAEMON_UNAVAILABLE` evidence.
+
+### Change whether a Job Definition accepts future Triggers
+
+Select a Definition to see only the action valid for its current administrative
+status: **Allow future Triggers** and **Archive from discovery** while disabled,
+**Prevent future Triggers** and Archive while enabled, or **Restore as disabled**
+while archived. Selecting an immutable historical revision does not change the
+complete stable Definition identity targeted by the action. Every action shows
+that identity and asks for confirmation.
+
+The confirmation explains the important boundary before effects: Definition
+status controls only future manual and Schedule-produced Triggers. It never
+Cancels or rewrites Jobs the Queue already accepted. Use explicit Job
+Cancellation separately when that is intended.
+
+Enable performs a fresh readiness check against the current revision and current
+host evidence. A rejection leaves status unchanged and shows the bounded
+`DEFINITION_NOT_READY` findings, exact paths, and repair actions; use the
+selected Definition's readiness continuation for additional pages. Disable stops
+future Triggers only. Archive removes normal discovery while preserving stable
+identity, immutable revisions, history, direct inspection, references, and
+accepted Jobs. Every enabled Schedule reference blocks Archive atomically as
+`DEFINITION_IN_USE`; **Next archive blockers** follows the Queue-issued bounded
+continuation without changing any Schedule. Restore returns the Definition to
+normal discovery as disabled and performs no readiness check or hidden
+enablement.
+
+A lost browser response can retry the same interaction and target. The attached
+console shares an in-flight request and retains its first successful lifecycle
+result, so transport replay never invokes another transition. A deliberate new
+interaction against a Definition already in the requested status returns the
+Queue's stable no-op without another lifecycle event. Success, rejection, Queue
+unavailability, and concurrent status change refresh exact canonical Definition
+evidence. If refreshed status differs from the retained lifecycle result, the
+console reports both explicitly and leads with the current controls. Expand
+**Lifecycle interaction, diagnostic, and refreshed evidence** to copy complete
+identities, status, revision, timestamps, diagnostic findings, cursor, and next
+action.
 
 ## Administer Job Definitions
 
