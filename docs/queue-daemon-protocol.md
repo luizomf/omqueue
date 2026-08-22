@@ -116,14 +116,50 @@ latest outcome, and a lifecycle-valid next-action description. Complete Job,
 Definition, Schedule-origin, Attempt, artifact, revision, timestamp, diagnostic,
 and pagination evidence remains escaped, inspectable, and copyable under native
 progressive disclosure. The gateway adds no per-row inspection, raw protocol
-proxy, Output stream, Cancellation, Manual Retry, or Execution-hold release.
+proxy, Cancellation, Manual Retry, or Execution-hold release.
+
+From one selected Job detail, **Start observation** begins one explicit browser
+Output observation. Its first production `job inspect` fixes the journey: the
+highest Attempt then visible starts at byte zero, older Attempts are skipped, and
+later eligible Attempts are followed in Attempt order while the Job remains
+nonterminal. Starting before claim waits for the first Attempt. Stdout and stderr
+use independent byte cursors and independently scrollable, keyboard-focusable
+panes; their side-by-side position makes no cross-stream ordering claim.
+
+The gateway composes this observation only from production `job inspect` and
+ordinary bounded `output read` operations. Every Queue read remains capped at
+65,536 bytes. Same-origin Server-Sent Event chunks preserve the Job, Attempt,
+artifact, stream, exclusive byte range, observed endpoint, and lossless `utf8`
+or `base64` payload tag. The HTTP response honors browser sink backpressure
+before advancing that stream cursor. Stopping or disconnecting the browser
+closes that observation without changing Queue work and without retaining an
+unbounded gateway message queue.
+
+The browser inserts payloads only through text nodes. UTF-8 control, terminal,
+and bidirectional formatting characters are visibly escaped; Base64 bytes are
+labeled and never decoded into markup. Each pane bounds retained rendered text,
+identifies when older presentation was removed, and keeps current Attempt,
+byte cursor, artifact identity, range, encoding, and terminal evidence under
+progressive disclosure. This presentation bound does not change the Queue
+artifact or the exact bytes already transported.
+
+A succeeded, final failed, or cancelled Job reports browser observation
+completion only after all observed proven terminal totals drain. An unresolved
+`unknown` drains its current snapshots and ends explicitly with
+`OUTPUT_FOLLOW_INCOMPLETE`; it never claims complete Output. Queue daemon loss
+ends explicitly and is not automatically reconnected. A Manual Retry accepted
+after terminal observation requires **Start new observation**, whose own first
+inspection selects the then-latest Attempt. Observation success remains
+independent of Job outcome.
 
 `QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable live evidence while the
 web listener and loading shell remain attached. Previously known evidence is
 stale rather than unavailable when a later watch disconnects. The adapter never
 reads SQLite, artifacts, runtime
-entries, locks, logs, or processes to reconstruct Queue state. It has no Schedule, Definition, Run,
-Output-streaming, effectful Job, or Startup-action route or form.
+entries, locks, logs, or processes to reconstruct Queue state. It has no
+Schedule, Definition, Run, standalone Output, effectful Job, or Startup-action
+route or form. The selected-Job Output resource is a narrowed bounded
+presentation, not a raw protocol proxy or new Queue operation.
 
 ## Startup database migration gate
 

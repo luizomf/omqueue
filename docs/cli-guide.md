@@ -124,10 +124,33 @@ The detail shows the complete captured Definition and canonical Trigger input
 plus the Definition identity, immutable revision, and snapshot hash, lifecycle
 next-action description, complete supported Attempt history, outcomes and
 untrusted diagnostics, bounded stdout and stderr previews, and optional Result
-reference. There are no Cancellation, Manual Retry, Execution-hold release, or
-Output-streaming controls. Expand the Job evidence to inspect and copy complete
-Job, Definition, Schedule-origin, Attempt, recovery, revision, artifact,
-timestamp, diagnostic, and raw structured evidence.
+reference. There are no Cancellation, Manual Retry, or Execution-hold release
+controls. Expand the Job evidence to inspect and copy complete Job, Definition,
+Schedule-origin, Attempt, recovery, revision, artifact, timestamp, diagnostic,
+and raw structured evidence.
+
+Choose **Start observation** to follow that selected Job's live Output in one
+browser observation. It starts at byte zero of the latest Attempt visible at
+that moment, skips older Attempts, and follows later eligible Attempts in order.
+Starting before claim waits for the first Attempt. **Standard output (stdout)**
+and **Standard error (stderr)** have independent byte cursors and bounded,
+keyboard-focusable panes; their visual position does not claim ordering between
+the streams.
+
+Each bounded chunk remains tagged UTF-8 or Base64. Terminal escapes, control
+bytes, binary payloads, and arbitrary user text are shown only as escaped or
+labeled text and never inserted as markup. Expand **Output byte, artifact,
+range, encoding, and terminal evidence** for current Attempt, artifact, cursor,
+endpoint, encoding, and completion details. The panes may remove older rendered
+text to keep the browser bounded; this does not change retained Queue artifacts
+or bytes already transported.
+
+Keep the observation open until it reports that all proven terminal totals were
+drained. `OUTPUT_FOLLOW_INCOMPLETE` means an unresolved unknown Job could not
+prove complete Output. Queue daemon loss ends the observation explicitly and
+does not reconnect automatically. **Stop observation** disconnects only the
+browser view and never changes Queue work. A Manual Retry accepted after a
+terminal observation requires **Start new observation**.
 
 Expand **Technical evidence, freshness, and resynchronization** with the keyboard
 or pointer to inspect and copy complete identities, status dimensions, exact
@@ -147,8 +170,9 @@ escaped untrusted text.
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
-and provides no Schedule, Definition, Run, Output-streaming, effectful Job, or
-Startup-action route or form. Strict Host and Origin checks, cross-site and non-read-method rejection,
+and provides no Schedule, Definition, Run, standalone Output, effectful Job, or
+Startup-action route or form. The selected-Job observation uses only supported
+bounded Queue reads. Strict Host and Origin checks, cross-site and non-read-method rejection,
 no permissive CORS, a restrictive Content Security Policy, and a path-scoped
 process-session cookie protect its local authority.
 

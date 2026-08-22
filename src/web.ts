@@ -21,6 +21,7 @@ import {
   type QueueEventWatchConnection,
   type QueueStatus,
 } from "./protocol.js";
+import { followJobOutput, type OutputFollowWritable } from "./output-follow.js";
 import type { JobInspection, JobState } from "./trigger.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
@@ -235,6 +236,22 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
 .copyable { display: block; max-width: 100%; overflow-wrap: anywhere; user-select: all; color: #dce6f7; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .attempt-list { display: grid; gap: 0.8rem; }
 .output-preview { max-width: 100%; max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.output-observer { margin-top: 1.5rem; padding: clamp(1rem, 3vw, 1.5rem); border-left: 0.3rem solid #8cc8ff; }
+.output-observer[data-state="following"] { border-left-color: #f4bd50; }
+.output-observer[data-state="complete"] { border-left-color: #47c990; }
+.output-observer[data-state="incomplete"],
+.output-observer[data-state="daemon_lost"],
+.output-observer[data-state="disconnected"] { border-left-color: #ff7b72; }
+.output-context { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; color: #c5d0e1; }
+.output-context p { margin: 0; }
+.output-panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; margin-top: 1rem; }
+.output-pane { min-width: 0; }
+.output-pane__content {
+  height: min(24rem, 45vh); margin: 0; padding: 1rem; overflow: auto;
+  border: 1px solid #33415d; border-radius: 0.5rem; background: #090e1a;
+  color: #e8edf7; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 0.82rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
 .route-view[aria-busy="true"] { cursor: progress; }
 [hidden] { display: none !important; }
 :focus-visible { outline: 3px solid #8cc8ff; outline-offset: 3px; }
@@ -243,7 +260,7 @@ button.job-row:hover, button.job-row[aria-current="true"] { border-color: #8cc8f
   .primary-nav { width: 100%; }
   .primary-nav a { width: 100%; text-align: center; }
   .page { padding-block: 1.5rem 3rem; }
-  .grid, .detail-grid { grid-template-columns: 1fr; }
+  .grid, .detail-grid, .output-panes { grid-template-columns: 1fr; }
   .jobs-toolbar { grid-template-columns: 1fr; }
   .state-filters { grid-column: auto; }
   .job-row { grid-template-columns: 1fr 1fr; }
@@ -530,8 +547,114 @@ const BROWSER_SCRIPT = `(() => {
       }
     }
   }
+  const MAX_OUTPUT_PANE_CHARACTERS = 262144;
+  let outputSource;
+  let selectedOutputJobId;
+  const outputEvidence = { jobId: undefined, state: "idle", streams: { stdout: {}, stderr: {} } };
   function previewText(payload) {
     return payload.encoding === "utf8" ? payload.text : "Base64: " + payload.base64;
+  }
+  function safeOutputText(text) {
+    return text.replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\u2028-\\u202e\\u2066-\\u2069]/gu,
+      (character) => "\\\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+  }
+  function setOutputState(state, heading, summary, next) {
+    const observer = byId("output-observer");
+    observer.dataset.state = state;
+    byId("output-state").textContent = heading;
+    byId("output-summary").textContent = summary;
+    byId("output-next").textContent = next;
+    outputEvidence.state = state;
+    byId("output-follow-evidence").textContent = JSON.stringify(outputEvidence, null, 2);
+  }
+  function resetOutput(jobId) {
+    outputSource?.close();
+    outputSource = undefined;
+    selectedOutputJobId = jobId;
+    outputEvidence.jobId = jobId;
+    outputEvidence.state = "idle";
+    outputEvidence.streams = { stdout: {}, stderr: {} };
+    for (const stream of ["stdout", "stderr"]) {
+      byId("output-" + stream).textContent = "No bytes observed yet.";
+      byId("output-" + stream + "-cursor").textContent = "0 bytes observed";
+    }
+    byId("output-attempt-context").textContent = "No Attempt selected by an observation.";
+    byId("output-start").disabled = false;
+    byId("output-stop").disabled = true;
+    setOutputState("idle", "Ready to follow Output", "Start one observation at the latest Attempt visible now. Older Attempts will be skipped.", "Start observation when you are ready. Queue work is never changed by this view.");
+  }
+  function appendOutputChunk(chunk) {
+    const stream = chunk.stream;
+    const pane = byId("output-" + stream);
+    const previous = outputEvidence.streams[stream];
+    const attemptChanged = previous.attemptId !== chunk.attemptId;
+    const tagged = chunk.payload.encoding === "utf8"
+      ? safeOutputText(chunk.payload.text)
+      : "[Base64 bytes; not decoded as text]\\n" + chunk.payload.base64;
+    let content = pane.textContent === "No bytes observed yet." ? "" : pane.textContent;
+    if (attemptChanged) content += (content === "" ? "" : "\\n") + "— Attempt " + chunk.attemptNumber + " —\\n";
+    content += tagged;
+    if (content.length > MAX_OUTPUT_PANE_CHARACTERS) {
+      content = "[Earlier rendered content removed to keep this pane bounded.]\\n" + content.slice(-MAX_OUTPUT_PANE_CHARACTERS);
+    }
+    pane.textContent = content;
+    pane.scrollTop = pane.scrollHeight;
+    outputEvidence.streams[stream] = {
+      attemptId: chunk.attemptId, attemptNumber: chunk.attemptNumber,
+      artifactId: chunk.artifactId, cursor: chunk.endByte,
+      lastRange: { startByte: chunk.startByte, endByte: chunk.endByte },
+      observedEndpoint: chunk.endpoint, encoding: chunk.payload.encoding
+    };
+    byId("output-" + stream + "-cursor").textContent = chunk.endByte + " bytes observed · " + chunk.payload.encoding;
+    byId("output-attempt-context").textContent = "Following Attempt " + chunk.attemptNumber + ". Attempts are observed in order; stdout and stderr timing is independent.";
+    byId("output-follow-evidence").textContent = JSON.stringify(outputEvidence, null, 2);
+  }
+  function finishOutput(event) {
+    outputSource?.close();
+    outputSource = undefined;
+    byId("output-start").disabled = false;
+    byId("output-start").textContent = "Start new observation";
+    byId("output-stop").disabled = true;
+    outputEvidence.terminal = event;
+    if (event.state === "complete") {
+      setOutputState("complete", "Output observation complete", "All proven terminal totals for the observed Attempts were drained.", "A later Manual Retry requires a new observation.");
+    } else if (event.state === "incomplete") {
+      setOutputState("incomplete", "Output is incomplete", "The Job became unknown without enough terminal evidence to prove complete Output.", event.diagnostic.nextAction);
+    } else if (event.state === "daemon_lost") {
+      setOutputState("daemon_lost", "Queue connection was lost", "This observation stopped and will not reconnect automatically.", "Restore the Queue, inspect the Job, then start a new observation.");
+    } else {
+      setOutputState("disconnected", "Output observation stopped", "The observation ended before completeness could be proven.", event.diagnostic ? event.diagnostic.nextAction : "Inspect the Job, then start a new observation.");
+    }
+  }
+  function startOutput() {
+    if (!selectedOutputJobId || outputSource) return;
+    resetOutput(selectedOutputJobId);
+    byId("output-start").disabled = true;
+    byId("output-stop").disabled = false;
+    setOutputState("following", "Following live Output", "Waiting for a current Attempt or bounded Output bytes.", "Keep this observation open until completion, or stop it without changing Queue work.");
+    outputSource = new EventSource("output-events?jobId=" + encodeURIComponent(selectedOutputJobId));
+    outputSource.addEventListener("output-chunk", (event) => {
+      try { appendOutputChunk(JSON.parse(event.data).output); }
+      catch { finishOutput({ state: "disconnected" }); }
+    });
+    outputSource.addEventListener("output-end", (event) => {
+      try { finishOutput(JSON.parse(event.data)); }
+      catch { finishOutput({ state: "disconnected" }); }
+    });
+    outputSource.onerror = () => {
+      if (!outputSource) return;
+      outputSource.close();
+      outputSource = undefined;
+      finishOutput({ state: "disconnected" });
+    };
+  }
+  function stopOutput() {
+    outputSource?.close();
+    outputSource = undefined;
+    byId("output-start").disabled = false;
+    byId("output-start").textContent = "Start new observation";
+    byId("output-stop").disabled = true;
+    setOutputState("disconnected", "Observation stopped here", "The browser disconnected before completeness was proven. Queue work continues unchanged.", "Inspect current Job evidence or start a new observation.");
   }
   function copyable(label, value) {
     const p = document.createElement("p");
@@ -579,6 +702,9 @@ const BROWSER_SCRIPT = `(() => {
   let inspectionRequestSequence = 0;
   async function loadJob(jobId, button) {
     const requestSequence = ++inspectionRequestSequence;
+    outputSource?.close();
+    outputSource = undefined;
+    selectedOutputJobId = undefined;
     const detail = byId("job-detail");
     detail.hidden = false;
     detail.setAttribute("aria-busy", "true");
@@ -613,6 +739,7 @@ const BROWSER_SCRIPT = `(() => {
       byId("no-attempts").hidden = inspection.attempts.length !== 0;
       byId("job-detail-evidence").textContent = JSON.stringify(body, null, 2);
       setTime("job-detail-observed-at", body.observedAt);
+      resetOutput(job.jobId);
       detail.removeAttribute("aria-busy");
       detail.focus();
     } catch (error) {
@@ -638,6 +765,8 @@ const BROWSER_SCRIPT = `(() => {
     byId("jobs-next").disabled = true;
     byId("jobs-page-status").textContent = "Loading a bounded Job page";
     byId("job-detail").hidden = true;
+    outputSource?.close();
+    outputSource = undefined;
     const parameters = new URLSearchParams({ limit: "25" });
     const states = [...document.querySelectorAll('input[name="state"]:checked')].map((input) => input.value);
     if (states.length) parameters.set("state", states.join(","));
@@ -698,6 +827,8 @@ const BROWSER_SCRIPT = `(() => {
     byId("job-filters").addEventListener("submit", (event) => { event.preventDefault(); void loadJobs(); });
     byId("jobs-next").addEventListener("click", () => void loadJobs(listCursor));
     byId("jobs-restart").addEventListener("click", () => void loadJobs());
+    byId("output-start").addEventListener("click", startOutput);
+    byId("output-stop").addEventListener("click", stopOutput);
     void loadJobs();
   }
 })();
@@ -1303,6 +1434,18 @@ function pageDocument(basePath: string, route: "dashboard" | "jobs"): string {
           <p class="next-action"><strong>Next:</strong> <span id="job-detail-action">Select one stable Job identity.</span></p>
           <h3>Immutable snapshot</h3><div id="job-snapshot" class="detail-grid"></div>
           <h3 class="section-heading">Attempt history</h3><p id="no-attempts" class="empty-state" hidden>No Attempts have been persisted for this Job.</p><div id="attempt-history" class="attempt-list"></div>
+          <section id="output-observer" class="detail-card output-observer" data-state="idle" aria-labelledby="output-state">
+            <p class="eyebrow">Live evidence</p><h3 id="output-state">Ready to follow Output</h3>
+            <p id="output-summary">Start one observation at the latest Attempt visible now. Older Attempts will be skipped.</p>
+            <div class="actions"><button id="output-start" class="button" type="button">Start observation</button><button id="output-stop" class="button button--quiet" type="button" disabled>Stop observation</button></div>
+            <p class="next-action"><strong>Next:</strong> <span id="output-next">Start observation when you are ready. Queue work is never changed by this view.</span></p>
+            <div class="output-context"><p id="output-attempt-context">No Attempt selected by an observation.</p><p>stdout and stderr are independent; their display position does not claim cross-stream ordering.</p></div>
+            <div class="output-panes">
+              <section class="output-pane" aria-labelledby="stdout-heading"><h3 id="stdout-heading">Standard output (stdout)</h3><p id="output-stdout-cursor" class="dimension-freshness">0 bytes observed</p><pre id="output-stdout" class="output-pane__content" tabindex="0" aria-label="Followed standard output bytes">No bytes observed yet.</pre></section>
+              <section class="output-pane" aria-labelledby="stderr-heading"><h3 id="stderr-heading">Standard error (stderr)</h3><p id="output-stderr-cursor" class="dimension-freshness">0 bytes observed</p><pre id="output-stderr" class="output-pane__content" tabindex="0" aria-label="Followed standard error bytes">No bytes observed yet.</pre></section>
+            </div>
+            <details class="evidence"><summary>Output byte, artifact, range, encoding, and terminal evidence</summary><div class="evidence__body"><p>Each pane keeps its own byte cursor. Payloads remain explicitly tagged UTF-8 or Base64 and are inserted only as text.</p><pre id="output-follow-evidence" class="technical-evidence" tabindex="0">No observation started.</pre></div></details>
+          </section>
           <details class="evidence"><summary>Complete Job, recovery, revision, and artifact evidence</summary><div class="evidence__body"><p>The complete supported <code>job inspect</code> response remains escaped, inspectable, and copyable.</p><pre id="job-detail-evidence" class="technical-evidence" tabindex="0">Select a Job to load inspection evidence.</pre></div></details>
         </article>
       </section>
@@ -1471,6 +1614,99 @@ async function jobListProjection(
   return { observedAt: new Date().toISOString(), page };
 }
 
+function outputObservationJobId(target: URL): string {
+  const names = [...target.searchParams.keys()];
+  if (names.length !== 1 || names[0] !== "jobId") {
+    throw new QueueDiagnosticError({
+      code: "WEB_OUTPUT_QUERY_INVALID",
+      message: "Output observation requires exactly one Job identity.",
+      evidence: { fields: names.join(",") },
+      nextAction: "Select one Job and start a new Output observation.",
+    });
+  }
+  const jobId = singleQueryValue(target, "jobId");
+  if (jobId === undefined || jobId.length === 0) {
+    throw new QueueDiagnosticError({
+      code: "WEB_OUTPUT_QUERY_INVALID",
+      message: "Output observation is missing its stable Job identity.",
+      evidence: {},
+      nextAction: "Select one Job and start a new Output observation.",
+    });
+  }
+  return jobId;
+}
+
+function outputEventWritable(response: ServerResponse): OutputFollowWritable {
+  return {
+    write(chunk: string | Uint8Array): boolean {
+      const line =
+        typeof chunk === "string"
+          ? chunk.trimEnd()
+          : Buffer.from(chunk).toString("utf8").trimEnd();
+      return response.write(`event: output-chunk\ndata: ${line}\n\n`);
+    },
+    once(
+      event: "drain" | "close" | "error",
+      listener: (() => void) | ((error: Error) => void),
+    ): unknown {
+      return response.once(event, listener);
+    },
+    off(
+      event: "drain" | "close" | "error",
+      listener: (() => void) | ((error: Error) => void),
+    ): unknown {
+      return response.off(event, listener);
+    },
+  } as OutputFollowWritable;
+}
+
+async function writeOutputEnd(
+  response: ServerResponse,
+  body: Readonly<Record<string, unknown>>,
+): Promise<void> {
+  await writeWithBackpressure(
+    response,
+    `event: output-end\ndata: ${JSON.stringify(body)}\n\n`,
+  );
+}
+
+async function observeJobOutput(
+  response: ServerResponse,
+  env: NodeJS.ProcessEnv,
+  jobId: string,
+): Promise<void> {
+  const sink = outputEventWritable(response);
+  try {
+    await followJobOutput(env, { stdout: sink, stderr: sink }, jobId, "json");
+    if (!response.destroyed) {
+      await writeOutputEnd(response, {
+        state: "complete",
+        jobId,
+        observedAt: new Date().toISOString(),
+      });
+    }
+  } catch (error) {
+    if (!response.destroyed) {
+      const diagnostic = asDiagnostic(error);
+      const state =
+        diagnostic.code === "OUTPUT_FOLLOW_INCOMPLETE"
+          ? "incomplete"
+          : diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" ||
+              diagnostic.code === "QUEUE_WATCH_CLOSED"
+            ? "daemon_lost"
+            : "error";
+      await writeOutputEnd(response, {
+        state,
+        jobId,
+        observedAt: new Date().toISOString(),
+        diagnostic,
+      });
+    }
+  } finally {
+    if (!response.destroyed) response.end();
+  }
+}
+
 async function jobInspectionProjection(
   env: NodeJS.ProcessEnv,
   target: URL,
@@ -1543,6 +1779,7 @@ function createRequestHandler(
   const jobsPath = `${basePath}/jobs`;
   const jobsDataPath = `${basePath}/jobs-data`;
   const jobDataPath = `${basePath}/job-data`;
+  const outputEventsPath = `${basePath}/output-events`;
 
   return async (request, response) => {
     if (!requestBoundaryAccepted(request, expectedHost, origin)) {
@@ -1613,6 +1850,30 @@ function createRequestHandler(
       } catch (error) {
         sendJobDiagnostic(request, response, error);
       }
+      return;
+    }
+    if (target.pathname === outputEventsPath) {
+      let jobId: string;
+      try {
+        jobId = outputObservationJobId(target);
+      } catch (error) {
+        sendJobDiagnostic(request, response, error);
+        return;
+      }
+      if (request.method === "HEAD") {
+        send(request, response, 200, "", "text/event-stream; charset=utf-8");
+        return;
+      }
+      response.writeHead(200, {
+        ...securityHeaders(),
+        Connection: "keep-alive",
+        "Content-Type": "text/event-stream; charset=utf-8",
+      });
+      await writeWithBackpressure(
+        response,
+        `event: output-start\ndata: ${JSON.stringify({ state: "following", jobId, observedAt: new Date().toISOString() })}\n\n`,
+      );
+      await observeJobOutput(response, env, jobId);
       return;
     }
     if (target.pathname === jobDataPath) {
