@@ -107,9 +107,10 @@ closed. Ordering, live page membership, continuation binding, and canonical
 compact summaries remain Queue-owned.
 
 Selecting one stable Job identity performs one production `job inspect`. The
-read-only detail presents canonical Trigger input plus immutable Job and
-Definition revision hashes, complete supported Attempt and recovery history, mechanical outcome diagnostics, bounded
-stdout and stderr previews, and optional Result references. Rows lead with Label
+read-only detail presents the captured Definition and canonical Trigger input
+plus immutable Job and Definition revision hashes, complete supported Attempt
+and recovery history, mechanical outcome diagnostics, bounded stdout and stderr
+previews, and optional Result references. Rows lead with Label
 or `(unnamed)`, public state, relative age with exact time available, concise
 latest outcome, and a lifecycle-valid next-action description. Complete Job,
 Definition, Schedule-origin, Attempt, artifact, revision, timestamp, diagnostic,
@@ -1298,9 +1299,10 @@ becoming ready; runtime stale-lease reconciliation performs the same transition.
 The Job is never redelivered.
 
 `job inspect` returns the immutable Job summary plus a `snapshot` containing the
-complete canonical Trigger input, a derived `deadLetter` marker, and durable
-automatic-Retry history. The captured Definition remains identified by its stable
-identity, immutable revision, and snapshot SHA-256. Trigger input is untrusted
+complete captured Definition payload and canonical Trigger input, a derived
+`deadLetter` marker, and durable automatic-Retry history. The captured Definition
+remains identified by its stable identity, immutable revision, and snapshot
+SHA-256. Trigger input is untrusted
 structured data; clients preserve it as JSON rather than interpreting command or
 Workflow meaning. Each Retry record identifies the failed
 Attempt, failed and next Attempt numbers, exact `eligibleAt`, deterministic

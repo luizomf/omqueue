@@ -6479,7 +6479,7 @@ function isJobInspectionSnapshot(value: unknown): boolean {
   }
   try {
     canonicalJson(value.triggerInput);
-    return true;
+    return isDefinitionPayload(value.definition);
   } catch {
     return false;
   }

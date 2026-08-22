@@ -7453,6 +7453,7 @@ export function openQueueState(
       return {
         job: durableJob(job),
         snapshot: {
+          definition: jobPayload(job),
           triggerInput: jobTriggerInput(job),
         },
         attempts: attempts.map((attempt) =>

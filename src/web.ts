@@ -459,11 +459,11 @@ const BROWSER_SCRIPT = `(() => {
   }
   function makeJobRow(job, select) {
     const item = document.createElement("li");
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "job-row";
-    button.dataset.jobId = job.jobId;
-    button.setAttribute("aria-label", "Inspect " + (job.label === undefined ? "unnamed Job" : job.label));
+    const row = document.createElement(select ? "button" : "article");
+    if (select) row.type = "button";
+    row.className = "job-row";
+    row.dataset.jobId = job.jobId;
+    if (select) row.setAttribute("aria-label", "Inspect " + (job.label === undefined ? "unnamed Job" : job.label));
     const label = document.createElement("span");
     label.className = "job-label";
     label.textContent = job.label === undefined ? "(unnamed)" : job.label;
@@ -486,9 +486,9 @@ const BROWSER_SCRIPT = `(() => {
     const action = document.createElement("span");
     action.className = "job-cell job-action";
     action.textContent = jobAction(job);
-    button.append(label, state, age, result, action);
-    if (select) button.addEventListener("click", () => void loadJob(job.jobId, button));
-    item.append(button);
+    row.append(label, state, age, result, action);
+    if (select) row.addEventListener("click", () => void loadJob(job.jobId, row));
+    item.append(row);
     return item;
   }
   async function fetchJson(path) {
@@ -574,10 +574,13 @@ const BROWSER_SCRIPT = `(() => {
       byId("job-detail-summary").textContent = job.state.replace("_", " ") + " · " + relativeAge(job.createdAt);
       byId("job-detail-action").textContent = jobAction(job, inspection);
       const snapshot = byId("job-snapshot");
+      const definitionSnapshot = document.createElement("pre");
+      definitionSnapshot.className = "technical-evidence";
+      definitionSnapshot.textContent = JSON.stringify(inspection.snapshot.definition, null, 2);
       const triggerInput = document.createElement("pre");
       triggerInput.className = "technical-evidence";
       triggerInput.textContent = JSON.stringify(inspection.snapshot.triggerInput, null, 2);
-      snapshot.replaceChildren(copyable("Job identity", job.jobId), copyable("Definition identity", job.definitionId), copyable("Definition revision", job.definitionRevision), copyable("Definition snapshot SHA-256", job.definitionSnapshotSha256), copyable("Trigger input bytes", job.triggerInputBytes), copyable("Trigger input SHA-256", job.triggerInputSha256), copyable("Created", job.createdAt), copyable("Queued", job.queuedAt), copyable("Canonical Trigger input", "Escaped JSON follows"), triggerInput);
+      snapshot.replaceChildren(copyable("Job identity", job.jobId), copyable("Definition identity", job.definitionId), copyable("Definition revision", job.definitionRevision), copyable("Definition snapshot SHA-256", job.definitionSnapshotSha256), copyable("Trigger input bytes", job.triggerInputBytes), copyable("Trigger input SHA-256", job.triggerInputSha256), copyable("Created", job.createdAt), copyable("Queued", job.queuedAt), copyable("Captured Definition", "Escaped JSON follows"), definitionSnapshot, copyable("Canonical Trigger input", "Escaped JSON follows"), triggerInput);
       const attempts = byId("attempt-history");
       attempts.replaceChildren(...inspection.attempts.map(attemptCard));
       byId("no-attempts").hidden = inspection.attempts.length !== 0;

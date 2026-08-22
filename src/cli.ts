@@ -2288,6 +2288,9 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
   }
   io.stdout.write(`  Dead Letter: ${inspection.deadLetter ? "yes" : "no"}\n`);
   io.stdout.write(
+    `  Definition snapshot: ${terminalSafeJson(inspection.snapshot.definition)}\n`,
+  );
+  io.stdout.write(
     `  Trigger input: ${terminalSafeJson(inspection.snapshot.triggerInput)}\n`,
   );
 

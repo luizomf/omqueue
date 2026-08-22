@@ -1090,10 +1090,19 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   assert.equal(noAttempt.statusCode, 200);
   const noAttemptBody = JSON.parse(noAttempt.body) as {
     readonly inspection: {
-      readonly snapshot: { readonly triggerInput: unknown };
+      readonly snapshot: {
+        readonly definition: {
+          readonly command: { readonly executable: string };
+        };
+        readonly triggerInput: unknown;
+      };
       readonly attempts: readonly unknown[];
     };
   };
+  assert.equal(
+    noAttemptBody.inspection.snapshot.definition.command.executable,
+    process.execPath,
+  );
   assert.deepEqual(noAttemptBody.inspection.snapshot.triggerInput, { page: 2 });
   assert.deepEqual(noAttemptBody.inspection.attempts, []);
 
@@ -1150,7 +1159,12 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   assert.equal(detail.statusCode, 200);
   const detailBody = JSON.parse(detail.body) as {
     readonly inspection: {
-      readonly snapshot: { readonly triggerInput: unknown };
+      readonly snapshot: {
+        readonly definition: {
+          readonly retryPolicy: { readonly maxAttempts: number };
+        };
+        readonly triggerInput: unknown;
+      };
       readonly deadLetter: boolean;
       readonly attempts: ReadonlyArray<{
         readonly outcome?: {
@@ -1161,6 +1175,10 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
       }>;
     };
   };
+  assert.equal(
+    detailBody.inspection.snapshot.definition.retryPolicy.maxAttempts,
+    1,
+  );
   assert.deepEqual(detailBody.inspection.snapshot.triggerInput, {
     arbitrary: ["trigger", "data"],
   });

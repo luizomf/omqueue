@@ -2,6 +2,7 @@ import { TextDecoder } from "node:util";
 import { Ajv2020, type AnySchema, type ErrorObject } from "ajv/dist/2020.js";
 import { canonicalJson, hashUtf8 } from "./canonical-json.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
+import type { DefinitionApplyPayload } from "./definition.js";
 import type { ArtifactRetentionView, AttemptOutput } from "./output.js";
 import type { ResultArtifactView } from "./result.js";
 import type {
@@ -201,6 +202,7 @@ export interface ManualRetryResult {
 export interface JobInspection {
   readonly job: DurableJob;
   readonly snapshot: {
+    readonly definition: DefinitionApplyPayload;
     readonly triggerInput: unknown;
   };
   readonly attempts: readonly DurableAttempt[];

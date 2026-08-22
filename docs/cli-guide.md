@@ -120,9 +120,9 @@ discards that continuation so changing live membership is never mixed into an
 older page journey.
 
 Select one row by its stable Job identity to issue one supported `job inspect`.
-The detail shows complete canonical Trigger input plus the captured Definition
-identity, immutable revision, and snapshot hash, lifecycle next-action description,
-complete supported Attempt history, outcomes and
+The detail shows the complete captured Definition and canonical Trigger input
+plus the Definition identity, immutable revision, and snapshot hash, lifecycle
+next-action description, complete supported Attempt history, outcomes and
 untrusted diagnostics, bounded stdout and stderr previews, and optional Result
 reference. There are no Cancellation, Manual Retry, Execution-hold release, or
 Output-streaming controls. Expand the Job evidence to inspect and copy complete
