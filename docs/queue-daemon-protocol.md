@@ -26,7 +26,7 @@ The daemon loads the strict Host configuration once during startup. Disk changes
 are not live-reloaded. Run `startup restart` for an installed Queue daemon, or
 stop and rerun `daemon run` for attached foreground operation.
 
-## Attached local web status console
+## Attached local web console
 
 `omqueue web [--json]` is a separate attached presentation process, not a Queue
 daemon protocol operation or a daemon-hosted HTTP endpoint. It listens only on
@@ -53,13 +53,26 @@ connections, objects, frames, media, fonts, and images while allowing only its
 same-origin stylesheet. Browser isolation, no-referrer, no-sniff, and frame
 denial headers apply to successful and rejected responses.
 
-An authorized status-page request performs the ordinary production version 1
-`status` operation over the owner-private Unix socket described below. A valid
-response renders bounded Queue health; `QUEUE_DAEMON_UNAVAILABLE` renders an
-explicit unavailable page while the web listener remains attached. The adapter
-never reads SQLite, artifacts, runtime entries, locks, logs, or processes to
-reconstruct Queue state. This first browser tracer bullet has no Job, Schedule,
-Definition, Run, Output, or Startup-action route or form.
+An authorized Dashboard request performs the ordinary production version 1
+`status` operation over the owner-private Unix socket described below. It leads
+with plain current, recovering, degraded, partial, or unavailable state, exact
+freshness, and the first useful next action. Complete identities, exact
+timestamps, diagnostic codes, evidence, and actions remain escaped, copyable
+untrusted text inside a native progressive-disclosure control.
+
+The self-contained semantic shell establishes the accepted Dashboard, Run, Jobs,
+Schedules, System, and Advanced Definitions hierarchy while rendering navigation
+only for the delivered Dashboard. Its reusable state language distinguishes
+loading, empty, current, stale, partial, unavailable, success, warning, and
+dangerous states without color alone or optimistic truth. Logical headings,
+native keyboard controls, visible focus, accessible names, sufficient contrast,
+reduced-motion behavior, and a single-column narrow layout prevent page-level
+horizontal scrolling; only bounded technical evidence may scroll horizontally.
+
+`QUEUE_DAEMON_UNAVAILABLE` renders explicit unavailable evidence while the web
+listener remains attached. The adapter never reads SQLite, artifacts, runtime
+entries, locks, logs, or processes to reconstruct Queue state. It has no Job,
+Schedule, Definition, Run, Output, or Startup-action route or form.
 
 ## Startup database migration gate
 

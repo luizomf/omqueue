@@ -169,7 +169,7 @@ Run 'omqueue <command> --help' for contextual help.
 }
 
 const CONTEXTUAL_HELP: Readonly<Record<string, string>> = {
-  web: `Launch the secured attached local status console.
+  web: `Launch the secured attached local operator console.
 
 Usage:
   omqueue web [--json]
@@ -186,10 +186,11 @@ first valid browser navigation exchanges its one-time in-memory bootstrap
 capability for the process's one HttpOnly SameSite=Strict browser session.
 Tabs sharing that cookie share the session; an independent session is rejected.
 
-The bundled status-only page contacts the Queue only through the production
-owner-private Queue protocol and explicitly reports when the Queue is unavailable.
-The listener provides no remote binding, port option, auto-open, persistent
-startup, Queue mutation, or later console routes.
+The bundled task-first Dashboard contacts the Queue only through the production
+owner-private Queue protocol. It leads with plain status, freshness, and the next
+action, keeps complete technical evidence inspectable, and explicitly reports
+when the Queue is unavailable. The listener provides no remote binding, port
+option, auto-open, persistent startup, Queue mutation, or later console routes.
 `,
   completion: `Print a static offline shell-completion script.
 

@@ -33,17 +33,20 @@ command or operation for deterministic contextual help; help never contacts the
 daemon. Human output is the default, while explicit `--json` provides stable
 structured output for automation and models.
 
-Launch the optional secured status-only browser console in another attached
-process. It prints one authorized ephemeral-loopback URL, uses bundled assets,
-and queries Queue status only through the production protocol:
+Launch the optional secured task-first browser console in another attached
+process. It prints one authorized ephemeral-loopback URL, serves the bundled
+Dashboard shell, and queries Queue status only through the production protocol:
 
 ```sh
 node dist/src/bin.js web
 ```
 
 The first valid navigation creates the process's single browser session. The
-console reports Queue unavailability while the daemon is down and disappears,
-including all browser authority, when its attached process exits.
+Dashboard leads with plain Queue state, freshness, and the next useful action;
+complete exact status evidence remains inspectable under technical details. It
+reports Queue unavailability while the daemon is down and disappears, including
+all browser authority, when its attached process exits. No later console route or
+effectful Queue action is delivered yet.
 
 See the [task-oriented CLI guide](docs/cli-guide.md) for routine setup, Job
 Definition and Schedule administration, Job submission and discovery, Output,

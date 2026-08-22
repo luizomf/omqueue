@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { runForegroundDaemon } from "../src/daemon.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 
 const cliPath = join(
@@ -18,6 +19,8 @@ const cliPath = join(
 interface Installation {
   readonly root: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly configFile: string;
+  readonly databasePath: string;
 }
 
 interface CommandResult {
@@ -113,8 +116,10 @@ async function stopCommand(command: RunningCommand): Promise<void> {
   });
 }
 
-async function createInstallation(): Promise<Installation> {
-  const root = await mkdtemp(join(tmpdir(), "omqueue-web-test-"));
+async function createInstallation(
+  prefix = "omqueue-web-test-",
+): Promise<Installation> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
   const home = join(root, "home");
   const configHome = join(root, "config");
   const stateHome = join(root, "state");
@@ -140,7 +145,12 @@ async function createInstallation(): Promise<Installation> {
     env,
   );
   assert.equal(applied.code, 0, applied.stderr);
-  return { root, env };
+  return {
+    root,
+    env,
+    configFile: join(configHome, "omqueue", "config.json"),
+    databasePath: join(stateHome, "omqueue", "queue.sqlite3"),
+  };
 }
 
 async function httpRequest(
@@ -174,6 +184,23 @@ async function httpRequest(
     outbound.once("error", reject);
     outbound.end();
   });
+}
+
+async function waitForPage(
+  pageUrl: URL,
+  cookie: string,
+  pattern: RegExp,
+  description: string,
+): Promise<HttpResult> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const response = await httpRequest(pageUrl, {
+      headers: { Cookie: cookie, Origin: pageUrl.origin },
+    });
+    if (pattern.test(response.body)) return response;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`${description} did not appear`);
 }
 
 function sessionCookie(headers: IncomingHttpHeaders): string {
@@ -212,8 +239,8 @@ test("web rejects explicit port, remote binding, and auto-open options", async (
   }
 });
 
-test("omqueue web serves bundled status through one attached loopback browser session", async (t) => {
-  const installation = await createInstallation();
+test("omqueue web serves the accessible task-first Dashboard through one attached loopback browser session", async (t) => {
+  const installation = await createInstallation('omqueue-web-<unsafe&"-');
   const daemon = startCommand(["daemon", "run"], installation.env);
   let web: RunningCommand | undefined;
   t.after(async () => {
@@ -259,9 +286,23 @@ test("omqueue web serves bundled status through one attached loopback browser se
   });
   assert.equal(page.statusCode, 200);
   assert.match(String(page.headers["content-type"] ?? ""), /^text\/html/u);
-  assert.match(page.body, /Queue reachable/u);
-  assert.match(page.body, /Queue state/u);
-  assert.match(page.body, /ready/u);
+  assert.match(page.body, /<nav[^>]+aria-label="Primary navigation"/u);
+  assert.match(page.body, /aria-current="page">Dashboard</u);
+  assert.match(page.body, /<h1>Queue overview<\/h1>/u);
+  assert.match(page.body, /Queue is ready/u);
+  assert.match(page.body, /<details class="evidence">/u);
+  assert.match(page.body, /Technical evidence and diagnostics/u);
+  assert.match(
+    page.body,
+    /tabindex="0" aria-label="Complete Queue status evidence"/u,
+  );
+  assert.match(page.body, /No Jobs recorded yet/u);
+  assert.match(page.body, /&lt;unsafe&amp;\\&quot;/u);
+  assert.doesNotMatch(page.body, /<unsafe/u);
+  assert.doesNotMatch(
+    page.body,
+    />\s*(Run|Jobs|Schedules|System|Advanced Definitions)\s*</u,
+  );
   assert.equal(page.body.includes(bootstrapToken), false);
   assert.doesNotMatch(page.body, /<script|<form/iu);
   assert.equal(page.body.includes("https://"), false);
@@ -275,16 +316,133 @@ test("omqueue web serves bundled status through one attached loopback browser se
   assert.equal(stylesheet.statusCode, 200);
   assert.match(String(stylesheet.headers["content-type"] ?? ""), /^text\/css/u);
   assert.equal(stylesheet.body.includes("url("), false);
+  assert.match(stylesheet.body, /:focus-visible/u);
+  assert.match(stylesheet.body, /prefers-reduced-motion: reduce/u);
+  assert.match(stylesheet.body, /@media \(max-width: 42rem\)/u);
+  assert.match(stylesheet.body, /grid-template-columns: 1fr/u);
+  assert.match(stylesheet.body, /\.technical-evidence[^}]*overflow-x: auto/su);
+  for (const state of [
+    "current",
+    "stale",
+    "partial",
+    "unavailable",
+    "success",
+    "warning",
+    "danger",
+  ]) {
+    assert.match(stylesheet.body, new RegExp(state, "u"));
+  }
+  assert.match(stylesheet.body, /loading-state\[aria-busy="true"\]/u);
+  assert.match(stylesheet.body, /empty-state/u);
 
   const sharedTab = await httpRequest(pageUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
   assert.equal(sharedTab.statusCode, 200);
-  assert.match(sharedTab.body, /Queue reachable/u);
+  assert.match(sharedTab.body, /Queue is ready/u);
 
   await stopCommand(web);
   web = undefined;
   await assert.rejects(httpRequest(pageUrl));
+});
+
+test("Dashboard presents recovering, degraded, partial, and unavailable real Queue evidence without optimistic state", async (t) => {
+  const installation = await createInstallation();
+  const web = startCommand(["web"], installation.env);
+  const daemonController = new AbortController();
+  let releaseRecovery!: () => void;
+  const recoveryBlocked = new Promise<void>((resolve) => {
+    releaseRecovery = resolve;
+  });
+  let daemon: Promise<void> | undefined;
+  t.after(async () => {
+    releaseRecovery();
+    daemonController.abort();
+    await daemon?.catch(() => undefined);
+    await stopCommand(web);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const ready = await waitForOutput(
+    web,
+    /Web console: (http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{22}\/bootstrap\/[A-Za-z0-9_-]{43})\n/u,
+    "web console",
+  );
+  const authorizedUrl = ready[1];
+  assert.ok(authorizedUrl !== undefined);
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+
+  const unavailable = await httpRequest(pageUrl, {
+    headers: { Cookie: cookie, Origin: pageUrl.origin },
+  });
+  assert.equal(unavailable.statusCode, 503);
+  assert.match(unavailable.body, /Queue is unavailable/u);
+  assert.match(unavailable.body, /This console is running/u);
+  assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+  assert.match(unavailable.body, /<time datetime="[^"]+">[^<]+<\/time>/u);
+
+  let daemonReady!: () => void;
+  const daemonReadyPromise = new Promise<void>((resolve) => {
+    daemonReady = resolve;
+  });
+  daemon = runForegroundDaemon({
+    env: installation.env,
+    stopSignal: daemonController.signal,
+    recoverAttempts: async () => recoveryBlocked,
+    onReady: () => daemonReady(),
+  });
+  const recovering = await waitForPage(
+    pageUrl,
+    cookie,
+    /Queue is recovering/u,
+    "recovering Queue presentation",
+  );
+  assert.equal(recovering.statusCode, 200);
+  assert.match(recovering.body, /Startup recovery is still reconciling/u);
+  assert.match(recovering.body, /QUEUE_RECOVERING/u);
+  assert.match(recovering.body, /data-state="recovering"/u);
+
+  releaseRecovery();
+  await daemonReadyPromise;
+  const current = await waitForPage(
+    pageUrl,
+    cookie,
+    /Queue is ready/u,
+    "current Queue presentation",
+  );
+  assert.match(current.body, /data-state="current"/u);
+
+  const changed = structuredClone(DEFAULT_HOST_CONFIGURATION);
+  (changed.dispatcher as { capacity: number }).capacity = 3;
+  await writeFile(installation.configFile, JSON.stringify(changed), "utf8");
+  const degraded = await waitForPage(
+    pageUrl,
+    cookie,
+    /Queue needs attention/u,
+    "degraded Queue presentation",
+  );
+  assert.match(degraded.body, /HOST_CONFIGURATION_DRIFT/u);
+  assert.match(degraded.body, /data-state="degraded"/u);
+  assert.match(
+    degraded.body,
+    /<strong>Next:<\/strong> Stop the foreground daemon/u,
+  );
+
+  await chmod(installation.databasePath, 0o644);
+  const partial = await waitForPage(
+    pageUrl,
+    cookie,
+    /Some Queue status is unavailable/u,
+    "partial Queue presentation",
+  );
+  assert.match(partial.body, /QUEUE_STORAGE_STATUS_UNAVAILABLE/u);
+  assert.match(partial.body, /data-state="partial"/u);
+  assert.match(partial.body, /Complete Queue identities, exact timestamps/u);
+  await chmod(installation.databasePath, 0o600);
 });
 
 test("concurrent web commands choose distinct ephemeral ports with bounded JSON startup output", async (t) => {
@@ -401,16 +559,17 @@ test("web security rejects independent and cross-origin requests before daemon-d
     },
   });
   assert.equal(unavailable.statusCode, 503);
-  assert.match(unavailable.body, /Queue unavailable/u);
+  assert.match(unavailable.body, /Queue is unavailable/u);
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
   assert.match(unavailable.body, /omqueue daemon run/u);
-  assert.doesNotMatch(unavailable.body, /queue\.sock|<form|<script/iu);
+  assert.match(unavailable.body, /queue\.sock/u);
+  assert.doesNotMatch(unavailable.body, /<form|<script/iu);
 
   const sharedTab = await httpRequest(pageUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
   });
   assert.equal(sharedTab.statusCode, 503);
-  assert.match(sharedTab.body, /Queue unavailable/u);
+  assert.match(sharedTab.body, /Queue is unavailable/u);
 
   const sameSessionBootstrap = await httpRequest(authorizedUrl, {
     headers: { Cookie: cookie, Origin: pageUrl.origin },
