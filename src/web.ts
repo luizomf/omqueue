@@ -7148,6 +7148,7 @@ async function handleStartupControlIntent(
       const partial =
         intent.action === "remove" &&
         (diagnostic.code === "STARTUP_MANIFEST_REMOVE_FAILED" ||
+          diagnostic.code === "STARTUP_SERVICE_INSPECTION_FAILED" ||
           diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
           diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED");
       const projection = await systemProjection(

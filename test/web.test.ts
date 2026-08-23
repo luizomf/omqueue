@@ -7706,7 +7706,8 @@ test("System Remove integration continues bounded blockers and replays settled p
     },
   });
   let removalCalls = 0;
-  let removalMode: "blockers" | "partial" | "success" = "blockers";
+  let removalMode: "blockers" | "inspection" | "partial" | "success" =
+    "blockers";
   const controller = new AbortController();
   let resolveReady!: (url: string) => void;
   const ready = new Promise<string>((resolve) => (resolveReady = resolve));
@@ -7718,6 +7719,16 @@ test("System Remove integration continues bounded blockers and replays settled p
     observeStartup: async () => observation(),
     removeStartup: async (_env, limit, cursor) => {
       removalCalls += 1;
+      if (removalMode === "inspection") {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_SERVICE_INSPECTION_FAILED",
+          message:
+            "The systemd service could not be inspected after stop control.",
+          evidence: { target: "omqueue.service" },
+          nextAction:
+            "Inspect the service, then retry 'omqueue startup remove'.",
+        });
+      }
       if (removalMode === "partial") {
         throw new QueueDiagnosticError({
           code: "STARTUP_MANIFEST_REMOVE_FAILED",
@@ -7852,6 +7863,27 @@ test("System Remove integration continues bounded blockers and replays settled p
   );
   assert.equal(removalCalls, 3);
 
+  removalMode = "inspection";
+  const inspectionIntent = {
+    ...baseIntent,
+    interactionId: "c0000000-0000-4000-8000-000000000012",
+  };
+  const inspectionFailure = await httpRequest(
+    new URL("startup-control", pageUrl),
+    { method: "POST", headers, body: JSON.stringify(inspectionIntent) },
+  );
+  assert.equal(inspectionFailure.statusCode, 409, inspectionFailure.body);
+  assert.match(inspectionFailure.body, /"platformOutcome":"partial"/u);
+  const inspectionReplay = await httpRequest(
+    new URL("startup-control", pageUrl),
+    { method: "POST", headers, body: JSON.stringify(inspectionIntent) },
+  );
+  assert.deepEqual(
+    JSON.parse(inspectionReplay.body),
+    JSON.parse(inspectionFailure.body),
+  );
+  assert.equal(removalCalls, 4);
+
   removalMode = "success";
   const successIntent = {
     ...baseIntent,
@@ -7871,7 +7903,7 @@ test("System Remove integration continues bounded blockers and replays settled p
     body: JSON.stringify(successIntent),
   });
   assert.deepEqual(JSON.parse(removedReplay.body), JSON.parse(removed.body));
-  assert.equal(removalCalls, 4);
+  assert.equal(removalCalls, 5);
 });
 
 test("browser Remove crosses the production adapter and Queue boundaries, preserves history, and permits reinstall", async (t) => {

@@ -209,8 +209,9 @@ success only after the service PID and ready Queue owner agree. Bounded progress
 never claims readiness early, and the attached console remains available while
 the Queue daemon restarts.
 
-Each browser interaction is bound to Start or Restart and to the complete
-observed manifest, platform, Queue-owner, and PID fingerprint. System reobserves
+Each browser interaction is bound to Start, Restart, or Remove integration and
+to the complete observed manifest, platform, Queue-owner, and PID fingerprint.
+System reobserves
 that fingerprint before effects, retains the first settled verified result or
 exact diagnostic, and replays an ambiguous HTTP delivery without invoking the
 platform action again. Changed intent or ownership fails closed and requires a
