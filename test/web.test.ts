@@ -20,9 +20,11 @@ import {
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
+  stopInstalledQueue,
   type PlatformServiceState,
   type StartupStartResult,
   type StartupStatusResult,
+  type StartupStopResult,
   type SystemdStartupService,
 } from "../src/startup.js";
 import { runLocalWebConsole } from "../src/web.js";
@@ -7076,6 +7078,7 @@ test("read-only System composes real Queue health and controlled daemon-independ
   assert.ok(systemMarkup !== undefined);
   assert.match(systemMarkup, /id="startup-start-open"[\s\S]*Review Start/u);
   assert.match(systemMarkup, /id="startup-restart-open"[\s\S]*Review Restart/u);
+  assert.match(systemMarkup, /id="startup-stop-open"[\s\S]*Review Stop/u);
   assert.match(
     systemMarkup,
     /Dangerous administration[\s\S]*Remove Startup integration/u,
@@ -7400,6 +7403,9 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
   let lifecycle: "stopped" | "running" = "stopped";
   let startCalls = 0;
   let restartCalls = 0;
+  let stopCalls = 0;
+  let stopFailure: "none" | "inspection" | "resume_before" | "resume_after" =
+    "none";
   let failRestart = false;
   const startupStatus = (): StartupStatusResult => {
     const running = lifecycle === "running";
@@ -7502,6 +7508,46 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
       lifecycle = "running";
       return verifiedResult();
     },
+    stopStartup: async () => {
+      stopCalls += 1;
+      if (stopFailure === "inspection") {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_SERVICE_INSPECTION_FAILED",
+          message: "Controlled pre-effect inspection failed.",
+          evidence: { target: "omqueue.service" },
+          nextAction: "Inspect the service, then retry Stop.",
+        });
+      }
+      if (stopFailure === "resume_before" || stopFailure === "resume_after") {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_STOP_ADMISSION_RESUME_FAILED",
+          message: "Controlled Queue admission resumption failed.",
+          evidence: {
+            target: "omqueue.service",
+            platformControlAttempted: stopFailure === "resume_after",
+          },
+          nextAction: "Verify Queue admission and Startup ownership.",
+        });
+      }
+      lifecycle = "stopped";
+      const result: StartupStopResult = {
+        platform: "systemd",
+        label: "omqueue.service",
+        target: "omqueue.service",
+        manifestPath: "/tmp/controlled/omqueue.service",
+        manifestRetained: true,
+        service: { state: "stopped", previousPid: queueStatus.daemon.pid },
+        queue: {
+          state: "stopped",
+          ownerId: queueStatus.daemon.ownerId,
+          pid: queueStatus.daemon.pid,
+          startedAt: queueStatus.daemon.startedAt,
+          processStartEvidence: queueStatus.daemon.processStartEvidence,
+        },
+        nextAction: "Run 'omqueue startup start' later.",
+      };
+      return result;
+    },
     restartStartup: async () => {
       restartCalls += 1;
       if (failRestart) {
@@ -7580,10 +7626,12 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
       readonly observationFingerprint: string;
       readonly start: { readonly available: boolean };
       readonly restart: { readonly available: boolean };
+      readonly stop: { readonly available: boolean };
     };
   };
   assert.equal(runningProjection.startupActions.start.available, false);
   assert.equal(runningProjection.startupActions.restart.available, true);
+  assert.equal(runningProjection.startupActions.stop.available, true);
   const restartBody = JSON.stringify({
     action: "restart",
     interactionId: "c0000000-0000-4000-8000-000000000002",
@@ -7654,6 +7702,79 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
     JSON.parse(failedRestart.body),
   );
   assert.equal(restartCalls, 2);
+
+  failRestart = false;
+  for (const [failure, expectedOutcome, interactionId] of [
+    ["inspection", "unchanged", "c0000000-0000-4000-8000-000000000008"],
+    ["resume_before", "unchanged", "c0000000-0000-4000-8000-000000000009"],
+    ["resume_after", "partial", "c0000000-0000-4000-8000-000000000010"],
+  ] as const) {
+    stopFailure = failure;
+    const failedStop = await httpRequest(new URL("startup-control", pageUrl), {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "stop",
+        interactionId,
+        observationFingerprint:
+          runningProjection.startupActions.observationFingerprint,
+      }),
+    });
+    assert.equal(failedStop.statusCode, 409, failedStop.body);
+    assert.match(
+      failedStop.body,
+      new RegExp(`"platformOutcome":"${expectedOutcome}"`, "u"),
+    );
+  }
+  assert.equal(lifecycle, "running");
+  stopFailure = "none";
+  const stopBody = JSON.stringify({
+    action: "stop",
+    interactionId: "c0000000-0000-4000-8000-000000000006",
+    observationFingerprint:
+      runningProjection.startupActions.observationFingerprint,
+  });
+  const stopped = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: stopBody,
+  });
+  assert.equal(stopped.statusCode, 200, stopped.body);
+  assert.match(stopped.body, /"platformOutcome":"stopped"/u);
+  assert.match(stopped.body, /"manifestRetained":true/u);
+  assert.equal(stopCalls, 4);
+  const stopReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: stopBody,
+  });
+  assert.deepEqual(JSON.parse(stopReplay.body), JSON.parse(stopped.body));
+  assert.equal(stopCalls, 4);
+  const afterStop = JSON.parse(
+    (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
+  ) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly start: { readonly available: boolean };
+      readonly stop: { readonly available: boolean };
+    };
+  };
+  assert.equal(afterStop.startupActions.start.available, true);
+  assert.equal(afterStop.startupActions.stop.available, false);
+  const restartedAfterStop = await httpRequest(
+    new URL("startup-control", pageUrl),
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "start",
+        interactionId: "c0000000-0000-4000-8000-000000000007",
+        observationFingerprint: afterStop.startupActions.observationFingerprint,
+      }),
+    },
+  );
+  assert.equal(restartedAfterStop.statusCode, 200, restartedAfterStop.body);
+  assert.equal(startCalls, 2);
 });
 
 test("System Remove integration continues bounded blockers and replays settled partial outcomes without another effect", async (t) => {
@@ -8072,6 +8193,187 @@ test("browser Remove crosses the production adapter and Queue boundaries, preser
   assert.deepEqual(
     (await requestQueueEventCatchUp(installation.env, 200)).events,
     eventsBeforeRemoval.events,
+  );
+});
+
+test("browser Stop crosses the production Queue and adapter boundaries, persists stopped state, and later Starts preserved history", async (t) => {
+  const installation = await createInstallation();
+  const command = {
+    executable: process.execPath,
+    arguments: [cliPath, "daemon", "run", "--json"],
+  } as const;
+  const installationUser = {
+    uid: process.getuid?.() ?? 1000,
+    username: installation.env.USER ?? "operator",
+  };
+  let daemon: RunningCommand | undefined;
+  const service: SystemdStartupService = {
+    platform: "systemd",
+    label: "omqueue.service",
+    target: "omqueue.service",
+    async inspect(): Promise<PlatformServiceState> {
+      const pid = daemon?.child.pid;
+      return pid === undefined
+        ? { loaded: true, enabled: false, state: "stopped" }
+        : { loaded: true, enabled: true, state: "running", pid };
+    },
+    async reload(): Promise<void> {},
+    async enableStart(): Promise<void> {
+      daemon = startCommand(["daemon", "run"], installation.env);
+      await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+    },
+    async restart(): Promise<void> {
+      throw new Error("restart is not used by browser Stop");
+    },
+    async disableStop(): Promise<void> {
+      if (daemon !== undefined) await stopCommand(daemon);
+      daemon = undefined;
+    },
+  };
+  await startInstalledQueue({
+    env: installation.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser,
+    status: requestQueueStatus,
+  });
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.stdout.write('stop-preserved')"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "browser-startup-stop-preservation",
+    {},
+  );
+  await waitForJobState(installation.env, job.jobId, "succeeded");
+  const beforeStop = await requestQueueJobInspect(installation.env, job.jobId);
+  const eventsBeforeStop = await requestQueueEventCatchUp(
+    installation.env,
+    200,
+  );
+
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    observeStartup: async (_env, queueStatus, queueDiagnostic) =>
+      await observeStartupStatus({
+        env: installation.env,
+        platform: "linux",
+        service,
+        command,
+        installationUser,
+        status: async () => {
+          if (queueStatus !== null) return queueStatus;
+          throw new QueueDiagnosticError(
+            queueDiagnostic ?? {
+              code: "QUEUE_DAEMON_UNAVAILABLE",
+              message: "Queue daemon unavailable after controlled Stop.",
+              evidence: {},
+              nextAction: "Start the retained Queue installation.",
+            },
+          );
+        },
+      }),
+    stopStartup: async (_env, limit, cursor) =>
+      await stopInstalledQueue({
+        env: installation.env,
+        platform: "linux",
+        service,
+        command,
+        installationUser,
+        status: requestQueueStatus,
+        limit,
+        ...(cursor === undefined ? {} : { cursor }),
+      }),
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    if (daemon !== undefined) await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+  const initial = JSON.parse(
+    (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
+  ) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly stop: { readonly available: boolean };
+    };
+  };
+  assert.equal(initial.startupActions.stop.available, true);
+  const stopped = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "stop",
+      interactionId: "c0000000-0000-4000-8000-000000000013",
+      observationFingerprint: initial.startupActions.observationFingerprint,
+    }),
+  });
+  assert.equal(stopped.statusCode, 200, stopped.body);
+  assert.match(stopped.body, /"platformOutcome":"stopped"/u);
+  const outcome = JSON.parse(stopped.body) as {
+    readonly result: {
+      readonly manifestPath: string;
+      readonly manifestRetained: boolean;
+    };
+  };
+  assert.equal(outcome.result.manifestRetained, true);
+  assert.ok((await readFile(outcome.result.manifestPath)).length > 0);
+  assert.equal(daemon, undefined);
+  const retainedStatus = await observeStartupStatus({
+    env: installation.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser,
+    status: async () => {
+      throw new QueueDiagnosticError({
+        code: "QUEUE_DAEMON_UNAVAILABLE",
+        message: "Queue stopped.",
+        evidence: {},
+        nextAction: "Run startup start.",
+      });
+    },
+  });
+  assert.equal(retainedStatus.installation.state, "installed");
+  assert.equal(retainedStatus.platformService.state, "stopped");
+
+  await startInstalledQueue({
+    env: installation.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser,
+    status: requestQueueStatus,
+  });
+  assert.deepEqual(
+    await requestQueueJobInspect(installation.env, job.jobId),
+    beforeStop,
+  );
+  assert.deepEqual(
+    (await requestQueueEventCatchUp(installation.env, 200)).events,
+    eventsBeforeStop.events,
   );
 });
 

@@ -76,6 +76,7 @@ const contextualHelp: Record<string, string> = {
   "startup status": "omqueue startup status [--json]",
   "startup start": "omqueue startup start [--json]",
   "startup restart": "omqueue startup restart [--json]",
+  "startup stop": "omqueue startup stop",
   "startup remove": "omqueue startup remove",
   config: "omqueue config <command> [options]",
   "config validate": "omqueue config validate <document.json> [--json]",

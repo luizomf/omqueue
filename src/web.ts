@@ -88,8 +88,10 @@ import {
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
+  stopInstalledQueue,
   type StartupRemoveResult,
   type StartupStartResult,
+  type StartupStopResult,
   type StartupStatusResult,
 } from "./startup.js";
 
@@ -115,7 +117,12 @@ const MAX_SCHEDULE_APPLY_INTERACTIONS = 1_024;
 const MAX_SCHEDULE_LIFECYCLE_INTERACTIONS = 1_024;
 const MAX_STARTUP_INTERACTIONS = 1_024;
 const MAX_STARTUP_INTENT_BYTES = 4 * 1024;
-const STARTUP_ACTIONS = new Set(["start", "restart", "remove"] as const);
+const STARTUP_ACTIONS = new Set([
+  "start",
+  "restart",
+  "stop",
+  "remove",
+] as const);
 const STARTUP_REMOVAL_DIAGNOSTIC_LIMIT = 25;
 const TRIGGER_DIAGNOSTIC_LIMIT = 25;
 const DEFINITION_APPLY_DIAGNOSTIC_LIMIT = 25;
@@ -2840,10 +2847,12 @@ const BROWSER_SCRIPT = `(() => {
     const actions = projection.startupActions;
     const startAvailable = actions && actions.start.available;
     const restartAvailable = actions && actions.restart.available;
+    const stopAvailable = actions && actions.stop.available;
     const removeAvailable = actions && actions.remove.available;
-    byId("startup-controls").hidden = !startAvailable && !restartAvailable;
+    byId("startup-controls").hidden = !startAvailable && !restartAvailable && !stopAvailable;
     byId("startup-start-control").hidden = !startAvailable;
     byId("startup-restart-control").hidden = !restartAvailable;
+    byId("startup-stop-control").hidden = !stopAvailable;
     byId("startup-remove-open").disabled = !removeAvailable;
     setText("startup-remove-availability", removeAvailable
       ? "Available for the matching installed integration shown above. Active Attempts are checked before any effect."
@@ -2885,20 +2894,25 @@ const BROWSER_SCRIPT = `(() => {
     byId("startup-blockers-next").hidden = true;
     byId("startup-blockers").replaceChildren();
     const start = action === "start";
+    const stop = action === "stop";
     const remove = action === "remove";
-    setText("startup-dialog-title", start ? "Confirm Start" : remove ? "Confirm Remove integration" : "Confirm Restart");
+    setText("startup-dialog-title", start ? "Confirm Start" : stop ? "Confirm Stop background operation" : remove ? "Confirm Remove integration" : "Confirm Restart");
     setText("startup-dialog-summary", start
       ? "Start installs or converges the owner-private manifest and delegates to the platform service. Success means the service PID and a ready Queue owner were verified to agree."
-      : remove
-        ? "Remove integration deletes only the OMQueue-owned " + systemProjection.startup.adapter.platform + " integration at " + systemProjection.startup.adapter.manifestPath + ". Host configuration, Jobs, Schedules, artifacts, and history remain."
-        : "Restart requires this matching adapter-owned daemon. Active Attempt supervisors continue independently while the replacement daemon recovers; success means its service PID and ready Queue owner were verified to agree.");
+      : stop
+        ? "Stop disables and stops this installed service while retaining its owner-private manifest. Host configuration, database, Jobs, Schedules, artifacts, and history remain for an explicit later Start."
+        : remove
+          ? "Remove integration deletes only the OMQueue-owned " + systemProjection.startup.adapter.platform + " integration at " + systemProjection.startup.adapter.manifestPath + ". Host configuration, Jobs, Schedules, artifacts, and history remain."
+          : "Restart requires this matching adapter-owned daemon. Active Attempt supervisors continue independently while the replacement daemon recovers; success means its service PID and ready Queue owner were verified to agree.");
     setText("startup-dialog-warning", start
       ? "This does not edit Host configuration or durable Queue state. Verification may take up to 60 seconds, and no ready state is claimed before it completes."
-      : remove
-        ? "This is not Stop, Job Cancellation, or durable Queue deletion. The Queue must respond, every active Attempt blocks removal, and OMQueue never Cancels work implicitly."
-        : "The console stays attached while the Queue restarts. This does not Cancel Attempts, edit Host configuration, or mutate durable Queue state. Verification may take up to 60 seconds.");
+      : stop
+        ? "This is reversible and is not Remove integration or Job Cancellation. Every active Attempt or unresolved Execution hold blocks Stop; OMQueue never Cancels work or signals a foreground daemon. Use Start later to resume this same installation."
+        : remove
+          ? "This is not Stop, Job Cancellation, or durable Queue deletion. The Queue must respond, every active Attempt blocks removal, and OMQueue never Cancels work implicitly."
+          : "The console stays attached while the Queue restarts. This does not Cancel Attempts, edit Host configuration, or mutate durable Queue state. Verification may take up to 60 seconds.");
     setText("startup-dialog-target", systemProjection.startup.adapter.platform + " · " + systemProjection.startup.adapter.target + " · " + systemProjection.startup.adapter.manifestPath);
-    setText("startup-confirm", start ? "Confirm Start" : remove ? "Remove integration" : "Confirm Restart");
+    setText("startup-confirm", start ? "Confirm Start" : stop ? "Stop background operation" : remove ? "Remove integration" : "Confirm Restart");
     byId("startup-confirm").classList.toggle("button--danger", remove);
     byId("startup-dialog").showModal();
   }
@@ -2909,11 +2923,12 @@ const BROWSER_SCRIPT = `(() => {
     byId("startup-confirm").disabled = true;
     byId("startup-start-open").disabled = true;
     byId("startup-restart-open").disabled = true;
+    byId("startup-stop-open").disabled = true;
     byId("startup-remove-open").disabled = true;
     byId("startup-blockers-next").disabled = true;
     byId("startup-progress").hidden = false;
     byId("startup-progress").setAttribute("aria-busy", "true");
-    setText("startup-progress", intent.action === "start" ? "Starting through the platform service and waiting for verified ready ownership (bounded to 60 seconds)." : intent.action === "restart" ? "Restarting the adapter-owned daemon and waiting for replacement ready ownership (bounded to 60 seconds). The console remains available." : intent.cursor ? "Loading the next bounded active Attempt blocker page. No integration or Queue state is changed." : "Checking active Attempts, pausing new admission only if blocker-free, then removing the owned platform integration.");
+    setText("startup-progress", intent.action === "start" ? "Starting through the platform service and waiting for verified ready ownership (bounded to 60 seconds)." : intent.action === "restart" ? "Restarting the adapter-owned daemon and waiting for replacement ready ownership (bounded to 60 seconds). The console remains available." : intent.action === "stop" ? (intent.cursor ? "Loading the next bounded active Attempt or Execution-hold blocker page. No integration or Queue state is changed." : "Checking every active Attempt and Execution hold, pausing new admission only if blocker-free, then disabling and stopping the installed service.") : intent.cursor ? "Loading the next bounded active Attempt blocker page. No integration or Queue state is changed." : "Checking active Attempts, pausing new admission only if blocker-free, then removing the owned platform integration.");
     try {
       const response = await fetch("startup-control", {
         method: "POST",
@@ -2926,22 +2941,24 @@ const BROWSER_SCRIPT = `(() => {
       result.hidden = false;
       result.dataset.tone = body.ok ? "success" : "danger";
       result.textContent = body.ok
-        ? (intent.action === "start" ? "Start verified: the platform service PID owns a ready Queue." : intent.action === "restart" ? "Restart verified: the replacement service PID owns a ready Queue; Attempt supervisors were not Cancelled." : "Integration removed: only the owned platform integration was deleted. Host configuration, Jobs, Schedules, artifacts, and history remain.")
+        ? (intent.action === "start" ? "Start verified: the platform service PID owns a ready Queue." : intent.action === "restart" ? "Restart verified: the replacement service PID owns a ready Queue; Attempt supervisors were not Cancelled." : intent.action === "stop" ? "Background operation stopped and remains installed. The manifest and durable Queue state were retained; use explicit Start later to resume this same installation." : "Integration removed: only the owned platform integration was deleted. Host configuration, Jobs, Schedules, artifacts, and history remain.")
         : body.platformOutcome === "partial"
-          ? "Removal changed or may have changed platform state, but completion is not verified. No rollback is claimed. " + body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction
+          ? (intent.action === "stop" ? "Stop changed or may have changed platform state, but persistent stopped state is not verified. " : "Removal changed or may have changed platform state, but completion is not verified. ") + "No rollback is claimed. " + body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction
           : (body.diagnostic ? body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction : "Startup action failed without verified readiness.");
       byId("startup-retry").hidden = true;
       byId("startup-blockers-next").hidden = !body.continuation;
       if (body.continuation) pendingStartupIntent = { ...intent, cursor: body.continuation.cursor };
       const blockers = byId("startup-blockers");
       blockers.replaceChildren();
-      if (body.diagnostic && body.diagnostic.code === "STARTUP_ACTIVE_ATTEMPTS") {
-        let activeAttempts = [];
-        try { activeAttempts = JSON.parse(body.diagnostic.evidence.activeAttempts); } catch {}
-        activeAttempts.forEach((blocker) => {
+      if (body.diagnostic && (body.diagnostic.code === "STARTUP_ACTIVE_ATTEMPTS" || body.diagnostic.code === "STARTUP_STOP_BLOCKED")) {
+        let blockingWork = [];
+        try { blockingWork = JSON.parse(body.diagnostic.evidence.blockers || body.diagnostic.evidence.activeAttempts); } catch {}
+        blockingWork.forEach((blocker) => {
           const item = document.createElement("li");
           item.className = "finding";
-          item.textContent = "Attempt " + blocker.attemptId + " blocks removal for Job " + blocker.jobId + ". Wait for terminal completion or Cancel that Job explicitly and confirm termination before a fresh removal attempt.";
+          item.textContent = blocker.kind === "execution_hold"
+            ? "Execution hold from Attempt " + blocker.attemptId + " blocks Stop for Job " + blocker.jobId + ". Resolve the hold explicitly; Stop never releases uncertainty."
+            : "Active Attempt " + blocker.attemptId + " blocks " + (intent.action === "stop" ? "Stop" : "removal") + " for Job " + blocker.jobId + ". Wait for terminal completion" + (intent.action === "stop" ? "; Stop never Cancels work." : " or Cancel that Job explicitly and confirm termination before a fresh removal attempt.");
           blockers.append(item);
         });
       }
@@ -2964,6 +2981,7 @@ const BROWSER_SCRIPT = `(() => {
       byId("startup-confirm").disabled = false;
       byId("startup-start-open").disabled = false;
       byId("startup-restart-open").disabled = false;
+      byId("startup-stop-open").disabled = !(systemProjection && systemProjection.startupActions && systemProjection.startupActions.stop.available);
       byId("startup-remove-open").disabled = !(systemProjection && systemProjection.startupActions && systemProjection.startupActions.remove.available);
       byId("startup-blockers-next").disabled = false;
     }
@@ -3001,6 +3019,7 @@ const BROWSER_SCRIPT = `(() => {
   } else if (currentRoute === "system") {
     byId("startup-start-open").addEventListener("click", () => openStartup("start"));
     byId("startup-restart-open").addEventListener("click", () => openStartup("restart"));
+    byId("startup-stop-open").addEventListener("click", () => openStartup("stop"));
     byId("startup-remove-open").addEventListener("click", () => openStartup("remove"));
     byId("startup-confirm").addEventListener("click", () => void submitStartup());
     byId("startup-retry").addEventListener("click", () => void submitStartup());
@@ -3470,6 +3489,11 @@ export interface LocalWebConsoleOptions {
   readonly restartStartup?: (
     env: NodeJS.ProcessEnv,
   ) => Promise<StartupStartResult>;
+  readonly stopStartup?: (
+    env: NodeJS.ProcessEnv,
+    limit: number,
+    cursor?: string,
+  ) => Promise<StartupStopResult>;
   readonly removeStartup?: (
     env: NodeJS.ProcessEnv,
     limit: number,
@@ -4337,9 +4361,10 @@ function pageDocument(
         <section id="startup-controls" class="startup-controls" aria-labelledby="startup-controls-heading" hidden>
           <p class="eyebrow">Background operation</p>
           <h2 id="startup-controls-heading">Choose one verified Startup action</h2>
-          <p>Actions appear only when the latest complete observation admits them. Start and Restart are distinct and always confirmed separately.</p>
+          <p>Actions appear only when the latest complete observation admits them. Start, Restart, and reversible Stop are distinct and always confirmed separately.</p>
           <div id="startup-start-control" class="startup-control" hidden><div><h3>Start background operation</h3><p>Install or converge the owner-private Startup manifest, ask the platform service to run, then verify that its PID owns a ready Queue.</p></div><button id="startup-start-open" class="button" type="button">Review Start</button></div>
           <div id="startup-restart-control" class="startup-control" hidden><div><h3>Restart the installed Queue daemon</h3><p>Restart only the matching adapter-owned daemon, preserve active Attempt supervisors, then verify the replacement service PID owns a ready Queue.</p></div><button id="startup-restart-open" class="button" type="button">Review Restart</button></div>
+          <div id="startup-stop-control" class="startup-control" hidden><div><h3>Stop background operation</h3><p>Keep the installed manifest and every durable Queue record while disabling and stopping the service until an explicit later Start.</p></div><button id="startup-stop-open" class="button" type="button">Review Stop</button></div>
         </section>
         <section id="startup-danger-zone" class="danger-zone" aria-labelledby="startup-danger-heading">
           <p class="eyebrow">Dangerous administration</p>
@@ -6531,7 +6556,7 @@ async function handleScheduleApplyIntent(
   }
 }
 
-type StartupAction = "start" | "restart" | "remove";
+type StartupAction = "start" | "restart" | "stop" | "remove";
 
 interface StartupActionAvailability {
   readonly available: boolean;
@@ -6549,6 +6574,7 @@ interface SystemProjection {
     readonly observationFingerprint: string;
     readonly start: StartupActionAvailability;
     readonly restart: StartupActionAvailability;
+    readonly stop: StartupActionAvailability;
     readonly remove: StartupActionAvailability;
   };
 }
@@ -6575,7 +6601,7 @@ function sanitizeStartupBrowserEvidence<T>(
       const retry =
         retryAction === undefined
           ? "refresh System and choose the lifecycle-valid Startup action"
-          : `refresh System, then retry ${retryAction === "start" ? "Start" : retryAction === "restart" ? "Restart" : "Remove integration"}`;
+          : `refresh System, then retry ${retryAction === "start" ? "Start" : retryAction === "restart" ? "Restart" : retryAction === "stop" ? "Stop" : "Remove integration"}`;
       return `Inspect the identified platform service in an owner-local terminal, resolve the reported service error, ${retry}.`;
     }
     return candidate;
@@ -6648,6 +6674,8 @@ function startupActionAvailability(
     "Install or converge the owner-private manifest, delegate to the platform service, and verify that its PID owns a ready Queue.";
   const restartExpected =
     "Restart the matching adapter-owned Queue daemon, preserve Attempt supervisors, and verify that the replacement service PID owns a ready Queue.";
+  const stopExpected =
+    "Disable and stop the matching installed service while retaining its manifest and all durable Queue state for an explicit later Start.";
   const removeExpected =
     "Remove only the owned launchd or systemd Startup integration while preserving Host configuration, Jobs, Schedules, artifacts, and history.";
   if (startup === null) {
@@ -6664,6 +6692,11 @@ function startupActionAvailability(
       restart: {
         available: false,
         expectedOutcome: restartExpected,
+        unavailableReason: reason,
+      },
+      stop: {
+        available: false,
+        expectedOutcome: stopExpected,
         unavailableReason: reason,
       },
       remove: {
@@ -6715,6 +6748,20 @@ function startupActionAvailability(
           : startup.ownership.state === "mismatch"
             ? startup.ownership.nextAction
             : "Restart is available only for a matching installed adapter-owned daemon.",
+    },
+    stop: {
+      available: restartAvailable,
+      expectedOutcome: stopExpected,
+      unavailableReason: restartAvailable
+        ? null
+        : startup.queue.state === "unavailable"
+          ? "Stop requires a responding Queue so every active Attempt and Execution hold can be checked without implicit Cancellation."
+          : startup.ownership.state === "foreground" ||
+              startup.ownership.state === "mismatch"
+            ? startup.ownership.nextAction
+            : startup.installation.state === "manifest_drift"
+              ? startup.installation.nextAction
+              : "Stop is available only for a matching installed, running, adapter-owned Queue daemon.",
     },
     remove: {
       available: removeAvailable,
@@ -6785,10 +6832,11 @@ interface StartupControlOutcome {
   readonly interactionId: string;
   readonly action: StartupAction;
   readonly observationFingerprint: string;
-  readonly result?: StartupStartResult | StartupRemoveResult;
+  readonly result?:
+    StartupStartResult | StartupStopResult | StartupRemoveResult;
   readonly diagnostic?: QueueDiagnostic;
   readonly continuation?: { readonly cursor: string; readonly limit: number };
-  readonly platformOutcome?: "unchanged" | "removed" | "partial";
+  readonly platformOutcome?: "unchanged" | "stopped" | "removed" | "partial";
   readonly projection: SystemProjection;
 }
 
@@ -6908,7 +6956,7 @@ async function readStartupControlIntent(
         message: "Startup intent exceeds the browser request limit.",
         evidence: { maximumBytes: MAX_STARTUP_INTENT_BYTES },
         nextAction:
-          "Submit one bounded confirmed Start, Restart, or Remove integration intent.",
+          "Submit one bounded confirmed Start, Restart, Stop, or Remove integration intent.",
       });
     }
     chunks.push(bytes);
@@ -6924,7 +6972,7 @@ async function readStartupControlIntent(
       message: "Startup intent is not valid JSON.",
       evidence: { path: "/" },
       nextAction:
-        "Submit one confirmed Start, Restart, or Remove integration intent.",
+        "Submit one confirmed Start, Restart, Stop, or Remove integration intent.",
     });
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -6933,7 +6981,7 @@ async function readStartupControlIntent(
       message: "Startup intent must be one structured object.",
       evidence: { path: "/" },
       nextAction:
-        "Submit one confirmed Start, Restart, or Remove integration intent.",
+        "Submit one confirmed Start, Restart, Stop, or Remove integration intent.",
     });
   }
   const record = value as Readonly<Record<string, unknown>>;
@@ -6954,7 +7002,7 @@ async function readStartupControlIntent(
     typeof record.observationFingerprint !== "string" ||
     !/^[0-9a-f]{64}$/u.test(record.observationFingerprint) ||
     (record.cursor !== undefined &&
-      (record.action !== "remove" ||
+      ((record.action !== "remove" && record.action !== "stop") ||
         typeof record.cursor !== "string" ||
         record.cursor.length === 0 ||
         Buffer.byteLength(record.cursor, "utf8") > 16 * 1024))
@@ -6989,6 +7037,11 @@ async function handleStartupControlIntent(
   ) => Promise<StartupStatusResult>,
   startStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
   restartStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
+  stopStartup: (
+    env: NodeJS.ProcessEnv,
+    limit: number,
+    cursor?: string,
+  ) => Promise<StartupStopResult>,
   removeStartup: (
     env: NodeJS.ProcessEnv,
     limit: number,
@@ -7028,11 +7081,9 @@ async function handleStartupControlIntent(
       response,
       new QueueDiagnosticError({
         code: "WEB_STARTUP_INTENT_CONFLICT",
-        message:
-          "Startup removal continuation does not match this interaction's next bounded blocker page.",
+        message: `Startup ${intent.action === "stop" ? "Stop" : "Remove integration"} continuation does not match this interaction's next bounded blocker page.`,
         evidence: { interactionId: intent.interactionId },
-        nextAction:
-          "Use only the next blocker action returned for this unchanged Remove integration interaction.",
+        nextAction: `Use only the next blocker action returned for this unchanged ${intent.action === "stop" ? "Stop" : "Remove integration"} interaction.`,
       }),
     );
     return;
@@ -7068,7 +7119,7 @@ async function handleStartupControlIntent(
         action: intent.action,
         observationFingerprint: intent.observationFingerprint,
         diagnostic,
-        ...(intent.action === "remove"
+        ...(intent.action === "remove" || intent.action === "stop"
           ? { platformOutcome: "unchanged" as const }
           : {}),
         projection: before,
@@ -7081,7 +7132,9 @@ async function handleStartupControlIntent(
           ? "Start"
           : intent.action === "restart"
             ? "Restart"
-            : "Remove integration";
+            : intent.action === "stop"
+              ? "Stop"
+              : "Remove integration";
       const diagnostic: QueueDiagnostic = {
         code: "WEB_STARTUP_ACTION_UNAVAILABLE",
         message: `${actionName} is not valid for the observed Startup lifecycle and ownership state.`,
@@ -7101,7 +7154,7 @@ async function handleStartupControlIntent(
         action: intent.action,
         observationFingerprint: intent.observationFingerprint,
         diagnostic,
-        ...(intent.action === "remove"
+        ...(intent.action === "remove" || intent.action === "stop"
           ? { platformOutcome: "unchanged" as const }
           : {}),
         projection: before,
@@ -7113,11 +7166,17 @@ async function handleStartupControlIntent(
           ? await startStartup(env)
           : intent.action === "restart"
             ? await restartStartup(env)
-            : await removeStartup(
-                env,
-                STARTUP_REMOVAL_DIAGNOSTIC_LIMIT,
-                intent.cursor,
-              );
+            : intent.action === "stop"
+              ? await stopStartup(
+                  env,
+                  STARTUP_REMOVAL_DIAGNOSTIC_LIMIT,
+                  intent.cursor,
+                )
+              : await removeStartup(
+                  env,
+                  STARTUP_REMOVAL_DIAGNOSTIC_LIMIT,
+                  intent.cursor,
+                );
       const projection = await systemProjection(
         env,
         readQueueStatus,
@@ -7132,7 +7191,9 @@ async function handleStartupControlIntent(
         result,
         ...(intent.action === "remove"
           ? { platformOutcome: "removed" as const }
-          : {}),
+          : intent.action === "stop"
+            ? { platformOutcome: "stopped" as const }
+            : {}),
         projection,
       };
     } catch (error) {
@@ -7141,16 +7202,23 @@ async function handleStartupControlIntent(
         intent.action,
       );
       const nextCursor =
-        diagnostic.code === "STARTUP_ACTIVE_ATTEMPTS" &&
+        (diagnostic.code === "STARTUP_ACTIVE_ATTEMPTS" ||
+          diagnostic.code === "STARTUP_STOP_BLOCKED") &&
         typeof diagnostic.evidence.nextCursor === "string"
           ? diagnostic.evidence.nextCursor
           : undefined;
       const partial =
-        intent.action === "remove" &&
-        (diagnostic.code === "STARTUP_MANIFEST_REMOVE_FAILED" ||
-          diagnostic.code === "STARTUP_SERVICE_INSPECTION_FAILED" ||
-          diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
-          diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED");
+        intent.action === "remove"
+          ? diagnostic.code === "STARTUP_MANIFEST_REMOVE_FAILED" ||
+            diagnostic.code === "STARTUP_SERVICE_INSPECTION_FAILED" ||
+            diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
+            diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED"
+          : intent.action === "stop" &&
+            (diagnostic.code === "STARTUP_STOP_VERIFICATION_FAILED" ||
+              diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
+              diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED" ||
+              (diagnostic.code === "STARTUP_STOP_ADMISSION_RESUME_FAILED" &&
+                diagnostic.evidence.platformControlAttempted === true));
       const projection = await systemProjection(
         env,
         readQueueStatus,
@@ -7171,7 +7239,7 @@ async function handleStartupControlIntent(
                 limit: STARTUP_REMOVAL_DIAGNOSTIC_LIMIT,
               },
             }),
-        ...(intent.action === "remove"
+        ...(intent.action === "remove" || intent.action === "stop"
           ? {
               platformOutcome: partial
                 ? ("partial" as const)
@@ -7235,6 +7303,11 @@ function createRequestHandler(
   ) => Promise<StartupStatusResult>,
   startStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
   restartStartup: (env: NodeJS.ProcessEnv) => Promise<StartupStartResult>,
+  stopStartup: (
+    env: NodeJS.ProcessEnv,
+    limit: number,
+    cursor?: string,
+  ) => Promise<StartupStopResult>,
   removeStartup: (
     env: NodeJS.ProcessEnv,
     limit: number,
@@ -7342,6 +7415,7 @@ function createRequestHandler(
         readStartupStatus,
         startStartup,
         restartStartup,
+        stopStartup,
         removeStartup,
       );
       return;
@@ -8003,6 +8077,9 @@ export async function runLocalWebConsole(
           })),
       options.startStartup ?? ((env) => startInstalledQueue({ env })),
       options.restartStartup ?? ((env) => restartInstalledQueue({ env })),
+      options.stopStartup ??
+        ((env, limit, cursor) =>
+          stopInstalledQueue({ env, limit, ...(cursor ? { cursor } : {}) })),
       options.removeStartup ??
         ((env, limit, cursor) =>
           removeInstalledQueue({ env, limit, ...(cursor ? { cursor } : {}) })),

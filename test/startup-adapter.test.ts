@@ -41,11 +41,13 @@ import {
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
+  stopInstalledQueue,
   SYSTEMD_UNIT_NAME,
   type LaunchdStartupService,
   type PlatformServiceState,
   type StartupRemoveResult,
   type StartupStartResult,
+  type StartupStopResult,
   type StartupStatusResult,
   type SystemdStartupService,
 } from "../src/startup.js";
@@ -206,7 +208,7 @@ class ControlledSystemdService implements SystemdStartupService {
   readonly target = SYSTEMD_UNIT_NAME;
   readonly calls: string[] = [];
   current: PlatformServiceState;
-  failOperation?: "reload" | "enableStart" | "restart";
+  failOperation?: "reload" | "enableStart" | "restart" | "disableStop";
 
   constructor(
     state: PlatformServiceState = { loaded: false, state: "not_loaded" },
@@ -256,6 +258,9 @@ class ControlledSystemdService implements SystemdStartupService {
 
   async disableStop(): Promise<void> {
     this.calls.push("disableStop");
+    if (this.failOperation === "disableStop") {
+      throw new Error("controlled disable --now failure");
+    }
     this.current = {
       loaded: true,
       enabled: false,
@@ -2210,6 +2215,555 @@ test("startup restart rejects duplicate foreground ownership with stop-and-rerun
   assert.deepEqual(service.calls, ["inspect"]);
 });
 
+test("Startup stop retains launchd and systemd integration and durable state until explicit Start", async () => {
+  for (const platform of ["darwin", "linux"] as const) {
+    const install = await installation();
+    const service =
+      platform === "darwin"
+        ? new ControlledLaunchdService()
+        : new ControlledSystemdService();
+    const ready = platform === "darwin" ? READY_STATUS : SYSTEMD_READY_STATUS;
+    const command = {
+      executable: "/absolute/node",
+      arguments: ["/omqueue.js", "daemon", "run", "--json"],
+    } as const;
+    const installationUser = {
+      uid: platform === "darwin" ? 501 : 1000,
+      username: "operator",
+    };
+    await startInstalledQueue({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser,
+      status: sequencedStatus([unavailable(), ready]),
+    });
+    const manifestPath =
+      platform === "darwin"
+        ? install.manifestPath
+        : systemdManifestPath(install);
+    const durableFiles = [
+      join(install.root, "config", "omqueue", "config.json"),
+      join(install.root, "state", "omqueue", "queue.sqlite3"),
+      join(install.root, "state", "omqueue", "artifacts", "output"),
+      join(install.root, "state", "omqueue", "history"),
+    ];
+    for (const path of durableFiles) {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, `retained:${path}`, { mode: 0o600 });
+    }
+    service.calls.length = 0;
+
+    const stopped = await stopInstalledQueue({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser,
+      status: async () => ready,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+    });
+    assert.equal(stopped.manifestRetained, true);
+    assert.equal(stopped.service.state, "stopped");
+    assert.match(stopped.nextAction, /startup start/u);
+    assert.ok((await readFile(manifestPath)).length > 0);
+    assert.deepEqual(
+      service.calls,
+      platform === "darwin"
+        ? ["inspect", "inspect", "bootout", "inspect"]
+        : ["inspect", "inspect", "disableStop", "inspect"],
+    );
+    for (const path of durableFiles) {
+      assert.equal(await readFile(path, "utf8"), `retained:${path}`);
+    }
+    const observed = await observeStartupStatus({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser,
+      status: async () => {
+        throw unavailable();
+      },
+    });
+    assert.equal(observed.installation.state, "installed");
+    assert.equal(observed.platformService.state, "stopped");
+
+    await startInstalledQueue({
+      env: install.env,
+      platform,
+      service,
+      command,
+      installationUser,
+      status: sequencedStatus([unavailable(), ready]),
+    });
+    assert.ok((await readFile(manifestPath)).length > 0);
+    for (const path of durableFiles) {
+      assert.equal(await readFile(path, "utf8"), `retained:${path}`);
+    }
+  }
+});
+
+test("Startup stop reports active Attempt and Execution-hold pages without pausing or Cancelling work", async () => {
+  const install = await installation();
+  const service = new ControlledSystemdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  await startInstalledQueue({
+    env: install.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser: { uid: 1000, username: "operator" },
+    status: sequencedStatus([unavailable(), SYSTEMD_READY_STATUS]),
+  });
+  service.calls.length = 0;
+  await assert.rejects(
+    stopInstalledQueue({
+      env: install.env,
+      platform: "linux",
+      service,
+      command,
+      installationUser: { uid: 1000, username: "operator" },
+      status: async () => SYSTEMD_READY_STATUS,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 1,
+        executionHoldCount: 1,
+        blockerCount: 2,
+        limit,
+        activeAttempts: [{ attemptId: "attempt-active", jobId: "job-active" }],
+        executionHolds: [{ attemptId: "attempt-hold", jobId: "job-hold" }],
+        blockers: [
+          {
+            kind: "active_attempt",
+            attemptId: "attempt-active",
+            jobId: "job-active",
+          },
+          {
+            kind: "execution_hold",
+            attemptId: "attempt-hold",
+            jobId: "job-hold",
+          },
+        ],
+        admissionPaused: false,
+        hasMore: true,
+        nextCursor: "next-blockers",
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_BLOCKED");
+      assert.equal(error.diagnostic.evidence.activeAttemptCount, 1);
+      assert.equal(error.diagnostic.evidence.executionHoldCount, 1);
+      assert.match(
+        String(error.diagnostic.evidence.blockers),
+        /attempt-active/u,
+      );
+      assert.match(String(error.diagnostic.evidence.blockers), /attempt-hold/u);
+      assert.match(error.diagnostic.nextAction, /--cursor next-blockers/u);
+      assert.match(error.diagnostic.nextAction, /no platform integration/u);
+      return true;
+    },
+  );
+  assert.deepEqual(service.calls, ["inspect"]);
+  assert.equal(service.current.state, "running");
+});
+
+test("Startup stop rejects drift, unavailable or foreground ownership and resumes admission on pre-stop races", async () => {
+  const install = await installation();
+  const service = new ControlledSystemdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser: { uid: 1000, username: "operator" },
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), SYSTEMD_READY_STATUS]),
+  });
+  const path = systemdManifestPath(install);
+  await writeFile(path, "drift", { mode: 0o600 });
+  await assert.rejects(stopInstalledQueue(options), (error: unknown) => {
+    assert.ok(error instanceof QueueDiagnosticError);
+    assert.equal(error.diagnostic.code, "STARTUP_MANIFEST_DRIFT");
+    return true;
+  });
+  await startInstalledQueue({
+    ...options,
+    status: async () => SYSTEMD_READY_STATUS,
+  });
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      status: async () => {
+        throw unavailable();
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_QUEUE_UNAVAILABLE");
+      return true;
+    },
+  );
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      status: async () => ({
+        ...SYSTEMD_READY_STATUS,
+        daemon: { ...SYSTEMD_READY_STATUS.daemon, pid: 9008 },
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_FOREGROUND_DAEMON_RUNNING");
+      assert.match(error.diagnostic.nextAction, /never signals a foreground/u);
+      return true;
+    },
+  );
+
+  let resumed = false;
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      status: async () => SYSTEMD_READY_STATUS,
+      blockers: async (_env, _ownerId, _pid, limit) => {
+        service.current = {
+          loaded: true,
+          enabled: true,
+          state: "running",
+          pid: 9999,
+        };
+        return {
+          activeAttemptCount: 0,
+          executionHoldCount: 0,
+          blockerCount: 0,
+          limit,
+          activeAttempts: [],
+          executionHolds: [],
+          blockers: [],
+          admissionPaused: true,
+          hasMore: false,
+        };
+      },
+      cancelPreparation: async () => {
+        resumed = true;
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_DAEMON_CHANGED");
+      return true;
+    },
+  );
+  assert.equal(resumed, true);
+
+  service.current = {
+    loaded: true,
+    enabled: true,
+    state: "running",
+    pid: SYSTEMD_READY_STATUS.daemon.pid,
+  };
+  service.failOperation = "disableStop";
+  resumed = false;
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      status: async () => SYSTEMD_READY_STATUS,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+      cancelPreparation: async () => {
+        resumed = true;
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_SERVICE_CONTROL_FAILED");
+      assert.match(error.diagnostic.nextAction, /startup stop/u);
+      return true;
+    },
+  );
+  assert.equal(resumed, true);
+  assert.equal(service.current.state, "running");
+});
+
+test("Startup stop rechecks manifest drift after admission pause and reports failed resumption", async () => {
+  const install = await installation();
+  const service = new ControlledSystemdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser: { uid: 1000, username: "operator" },
+    status: async () => SYSTEMD_READY_STATUS,
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), SYSTEMD_READY_STATUS]),
+  });
+  service.calls.length = 0;
+  let resumed = false;
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => {
+        await writeFile(systemdManifestPath(install), "late drift", {
+          mode: 0o600,
+        });
+        return {
+          activeAttemptCount: 0,
+          executionHoldCount: 0,
+          blockerCount: 0,
+          limit,
+          activeAttempts: [],
+          executionHolds: [],
+          blockers: [],
+          admissionPaused: true,
+          hasMore: false,
+        };
+      },
+      cancelPreparation: async () => {
+        resumed = true;
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_MANIFEST_DRIFT");
+      return true;
+    },
+  );
+  assert.equal(resumed, true);
+  assert.deepEqual(service.calls, ["inspect", "inspect"]);
+
+  await startInstalledQueue(options);
+  service.calls.length = 0;
+  service.failOperation = "disableStop";
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+      cancelPreparation: async () => {
+        throw unavailable();
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(
+        error.diagnostic.code,
+        "STARTUP_STOP_ADMISSION_RESUME_FAILED",
+      );
+      assert.equal(
+        error.diagnostic.evidence.stopErrorCode,
+        "STARTUP_SERVICE_CONTROL_FAILED",
+      );
+      assert.equal(
+        error.diagnostic.evidence.resumeErrorCode,
+        "QUEUE_DAEMON_UNAVAILABLE",
+      );
+      assert.match(error.diagnostic.nextAction, /verify admission/u);
+      return true;
+    },
+  );
+});
+
+test("Startup stop reports post-control verification as partial with exact retained-installation recovery", async () => {
+  const install = await installation();
+  const service = new ControlledLaunchdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "darwin",
+    service,
+    command,
+    installationUser: { uid: 501, username: "operator" },
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), READY_STATUS]),
+  });
+  let inspections = 0;
+  service.inspect = async () => {
+    inspections += 1;
+    if (inspections === 3) throw new Error("controlled post-stop inspection");
+    return service.current;
+  };
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      status: async () => READY_STATUS,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+      assert.match(error.diagnostic.nextAction, /startup start/u);
+      assert.match(error.diagnostic.nextAction, /startup stop/u);
+      return true;
+    },
+  );
+  assert.ok((await readFile(install.manifestPath)).length > 0);
+  assert.equal(service.current.state, "not_loaded");
+});
+
+test("Startup stop rejects a launchd service that remains loaded without a PID", async () => {
+  const install = await installation();
+  const service = new ControlledLaunchdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "darwin",
+    service,
+    command,
+    installationUser: { uid: 501, username: "operator" },
+    status: async () => READY_STATUS,
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), READY_STATUS]),
+  });
+  service.bootout = async () => {
+    service.calls.push("bootout");
+    service.current = { loaded: true, state: "stopped" };
+  };
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+      assert.equal(error.diagnostic.evidence.serviceLoaded, true);
+      return true;
+    },
+  );
+});
+
+test("Startup stop treats a missing post-control manifest as partial verification", async () => {
+  const install = await installation();
+  const service = new ControlledLaunchdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "darwin",
+    service,
+    command,
+    installationUser: { uid: 501, username: "operator" },
+    status: async () => READY_STATUS,
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), READY_STATUS]),
+  });
+  const originalInspect = service.inspect.bind(service);
+  let inspections = 0;
+  service.inspect = async () => {
+    inspections += 1;
+    const state = await originalInspect();
+    if (inspections === 3) {
+      await rm(install.manifestPath, { force: true });
+    }
+    return state;
+  };
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+      assert.equal(
+        error.diagnostic.evidence.manifestErrorCode,
+        "STARTUP_ADAPTER_NOT_INSTALLED",
+      );
+      assert.match(error.diagnostic.nextAction, /startup start/u);
+      return true;
+    },
+  );
+});
+
 test("startup remove rejects foreground ownership before pausing Attempt admission", async () => {
   const install = await installation();
   const service = new ControlledLaunchdService();
@@ -2594,6 +3148,22 @@ test("real CLI startup restart and remove human and JSON modes carry equivalent 
       processStartEvidence: "darwin:restarted-daemon",
     },
   };
+  const stopResult: StartupStopResult = {
+    platform: "launchd",
+    label: LAUNCHD_LABEL,
+    target: `gui/501/${LAUNCHD_LABEL}`,
+    manifestPath: install.manifestPath,
+    manifestRetained: true,
+    service: { state: "stopped", previousPid: 4101 },
+    queue: {
+      state: "stopped",
+      ownerId: "restarted-owner",
+      pid: 4101,
+      startedAt: "2026-08-03T00:00:00.000Z",
+      processStartEvidence: "darwin:restarted-daemon",
+    },
+    nextAction: "Run 'omqueue startup start' later.",
+  };
   const removeResult: StartupRemoveResult = {
     platform: "launchd",
     label: LAUNCHD_LABEL,
@@ -2610,7 +3180,7 @@ test("real CLI startup restart and remove human and JSON modes carry equivalent 
     },
   };
   const run = async (
-    operation: "restart" | "remove",
+    operation: "restart" | "stop" | "remove",
     json: boolean,
   ): Promise<{ code: number; stdout: string; stderr: string }> => {
     let stdout = "";
@@ -2629,6 +3199,7 @@ test("real CLI startup restart and remove human and JSON modes carry equivalent 
         throw new Error("not used");
       },
       startupRestart: async () => restartResult,
+      startupStop: async () => stopResult,
       startupRemove: async () => removeResult,
     };
     const code = await runCli(
@@ -2638,14 +3209,19 @@ test("real CLI startup restart and remove human and JSON modes carry equivalent 
     return { code, stdout, stderr };
   };
 
-  for (const operation of ["restart", "remove"] as const) {
+  for (const operation of ["restart", "stop", "remove"] as const) {
     const human = await run(operation, false);
     const json = await run(operation, true);
     assert.equal(human.code, 0);
     assert.equal(json.code, 0);
     assert.equal(human.stderr, "");
     assert.equal(json.stderr, "");
-    const expected = operation === "restart" ? restartResult : removeResult;
+    const expected =
+      operation === "restart"
+        ? restartResult
+        : operation === "stop"
+          ? stopResult
+          : removeResult;
     for (const evidence of [
       expected.label,
       expected.manifestPath,

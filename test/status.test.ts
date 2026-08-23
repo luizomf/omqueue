@@ -36,6 +36,7 @@ import {
   requestQueueTrigger,
   requestStartupRemovalCancel,
   requestStartupRemovalPreflight,
+  requestStartupStopPreflight,
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 
@@ -400,6 +401,22 @@ test("startup removal blocker inspection returns every active Attempt and Job th
     installation.env,
     jobs.cancel_requested as string,
   );
+  const stopBlockers = await requestStartupStopPreflight(
+    installation.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+    10,
+  );
+  assert.equal(stopBlockers.activeAttemptCount, 2);
+  assert.equal(stopBlockers.executionHoldCount, 1);
+  assert.equal(stopBlockers.blockerCount, 3);
+  assert.deepEqual(stopBlockers.blockers?.map(({ kind }) => kind).sort(), [
+    "active_attempt",
+    "active_attempt",
+    "execution_hold",
+  ]);
+  assert.equal(stopBlockers.admissionPaused, false);
+
   assert.deepEqual(
     [...firstBlockers.activeAttempts, ...secondBlockers.activeAttempts].sort(
       (left, right) => left.attemptId.localeCompare(right.attemptId),

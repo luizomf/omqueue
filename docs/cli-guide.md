@@ -53,6 +53,7 @@ adapter instead:
 ```sh
 omqueue startup status
 omqueue startup start
+omqueue startup stop
 ```
 
 `startup status` remains useful before the Queue responds. It independently
@@ -63,8 +64,12 @@ never presented as healthy.
 
 Configuration changes are not live-reloaded. Restart an installed daemon with
 `omqueue startup restart`; stop and rerun `omqueue daemon run` for foreground
-operation. See [user startup adapters](startup-adapter.md) for installation and
-safe removal details.
+operation. Use `omqueue startup stop` only for a matching installed adapter-owned
+daemon when background operation should remain stopped until explicit later
+`startup start`. Stop retains integration and all durable Queue state, refuses
+active Attempts and unresolved Execution holds, and never Cancels work. See
+[user startup adapters](startup-adapter.md) for installation, reversible Stop,
+and safe removal details.
 
 ## Open the local operator console
 
@@ -261,13 +266,22 @@ platform service PID must own a ready Queue. Restart also explains that the
 attached console and independent active Attempt supervisors remain available.
 No success is shown while recovery or PID verification is incomplete.
 
+**Stop background operation** appears only for the same matching installed,
+running, adapter-owned Queue that admits Restart. Its confirmation asks the plain
+operator question first: keep this integration and durable Queue state but stop
+background operation until explicit Start? It explains before effects that every
+active Attempt and unresolved Execution hold blocks Stop, no Job is Cancelled,
+foreground operation is never signalled, and Host configuration, database, Jobs,
+Schedules, artifacts, and history remain. Exact identities, blockers,
+diagnostics, and partial recovery stay available under progressive evidence.
+
 One browser interaction remains bound to its action and observed ownership across
 an ambiguous HTTP response. Use **Retry unchanged Startup interaction** after
 transport loss; the console returns its retained settled result and never invokes
 a second platform action. Changed ownership or intent requires a fresh System
 observation and confirmation. Exact Startup diagnostics and foreground-daemon
-terminal guidance remain under progressive evidence. System has no Stop, repair, raw platform-command, or Host-configuration editing
-control. Start and Restart change no durable Queue state. **Remove Startup
+terminal guidance remain under progressive evidence. System has no repair, raw platform-command, or Host-configuration editing
+control. Start, Restart, and Stop change no durable Queue state. **Remove Startup
 integration** is a separate control in **Dangerous administration**, never a Stop
 control.
 
@@ -298,8 +312,8 @@ reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime
 files, logs, or process state. The web listener is separate from the Queue daemon
 and exposes only the selected identity-bound task intents described above, not a
 raw Queue or platform-manager proxy. Its Startup route accepts only the closed
-Start, Restart, or Remove integration interaction shape described above, with a
-Queue-issued cursor only for bounded removal-blocker continuation.
+Start, Restart, Stop, or Remove integration interaction shape described above, with a
+Queue-issued cursor only for bounded Stop or removal-blocker continuation.
 Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,
