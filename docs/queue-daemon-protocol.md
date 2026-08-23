@@ -128,7 +128,9 @@ control. Neither intent accepts Host-configuration content, durable Queue-state
 operations, a protocol operation name, or a platform-manager command.
 
 The closed JSON mutation carries exactly `action`, one browser `interactionId`,
-and the complete Startup-observation SHA-256 fingerprint. It uses the same
+and the complete Startup-observation SHA-256 fingerprint. Remove blocker
+continuation additively carries only the Queue-issued opaque `cursor` under that
+same interaction and observation; its diagnostic limit is fixed at 25. It uses the same
 session, Host, Origin, same-site, method, media-type, and body limits as other
 console mutations. The gateway reobserves manifest, service, Queue owner, and
 PID evidence before delegating to the existing Startup adapter. Changed evidence
@@ -142,8 +144,14 @@ Success is returned only after the adapter verifies that the resulting service
 PID owns a ready Queue. The console listener remains attached while the Queue
 restarts, shows bounded progress without optimistic readiness, then refreshes
 System from new production observations. Start and Restart edit neither Host
-configuration nor durable Queue state; Stop and Remove remain unavailable in
-this delivery.
+configuration nor durable Queue state. Remove integration is a separate
+Dangerous administration action available only for a matching installed,
+adapter-owned Queue with a responding Queue preflight. It uses existing bounded
+active-Attempt pages and admission pause, never Cancels work, distinguishes
+unchanged, partial, and removed platform outcomes, and retains the first settled
+result against transport replay. Confirmation names the exact integration and
+states that Host configuration, Jobs, Schedules, artifacts, and history remain.
+Stop remains unavailable.
 
 Recent Dashboard rows come from one `job list` page capped at six and never
 inspect each row. The Jobs destination requests pages of 25 by default and caps
@@ -474,8 +482,8 @@ reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It exposes only
 the selected identity-bound Schedule lifecycle route, the editor's explicit
 post-apply enable sequence, Quick Run, and the closed observation-fenced System
-Start/Restart intent described above; it has no standalone Output, Stop, Remove,
-Host-configuration, raw protocol, or platform-command route. The selected-Job Cancellation,
+Start/Restart/Remove-integration intent described above; it has no standalone
+Output, Stop, Host-configuration, raw protocol, or platform-command route. The selected-Job Cancellation,
 recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
