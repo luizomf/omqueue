@@ -4109,16 +4109,16 @@ function startupRemovalCursorOffset(
   ) {
     throw new QueueDiagnosticError({
       code: "PROTOCOL_CURSOR_MISMATCH",
-      message: "Startup removal cursor does not match this blocker query.",
-      evidence: { operation: "startup removal preflight" },
+      message: `Startup ${request.operation === "startup stop preflight" ? "stop" : "removal"} cursor does not match this blocker query.`,
+      evidence: { operation: request.operation },
       nextAction: `Retry '${command}' without a cursor to inspect the current blocker set.`,
     });
   }
   if (cursor.fingerprint !== fingerprint) {
     throw new QueueDiagnosticError({
       code: "PROTOCOL_CURSOR_STALE",
-      message: "Active Attempts changed during startup removal inspection.",
-      evidence: { operation: "startup removal preflight" },
+      message: `Startup ${request.operation === "startup stop preflight" ? "stop blockers" : "removal active Attempts"} changed during inspection.`,
+      evidence: { operation: request.operation },
       nextAction: `Retry '${command}' without a cursor to inspect one consistent current blocker set.`,
     });
   }

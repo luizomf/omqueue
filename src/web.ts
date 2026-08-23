@@ -6956,7 +6956,7 @@ async function readStartupControlIntent(
         message: "Startup intent exceeds the browser request limit.",
         evidence: { maximumBytes: MAX_STARTUP_INTENT_BYTES },
         nextAction:
-          "Submit one bounded confirmed Start, Restart, or Remove integration intent.",
+          "Submit one bounded confirmed Start, Restart, Stop, or Remove integration intent.",
       });
     }
     chunks.push(bytes);
@@ -6972,7 +6972,7 @@ async function readStartupControlIntent(
       message: "Startup intent is not valid JSON.",
       evidence: { path: "/" },
       nextAction:
-        "Submit one confirmed Start, Restart, or Remove integration intent.",
+        "Submit one confirmed Start, Restart, Stop, or Remove integration intent.",
     });
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -6981,7 +6981,7 @@ async function readStartupControlIntent(
       message: "Startup intent must be one structured object.",
       evidence: { path: "/" },
       nextAction:
-        "Submit one confirmed Start, Restart, or Remove integration intent.",
+        "Submit one confirmed Start, Restart, Stop, or Remove integration intent.",
     });
   }
   const record = value as Readonly<Record<string, unknown>>;
@@ -7081,11 +7081,9 @@ async function handleStartupControlIntent(
       response,
       new QueueDiagnosticError({
         code: "WEB_STARTUP_INTENT_CONFLICT",
-        message:
-          "Startup removal continuation does not match this interaction's next bounded blocker page.",
+        message: `Startup ${intent.action === "stop" ? "Stop" : "Remove integration"} continuation does not match this interaction's next bounded blocker page.`,
         evidence: { interactionId: intent.interactionId },
-        nextAction:
-          "Use only the next blocker action returned for this unchanged Remove integration interaction.",
+        nextAction: `Use only the next blocker action returned for this unchanged ${intent.action === "stop" ? "Stop" : "Remove integration"} interaction.`,
       }),
     );
     return;

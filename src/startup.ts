@@ -2422,7 +2422,41 @@ export async function stopInstalledQueue(
       status.daemon.pid,
     );
   };
-  let ownershipFence: PlatformServiceState;
+  const failBeforePlatformControl = async (
+    error: unknown,
+    observedService: PlatformServiceState,
+  ): Promise<never> => {
+    try {
+      await resumeAdmission();
+    } catch (resumeError) {
+      throw new QueueDiagnosticError(
+        {
+          code: "STARTUP_STOP_ADMISSION_RESUME_FAILED",
+          message:
+            "Startup stop failed before a verified service stop and Queue admission could not be resumed.",
+          evidence: {
+            ...serviceDiagnosticEvidence(
+              context.service,
+              context.manifestPath,
+              observedService,
+            ),
+            stopErrorCode: isQueueDiagnosticError(error)
+              ? error.diagnostic.code
+              : "UNKNOWN",
+            resumeErrorCode: isQueueDiagnosticError(resumeError)
+              ? resumeError.diagnostic.code
+              : "UNKNOWN",
+          },
+          nextAction:
+            "Restore the matching Queue response, verify admission and ownership, then retry 'omqueue startup stop' only if background operation should remain stopped.",
+        },
+        { cause: resumeError },
+      );
+    }
+    throw error;
+  };
+
+  let ownershipFence = serviceState;
   try {
     ownershipFence = await inspectService(
       context.service,
@@ -2451,9 +2485,48 @@ export async function stopInstalledQueue(
           "Inspect the refreshed Startup owner and retry 'omqueue startup stop' only after the installed service and Queue owner match again.",
       });
     }
+    let queueFence: StartupQueueStatus;
+    try {
+      queueFence = await (options.status ?? requestQueueStatus)(options.env);
+    } catch (error) {
+      if (!statusUnavailable(error)) throw error;
+      throw new QueueDiagnosticError({
+        code: "STARTUP_STOP_QUEUE_UNAVAILABLE",
+        message:
+          "The Queue daemon became unavailable during Startup stop preparation.",
+        evidence: serviceDiagnosticEvidence(
+          context.service,
+          context.manifestPath,
+          ownershipFence,
+        ),
+        nextAction:
+          "Restore the matching installed Queue response, verify ownership, then retry 'omqueue startup stop'.",
+      });
+    }
+    if (
+      queueFence.daemon.ownerId !== status.daemon.ownerId ||
+      queueFence.daemon.pid !== status.daemon.pid ||
+      queueFence.daemon.startedAt !== status.daemon.startedAt ||
+      queueFence.daemon.processStartEvidence !==
+        status.daemon.processStartEvidence
+    ) {
+      throw new QueueDiagnosticError({
+        code: "STARTUP_DAEMON_CHANGED",
+        message:
+          "Queue daemon ownership changed during Startup stop preparation.",
+        evidence: {
+          expectedOwnerId: status.daemon.ownerId,
+          expectedPid: status.daemon.pid,
+          observedOwnerId: queueFence.daemon.ownerId,
+          observedPid: queueFence.daemon.pid,
+        },
+        nextAction:
+          "Inspect the refreshed Startup owner and retry 'omqueue startup stop' only after the installed service and Queue owner match again.",
+      });
+    }
+    await requireMatchingManifest(context, expectedManifest, "stop");
   } catch (error) {
-    await resumeAdmission().catch(() => undefined);
-    throw error;
+    await failBeforePlatformControl(error, ownershipFence);
   }
 
   try {
@@ -2475,34 +2548,7 @@ export async function stopInstalledQueue(
       );
     }
   } catch (error) {
-    try {
-      await resumeAdmission();
-    } catch (resumeError) {
-      throw new QueueDiagnosticError(
-        {
-          code: "STARTUP_STOP_ADMISSION_RESUME_FAILED",
-          message:
-            "Startup stop failed before a verified service stop and Queue admission could not be resumed.",
-          evidence: {
-            ...serviceDiagnosticEvidence(
-              context.service,
-              context.manifestPath,
-              ownershipFence,
-            ),
-            stopErrorCode: isQueueDiagnosticError(error)
-              ? error.diagnostic.code
-              : "UNKNOWN",
-            resumeErrorCode: isQueueDiagnosticError(resumeError)
-              ? resumeError.diagnostic.code
-              : "UNKNOWN",
-          },
-          nextAction:
-            "Restore the matching Queue response, run 'omqueue startup start' to verify admission and ownership, then retry 'omqueue startup stop' if background operation should remain stopped.",
-        },
-        { cause: resumeError },
-      );
-    }
-    throw error;
+    await failBeforePlatformControl(error, ownershipFence);
   }
 
   let stopped: PlatformServiceState;

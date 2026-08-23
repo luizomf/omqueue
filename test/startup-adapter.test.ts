@@ -2514,6 +2514,100 @@ test("Startup stop rejects drift, unavailable or foreground ownership and resume
   assert.equal(service.current.state, "running");
 });
 
+test("Startup stop rechecks manifest drift after admission pause and reports failed resumption", async () => {
+  const install = await installation();
+  const service = new ControlledSystemdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser: { uid: 1000, username: "operator" },
+    status: async () => SYSTEMD_READY_STATUS,
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), SYSTEMD_READY_STATUS]),
+  });
+  service.calls.length = 0;
+  let resumed = false;
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => {
+        await writeFile(systemdManifestPath(install), "late drift", {
+          mode: 0o600,
+        });
+        return {
+          activeAttemptCount: 0,
+          executionHoldCount: 0,
+          blockerCount: 0,
+          limit,
+          activeAttempts: [],
+          executionHolds: [],
+          blockers: [],
+          admissionPaused: true,
+          hasMore: false,
+        };
+      },
+      cancelPreparation: async () => {
+        resumed = true;
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_MANIFEST_DRIFT");
+      return true;
+    },
+  );
+  assert.equal(resumed, true);
+  assert.deepEqual(service.calls, ["inspect", "inspect"]);
+
+  await startInstalledQueue(options);
+  service.calls.length = 0;
+  service.failOperation = "disableStop";
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+      cancelPreparation: async () => {
+        throw unavailable();
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(
+        error.diagnostic.code,
+        "STARTUP_STOP_ADMISSION_RESUME_FAILED",
+      );
+      assert.equal(
+        error.diagnostic.evidence.stopErrorCode,
+        "STARTUP_SERVICE_CONTROL_FAILED",
+      );
+      assert.equal(
+        error.diagnostic.evidence.resumeErrorCode,
+        "QUEUE_DAEMON_UNAVAILABLE",
+      );
+      assert.match(error.diagnostic.nextAction, /verify admission/u);
+      return true;
+    },
+  );
+});
+
 test("Startup stop reports post-control verification as partial with exact retained-installation recovery", async () => {
   const install = await installation();
   const service = new ControlledLaunchdService();
