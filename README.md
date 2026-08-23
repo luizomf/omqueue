@@ -24,6 +24,12 @@ node dist/src/bin.js startup stop [--limit <count>] [--cursor <cursor>] [--json]
 node dist/src/bin.js startup remove [--limit <count>] [--cursor <cursor>] [--json]
 ```
 
+`daemon run` stays attached to the invoking process and does not restart itself
+when it exits. `startup start` installs or converges a user service instead, so
+launchd or systemd automatically starts a replacement Queue daemon after an
+unexpected exit, including forced termination. Apply a valid Host configuration
+before starting either mode.
+
 Restart detects adapter-manifest drift without rewriting Host configuration.
 Stop refuses active Attempts and unresolved Execution holds, disables background
 operation while retaining the manifest and all durable Queue state, and resumes
