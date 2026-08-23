@@ -7208,13 +7208,17 @@ async function handleStartupControlIntent(
           ? diagnostic.evidence.nextCursor
           : undefined;
       const partial =
-        (intent.action === "remove" || intent.action === "stop") &&
-        (diagnostic.code === "STARTUP_MANIFEST_REMOVE_FAILED" ||
-          diagnostic.code === "STARTUP_STOP_VERIFICATION_FAILED" ||
-          diagnostic.code === "STARTUP_STOP_ADMISSION_RESUME_FAILED" ||
-          diagnostic.code === "STARTUP_SERVICE_INSPECTION_FAILED" ||
-          diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
-          diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED");
+        intent.action === "remove"
+          ? diagnostic.code === "STARTUP_MANIFEST_REMOVE_FAILED" ||
+            diagnostic.code === "STARTUP_SERVICE_INSPECTION_FAILED" ||
+            diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
+            diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED"
+          : intent.action === "stop" &&
+            (diagnostic.code === "STARTUP_STOP_VERIFICATION_FAILED" ||
+              diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
+              diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED" ||
+              (diagnostic.code === "STARTUP_STOP_ADMISSION_RESUME_FAILED" &&
+                diagnostic.evidence.platformControlAttempted === true));
       const projection = await systemProjection(
         env,
         readQueueStatus,

@@ -2425,6 +2425,7 @@ export async function stopInstalledQueue(
   const failBeforePlatformControl = async (
     error: unknown,
     observedService: PlatformServiceState,
+    platformControlAttempted: boolean,
   ): Promise<never> => {
     try {
       await resumeAdmission();
@@ -2446,6 +2447,7 @@ export async function stopInstalledQueue(
             resumeErrorCode: isQueueDiagnosticError(resumeError)
               ? resumeError.diagnostic.code
               : "UNKNOWN",
+            platformControlAttempted,
           },
           nextAction:
             "Restore the matching Queue response, verify admission and ownership, then retry 'omqueue startup stop' only if background operation should remain stopped.",
@@ -2526,7 +2528,7 @@ export async function stopInstalledQueue(
     }
     await requireMatchingManifest(context, expectedManifest, "stop");
   } catch (error) {
-    await failBeforePlatformControl(error, ownershipFence);
+    await failBeforePlatformControl(error, ownershipFence, false);
   }
 
   try {
@@ -2548,7 +2550,7 @@ export async function stopInstalledQueue(
       );
     }
   } catch (error) {
-    await failBeforePlatformControl(error, ownershipFence);
+    await failBeforePlatformControl(error, ownershipFence, true);
   }
 
   let stopped: PlatformServiceState;
@@ -2578,6 +2580,7 @@ export async function stopInstalledQueue(
   if (
     stopped.state === "running" ||
     stopped.pid !== undefined ||
+    (context.service.platform === "launchd" && stopped.loaded) ||
     (context.service.platform === "systemd" && stopped.enabled === true)
   ) {
     throw new QueueDiagnosticError({
@@ -2592,6 +2595,30 @@ export async function stopInstalledQueue(
       nextAction:
         "Inspect the identified owner-local platform service. Run 'omqueue startup start' to restore and verify the retained installation; retry 'omqueue startup stop' only after ownership matches again.",
     });
+  }
+  try {
+    await requireMatchingManifest(context, expectedManifest, "stop");
+  } catch (error) {
+    throw new QueueDiagnosticError(
+      {
+        code: "STARTUP_STOP_VERIFICATION_FAILED",
+        message:
+          "Platform stop control completed, but the retained Startup manifest could not be verified unchanged.",
+        evidence: {
+          ...serviceDiagnosticEvidence(
+            context.service,
+            context.manifestPath,
+            stopped,
+          ),
+          manifestErrorCode: isQueueDiagnosticError(error)
+            ? error.diagnostic.code
+            : "UNKNOWN",
+        },
+        nextAction:
+          "Restore or inspect the owner-private Startup manifest, run 'omqueue startup start' to verify the installation, and retry 'omqueue startup stop' only after ownership matches again.",
+      },
+      { cause: error },
+    );
   }
 
   return {

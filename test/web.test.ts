@@ -7404,6 +7404,8 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
   let startCalls = 0;
   let restartCalls = 0;
   let stopCalls = 0;
+  let stopFailure: "none" | "inspection" | "resume_before" | "resume_after" =
+    "none";
   let failRestart = false;
   const startupStatus = (): StartupStatusResult => {
     const running = lifecycle === "running";
@@ -7508,6 +7510,25 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
     },
     stopStartup: async () => {
       stopCalls += 1;
+      if (stopFailure === "inspection") {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_SERVICE_INSPECTION_FAILED",
+          message: "Controlled pre-effect inspection failed.",
+          evidence: { target: "omqueue.service" },
+          nextAction: "Inspect the service, then retry Stop.",
+        });
+      }
+      if (stopFailure === "resume_before" || stopFailure === "resume_after") {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_STOP_ADMISSION_RESUME_FAILED",
+          message: "Controlled Queue admission resumption failed.",
+          evidence: {
+            target: "omqueue.service",
+            platformControlAttempted: stopFailure === "resume_after",
+          },
+          nextAction: "Verify Queue admission and Startup ownership.",
+        });
+      }
       lifecycle = "stopped";
       const result: StartupStopResult = {
         platform: "systemd",
@@ -7683,6 +7704,30 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
   assert.equal(restartCalls, 2);
 
   failRestart = false;
+  for (const [failure, expectedOutcome, interactionId] of [
+    ["inspection", "unchanged", "c0000000-0000-4000-8000-000000000008"],
+    ["resume_before", "unchanged", "c0000000-0000-4000-8000-000000000009"],
+    ["resume_after", "partial", "c0000000-0000-4000-8000-000000000010"],
+  ] as const) {
+    stopFailure = failure;
+    const failedStop = await httpRequest(new URL("startup-control", pageUrl), {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "stop",
+        interactionId,
+        observationFingerprint:
+          runningProjection.startupActions.observationFingerprint,
+      }),
+    });
+    assert.equal(failedStop.statusCode, 409, failedStop.body);
+    assert.match(
+      failedStop.body,
+      new RegExp(`"platformOutcome":"${expectedOutcome}"`, "u"),
+    );
+  }
+  assert.equal(lifecycle, "running");
+  stopFailure = "none";
   const stopBody = JSON.stringify({
     action: "stop",
     interactionId: "c0000000-0000-4000-8000-000000000006",
@@ -7697,14 +7742,14 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
   assert.equal(stopped.statusCode, 200, stopped.body);
   assert.match(stopped.body, /"platformOutcome":"stopped"/u);
   assert.match(stopped.body, /"manifestRetained":true/u);
-  assert.equal(stopCalls, 1);
+  assert.equal(stopCalls, 4);
   const stopReplay = await httpRequest(new URL("startup-control", pageUrl), {
     method: "POST",
     headers,
     body: stopBody,
   });
   assert.deepEqual(JSON.parse(stopReplay.body), JSON.parse(stopped.body));
-  assert.equal(stopCalls, 1);
+  assert.equal(stopCalls, 4);
   const afterStop = JSON.parse(
     (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
   ) as {

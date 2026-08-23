@@ -313,7 +313,7 @@ files, logs, or process state. The web listener is separate from the Queue daemo
 and exposes only the selected identity-bound task intents described above, not a
 raw Queue or platform-manager proxy. Its Startup route accepts only the closed
 Start, Restart, Stop, or Remove integration interaction shape described above, with a
-Queue-issued cursor only for bounded removal-blocker continuation.
+Queue-issued cursor only for bounded Stop or removal-blocker continuation.
 Selected-Job Output observation
 uses only supported bounded Queue reads; guarded Cancellation and recovery use
 only the production `job cancel`,

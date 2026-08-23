@@ -2660,6 +2660,110 @@ test("Startup stop reports post-control verification as partial with exact retai
   assert.equal(service.current.state, "not_loaded");
 });
 
+test("Startup stop rejects a launchd service that remains loaded without a PID", async () => {
+  const install = await installation();
+  const service = new ControlledLaunchdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "darwin",
+    service,
+    command,
+    installationUser: { uid: 501, username: "operator" },
+    status: async () => READY_STATUS,
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), READY_STATUS]),
+  });
+  service.bootout = async () => {
+    service.calls.push("bootout");
+    service.current = { loaded: true, state: "stopped" };
+  };
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+      assert.equal(error.diagnostic.evidence.serviceLoaded, true);
+      return true;
+    },
+  );
+});
+
+test("Startup stop treats a missing post-control manifest as partial verification", async () => {
+  const install = await installation();
+  const service = new ControlledLaunchdService();
+  const command = {
+    executable: "/absolute/node",
+    arguments: ["/omqueue.js", "daemon", "run", "--json"],
+  } as const;
+  const options = {
+    env: install.env,
+    platform: "darwin",
+    service,
+    command,
+    installationUser: { uid: 501, username: "operator" },
+    status: async () => READY_STATUS,
+  } as const;
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), READY_STATUS]),
+  });
+  const originalInspect = service.inspect.bind(service);
+  let inspections = 0;
+  service.inspect = async () => {
+    inspections += 1;
+    const state = await originalInspect();
+    if (inspections === 3) {
+      await rm(install.manifestPath, { force: true });
+    }
+    return state;
+  };
+  await assert.rejects(
+    stopInstalledQueue({
+      ...options,
+      blockers: async (_env, _ownerId, _pid, limit) => ({
+        activeAttemptCount: 0,
+        executionHoldCount: 0,
+        blockerCount: 0,
+        limit,
+        activeAttempts: [],
+        executionHolds: [],
+        blockers: [],
+        admissionPaused: true,
+        hasMore: false,
+      }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof QueueDiagnosticError);
+      assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+      assert.equal(
+        error.diagnostic.evidence.manifestErrorCode,
+        "STARTUP_ADAPTER_NOT_INSTALLED",
+      );
+      assert.match(error.diagnostic.nextAction, /startup start/u);
+      return true;
+    },
+  );
+});
+
 test("startup remove rejects foreground ownership before pausing Attempt admission", async () => {
   const install = await installation();
   const service = new ControlledLaunchdService();
