@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { request, type IncomingHttpHeaders } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +17,7 @@ import { Script } from "node:vm";
 import { test } from "node:test";
 import {
   observeStartupStatus,
+  removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
   type PlatformServiceState,
@@ -7864,6 +7872,175 @@ test("System Remove integration continues bounded blockers and replays settled p
   });
   assert.deepEqual(JSON.parse(removedReplay.body), JSON.parse(removed.body));
   assert.equal(removalCalls, 4);
+});
+
+test("browser Remove crosses the production adapter and Queue boundaries, preserves history, and permits reinstall", async (t) => {
+  const installation = await createInstallation();
+  const command = {
+    executable: process.execPath,
+    arguments: [cliPath, "daemon", "run", "--json"],
+  } as const;
+  const installationUser = {
+    uid: process.getuid?.() ?? 1000,
+    username: installation.env.USER ?? "operator",
+  };
+  let daemon: RunningCommand | undefined;
+  const service: SystemdStartupService = {
+    platform: "systemd",
+    label: "omqueue.service",
+    target: "omqueue.service",
+    async inspect(): Promise<PlatformServiceState> {
+      const pid = daemon?.child.pid;
+      return pid === undefined
+        ? { loaded: true, enabled: false, state: "stopped" }
+        : { loaded: true, enabled: true, state: "running", pid };
+    },
+    async reload(): Promise<void> {},
+    async enableStart(): Promise<void> {
+      daemon = startCommand(["daemon", "run"], installation.env);
+      await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+    },
+    async restart(): Promise<void> {
+      throw new Error("restart is not used by browser Remove");
+    },
+    async disableStop(): Promise<void> {
+      if (daemon !== undefined) await stopCommand(daemon);
+      daemon = undefined;
+    },
+  };
+  await startInstalledQueue({
+    env: installation.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser,
+    status: requestQueueStatus,
+  });
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    executableDefinitionDocument("process.stdout.write('remove-preserved')"),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const job = await requestQueueTrigger(
+    installation.env,
+    definition.definitionId,
+    "browser-startup-remove-preservation",
+    {},
+  );
+  await waitForJobState(installation.env, job.jobId, "succeeded");
+  const beforeRemoval = await requestQueueJobInspect(
+    installation.env,
+    job.jobId,
+  );
+  const eventsBeforeRemoval = await requestQueueEventCatchUp(
+    installation.env,
+    200,
+  );
+
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    observeStartup: async (_env, queueStatus, queueDiagnostic) =>
+      await observeStartupStatus({
+        env: installation.env,
+        platform: "linux",
+        service,
+        command,
+        installationUser,
+        status: async () => {
+          if (queueStatus !== null) return queueStatus;
+          throw new QueueDiagnosticError(
+            queueDiagnostic ?? {
+              code: "QUEUE_DAEMON_UNAVAILABLE",
+              message: "Queue daemon unavailable during controlled removal.",
+              evidence: {},
+              nextAction: "Reinstall and start the preserved Queue.",
+            },
+          );
+        },
+      }),
+    removeStartup: async (_env, limit, cursor) =>
+      await removeInstalledQueue({
+        env: installation.env,
+        platform: "linux",
+        service,
+        installationUser,
+        status: requestQueueStatus,
+        limit,
+        ...(cursor === undefined ? {} : { cursor }),
+      }),
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    if (daemon !== undefined) await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+  const initial = JSON.parse(
+    (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
+  ) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly remove: { readonly available: boolean };
+    };
+  };
+  assert.equal(initial.startupActions.remove.available, true);
+  const removed = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "remove",
+      interactionId: "c0000000-0000-4000-8000-000000000011",
+      observationFingerprint: initial.startupActions.observationFingerprint,
+    }),
+  });
+  assert.equal(removed.statusCode, 200, removed.body);
+  const removalOutcome = JSON.parse(removed.body) as {
+    readonly platformOutcome: string;
+    readonly result: { readonly manifestPath: string };
+  };
+  assert.equal(removalOutcome.platformOutcome, "removed");
+  await assert.rejects(readFile(removalOutcome.result.manifestPath), {
+    code: "ENOENT",
+  });
+  assert.equal(daemon, undefined);
+  const consoleAfterRemoval = await httpRequest(new URL("system", pageUrl), {
+    headers,
+  });
+  assert.equal(consoleAfterRemoval.statusCode, 200);
+
+  await startInstalledQueue({
+    env: installation.env,
+    platform: "linux",
+    service,
+    command,
+    installationUser,
+    status: requestQueueStatus,
+  });
+  assert.deepEqual(
+    await requestQueueJobInspect(installation.env, job.jobId),
+    beforeRemoval,
+  );
+  assert.deepEqual(
+    (await requestQueueEventCatchUp(installation.env, 200)).events,
+    eventsBeforeRemoval.events,
+  );
 });
 
 test("browser Restart crosses the production adapter boundary while the console and active Attempt supervisor survive", async (t) => {

@@ -2928,7 +2928,7 @@ const BROWSER_SCRIPT = `(() => {
       result.textContent = body.ok
         ? (intent.action === "start" ? "Start verified: the platform service PID owns a ready Queue." : intent.action === "restart" ? "Restart verified: the replacement service PID owns a ready Queue; Attempt supervisors were not Cancelled." : "Integration removed: only the owned platform integration was deleted. Host configuration, Jobs, Schedules, artifacts, and history remain.")
         : body.platformOutcome === "partial"
-          ? "Removal stopped the service but platform cleanup is incomplete. No rollback is claimed. " + body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction
+          ? "Removal changed or may have changed platform state, but completion is not verified. No rollback is claimed. " + body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction
           : (body.diagnostic ? body.diagnostic.code + ": " + body.diagnostic.message + " Next: " + body.diagnostic.nextAction : "Startup action failed without verified readiness.");
       byId("startup-retry").hidden = true;
       byId("startup-blockers-next").hidden = !body.continuation;
@@ -6788,7 +6788,7 @@ interface StartupControlOutcome {
   readonly result?: StartupStartResult | StartupRemoveResult;
   readonly diagnostic?: QueueDiagnostic;
   readonly continuation?: { readonly cursor: string; readonly limit: number };
-  readonly platformOutcome: "unchanged" | "removed" | "partial";
+  readonly platformOutcome?: "unchanged" | "removed" | "partial";
   readonly projection: SystemProjection;
 }
 
@@ -6907,7 +6907,8 @@ async function readStartupControlIntent(
         code: "WEB_STARTUP_INTENT_INVALID",
         message: "Startup intent exceeds the browser request limit.",
         evidence: { maximumBytes: MAX_STARTUP_INTENT_BYTES },
-        nextAction: "Submit one bounded confirmed Start or Restart intent.",
+        nextAction:
+          "Submit one bounded confirmed Start, Restart, or Remove integration intent.",
       });
     }
     chunks.push(bytes);
@@ -6922,7 +6923,8 @@ async function readStartupControlIntent(
       code: "WEB_STARTUP_INTENT_INVALID",
       message: "Startup intent is not valid JSON.",
       evidence: { path: "/" },
-      nextAction: "Submit one confirmed Start or Restart intent.",
+      nextAction:
+        "Submit one confirmed Start, Restart, or Remove integration intent.",
     });
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -6930,7 +6932,8 @@ async function readStartupControlIntent(
       code: "WEB_STARTUP_INTENT_INVALID",
       message: "Startup intent must be one structured object.",
       evidence: { path: "/" },
-      nextAction: "Submit one confirmed Start or Restart intent.",
+      nextAction:
+        "Submit one confirmed Start, Restart, or Remove integration intent.",
     });
   }
   const record = value as Readonly<Record<string, unknown>>;
@@ -7065,7 +7068,9 @@ async function handleStartupControlIntent(
         action: intent.action,
         observationFingerprint: intent.observationFingerprint,
         diagnostic,
-        platformOutcome: "unchanged",
+        ...(intent.action === "remove"
+          ? { platformOutcome: "unchanged" as const }
+          : {}),
         projection: before,
       };
     }
@@ -7096,7 +7101,9 @@ async function handleStartupControlIntent(
         action: intent.action,
         observationFingerprint: intent.observationFingerprint,
         diagnostic,
-        platformOutcome: "unchanged",
+        ...(intent.action === "remove"
+          ? { platformOutcome: "unchanged" as const }
+          : {}),
         projection: before,
       };
     }
@@ -7123,7 +7130,9 @@ async function handleStartupControlIntent(
         action: intent.action,
         observationFingerprint: intent.observationFingerprint,
         result,
-        platformOutcome: intent.action === "remove" ? "removed" : "unchanged",
+        ...(intent.action === "remove"
+          ? { platformOutcome: "removed" as const }
+          : {}),
         projection,
       };
     } catch (error) {
@@ -7139,8 +7148,8 @@ async function handleStartupControlIntent(
       const partial =
         intent.action === "remove" &&
         (diagnostic.code === "STARTUP_MANIFEST_REMOVE_FAILED" ||
-          (diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED" &&
-            diagnostic.evidence.operation === "reload"));
+          diagnostic.code === "STARTUP_SERVICE_STOP_FAILED" ||
+          diagnostic.code === "STARTUP_SERVICE_CONTROL_FAILED");
       const projection = await systemProjection(
         env,
         readQueueStatus,
@@ -7161,7 +7170,13 @@ async function handleStartupControlIntent(
                 limit: STARTUP_REMOVAL_DIAGNOSTIC_LIMIT,
               },
             }),
-        platformOutcome: partial ? "partial" : "unchanged",
+        ...(intent.action === "remove"
+          ? {
+              platformOutcome: partial
+                ? ("partial" as const)
+                : ("unchanged" as const),
+            }
+          : {}),
         projection,
       };
     }
