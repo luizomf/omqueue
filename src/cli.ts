@@ -23,7 +23,9 @@ import {
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
+  stopInstalledQueue,
   type StartupRemoveResult,
+  type StartupStopResult,
   type StartupStartResult,
   type StartupStatusResult,
 } from "./startup.js";
@@ -112,6 +114,11 @@ export interface CliContext {
   readonly startupRestart?: (
     env: NodeJS.ProcessEnv,
   ) => Promise<StartupStartResult>;
+  readonly startupStop?: (
+    env: NodeJS.ProcessEnv,
+    limit?: number,
+    cursor?: string,
+  ) => Promise<StartupStopResult>;
   readonly startupRemove?: (
     env: NodeJS.ProcessEnv,
     limit?: number,
@@ -131,6 +138,12 @@ const defaultContext: CliContext = {
   startupStatus: (env) => observeStartupStatus({ env }),
   startupStart: (env) => startInstalledQueue({ env }),
   startupRestart: (env) => restartInstalledQueue({ env }),
+  startupStop: (env, limit, cursor) =>
+    stopInstalledQueue({
+      env,
+      ...(limit === undefined ? {} : { limit }),
+      ...(cursor === undefined ? {} : { cursor }),
+    }),
   startupRemove: (env, limit, cursor) =>
     removeInstalledQueue({
       env,
@@ -1070,6 +1083,7 @@ Inputs:
   status    Observe adapter, platform, Queue, and ownership without mutation.
   start     Install or converge the adapter and start the Queue.
   restart   Explicitly restart the installed Queue daemon.
+  stop      Keep integration and durable state while stopping background operation.
   remove    Safely remove only the adapter.
 
 Options:
@@ -1077,8 +1091,8 @@ Options:
 
 On macOS launchd or Linux systemd owns background operation. Other platforms use
 'daemon run'. Status remains useful without a responding Queue and never changes
-service or manifest state. Start, restart, and remove preserve durable Queue
-state; run each operation's help for safety details.
+service or manifest state. Start, restart, stop, and remove preserve durable
+Queue state; run each operation's help for safety details.
 `,
   "startup status": `Observe Startup integration without changing it.
 
@@ -1141,6 +1155,32 @@ protocol.
 Missing integration or manifest drift is rejected before service control. Restart
 does not rewrite the manifest or Host configuration. A foreground daemon is not
 restarted; stop and rerun 'omqueue daemon run' instead.
+`,
+  "startup stop": `Stop installed background operation without removing integration.
+
+Usage:
+  omqueue startup stop [--limit <count>] [--cursor <cursor>] [--json]
+
+Inputs:
+  No positional inputs.
+
+Options:
+  --limit <count>    Maximum active Attempt or Execution-hold blockers on this page.
+                     Default 50 blockers; capped at 200.
+  --cursor <cursor>  Opaque continuation for the same blocker inspection.
+  --json             Operational output is stable JSON; help stays human text.
+
+Stop requires a matching installed adapter-owned daemon and owner-private
+manifest. It fails closed before platform effects when Queue evidence is
+unavailable, ownership changes, the manifest drifts, an Attempt is active, or an
+Execution hold remains unresolved. It never Cancels work or signals a foreground
+daemon. A blocker-free Queue preflight pauses only new Attempt admission, then
+launchd is unloaded or systemd is disabled and stopped and persistent stopped
+state is verified.
+
+The Startup manifest, Host configuration, SQLite, Jobs, Schedules, artifacts,
+and history remain. Run 'omqueue startup start' later to re-enable, launch, and
+verify this same Queue installation.
 `,
   "startup remove": `Safely remove the Startup adapter without deleting Queue state.
 
@@ -3297,6 +3337,69 @@ export async function runCli(
         context.io.stdout.write(
           `Queue: state=${result.queue.state} ownerId=${result.queue.ownerId} pid=${result.queue.pid} startedAt=${result.queue.startedAt} processStartEvidence=${JSON.stringify(result.queue.processStartEvidence)}\n`,
         );
+      }
+      return 0;
+    }
+
+    if (
+      positional.length >= 2 &&
+      positional[0] === "startup" &&
+      positional[1] === "stop"
+    ) {
+      let limit: number | undefined;
+      let cursor: string | undefined;
+      for (let index = 2; index < positional.length; index += 1) {
+        const argument = positional[index];
+        const value = positional[index + 1];
+        if (value === undefined) throw usageDiagnostic();
+        if (argument === "--limit" && limit === undefined) {
+          limit = parseIntArg(value, "/limit");
+          index += 1;
+          continue;
+        }
+        if (
+          argument === "--cursor" &&
+          cursor === undefined &&
+          value.length > 0
+        ) {
+          cursor = value;
+          index += 1;
+          continue;
+        }
+        throw usageDiagnostic();
+      }
+      const result = await (
+        context.startupStop ??
+        ((env, pageLimit, pageCursor) =>
+          stopInstalledQueue({
+            env,
+            ...(pageLimit === undefined ? {} : { limit: pageLimit }),
+            ...(pageCursor === undefined ? {} : { cursor: pageCursor }),
+          }))
+      )(context.env, limit, cursor);
+      if (json) {
+        renderJson(context.io, {
+          ok: true,
+          operation: "startup stop",
+          result,
+        });
+      } else {
+        context.io.stdout.write(
+          `Background operation stopped: platform=${result.platform} label=${result.label} target=${result.target}\n`,
+        );
+        context.io.stdout.write(
+          `Manifest retained: path=${JSON.stringify(result.manifestPath)} retained=${result.manifestRetained}\n`,
+        );
+        context.io.stdout.write(
+          `Service: state=${result.service.state} previousPid=${result.service.previousPid}\n`,
+        );
+        context.io.stdout.write(
+          `Queue stopped: ownerId=${result.queue.ownerId} pid=${result.queue.pid} startedAt=${result.queue.startedAt} processStartEvidence=${JSON.stringify(result.queue.processStartEvidence)}\n`,
+        );
+        context.io.stdout.write(
+          "Host configuration, database, Jobs, Schedules, artifacts, and history were preserved.\n",
+        );
+        context.io.stdout.write(`Next: ${result.nextAction}\n`);
       }
       return 0;
     }

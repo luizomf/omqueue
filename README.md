@@ -20,12 +20,15 @@ or systemd user adapter instead of running the attached daemon:
 ```sh
 node dist/src/bin.js startup start [--json]
 node dist/src/bin.js startup restart [--json]
+node dist/src/bin.js startup stop [--limit <count>] [--cursor <cursor>] [--json]
 node dist/src/bin.js startup remove [--limit <count>] [--cursor <cursor>] [--json]
 ```
 
 Restart detects adapter-manifest drift without rewriting Host configuration.
-Removal refuses while any Attempt is active and preserves all durable Queue
-state.
+Stop refuses active Attempts and unresolved Execution holds, disables background
+operation while retaining the manifest and all durable Queue state, and resumes
+the same installation only through explicit later Start. Removal separately
+refuses while any Attempt is active and preserves all durable Queue state.
 
 In another process, query the production owner-private protocol through the CLI.
 Run `node dist/src/bin.js --help` for grouped commands or append `--help` to any

@@ -134,8 +134,19 @@ export interface StartupRemovalCancellation {
 
 export interface StartupRemovalBlockers {
   readonly activeAttemptCount: number;
+  readonly executionHoldCount?: number;
+  readonly blockerCount?: number;
   readonly limit: number;
   readonly activeAttempts: readonly {
+    readonly attemptId: string;
+    readonly jobId: string;
+  }[];
+  readonly executionHolds?: readonly {
+    readonly attemptId: string;
+    readonly jobId: string;
+  }[];
+  readonly blockers?: readonly {
+    readonly kind: "active_attempt" | "execution_hold";
     readonly attemptId: string;
     readonly jobId: string;
   }[];
@@ -239,7 +250,7 @@ interface ProtocolCheckRequest {
 interface ProtocolStartupRemovalPreflightRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
-  readonly operation: "startup removal preflight";
+  readonly operation: "startup removal preflight" | "startup stop preflight";
   readonly daemonOwnerId: string;
   readonly daemonPid: number;
   readonly limit: number;
@@ -249,7 +260,7 @@ interface ProtocolStartupRemovalPreflightRequest {
 interface ProtocolStartupRemovalCancelRequest {
   readonly protocolVersion: typeof PROTOCOL_MAJOR;
   readonly requestId?: string;
-  readonly operation: "startup removal cancel";
+  readonly operation: "startup removal cancel" | "startup stop cancel";
   readonly daemonOwnerId: string;
   readonly daemonPid: number;
 }
@@ -724,7 +735,7 @@ interface DefinitionReadinessCursorPayload {
 
 interface StartupRemovalCursorPayload {
   readonly schema: 1;
-  readonly operation: "startup removal preflight";
+  readonly operation: "startup removal preflight" | "startup stop preflight";
   readonly daemonOwnerId: string;
   readonly daemonPid: number;
   readonly limit: number;
@@ -3379,7 +3390,9 @@ function parseStartupRemovalRequest(
   requestId: string | undefined,
 ):
   ProtocolStartupRemovalPreflightRequest | ProtocolStartupRemovalCancelRequest {
-  const preflight = parsed.operation === "startup removal preflight";
+  const preflight =
+    parsed.operation === "startup removal preflight" ||
+    parsed.operation === "startup stop preflight";
   strictUnknownRootFields(
     parsed,
     [
@@ -3427,7 +3440,13 @@ function parseStartupRemovalRequest(
     ...(requestId === undefined ? {} : { requestId }),
   };
   if (!preflight) {
-    return { ...identity, operation: "startup removal cancel" };
+    return {
+      ...identity,
+      operation:
+        parsed.operation === "startup stop cancel"
+          ? "startup stop cancel"
+          : "startup removal cancel",
+    };
   }
   if (
     parsed.cursor !== undefined &&
@@ -3445,7 +3464,10 @@ function parseStartupRemovalRequest(
   }
   return {
     ...identity,
-    operation: "startup removal preflight",
+    operation:
+      parsed.operation === "startup stop preflight"
+        ? "startup stop preflight"
+        : "startup removal preflight",
     limit: parseLimit(parsed.limit, "/limit"),
     ...(typeof parsed.cursor === "string" ? { cursor: parsed.cursor } : {}),
   };
@@ -3596,7 +3618,9 @@ function parseRequest(frame: Buffer): ProtocolRequest {
     }
     if (
       parsed.operation === "startup removal preflight" ||
-      parsed.operation === "startup removal cancel"
+      parsed.operation === "startup removal cancel" ||
+      parsed.operation === "startup stop preflight" ||
+      parsed.operation === "startup stop cancel"
     ) {
       return parseStartupRemovalRequest(parsed, requestId);
     }
@@ -4068,11 +4092,15 @@ function startupRemovalCursorOffset(
   fingerprint: string,
 ): number {
   if (request.cursor === undefined) return 0;
+  const command =
+    request.operation === "startup stop preflight"
+      ? "omqueue startup stop"
+      : "omqueue startup remove";
   const cursor = decodeCursor(request.cursor);
   if (
     !isRecord(cursor) ||
     cursor.schema !== 1 ||
-    cursor.operation !== "startup removal preflight" ||
+    cursor.operation !== request.operation ||
     cursor.daemonOwnerId !== request.daemonOwnerId ||
     cursor.daemonPid !== request.daemonPid ||
     cursor.limit !== request.limit ||
@@ -4083,8 +4111,7 @@ function startupRemovalCursorOffset(
       code: "PROTOCOL_CURSOR_MISMATCH",
       message: "Startup removal cursor does not match this blocker query.",
       evidence: { operation: "startup removal preflight" },
-      nextAction:
-        "Retry 'omqueue startup remove' without a cursor to inspect the current active Attempts.",
+      nextAction: `Retry '${command}' without a cursor to inspect the current blocker set.`,
     });
   }
   if (cursor.fingerprint !== fingerprint) {
@@ -4092,8 +4119,7 @@ function startupRemovalCursorOffset(
       code: "PROTOCOL_CURSOR_STALE",
       message: "Active Attempts changed during startup removal inspection.",
       evidence: { operation: "startup removal preflight" },
-      nextAction:
-        "Retry 'omqueue startup remove' without a cursor to inspect one consistent current blocker set.",
+      nextAction: `Retry '${command}' without a cursor to inspect one consistent current blocker set.`,
     });
   }
   return cursor.offset as number;
@@ -4112,15 +4138,15 @@ function assertStartupRemovalOwner(
   ) {
     throw new QueueDiagnosticError({
       code: "STARTUP_DAEMON_CHANGED",
-      message: "Queue daemon ownership changed during startup removal.",
+      message:
+        "Queue daemon ownership changed during Startup control preparation.",
       evidence: {
         expectedOwnerId: request.daemonOwnerId,
         expectedPid: request.daemonPid,
         actualOwnerId: daemon.ownerId,
         actualPid: daemon.pid,
       },
-      nextAction:
-        "Retry 'omqueue startup remove' from the beginning so service and Queue ownership can be verified again before effects.",
+      nextAction: `Retry '${request.operation.startsWith("startup stop") ? "omqueue startup stop" : "omqueue startup remove"}' from the beginning so service and Queue ownership can be verified again before effects.`,
     });
   }
 }
@@ -4151,7 +4177,9 @@ async function dispatchOrdinaryRequest(
     request.operation === "job retry" ||
     request.operation === "job execution-hold release" ||
     request.operation === "startup removal preflight" ||
-    request.operation === "startup removal cancel";
+    request.operation === "startup removal cancel" ||
+    request.operation === "startup stop preflight" ||
+    request.operation === "startup stop cancel";
   if (effectful) {
     const queue = readQueueState();
     if (queue.state === "recovering") {
@@ -4245,28 +4273,62 @@ async function dispatchOrdinaryRequest(
         },
       );
     }
-  } else if (request.operation === "startup removal preflight") {
+  } else if (
+    request.operation === "startup removal preflight" ||
+    request.operation === "startup stop preflight"
+  ) {
     assertStartupRemovalOwner(readStatus, request);
     const activeAttempts = definitionState
       .listActiveAttemptLeases()
       .map(({ attemptId, jobId }) => ({ attemptId, jobId }));
-    const fingerprint = hashUtf8(canonicalJson(activeAttempts));
+    const executionHolds = definitionState
+      .listActiveExecutionHolds()
+      .map(({ attemptId, jobId }) => ({ attemptId, jobId }));
+    const blockers = [
+      ...activeAttempts.map((blocker) => ({
+        kind: "active_attempt" as const,
+        ...blocker,
+      })),
+      ...(request.operation === "startup stop preflight"
+        ? executionHolds.map((blocker) => ({
+            kind: "execution_hold" as const,
+            ...blocker,
+          }))
+        : []),
+    ];
+    const fingerprint = hashUtf8(canonicalJson(blockers));
     const offset = startupRemovalCursorOffset(request, fingerprint);
-    const page = activeAttempts.slice(offset, offset + request.limit);
+    const page = blockers.slice(offset, offset + request.limit);
     const nextOffset = offset + page.length;
-    const hasMore = nextOffset < activeAttempts.length;
-    if (activeAttempts.length === 0) prepareStartupRemoval?.();
+    const hasMore = nextOffset < blockers.length;
+    if (blockers.length === 0) prepareStartupRemoval?.();
     result = {
       activeAttemptCount: activeAttempts.length,
+      ...(request.operation === "startup stop preflight"
+        ? {
+            executionHoldCount: executionHolds.length,
+            blockerCount: blockers.length,
+          }
+        : {}),
       limit: request.limit,
-      activeAttempts: page,
-      admissionPaused: activeAttempts.length === 0,
+      activeAttempts: page
+        .filter(({ kind }) => kind === "active_attempt")
+        .map(({ attemptId, jobId }) => ({ attemptId, jobId })),
+      ...(request.operation === "startup stop preflight"
+        ? {
+            executionHolds: page
+              .filter(({ kind }) => kind === "execution_hold")
+              .map(({ attemptId, jobId }) => ({ attemptId, jobId })),
+            blockers: page,
+          }
+        : {}),
+      admissionPaused: blockers.length === 0,
       hasMore,
       ...(hasMore
         ? {
             nextCursor: encodeStartupRemovalCursor({
               schema: 1,
-              operation: "startup removal preflight",
+              operation: request.operation,
               daemonOwnerId: request.daemonOwnerId,
               daemonPid: request.daemonPid,
               limit: request.limit,
@@ -4276,7 +4338,10 @@ async function dispatchOrdinaryRequest(
           }
         : {}),
     };
-  } else if (request.operation === "startup removal cancel") {
+  } else if (
+    request.operation === "startup removal cancel" ||
+    request.operation === "startup stop cancel"
+  ) {
     assertStartupRemovalOwner(readStatus, request);
     cancelStartupRemoval?.();
     result = { admissionPaused: false };
@@ -7261,6 +7326,45 @@ export async function requestQueueCheck(
   );
 }
 
+function isStartupBlockers(value: unknown): value is StartupRemovalBlockers {
+  return (
+    isRecord(value) &&
+    Number.isSafeInteger(value.activeAttemptCount) &&
+    (value.activeAttemptCount as number) >= 0 &&
+    (value.executionHoldCount === undefined ||
+      (Number.isSafeInteger(value.executionHoldCount) &&
+        (value.executionHoldCount as number) >= 0)) &&
+    (value.blockerCount === undefined ||
+      (Number.isSafeInteger(value.blockerCount) &&
+        (value.blockerCount as number) >= 0)) &&
+    Number.isSafeInteger(value.limit) &&
+    (value.limit as number) > 0 &&
+    Array.isArray(value.activeAttempts) &&
+    (value.executionHolds === undefined ||
+      Array.isArray(value.executionHolds)) &&
+    (value.blockers === undefined || Array.isArray(value.blockers)) &&
+    [
+      ...value.activeAttempts,
+      ...(value.executionHolds ?? []),
+      ...(value.blockers ?? []),
+    ].every(
+      (blocker) =>
+        isRecord(blocker) &&
+        typeof blocker.attemptId === "string" &&
+        blocker.attemptId.length > 0 &&
+        typeof blocker.jobId === "string" &&
+        blocker.jobId.length > 0 &&
+        (blocker.kind === undefined ||
+          blocker.kind === "active_attempt" ||
+          blocker.kind === "execution_hold"),
+    ) &&
+    typeof value.admissionPaused === "boolean" &&
+    typeof value.hasMore === "boolean" &&
+    (value.nextCursor === undefined ||
+      (typeof value.nextCursor === "string" && value.nextCursor.length > 0))
+  );
+}
+
 export async function requestStartupRemovalPreflight(
   env: NodeJS.ProcessEnv,
   daemonOwnerId: string,
@@ -7278,25 +7382,46 @@ export async function requestStartupRemovalPreflight(
       limit,
       ...(cursor === undefined ? {} : { cursor }),
     },
-    (value): value is StartupRemovalBlockers =>
-      isRecord(value) &&
-      Number.isSafeInteger(value.activeAttemptCount) &&
-      (value.activeAttemptCount as number) >= 0 &&
-      Number.isSafeInteger(value.limit) &&
-      (value.limit as number) > 0 &&
-      Array.isArray(value.activeAttempts) &&
-      value.activeAttempts.every(
-        (attempt) =>
-          isRecord(attempt) &&
-          typeof attempt.attemptId === "string" &&
-          attempt.attemptId.length > 0 &&
-          typeof attempt.jobId === "string" &&
-          attempt.jobId.length > 0,
-      ) &&
-      typeof value.admissionPaused === "boolean" &&
-      typeof value.hasMore === "boolean" &&
-      (value.nextCursor === undefined ||
-        (typeof value.nextCursor === "string" && value.nextCursor.length > 0)),
+    isStartupBlockers,
+  );
+}
+
+export async function requestStartupStopPreflight(
+  env: NodeJS.ProcessEnv,
+  daemonOwnerId: string,
+  daemonPid: number,
+  limit = DEFAULT_LIST_LIMIT,
+  cursor?: string,
+): Promise<StartupRemovalBlockers> {
+  return requestWithShape<StartupRemovalBlockers>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "startup stop preflight",
+      daemonOwnerId,
+      daemonPid,
+      limit,
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    isStartupBlockers,
+  );
+}
+
+export async function requestStartupStopCancel(
+  env: NodeJS.ProcessEnv,
+  daemonOwnerId: string,
+  daemonPid: number,
+): Promise<StartupRemovalCancellation> {
+  return requestWithShape<StartupRemovalCancellation>(
+    env,
+    {
+      protocolVersion: PROTOCOL_MAJOR,
+      operation: "startup stop cancel",
+      daemonOwnerId,
+      daemonPid,
+    },
+    (value): value is StartupRemovalCancellation =>
+      isRecord(value) && value.admissionPaused === false,
   );
 }
 

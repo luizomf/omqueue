@@ -7,6 +7,7 @@ Queue startup with one command:
 omqueue startup status
 omqueue startup start
 omqueue startup restart
+omqueue startup stop
 omqueue startup remove
 
 # Add --json to any command for stable structured output.
@@ -112,6 +113,45 @@ A Queue daemon owned by a different PID is never restarted. In particular,
 adapter identities and directs the operator to stop and rerun `omqueue daemon
 run`, preserving attached foreground operation.
 
+## Reversible installed-service Stop
+
+`omqueue startup stop [--limit <count>] [--cursor <cursor>] [--json]`
+stops background operation while retaining the owner-private Startup manifest,
+Host configuration, database, Jobs, Schedules, artifacts, Queue events, and
+structured history. It is distinct from Remove integration and Job Cancellation.
+A later explicit `startup start` re-enables, launches, and verifies the same Queue
+installation.
+
+Stop requires an exact matching installed manifest, a running adapter-owned
+service, a responding ready Queue whose owner PID matches that service, and a
+second unchanged service-owner observation immediately before platform effects.
+Missing integration, manifest drift, foreground ownership, changed ownership,
+Queue unavailability, or failed bounded service inspection rejects before
+platform control. It never discovers or kills a process by name or PID alone and
+never signals a foreground daemon.
+
+The Queue-owned `startup stop preflight` reports every active Attempt and
+unresolved Execution hold in deterministic pages defaulting to 50 and capped at 200. Cursors bind the exact daemon owner, effective limit, and complete blocker
+set. A nonempty page changes nothing and gives the exact continuation or repair
+action. Only a blocker-free check synchronously pauses new Attempt admission;
+Stop never Cancels work or releases an Execution hold.
+
+After the ownership fence, macOS unloads the launchd user service while retaining
+its plist. Linux uses a fixed `systemctl --user disable --now omqueue.service`
+argument vector and retains the unit file. OMQueue then inspects bounded manager
+state and succeeds only when no service PID is running and systemd does not
+remain enabled. Daemon-independent `startup status` therefore reports an
+installed integration and stopped service.
+
+A platform-control failure before stop verification requests Queue admission
+resumption and reports a Stop retry. If admission resumption itself cannot be
+verified, or service inspection or stopped-state verification fails after
+platform control, the result is partial or unverified rather than success. Its
+bounded recovery directs the operator to inspect the identified owner-local
+service, run `startup start` to restore and verify the retained installation,
+and retry Stop only after ownership agrees. No post-stop failure claims rollback
+or resumes admission through an unavailable daemon.
+
 ## Safe adapter removal
 
 `omqueue startup remove [--limit <count>] [--cursor <cursor>] [--json]`
@@ -193,7 +233,8 @@ test uses controlled services and temporary XDG roots.
 ## System console controls
 
 The attached **System** page composes the same daemon-independent observation
-with separately confirmed **Start** and **Restart** controls. A visually isolated
+with separately confirmed **Start**, **Restart**, and reversible **Stop
+background operation** controls. A visually isolated
 **Dangerous administration** area separately presents **Remove Startup
 integration**; it is never labeled or presented as Stop, Restart, Job
 Cancellation, or durable Queue deletion. Start appears only
@@ -209,7 +250,7 @@ success only after the service PID and ready Queue owner agree. Bounded progress
 never claims readiness early, and the attached console remains available while
 the Queue daemon restarts.
 
-Each browser interaction is bound to Start, Restart, or Remove integration and
+Each browser interaction is bound to Start, Restart, Stop, or Remove integration and
 to the complete observed manifest, platform, Queue-owner, and PID fingerprint.
 System reobserves
 that fingerprint before effects, retains the first settled verified result or
@@ -217,6 +258,15 @@ exact diagnostic, and replays an ambiguous HTTP delivery without invoking the
 platform action again. Changed intent or ownership fails closed and requires a
 fresh observation and confirmation. The endpoint accepts no platform command,
 Host-configuration field, or durable Queue-state operation.
+
+Stop appears only beside Restart for a matching installed, running,
+adapter-owned Queue under a complete responding observation. Its confirmation
+states plainly that active Attempts and unresolved Execution holds block it, no
+work is Cancelled, integration and durable state remain, and explicit Start is
+the later resume action. Blocker continuation, exact ownership reobservation,
+settled replay, partial recovery, and raw-manager-output filtering use the same
+System safety patterns while preserving the Queue versus gateway authority
+boundary.
 
 Remove appears only for a matching installed, running, adapter-owned Queue under
 a complete observation. Its confirmation names the launchd or systemd target and

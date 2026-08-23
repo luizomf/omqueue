@@ -128,8 +128,8 @@ control. Neither intent accepts Host-configuration content, durable Queue-state
 operations, a protocol operation name, or a platform-manager command.
 
 The closed JSON mutation carries exactly `action`, one browser `interactionId`,
-and the complete Startup-observation SHA-256 fingerprint. Remove blocker
-continuation additively carries only the Queue-issued opaque `cursor` under that
+and the complete Startup-observation SHA-256 fingerprint. Stop and Remove
+blocker continuation additively carry only the Queue-issued opaque `cursor` under that
 same interaction and observation; its diagnostic limit is fixed at 25. It uses the same
 session, Host, Origin, same-site, method, media-type, and body limits as other
 console mutations. The gateway reobserves manifest, service, Queue owner, and
@@ -143,15 +143,22 @@ response cannot invoke another platform action or retry under changed ownership.
 Success is returned only after the adapter verifies that the resulting service
 PID owns a ready Queue. The console listener remains attached while the Queue
 restarts, shows bounded progress without optimistic readiness, then refreshes
-System from new production observations. Start and Restart edit neither Host
-configuration nor durable Queue state. Remove integration is a separate
+System from new production observations. Start, Restart, and Stop edit neither Host configuration nor durable Queue
+state. Stop is a separate reversible installed-service action available only for
+a matching installed adapter-owned Queue with a responding Queue preflight. It
+uses bounded active-Attempt and Execution-hold pages, pauses new admission only
+after a blocker-free check, never Cancels work, disables and stops or unloads the
+service, verifies persistent stopped state, and retains the manifest for explicit
+later Start. Partial or post-stop evidence remains unverified with exact bounded
+recovery. Remove integration is a separate
 Dangerous administration action available only for a matching installed,
 adapter-owned Queue with a responding Queue preflight. It uses existing bounded
 active-Attempt pages and admission pause, never Cancels work, distinguishes
 unchanged, partial, and removed platform outcomes, and retains the first settled
 result against transport replay. Confirmation names the exact integration and
 states that Host configuration, Jobs, Schedules, artifacts, and history remain.
-Stop remains unavailable.
+Stop remains visually and semantically distinct from Remove integration and Job
+Cancellation.
 
 Recent Dashboard rows come from one `job list` page capped at six and never
 inspect each row. The Jobs destination requests pages of 25 by default and caps
@@ -482,8 +489,8 @@ reads SQLite, artifacts, runtime
 entries, locks, logs, or processes to reconstruct Queue state. It exposes only
 the selected identity-bound Schedule lifecycle route, the editor's explicit
 post-apply enable sequence, Quick Run, and the closed observation-fenced System
-Start/Restart/Remove-integration intent described above; it has no standalone
-Output, Stop, Host-configuration, raw protocol, or platform-command route. The selected-Job Cancellation,
+Start/Restart/Stop/Remove-integration intent described above; it has no standalone
+Output, Host-configuration, raw protocol, or platform-command route. The selected-Job Cancellation,
 recovery, and Output resources are narrowed task
 presentations over existing production Queue operations, not raw protocol
 proxies or new Queue operations. Browser
@@ -759,8 +766,9 @@ dispatch.
 
 Every request has an integer `protocolVersion`. Version 1 ordinary requests
 support `status`, comprehensive read-only `check`, the internal paginated
-`startup removal preflight` and
-`startup removal cancel` used by `startup remove`, manual `trigger`, `job
+`startup removal preflight` and `startup removal cancel` used by `startup
+remove`, plus `startup stop preflight` and `startup stop cancel` used by
+`startup stop`, manual `trigger`, `job
 list`, `job inspect`, `job cancel`, `job retry`,
 `job execution-hold release`,
 `output read`, `event catch-up`, and the
@@ -772,6 +780,12 @@ enable`, `schedule disable`, `schedule archive`, `schedule restore`, `schedule
 inspect`, `schedule list`, `schedule revisions`, and `schedule export`. `watch`
 uses its own dedicated acknowledged stream on a
 separate connection.
+
+`startup stop preflight` follows the same owner, cursor, and admission-fence
+rules while combining active Attempts and unresolved Execution holds into one
+deterministic bounded blocker set. It pauses admission only when both counts are
+zero. `startup stop cancel` resumes a still-running matching daemon after a
+pre-stop platform failure. Neither operation Cancels work or releases a hold.
 
 `startup removal preflight` is bound to the exact Queue daemon owner identity
 and PID observed with the platform service. It returns active Attempt and Job

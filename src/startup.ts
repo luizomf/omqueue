@@ -21,6 +21,8 @@ import {
   requestQueueStatus,
   requestStartupRemovalCancel,
   requestStartupRemovalPreflight,
+  requestStartupStopCancel,
+  requestStartupStopPreflight,
   type QueueStatus,
   type StartupRemovalBlockers,
 } from "./protocol.js";
@@ -731,7 +733,7 @@ class LaunchdUserService implements LaunchdStartupService {
 
 function systemctlNextAction(
   target: string,
-  retryOperation: "start" | "restart" | "remove" = "start",
+  retryOperation: "start" | "restart" | "stop" | "remove" = "start",
 ): string {
   return `Run '/usr/bin/systemctl --user status ${target} --no-pager' as the installation user, resolve the reported systemd error, then retry 'omqueue startup ${retryOperation}'.`;
 }
@@ -1036,7 +1038,7 @@ function serviceDiagnosticEvidence(
 async function inspectService(
   service: PlatformStartupService,
   manifestPath: string,
-  retryOperation: "start" | "restart" | "remove" = "start",
+  retryOperation: "start" | "restart" | "stop" | "remove" = "start",
 ): Promise<PlatformServiceState> {
   try {
     return await service.inspect();
@@ -1082,7 +1084,7 @@ async function controlService(
   service: PlatformStartupService,
   manifestPath: string,
   serviceState: PlatformServiceState,
-  retryOperation: "start" | "restart" | "remove" = "start",
+  retryOperation: "start" | "restart" | "stop" | "remove" = "start",
 ): Promise<void> {
   try {
     if (service.platform === "launchd") {
@@ -1477,6 +1479,26 @@ export interface StartupStatusOptions extends Pick<
   readonly now?: () => Date;
 }
 
+export interface StartupStopResult {
+  readonly platform: "launchd" | "systemd";
+  readonly label: string;
+  readonly target: string;
+  readonly manifestPath: string;
+  readonly manifestRetained: true;
+  readonly service: {
+    readonly state: "stopped";
+    readonly previousPid: number;
+  };
+  readonly queue: {
+    readonly state: "stopped";
+    readonly ownerId: string;
+    readonly pid: number;
+    readonly startedAt: string;
+    readonly processStartEvidence: string;
+  };
+  readonly nextAction: string;
+}
+
 export interface StartupRemoveResult {
   readonly platform: "launchd" | "systemd";
   readonly label: string;
@@ -1525,6 +1547,13 @@ export interface StartupRemoveOptions {
   };
 }
 
+export interface StartupStopOptions extends Omit<
+  StartupRemoveOptions,
+  "manifestFileOperations"
+> {
+  readonly command?: StartupStartOptions["command"];
+}
+
 interface InstalledAdapterContext {
   readonly adapter: "launchd" | "systemd";
   readonly environment: Readonly<Record<string, string>>;
@@ -1537,7 +1566,7 @@ function installedAdapterContext(
     StartupStartOptions,
     "env" | "platform" | "service" | "installationUser"
   >,
-  operation: "restart" | "remove" | "check",
+  operation: "restart" | "stop" | "remove" | "check",
 ): InstalledAdapterContext {
   const platform = options.platform ?? process.platform;
   if (platform !== "darwin" && platform !== "linux") {
@@ -1903,6 +1932,7 @@ export async function observeStartupStatus(
 async function requireMatchingManifest(
   context: InstalledAdapterContext,
   expected: string,
+  operation: "restart" | "stop" = "restart",
 ): Promise<void> {
   const actual = await inspectManifest(context.manifestPath, context.adapter);
   if (actual === undefined) {
@@ -1913,8 +1943,7 @@ async function requireMatchingManifest(
         context.service,
         context.manifestPath,
       ),
-      nextAction:
-        "Run 'omqueue startup start' to install and verify the startup adapter, then retry 'omqueue startup restart'.",
+      nextAction: `Run 'omqueue startup start' to install and verify the startup adapter${operation === "stop" ? ", then retry 'omqueue startup stop'" : ", then retry 'omqueue startup restart'"}.`,
     });
   }
   const expectedBytes = Buffer.from(expected, "utf8");
@@ -1927,8 +1956,7 @@ async function requireMatchingManifest(
       expectedSha256: manifestSha256(expectedBytes),
       actualSha256: manifestSha256(actual),
     },
-    nextAction:
-      "Inspect the manifest drift, then run 'omqueue startup start' to converge and verify the adapter before retrying 'omqueue startup restart'.",
+    nextAction: `Inspect the manifest drift, then run 'omqueue startup start' to converge and verify the adapter before retrying 'omqueue startup ${operation}'.`,
   });
 }
 
@@ -1936,7 +1964,7 @@ function lifecycleForegroundDaemonDiagnostic(
   context: InstalledAdapterContext,
   serviceState: PlatformServiceState,
   status: StartupQueueStatus,
-  operation: "restart" | "remove",
+  operation: "restart" | "stop" | "remove",
 ): QueueDiagnosticError {
   return new QueueDiagnosticError({
     code: "STARTUP_FOREGROUND_DAEMON_RUNNING",
@@ -1955,7 +1983,9 @@ function lifecycleForegroundDaemonDiagnostic(
     nextAction:
       operation === "restart"
         ? `Stop foreground daemon PID ${status.daemon.pid} with 'kill -TERM ${status.daemon.pid}', wait for it to exit, then rerun 'omqueue daemon run' to load the disk Host configuration.`
-        : `Stop foreground daemon PID ${status.daemon.pid} with 'kill -TERM ${status.daemon.pid}', wait for it to exit, then retry 'omqueue startup remove'.`,
+        : operation === "stop"
+          ? `Keep foreground operation attached, or stop Queue daemon PID ${status.daemon.pid} safely in its owning terminal; Startup stop never signals a foreground daemon.`
+          : `Stop foreground daemon PID ${status.daemon.pid} with 'kill -TERM ${status.daemon.pid}', wait for it to exit, then retry 'omqueue startup remove'.`,
   });
 }
 
@@ -2206,12 +2236,70 @@ export async function restartInstalledQueue(
   };
 }
 
+function startupBlockerDiagnostic(
+  context: InstalledAdapterContext,
+  serviceState: PlatformServiceState,
+  status: StartupQueueStatus,
+  blockers: StartupRemovalBlockers,
+  operation: "stop" | "remove",
+): QueueDiagnosticError {
+  const executionHoldCount = blockers.executionHoldCount ?? 0;
+  const blockerCount =
+    blockers.blockerCount ?? blockers.activeAttemptCount + executionHoldCount;
+  const page =
+    blockers.blockers ??
+    blockers.activeAttempts.map((blocker) => ({
+      kind: "active_attempt" as const,
+      ...blocker,
+    }));
+  return new QueueDiagnosticError({
+    code:
+      operation === "stop" ? "STARTUP_STOP_BLOCKED" : "STARTUP_ACTIVE_ATTEMPTS",
+    message:
+      operation === "stop"
+        ? "Startup stop is blocked while Attempts are active or Execution holds remain unresolved."
+        : "Startup adapter removal is blocked while Attempts are active.",
+    evidence: {
+      ...serviceDiagnosticEvidence(
+        context.service,
+        context.manifestPath,
+        serviceState,
+      ),
+      daemonOwnerId: status.daemon.ownerId,
+      daemonPid: status.daemon.pid,
+      activeAttemptCount: blockers.activeAttemptCount,
+      executionHoldCount,
+      blockerCount,
+      blockers: JSON.stringify(page),
+      hasMore: blockers.hasMore,
+      ...(blockers.nextCursor === undefined
+        ? {}
+        : { nextCursor: blockers.nextCursor }),
+    },
+    nextAction:
+      blockers.nextCursor === undefined
+        ? operation === "stop"
+          ? "Wait for every active Attempt to finish and explicitly resolve every Execution hold, then retry 'omqueue startup stop' without a cursor. Startup stop never Cancels work."
+          : "Inspect the listed Jobs and Attempts, wait for every active Attempt to finish or cancel it explicitly and wait for confirmed termination, then retry 'omqueue startup remove' without a cursor."
+        : `Continue the same blocker inspection with 'omqueue startup ${operation} --limit ${blockers.limit} --cursor ${blockers.nextCursor}'; no platform integration or Queue state has been changed.`,
+  });
+}
+
 function activeAttemptRemovalDiagnostic(
   context: InstalledAdapterContext,
   serviceState: PlatformServiceState,
   status: StartupQueueStatus,
   blockers: StartupRemovalBlockers,
 ): QueueDiagnosticError {
+  if ((blockers.executionHoldCount ?? 0) > 0) {
+    return startupBlockerDiagnostic(
+      context,
+      serviceState,
+      status,
+      blockers,
+      "remove",
+    );
+  }
   return new QueueDiagnosticError({
     code: "STARTUP_ACTIVE_ATTEMPTS",
     message: "Startup adapter removal is blocked while Attempts are active.",
@@ -2237,6 +2325,246 @@ function activeAttemptRemovalDiagnostic(
         ? "Inspect the listed Jobs and Attempts, wait for every active Attempt to finish or cancel it explicitly and wait for confirmed termination, then retry 'omqueue startup remove' without a cursor."
         : `Continue the same blocker inspection with 'omqueue startup remove --limit ${blockers.limit} --cursor ${blockers.nextCursor}'; no startup integration has been changed.`,
   });
+}
+
+export async function stopInstalledQueue(
+  options: StartupStopOptions,
+): Promise<StartupStopResult> {
+  const context = installedAdapterContext(options, "stop");
+  const command = options.command ?? {
+    executable: process.execPath,
+    arguments: [
+      resolve(process.argv[1] ?? "dist/src/bin.js"),
+      "daemon",
+      "run",
+      "--json",
+    ],
+  };
+  const expectedManifest =
+    context.adapter === "launchd"
+      ? generateLaunchdManifest(command, context.environment)
+      : generateSystemdUnit(command, context.environment);
+  await requireMatchingManifest(context, expectedManifest, "stop");
+
+  const serviceState = await inspectService(
+    context.service,
+    context.manifestPath,
+    "stop",
+  );
+  if (
+    !serviceState.loaded ||
+    serviceState.state !== "running" ||
+    serviceState.pid === undefined
+  ) {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_STOP_INVALID_STATE",
+      message:
+        "Startup stop requires a running installed adapter-owned Queue daemon.",
+      evidence: serviceDiagnosticEvidence(
+        context.service,
+        context.manifestPath,
+        serviceState,
+      ),
+      nextAction:
+        "Run 'omqueue startup status'; use 'omqueue startup start' only when background operation should resume.",
+    });
+  }
+  let status: StartupQueueStatus;
+  try {
+    status = await (options.status ?? requestQueueStatus)(options.env);
+  } catch (error) {
+    if (!statusUnavailable(error)) throw error;
+    throw new QueueDiagnosticError({
+      code: "STARTUP_STOP_QUEUE_UNAVAILABLE",
+      message:
+        "The installed Queue daemon is unavailable, so active Attempts and Execution holds cannot be verified safely.",
+      evidence: serviceDiagnosticEvidence(
+        context.service,
+        context.manifestPath,
+        serviceState,
+      ),
+      nextAction:
+        "Restore the matching installed Queue protocol response without starting another daemon, then retry 'omqueue startup stop'.",
+    });
+  }
+  if (serviceState.pid !== status.daemon.pid) {
+    throw lifecycleForegroundDaemonDiagnostic(
+      context,
+      serviceState,
+      status,
+      "stop",
+    );
+  }
+  const blockers = await (options.blockers ?? requestStartupStopPreflight)(
+    options.env,
+    status.daemon.ownerId,
+    status.daemon.pid,
+    options.limit ?? 50,
+    options.cursor,
+  );
+  if ((blockers.blockerCount ?? blockers.activeAttemptCount) > 0) {
+    throw startupBlockerDiagnostic(
+      context,
+      serviceState,
+      status,
+      blockers,
+      "stop",
+    );
+  }
+  if (!blockers.admissionPaused) {
+    throw new Error("startup stop preflight did not pause admission");
+  }
+
+  const resumeAdmission = async (): Promise<void> => {
+    await (options.cancelPreparation ?? requestStartupStopCancel)(
+      options.env,
+      status.daemon.ownerId,
+      status.daemon.pid,
+    );
+  };
+  let ownershipFence: PlatformServiceState;
+  try {
+    ownershipFence = await inspectService(
+      context.service,
+      context.manifestPath,
+      "stop",
+    );
+    if (
+      !ownershipFence.loaded ||
+      ownershipFence.state !== "running" ||
+      ownershipFence.pid !== serviceState.pid
+    ) {
+      throw new QueueDiagnosticError({
+        code: "STARTUP_DAEMON_CHANGED",
+        message:
+          "The installed service owner changed during Startup stop preparation.",
+        evidence: {
+          ...serviceDiagnosticEvidence(
+            context.service,
+            context.manifestPath,
+            serviceState,
+          ),
+          observedServicePid: ownershipFence.pid ?? "none",
+          observedServiceState: ownershipFence.state,
+        },
+        nextAction:
+          "Inspect the refreshed Startup owner and retry 'omqueue startup stop' only after the installed service and Queue owner match again.",
+      });
+    }
+  } catch (error) {
+    await resumeAdmission().catch(() => undefined);
+    throw error;
+  }
+
+  try {
+    if (context.service.platform === "launchd") {
+      await controlService(
+        "bootout",
+        context.service,
+        context.manifestPath,
+        ownershipFence,
+        "stop",
+      );
+    } else {
+      await controlService(
+        "disableStop",
+        context.service,
+        context.manifestPath,
+        ownershipFence,
+        "stop",
+      );
+    }
+  } catch (error) {
+    try {
+      await resumeAdmission();
+    } catch (resumeError) {
+      throw new QueueDiagnosticError(
+        {
+          code: "STARTUP_STOP_ADMISSION_RESUME_FAILED",
+          message:
+            "Startup stop failed before a verified service stop and Queue admission could not be resumed.",
+          evidence: {
+            ...serviceDiagnosticEvidence(
+              context.service,
+              context.manifestPath,
+              ownershipFence,
+            ),
+            stopErrorCode: isQueueDiagnosticError(error)
+              ? error.diagnostic.code
+              : "UNKNOWN",
+            resumeErrorCode: isQueueDiagnosticError(resumeError)
+              ? resumeError.diagnostic.code
+              : "UNKNOWN",
+          },
+          nextAction:
+            "Restore the matching Queue response, run 'omqueue startup start' to verify admission and ownership, then retry 'omqueue startup stop' if background operation should remain stopped.",
+        },
+        { cause: resumeError },
+      );
+    }
+    throw error;
+  }
+
+  let stopped: PlatformServiceState;
+  try {
+    stopped = await inspectService(
+      context.service,
+      context.manifestPath,
+      "stop",
+    );
+  } catch (error) {
+    throw new QueueDiagnosticError(
+      {
+        code: "STARTUP_STOP_VERIFICATION_FAILED",
+        message:
+          "Platform stop control completed, but persistent stopped state could not be verified.",
+        evidence: serviceDiagnosticEvidence(
+          context.service,
+          context.manifestPath,
+          ownershipFence,
+        ),
+        nextAction:
+          "Inspect the identified owner-local platform service. Run 'omqueue startup start' to restore and verify the retained installation; retry 'omqueue startup stop' only after ownership matches again.",
+      },
+      { cause: error },
+    );
+  }
+  if (
+    stopped.state === "running" ||
+    stopped.pid !== undefined ||
+    (context.service.platform === "systemd" && stopped.enabled === true)
+  ) {
+    throw new QueueDiagnosticError({
+      code: "STARTUP_STOP_VERIFICATION_FAILED",
+      message:
+        "Platform control did not confirm persistent stopped Startup state.",
+      evidence: serviceDiagnosticEvidence(
+        context.service,
+        context.manifestPath,
+        stopped,
+      ),
+      nextAction:
+        "Inspect the identified owner-local platform service. Run 'omqueue startup start' to restore and verify the retained installation; retry 'omqueue startup stop' only after ownership matches again.",
+    });
+  }
+
+  return {
+    platform: context.service.platform,
+    label: context.service.label,
+    target: context.service.target,
+    manifestPath: context.manifestPath,
+    manifestRetained: true,
+    service: { state: "stopped", previousPid: serviceState.pid },
+    queue: {
+      state: "stopped",
+      ownerId: status.daemon.ownerId,
+      pid: status.daemon.pid,
+      startedAt: status.daemon.startedAt,
+      processStartEvidence: status.daemon.processStartEvidence,
+    },
+    nextAction:
+      "Run 'omqueue startup start' to re-enable, launch, and verify this same Queue installation.",
+  };
 }
 
 async function removeManifest(

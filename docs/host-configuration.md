@@ -17,8 +17,10 @@ start, stop, signal, restart, or live-reload a daemon. A running daemon must be
 restarted explicitly. For an installed Queue, run `omqueue startup restart`;
 that command detects manifest drift before service control and never rewrites
 Host configuration. The attached System console's separately confirmed Start and
-Restart controls delegate to the same Startup contracts and likewise never edit
-this document or durable Queue state. Its separately confirmed dangerous
+Restart and reversible Stop controls delegate to the same Startup contracts and
+likewise never edit this document or durable Queue state. Stop retains the
+owner-private manifest and every durable record while disabling background
+operation until explicit later Start. Its separately confirmed dangerous
 **Remove Startup integration** action deletes only the owned launchd or systemd
 integration; this Host configuration and every durable Queue record remain. For an attached foreground Queue, stop and
 rerun `omqueue daemon run`.
