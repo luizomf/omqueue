@@ -7068,6 +7068,18 @@ test("read-only System composes real Queue health and controlled daemon-independ
   assert.ok(systemMarkup !== undefined);
   assert.match(systemMarkup, /id="startup-start-open"[\s\S]*Review Start/u);
   assert.match(systemMarkup, /id="startup-restart-open"[\s\S]*Review Restart/u);
+  assert.match(
+    systemMarkup,
+    /Dangerous administration[\s\S]*Remove Startup integration/u,
+  );
+  assert.match(
+    systemMarkup,
+    /Host configuration, Jobs, Schedules, artifacts, and history remain/u,
+  );
+  assert.match(
+    systemMarkup,
+    /id="startup-remove-open"[\s\S]*Review Remove integration/u,
+  );
   assert.match(systemMarkup, /<dialog id="startup-dialog"/u);
 
   const response = await httpRequest(new URL("system-data", pageUrl), {
@@ -7634,6 +7646,224 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
     JSON.parse(failedRestart.body),
   );
   assert.equal(restartCalls, 2);
+});
+
+test("System Remove integration continues bounded blockers and replays settled partial outcomes without another effect", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const queueStatus = await requestQueueStatus(installation.env);
+  const observation = (): StartupStatusResult => ({
+    observedAt: "2026-08-22T14:00:00.000Z",
+    adapter: {
+      platform: "systemd",
+      label: "omqueue.service",
+      target: "omqueue.service",
+      manifestPath: "/tmp/controlled/omqueue.service",
+    },
+    installation: {
+      state: "installed",
+      expectedSha256: "expected",
+      observedSha256: "expected",
+      diagnostic: null,
+      nextAction: "No manifest action.",
+    },
+    platformService: {
+      state: "running",
+      evidence: {
+        loaded: true,
+        enabled: true,
+        state: "running",
+        pid: queueStatus.daemon.pid,
+      },
+      diagnostic: null,
+      nextAction: "No platform action.",
+    },
+    queue: {
+      state: "available",
+      queueState: "ready",
+      ownerId: queueStatus.daemon.ownerId,
+      pid: queueStatus.daemon.pid,
+      startedAt: queueStatus.daemon.startedAt,
+      processStartEvidence: queueStatus.daemon.processStartEvidence,
+      diagnostic: null,
+      nextAction: "No Queue action.",
+    },
+    ownership: {
+      state: "service",
+      servicePid: queueStatus.daemon.pid,
+      queuePid: queueStatus.daemon.pid,
+      diagnostic: null,
+      nextAction: "No ownership action.",
+    },
+  });
+  let removalCalls = 0;
+  let removalMode: "blockers" | "partial" | "success" = "blockers";
+  const controller = new AbortController();
+  let resolveReady!: (url: string) => void;
+  const ready = new Promise<string>((resolve) => (resolveReady = resolve));
+  const web = runLocalWebConsole({
+    env: installation.env,
+    stopSignal: controller.signal,
+    onReady: ({ url }) => resolveReady(url),
+    readQueueStatus: async () => queueStatus,
+    observeStartup: async () => observation(),
+    removeStartup: async (_env, limit, cursor) => {
+      removalCalls += 1;
+      if (removalMode === "partial") {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_MANIFEST_REMOVE_FAILED",
+          message: "The stopped systemd manifest could not be removed.",
+          evidence: { manifestPath: "/tmp/controlled/omqueue.service" },
+          nextAction:
+            "Resolve the manifest error, run 'omqueue startup start', then retry 'omqueue startup remove'.",
+        });
+      }
+      if (removalMode === "success") {
+        return {
+          platform: "systemd",
+          label: "omqueue.service",
+          target: "omqueue.service",
+          manifestPath: "/tmp/controlled/omqueue.service",
+          manifestRemoved: true,
+          service: { state: "stopped", previousPid: queueStatus.daemon.pid },
+          queue: {
+            state: "stopped",
+            ownerId: queueStatus.daemon.ownerId,
+            pid: queueStatus.daemon.pid,
+            startedAt: queueStatus.daemon.startedAt,
+            processStartEvidence: queueStatus.daemon.processStartEvidence,
+          },
+        };
+      }
+      const activeAttempts =
+        cursor === undefined
+          ? [{ attemptId: "attempt-one", jobId: "job-one" }]
+          : [{ attemptId: "attempt-two", jobId: "job-two" }];
+      throw new QueueDiagnosticError({
+        code: "STARTUP_ACTIVE_ATTEMPTS",
+        message:
+          "Startup adapter removal is blocked while Attempts are active.",
+        evidence: {
+          activeAttemptCount: 2,
+          activeAttempts: JSON.stringify(activeAttempts),
+          hasMore: cursor === undefined,
+          ...(cursor === undefined ? { nextCursor: "controlled-next" } : {}),
+        },
+        nextAction:
+          cursor === undefined
+            ? `Continue blocker inspection with limit ${limit}.`
+            : "Wait for every active Attempt to finish or Cancel explicitly, then start a fresh removal interaction.",
+      });
+    },
+  });
+  t.after(async () => {
+    controller.abort();
+    await web;
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorizedUrl = await ready;
+  const bootstrap = await httpRequest(authorizedUrl, {
+    headers: { "Sec-Fetch-Site": "none" },
+  });
+  const cookie = sessionCookie(bootstrap.headers);
+  const pageUrl = new URL(bootstrap.headers.location as string, authorizedUrl);
+  const headers = {
+    Cookie: cookie,
+    Origin: pageUrl.origin,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  };
+  const projection = JSON.parse(
+    (await httpRequest(new URL("system-data", pageUrl), { headers })).body,
+  ) as {
+    readonly startupActions: {
+      readonly observationFingerprint: string;
+      readonly remove: { readonly available: boolean };
+    };
+  };
+  assert.equal(projection.startupActions.remove.available, true);
+  const baseIntent = {
+    action: "remove",
+    interactionId: "c0000000-0000-4000-8000-000000000008",
+    observationFingerprint: projection.startupActions.observationFingerprint,
+  };
+  const first = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(baseIntent),
+  });
+  assert.equal(first.statusCode, 409, first.body);
+  assert.match(first.body, /attempt-one|controlled-next/u);
+  assert.equal(removalCalls, 1);
+  const firstReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(baseIntent),
+  });
+  assert.deepEqual(JSON.parse(firstReplay.body), JSON.parse(first.body));
+  assert.equal(removalCalls, 1);
+  const continuation = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...baseIntent, cursor: "controlled-next" }),
+  });
+  assert.equal(continuation.statusCode, 409, continuation.body);
+  assert.match(continuation.body, /attempt-two/u);
+  assert.equal(removalCalls, 2);
+  const changedCursor = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...baseIntent, cursor: "changed" }),
+  });
+  assert.equal(changedCursor.statusCode, 409, changedCursor.body);
+  assert.match(changedCursor.body, /WEB_STARTUP_INTENT_CONFLICT/u);
+  assert.equal(removalCalls, 2);
+
+  removalMode = "partial";
+  const partialIntent = {
+    ...baseIntent,
+    interactionId: "c0000000-0000-4000-8000-000000000009",
+  };
+  const partialFailure = await httpRequest(
+    new URL("startup-control", pageUrl),
+    { method: "POST", headers, body: JSON.stringify(partialIntent) },
+  );
+  assert.equal(partialFailure.statusCode, 409, partialFailure.body);
+  assert.match(partialFailure.body, /"platformOutcome":"partial"/u);
+  assert.match(partialFailure.body, /startup start.*startup remove/u);
+  const partialReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(partialIntent),
+  });
+  assert.deepEqual(
+    JSON.parse(partialReplay.body),
+    JSON.parse(partialFailure.body),
+  );
+  assert.equal(removalCalls, 3);
+
+  removalMode = "success";
+  const successIntent = {
+    ...baseIntent,
+    interactionId: "c0000000-0000-4000-8000-000000000010",
+  };
+  const removed = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(successIntent),
+  });
+  assert.equal(removed.statusCode, 200, removed.body);
+  assert.match(removed.body, /"platformOutcome":"removed"/u);
+  assert.match(removed.body, /"manifestRemoved":true/u);
+  const removedReplay = await httpRequest(new URL("startup-control", pageUrl), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(successIntent),
+  });
+  assert.deepEqual(JSON.parse(removedReplay.body), JSON.parse(removed.body));
+  assert.equal(removalCalls, 4);
 });
 
 test("browser Restart crosses the production adapter boundary while the console and active Attempt supervisor survive", async (t) => {
@@ -8383,9 +8613,10 @@ test("web security rejects independent and cross-origin requests before daemon-d
   assert.ok(systemMarkup !== undefined);
   assert.match(systemMarkup, /id="startup-start-open"/u);
   assert.match(systemMarkup, /id="startup-restart-open"/u);
-  assert.doesNotMatch(
+  assert.match(systemMarkup, /id="startup-remove-open"/u);
+  assert.match(
     systemMarkup,
-    /startup-(?:stop|remove)|Remove integration/u,
+    /This is not Stop, Restart, Job Cancellation, or durable Queue deletion/u,
   );
   const rejectedRoute = await httpRequest(new URL("output", pageUrl), {
     headers: { Cookie: cookie, Origin: pageUrl.origin },

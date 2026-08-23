@@ -18,7 +18,9 @@ restarted explicitly. For an installed Queue, run `omqueue startup restart`;
 that command detects manifest drift before service control and never rewrites
 Host configuration. The attached System console's separately confirmed Start and
 Restart controls delegate to the same Startup contracts and likewise never edit
-this document or durable Queue state. For an attached foreground Queue, stop and
+this document or durable Queue state. Its separately confirmed dangerous
+**Remove Startup integration** action deletes only the owned launchd or systemd
+integration; this Host configuration and every durable Queue record remain. For an attached foreground Queue, stop and
 rerun `omqueue daemon run`.
 
 ## Version 1 shape

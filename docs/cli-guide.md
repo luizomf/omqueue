@@ -266,15 +266,32 @@ an ambiguous HTTP response. Use **Retry unchanged Startup interaction** after
 transport loss; the console returns its retained settled result and never invokes
 a second platform action. Changed ownership or intent requires a fresh System
 observation and confirmation. Exact Startup diagnostics and foreground-daemon
-terminal guidance remain under progressive evidence. System has no Stop, Remove,
-repair, raw platform-command, or Host-configuration editing control, and Start or
-Restart changes no durable Queue state.
+terminal guidance remain under progressive evidence. System has no Stop, repair, raw platform-command, or Host-configuration editing
+control. Start and Restart change no durable Queue state. **Remove Startup
+integration** is a separate control in **Dangerous administration**, never a Stop
+control.
 
 System stays available when Queue-dependent dimensions fail because Startup
 status is observed directly through the existing read-only Startup module. A
 responding Queue is correlated with the observed service PID; foreground
 ownership and PID disagreement remain explicit. Failed platform observation is
 bounded and never replaced with raw manager output or guessed current state.
+
+**Remove Startup integration** is available only for a matching installed,
+running, adapter-owned Queue. Its confirmation identifies the exact launchd or
+systemd target and manifest path and states before effects that Host
+configuration, Jobs, Schedules, artifacts, and history remain. It fails closed
+when the Queue is unavailable, never Cancels Jobs, and lists every active Attempt
+blocker through **Next active Attempt blockers** under the same browser
+interaction. Wait for terminal completion or Cancel the identified Job
+explicitly and confirm termination before starting a fresh removal attempt.
+
+After a blocker-free admission pause, OMQueue stops and removes only the owned
+platform integration. The result distinguishes no platform change, complete
+removal, and partial cleanup. **Retry unchanged Startup interaction** replays the
+settled outcome without another removal; follow the exact displayed Startup
+recovery sequence after service-control, manifest-cleanup, or user-manager reload
+failure. A later Start reinstalls integration against the preserved Queue state.
 
 The console remains available when the Queue daemon is down and explicitly
 reports `QUEUE_DAEMON_UNAVAILABLE`; it never reads SQLite, artifacts, runtime

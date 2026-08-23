@@ -193,7 +193,10 @@ test uses controlled services and temporary XDG roots.
 ## System console controls
 
 The attached **System** page composes the same daemon-independent observation
-with separately confirmed **Start** and **Restart** controls. Start appears only
+with separately confirmed **Start** and **Restart** controls. A visually isolated
+**Dangerous administration** area separately presents **Remove Startup
+integration**; it is never labeled or presented as Stop, Restart, Job
+Cancellation, or durable Queue deletion. Start appears only
 for absent, stopped, or drifted integration under unambiguous ownership. Restart
 appears only for a matching installed, running, adapter-owned Queue daemon.
 Foreground ownership, PID mismatch, unsafe or failed observation, and invalid
@@ -213,6 +216,24 @@ exact diagnostic, and replays an ambiguous HTTP delivery without invoking the
 platform action again. Changed intent or ownership fails closed and requires a
 fresh observation and confirmation. The endpoint accepts no platform command,
 Host-configuration field, or durable Queue-state operation.
+
+Remove appears only for a matching installed, running, adapter-owned Queue under
+a complete observation. Its confirmation names the launchd or systemd target and
+manifest path before stating that Host configuration, Jobs, Schedules, artifacts,
+and history remain. A missing Queue response withholds the control because active
+Attempts cannot be proven absent. Bounded blocker pages keep every Attempt and Job
+identity and continue under the same interaction and observation without implicit
+Cancellation. Blocker-free removal uses the existing Queue admission pause,
+ownership fence, controlled stop, manifest cleanup, verification, and pre-stop
+resumption behavior described above.
+
+The first settled browser outcome is retained as unchanged, partially removed,
+or removed. Exact replay therefore returns the same blockers, success, or
+recovery diagnostic without invoking removal again under a changed owner. A
+pre-stop service failure directs a safe Remove retry; manifest cleanup or
+post-stop user-manager reload failure is presented as a partial platform outcome
+with the exact Startup restore-and-remove recovery sequence. Raw platform-manager
+output and arbitrary manager commands are not browser interfaces.
 
 These commands do not automatically restart after Host configuration writes,
 watch configuration, repair drift without an explicit operator command, or
