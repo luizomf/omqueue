@@ -146,6 +146,7 @@ creating noise.
 
 ## Engineering and tests
 
+- Prefer test-driven development (TDD) whenever possible.
 - Prefer cohesive deep modules and precise interfaces. Avoid high cyclomatic
   complexity, deep nesting, god modules, vague utility layers, `any`, speculative
   factories, and abstractions without a current second behavior.
