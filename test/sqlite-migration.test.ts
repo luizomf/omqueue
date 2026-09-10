@@ -908,7 +908,18 @@ function tableExists(database: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+function removeVersion27TerminationEvidenceSchema(
+  database: DatabaseSync,
+): void {
+  database.exec(`
+    ALTER TABLE attempt_unknown_outcomes DROP COLUMN termination_evidence;
+    DELETE FROM omqueue_schema_migrations WHERE version = 27;
+    PRAGMA user_version = 26;
+  `);
+}
+
 function removeVersion26JobLabelSchema(database: DatabaseSync): void {
+  removeVersion27TerminationEvidenceSchema(database);
   database.exec(`
     DROP TRIGGER jobs_label_immutable;
     ALTER TABLE jobs DROP COLUMN label;
@@ -1431,6 +1442,17 @@ async function createVersion25Database(path: string): Promise<void> {
   }
 }
 
+async function createVersion26Database(path: string): Promise<void> {
+  await createVersion25Database(path);
+  await runQueueMigrationGate(dirname(path));
+  const database = new DatabaseSync(path);
+  try {
+    removeVersion27TerminationEvidenceSchema(database);
+  } finally {
+    database.close();
+  }
+}
+
 const supportedSchemaFixtureCreators: readonly ((
   path: string,
 ) => Promise<void>)[] = [
@@ -1459,6 +1481,7 @@ const supportedSchemaFixtureCreators: readonly ((
   createVersion23Database,
   createVersion24Database,
   createVersion25Database,
+  createVersion26Database,
 ];
 
 function inspectDefinitionTables(path: string): {
@@ -1829,6 +1852,10 @@ test("fresh initialization and repeated attached startup are idempotent", async 
       },
       {
         fromVersion: 25,
+        toVersion: 26,
+      },
+      {
+        fromVersion: 26,
         toVersion: CURRENT_QUEUE_SCHEMA_VERSION,
       },
     ],
@@ -1993,7 +2020,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25, 26,
+      22, 23, 24, 25, 26, 27,
     ],
   });
 });
@@ -2021,7 +2048,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
     definitionStatusColumn: true,
     migrationVersions: [
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25, 26,
+      22, 23, 24, 25, 26, 27,
     ],
   });
   const migrated = new DatabaseSync(installation.databasePath, {
@@ -2145,7 +2172,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
       ).map((row) => row.version),
       [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 25, 26,
+        21, 22, 23, 24, 25, 26, 27,
       ],
     );
   } finally {
@@ -3985,6 +4012,128 @@ test("schema version 24 retains legacy Schedule revision hashes and adds absent 
     });
   } finally {
     state.close();
+  }
+});
+
+test("schema version 26 gains nullable immutable unknown termination evidence", async (t) => {
+  const installation = await createInstallation();
+  await runQueueMigrationGate(installation.stateRoot);
+  const hostConfiguration = JSON.parse(
+    JSON.stringify(DEFAULT_HOST_CONFIGURATION),
+  ) as typeof DEFAULT_HOST_CONFIGURATION;
+  let state = openQueueState(installation.databasePath, {
+    hostConfiguration,
+    hostConfigurationFile: join(installation.root, "config.json"),
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: "/bin/sh",
+        arguments: ["-c", "exit 0"],
+        workingDirectory: "/tmp",
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const accepted = state.triggerJob(
+    definition.definitionId,
+    "version-26-unknown",
+    null,
+  );
+  assert.equal(accepted.kind, "accepted");
+  assert.ok(accepted.kind === "accepted");
+  const claimed = state.claimNextQueuedJob();
+  assert.ok(claimed !== undefined);
+  assert.equal(
+    state.reconcileAttemptUnknown(claimed.attemptId, claimed.ownershipFence),
+    true,
+  );
+  state.close();
+
+  const version26 = new DatabaseSync(installation.databasePath);
+  removeVersion27TerminationEvidenceSchema(version26);
+  version26.close();
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  assert.equal(migration.migratedFrom, 26);
+  assert.equal(migration.schemaVersion, CURRENT_QUEUE_SCHEMA_VERSION);
+  assert.equal(inspectDatabase(installation.backupPath).version, 26);
+  const migrated = new DatabaseSync(installation.databasePath);
+  try {
+    assert.throws(
+      () =>
+        migrated
+          .prepare(
+            `UPDATE attempt_unknown_outcomes
+                SET termination_evidence = 'host_reboot'
+              WHERE attempt_id = ?`,
+          )
+          .run(claimed.attemptId),
+      /Unknown Attempt outcome is immutable/u,
+    );
+  } finally {
+    migrated.close();
+  }
+  state = openQueueState(installation.databasePath, {
+    hostConfiguration,
+    hostConfigurationFile: join(installation.root, "config.json"),
+  });
+  try {
+    const inspection = state.inspectJob(accepted.job.jobId);
+    assert.equal(inspection.job.state, "unknown");
+    assert.equal(inspection.executionHold?.status, "active");
+    assert.equal(
+      inspection.attempts[0]?.outcome?.terminationEvidence,
+      undefined,
+    );
+  } finally {
+    state.close();
+  }
+});
+
+test("a failed schema version 26 termination-evidence migration rolls back", async (t) => {
+  const installation = await createInstallation();
+  await createVersion26Database(installation.databasePath);
+  t.after(async () => {
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runQueueMigrationGate(installation.stateRoot, {
+      afterStep: (step) => {
+        if (step.toVersion === 27) {
+          throw new Error("controlled termination-evidence migration failure");
+        }
+      },
+    }),
+    (error: unknown) =>
+      isQueueDiagnosticError(error) &&
+      error.diagnostic.code === "QUEUE_DATABASE_MIGRATION_FAILED",
+  );
+  assert.equal(inspectDatabase(installation.databasePath).version, 26);
+  assert.equal(inspectDatabase(installation.backupPath).version, 26);
+  const rolledBack = new DatabaseSync(installation.databasePath, {
+    readOnly: true,
+  });
+  try {
+    const columns = (
+      rolledBack
+        .prepare("PRAGMA table_info(attempt_unknown_outcomes)")
+        .all() as { readonly name: string }[] | undefined
+    )?.map((column) => column.name);
+    assert.equal(columns?.includes("termination_evidence"), false);
+  } finally {
+    rolledBack.close();
   }
 });
 

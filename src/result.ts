@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -26,6 +27,16 @@ import { outputArtifactDirectory } from "./output.js";
 const RESULT_FILE_NAME = "result";
 const RESULT_STAGING_FILE_NAME = `${RESULT_FILE_NAME}.atomic`;
 const MAX_VALID_RESULT_PUBLICATION_ENTRIES = 2;
+const REMOVE_RESULT_PUBLICATION_SCRIPT = String.raw`
+const fs = require("node:fs");
+const names = fs.readdirSync(".");
+if (names.length > 2 || names.some((name) => name !== "result" && name !== "result.atomic")) process.exit(2);
+for (const name of names) {
+  const metadata = fs.lstatSync(name, { bigint: true });
+  if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.uid !== BigInt(process.getuid?.() ?? -1) || (metadata.mode & 0o7777n) !== 0o600n || metadata.nlink !== 1n) process.exit(2);
+}
+for (const name of names) fs.unlinkSync(name);
+`;
 
 export interface ResultArtifactReference {
   readonly artifactId: string;
@@ -382,6 +393,129 @@ export async function validateResultPublication(
   }
 }
 
+export async function inspectUnattachedResultPublication(
+  stateRoot: string,
+  artifactId: string,
+  resultArtifactByteLimit: number,
+): Promise<ResultPublicationValidation> {
+  const publicationDirectory = resultArtifactDirectory(stateRoot, artifactId);
+  const path = resultArtifactPath(stateRoot, artifactId);
+  const stagingPath = join(publicationDirectory, RESULT_STAGING_FILE_NAME);
+  try {
+    const directoryMetadata = await lstat(publicationDirectory);
+    if (!isPrivateDirectory(directoryMetadata)) {
+      return {
+        valid: false,
+        reason: "invalid",
+        diagnostic: "Result publication directory is not owner-private.",
+      };
+    }
+    const directoryState =
+      await inspectResultPublicationDirectory(publicationDirectory);
+    if (directoryState === "published") {
+      const validation = await readPrivateResult(
+        publicationDirectory,
+        path,
+        artifactId,
+        resultArtifactByteLimit,
+      );
+      if (validation.status === "valid") {
+        return { valid: true, result: validation.result };
+      }
+      return validation.status === "limit_exceeded"
+        ? { valid: false, reason: "limit_exceeded" }
+        : {
+            valid: false,
+            reason: "invalid",
+            diagnostic:
+              "Unattached Result artifact is not a stable owner-private regular file.",
+          };
+    }
+    if (directoryState === "absent") {
+      const [placeholder, staging] = await Promise.all([
+        lstat(path, { bigint: true }),
+        lstat(stagingPath, { bigint: true }),
+      ]);
+      if (
+        isPrivateRegularFile(placeholder) &&
+        isPrivateRegularFile(staging) &&
+        placeholder.size === 0n &&
+        staging.size === 0n
+      ) {
+        return { valid: true, result: null };
+      }
+    }
+    return {
+      valid: false,
+      reason: "invalid",
+      diagnostic: "Unattached Result publication is mechanically unsafe.",
+    };
+  } catch {
+    return {
+      valid: false,
+      reason: "invalid",
+      diagnostic: "Unattached Result publication is missing or unsafe.",
+    };
+  }
+}
+
+export async function removeUnattachedResultPublicationIfSafe(
+  stateRoot: string,
+  artifactId: string,
+): Promise<boolean> {
+  const publicationDirectory = resultArtifactDirectory(stateRoot, artifactId);
+  let handle;
+  try {
+    handle = await open(
+      publicationDirectory,
+      fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+    );
+    const directoryMetadata = await handle.stat({ bigint: true });
+    if (
+      !directoryMetadata.isDirectory() ||
+      directoryMetadata.uid !== BigInt(process.getuid?.() ?? -1) ||
+      (directoryMetadata.mode & 0o7777n) !== 0o700n
+    ) {
+      return false;
+    }
+    const descriptorRoot =
+      process.platform === "linux"
+        ? `/proc/self/fd/${handle.fd}`
+        : process.platform === "darwin"
+          ? `/dev/fd/${handle.fd}`
+          : undefined;
+    if (descriptorRoot === undefined) return false;
+    const removed = await new Promise<boolean>((resolve) => {
+      const child = spawn(
+        process.execPath,
+        ["-e", REMOVE_RESULT_PUBLICATION_SCRIPT],
+        {
+          cwd: descriptorRoot,
+          env: {},
+          stdio: "ignore",
+        },
+      );
+      child.once("error", () => resolve(false));
+      child.once("close", (code) => resolve(code === 0));
+    });
+    if (!removed) return false;
+    const currentDirectory = await lstat(publicationDirectory, {
+      bigint: true,
+    }).catch(() => undefined);
+    if (
+      currentDirectory !== undefined &&
+      sameFile(directoryMetadata, currentDirectory)
+    ) {
+      await rmdir(publicationDirectory);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 export async function removeAbsentResultPublication(
   publication: AttemptResultArtifactPath,
 ): Promise<void> {
@@ -414,15 +548,20 @@ export async function removeResultArtifactBytes(
   artifactId: string,
 ): Promise<void> {
   const directory = resultArtifactDirectory(stateRoot, artifactId);
-  try {
-    await unlink(resultArtifactPath(stateRoot, artifactId));
-  } catch (error) {
-    if (!(
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "ENOENT"
-    )) {
-      throw error;
+  for (const path of [
+    resultArtifactPath(stateRoot, artifactId),
+    join(directory, RESULT_STAGING_FILE_NAME),
+  ]) {
+    try {
+      await unlink(path);
+    } catch (error) {
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      )) {
+        throw error;
+      }
     }
   }
   await rmdir(directory).catch(() => undefined);
@@ -433,15 +572,20 @@ export function removeResultArtifactBytesSync(
   artifactId: string,
 ): void {
   const directory = resultArtifactDirectory(stateRoot, artifactId);
-  try {
-    unlinkSync(resultArtifactPath(stateRoot, artifactId));
-  } catch (error) {
-    if (!(
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "ENOENT"
-    )) {
-      throw error;
+  for (const path of [
+    resultArtifactPath(stateRoot, artifactId),
+    join(directory, RESULT_STAGING_FILE_NAME),
+  ]) {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      )) {
+        throw error;
+      }
     }
   }
   try {

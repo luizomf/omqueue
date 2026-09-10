@@ -566,6 +566,50 @@ test("Manual Retry remains under Dispatcher capacity and captured Concurrency-ke
   assert.equal(recoveredAttempt.attemptId, recovery.manualRetry.attemptId);
 });
 
+test("Manual Retry follows the latest prior-boot unknown instead of an older released hold", async (t) => {
+  const fixture = await createDomain();
+  t.after(async () => {
+    fixture.state.close();
+    await rm(fixture.root, { recursive: true, force: true });
+  });
+  const definitionId = applyDefinition(fixture);
+  const job = submit(fixture, definitionId, "prior-boot-after-retry");
+  const firstAttempt = fixture.state.claimNextQueuedJob();
+  assert.ok(firstAttempt !== undefined);
+  assert.equal(
+    fixture.state.reconcileAttemptUnknown(
+      firstAttempt.attemptId,
+      firstAttempt.ownershipFence,
+    ),
+    true,
+  );
+  const firstRetry = fixture.state.retryJob(job.jobId, "first-recovery", true);
+  assert.equal(firstRetry.job.state, "queued");
+  const secondAttempt = fixture.state.claimNextQueuedJob();
+  assert.ok(secondAttempt !== undefined);
+  assert.equal(
+    fixture.state.reconcileAttemptUnknown(
+      secondAttempt.attemptId,
+      secondAttempt.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+  assert.equal(
+    fixture.state.inspectJob(job.jobId).executionHold?.status,
+    "released",
+  );
+
+  const secondRetry = fixture.state.retryJob(
+    job.jobId,
+    "second-recovery",
+    true,
+  );
+  assert.equal(secondRetry.job.state, "queued");
+  assert.equal(secondRetry.manualRetry.attemptNumber, 3);
+  assert.equal(secondRetry.manualRetry.duplicateEffectsAcknowledged, true);
+});
+
 test("unknown recovery requires acknowledgement and atomically releases only an active hold", async (t) => {
   const fixture = await createDomain();
   t.after(async () => {
@@ -1114,6 +1158,8 @@ test("schema 21 migration preserves populated current history and adds empty dur
 
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    ALTER TABLE attempt_unknown_outcomes DROP COLUMN termination_evidence;
+    DELETE FROM omqueue_schema_migrations WHERE version = 27;
     DROP TRIGGER jobs_label_immutable;
     ALTER TABLE jobs DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 26;
@@ -1176,6 +1222,8 @@ test("failed schema 21 Manual Retry migration rolls back its complete binding sc
   t.after(async () => rm(fixture.root, { recursive: true, force: true }));
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
+    ALTER TABLE attempt_unknown_outcomes DROP COLUMN termination_evidence;
+    DELETE FROM omqueue_schema_migrations WHERE version = 27;
     DROP TRIGGER jobs_label_immutable;
     ALTER TABLE jobs DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 26;

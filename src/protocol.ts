@@ -6605,6 +6605,13 @@ function isDurableAttempt(value: unknown): value is DurableAttempt {
   if (!isExactUtcInstant(value.finishedAt) || !isRecord(value.outcome)) {
     return false;
   }
+  if (
+    value.outcome.terminationEvidence !== undefined &&
+    (value.state !== "unknown" ||
+      value.outcome.terminationEvidence !== "host_reboot")
+  ) {
+    return false;
+  }
   if (value.state === "unknown") {
     return (
       value.outcome.code === "EXECUTION_OUTCOME_UNKNOWN" &&

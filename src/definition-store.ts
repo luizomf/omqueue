@@ -53,7 +53,9 @@ import {
 } from "./output.js";
 import {
   inspectDurableResultArtifact,
+  inspectUnattachedResultPublication,
   removeResultArtifactBytesSync,
+  removeUnattachedResultPublicationIfSafe,
   type ResultArtifactView,
 } from "./result.js";
 import {
@@ -671,6 +673,7 @@ interface UnknownOutcomeRow {
   readonly unknown_at: string;
   readonly outcome_code: "EXECUTION_OUTCOME_UNKNOWN";
   readonly diagnostic: string;
+  readonly termination_evidence: string | null;
 }
 
 interface ExecutionHoldRow {
@@ -1036,7 +1039,11 @@ export interface QueueState {
   requestExecutionTimeout(attemptId: string, ownershipFence: string): boolean;
   listActiveExecutionHolds(): readonly ExecutionHold[];
   heartbeatAttemptLease(attemptId: string, ownershipFence: string): boolean;
-  reconcileAttemptUnknown(attemptId: string, ownershipFence: string): boolean;
+  reconcileAttemptUnknown(
+    attemptId: string,
+    ownershipFence: string,
+    terminationEvidence?: "host_reboot",
+  ): boolean;
   reconcileCancellationUnknown(
     acknowledgement: AttemptCancellationControlAcknowledgement,
   ): boolean;
@@ -2402,6 +2409,15 @@ function durableAttempt(
         "unknown outcome evidence is missing",
       );
     }
+    if (
+      unknown.termination_evidence !== null &&
+      unknown.termination_evidence !== "host_reboot"
+    ) {
+      throw malformedDefinitionState(
+        "attempt/outcome/terminationEvidence",
+        "unknown outcome termination evidence is invalid",
+      );
+    }
     return {
       attemptId,
       jobId,
@@ -2419,6 +2435,9 @@ function durableAttempt(
         diagnostic: unknown.diagnostic,
         exitCode: null,
         exitSignal: null,
+        ...(unknown.termination_evidence === null
+          ? {}
+          : { terminationEvidence: "host_reboot" as const }),
       },
       ...(lateEvidence === undefined
         ? {}
@@ -4516,9 +4535,11 @@ export function openQueueState(
   `);
 
   const latestAttemptNumberSql = database.prepare(`
-    SELECT max(attempt_number) AS attempt_number
+    SELECT attempt_id, attempt_number
       FROM attempts
      WHERE job_id = ?
+     ORDER BY attempt_number DESC
+     LIMIT 1
   `);
 
   const pendingAutomaticRetryForJobSql = database.prepare(`
@@ -4532,13 +4553,15 @@ export function openQueueState(
   `);
 
   const inspectUnknownOutcomesSql = database.prepare(`
-    SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic
+    SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic,
+           termination_evidence
       FROM attempt_unknown_outcomes
      WHERE job_id = ?
   `);
 
   const findUnknownOutcomeSql = database.prepare(`
-    SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic
+    SELECT attempt_id, job_id, unknown_at, outcome_code, diagnostic,
+           termination_evidence
       FROM attempt_unknown_outcomes
      WHERE attempt_id = ?
   `);
@@ -4551,6 +4574,14 @@ export function openQueueState(
      WHERE job_id = ?
      ORDER BY released_at IS NOT NULL ASC, created_at DESC, attempt_id DESC
      LIMIT 1
+  `);
+
+  const findExecutionHoldByAttemptSql = database.prepare(`
+    SELECT attempt_id, job_id, definition_id, definition_revision,
+           concurrency_key, created_at, released_at, release_reason,
+           duplicate_effects_acknowledged
+      FROM execution_holds
+     WHERE attempt_id = ?
   `);
 
   const inspectLateEvidenceSql = database.prepare(`
@@ -5034,9 +5065,11 @@ export function openQueueState(
 
   const insertUnknownOutcomeSql = database.prepare(`
     INSERT INTO attempt_unknown_outcomes (
-      attempt_id, job_id, unknown_at, outcome_code, diagnostic
+      attempt_id, job_id, unknown_at, outcome_code, diagnostic,
+      termination_evidence
     ) VALUES (
-      :attemptId, :jobId, :unknownAt, 'EXECUTION_OUTCOME_UNKNOWN', :diagnostic
+      :attemptId, :jobId, :unknownAt, 'EXECUTION_OUTCOME_UNKNOWN', :diagnostic,
+      :terminationEvidence
     )
   `);
 
@@ -5129,7 +5162,9 @@ export function openQueueState(
      WHERE a.artifacts_expire_at IS NOT NULL
        AND (
          (u.attempt_id IS NULL AND a.state IN ('succeeded', 'failed')) OR
-         (u.attempt_id IS NOT NULL AND h.released_at IS NOT NULL)
+         (u.attempt_id IS NOT NULL AND
+           ((h.attempt_id IS NULL AND u.termination_evidence = 'host_reboot') OR
+            h.released_at IS NOT NULL))
        )
      ORDER BY a.attempt_id ASC
   `);
@@ -5156,7 +5191,9 @@ export function openQueueState(
        AND ar.expires_at <= ?
        AND (
          (u.attempt_id IS NULL AND a.state IN ('succeeded', 'failed')) OR
-         (u.attempt_id IS NOT NULL AND h.released_at IS NOT NULL)
+         (u.attempt_id IS NOT NULL AND
+           ((h.attempt_id IS NULL AND u.termination_evidence = 'host_reboot') OR
+            h.released_at IS NOT NULL))
        )
      ORDER BY ar.expires_at ASC, ar.artifact_id ASC
   `);
@@ -7823,7 +7860,11 @@ export function openQueueState(
         }
 
         const latestAttempt = latestAttemptNumberSql.get(jobId) as
-          { readonly attempt_number: number | null } | undefined;
+          | {
+              readonly attempt_id: string;
+              readonly attempt_number: number;
+            }
+          | undefined;
         if (
           latestAttempt?.attempt_number === null ||
           latestAttempt?.attempt_number === undefined
@@ -7845,12 +7886,23 @@ export function openQueueState(
           );
         }
         const attemptId = randomUUID();
-        const hold = inspectExecutionHoldSql.get(jobId) as
-          ExecutionHoldRow | undefined;
-        if (job.state === "unknown" && hold === undefined) {
+        const hold = findExecutionHoldByAttemptSql.get(
+          latestAttempt.attempt_id,
+        ) as ExecutionHoldRow | undefined;
+        const unknownOutcome =
+          job.state === "unknown"
+            ? (findUnknownOutcomeSql.get(latestAttempt.attempt_id) as
+                UnknownOutcomeRow | undefined)
+            : undefined;
+        if (
+          job.state === "unknown" &&
+          (unknownOutcome === undefined ||
+            (hold === undefined) !==
+              (unknownOutcome.termination_evidence === "host_reboot"))
+        ) {
           throw malformedDefinitionState(
             "executionHold",
-            "unknown Job is missing Execution-hold history",
+            "unknown Job hold history contradicts termination evidence",
           );
         }
         if (job.state === "unknown" && hold?.released_at === null) {
@@ -8543,7 +8595,7 @@ export function openQueueState(
         }).changes === 1
       );
     },
-    reconcileAttemptUnknown(attemptId, ownershipFence) {
+    reconcileAttemptUnknown(attemptId, ownershipFence, terminationEvidence) {
       const now = nowIsoString(clock);
       try {
         database.exec("BEGIN IMMEDIATE");
@@ -8597,16 +8649,29 @@ export function openQueueState(
           jobId: attempt.job_id,
           unknownAt: now,
           diagnostic:
-            "Attempt reconciliation closed without trustworthy terminal or matching live-supervisor evidence.",
+            terminationEvidence === "host_reboot"
+              ? "Attempt outcome is unknown, but a changed host-boot identity confirms that its local process tree ended."
+              : "Attempt reconciliation closed without trustworthy terminal or matching live-supervisor evidence.",
+          terminationEvidence: terminationEvidence ?? null,
         });
-        insertExecutionHoldSql.run({
-          attemptId,
-          jobId: attempt.job_id,
-          definitionId: attempt.definition_id,
-          definitionRevision: attempt.definition_revision,
-          concurrencyKey: payload.concurrencyKey ?? null,
-          createdAt: now,
-        });
+        if (terminationEvidence === "host_reboot") {
+          setAttemptArtifactExpirySql.run({
+            attemptId,
+            artifactsExpireAt: artifactExpiry(
+              now,
+              readinessContext.hostConfiguration.retention.artifactMs,
+            ),
+          });
+        } else {
+          insertExecutionHoldSql.run({
+            attemptId,
+            jobId: attempt.job_id,
+            definitionId: attempt.definition_id,
+            definitionRevision: attempt.definition_revision,
+            concurrencyKey: payload.concurrencyKey ?? null,
+            createdAt: now,
+          });
+        }
         finalizeJobSql.run({ jobId: attempt.job_id, state: "unknown" });
         appendEvent({
           createdAt: now,
@@ -8619,6 +8684,9 @@ export function openQueueState(
             attemptNumber: attempt.attempt_number,
             outcomeCode: "EXECUTION_OUTCOME_UNKNOWN",
             state: "unknown",
+            ...(terminationEvidence === undefined
+              ? {}
+              : { terminationEvidence }),
             ...(cancellation === undefined
               ? {}
               : { cancellationRequestId: cancellation.request_id }),
@@ -8689,6 +8757,7 @@ export function openQueueState(
           unknownAt: now,
           diagnostic:
             "Cancellation could not confirm termination of the owned Attempt process group.",
+          terminationEvidence: null,
         });
         insertExecutionHoldSql.run({
           attemptId: attempt.attempt_id,
@@ -8770,6 +8839,7 @@ export function openQueueState(
           unknownAt: now,
           diagnostic:
             "Execution-timeout control could not confirm termination of the owned Attempt process group.",
+          terminationEvidence: null,
         });
         insertExecutionHoldSql.run({
           attemptId: attempt.attempt_id,
@@ -9421,20 +9491,47 @@ export function openQueueState(
           attempt.stderr_bytes,
         );
         if (
-          attempt.result_present === 1 &&
           attempt.result_artifact_id !== null &&
-          attempt.result_bytes !== null &&
-          attempt.result_sha256 !== null &&
           findArtifactSql.get(attempt.result_artifact_id) === undefined
         ) {
-          insertArtifactSql.run({
-            artifactId: attempt.result_artifact_id,
-            attemptId: attempt.attempt_id,
-            artifactKind: "result",
-            totalBytes: attempt.result_bytes,
-            sha256: attempt.result_sha256,
-            expiresAt,
-          });
+          if (
+            attempt.result_present === 1 &&
+            attempt.result_bytes !== null &&
+            attempt.result_sha256 !== null
+          ) {
+            insertArtifactSql.run({
+              artifactId: attempt.result_artifact_id,
+              attemptId: attempt.attempt_id,
+              artifactKind: "result",
+              totalBytes: attempt.result_bytes,
+              sha256: attempt.result_sha256,
+              expiresAt,
+            });
+          } else if (
+            (attempt.result_present === 0 || attempt.result_present === null) &&
+            attempt.result_artifact_byte_limit !== null
+          ) {
+            const publication = await inspectUnattachedResultPublication(
+              stateRoot,
+              attempt.result_artifact_id,
+              attempt.result_artifact_byte_limit,
+            );
+            if (publication.valid && publication.result !== null) {
+              insertArtifactSql.run({
+                artifactId: attempt.result_artifact_id,
+                attemptId: attempt.attempt_id,
+                artifactKind: "result",
+                totalBytes: publication.result.totalBytes,
+                sha256: publication.result.sha256,
+                expiresAt,
+              });
+            } else if (expiresAt <= now) {
+              await removeUnattachedResultPublicationIfSafe(
+                stateRoot,
+                attempt.result_artifact_id,
+              );
+            }
+          }
         }
       }
 
