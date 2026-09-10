@@ -8,7 +8,7 @@ import { scheduleCalendarMinuteAt } from "./schedule.js";
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
 export const PRE_MIGRATION_BACKUP_NAME = "queue.pre-migration.sqlite3";
 export const OLDEST_SUPPORTED_QUEUE_SCHEMA_VERSION = 1;
-export const CURRENT_QUEUE_SCHEMA_VERSION = 26;
+export const CURRENT_QUEUE_SCHEMA_VERSION = 27;
 
 export interface QueueSchemaMigration {
   readonly fromVersion: number;
@@ -1776,6 +1776,21 @@ const QUEUE_SCHEMA_MIGRATION_STEPS: readonly QueueSchemaMigrationStep[] = [
           END;
         INSERT INTO omqueue_schema_migrations (version, predecessor_version)
           VALUES (26, 25);
+      `);
+    },
+  },
+  {
+    fromVersion: 26,
+    toVersion: 27,
+    purpose: "retain trusted local-termination evidence for unknown Attempts",
+    apply: (database) => {
+      database.exec(`
+        ALTER TABLE attempt_unknown_outcomes
+          ADD COLUMN termination_evidence TEXT CHECK (
+            termination_evidence IS NULL OR termination_evidence = 'host_reboot'
+          );
+        INSERT INTO omqueue_schema_migrations (version, predecessor_version)
+          VALUES (27, 26);
       `);
     },
   },

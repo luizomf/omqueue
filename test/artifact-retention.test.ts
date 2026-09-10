@@ -8,6 +8,7 @@ import {
   mkdtemp,
   rename,
   rm,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -554,8 +555,8 @@ test("active Attempts and unresolved holds are excluded, and hold release starts
   assert.equal((await domain.state.collectExpiredArtifacts()).eligible, 0);
   clock.set(boundary);
   assert.deepEqual(await domain.state.collectExpiredArtifacts(), {
-    eligible: 2,
-    expired: 2,
+    eligible: 3,
+    expired: 3,
     failed: 0,
   });
   let inspection = domain.state.inspectJob(claimed.jobId);
@@ -604,11 +605,11 @@ test("active Attempts and unresolved holds are excluded, and hold release starts
   );
   assert.equal(
     inspection.attempts[0]?.lateEvidence?.result?.availability,
-    "available",
+    "expired",
   );
   assert.deepEqual(await domain.state.collectExpiredArtifacts(), {
-    eligible: 1,
-    expired: 1,
+    eligible: 0,
+    expired: 0,
     failed: 0,
   });
   assert.equal(
@@ -684,6 +685,89 @@ test("active Attempts and unresolved holds are excluded, and hold release starts
   );
 });
 
+test("prior-boot retention removes interrupted and oversized unattached Result publications", async (t) => {
+  const clock = new ControlledClock("2026-08-01T00:00:00.000Z");
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const interrupted = createClaimedAttempt(domain, "interrupted-result");
+  const interruptedPublication = await prepareResultArtifactPath(
+    domain.stateRoot,
+    interrupted.claimed.resultArtifact,
+  );
+  await writeFile(
+    interruptedPublication.stagingPath,
+    Buffer.from("interrupted result"),
+  );
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      interrupted.claimed.attemptId,
+      interrupted.claimed.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+
+  const oversized = createClaimedAttempt(domain, "oversized-result");
+  const oversizedPublication = await prepareResultArtifactPath(
+    domain.stateRoot,
+    oversized.claimed.resultArtifact,
+  );
+  await writeFile(
+    oversizedPublication.stagingPath,
+    Buffer.alloc(oversized.claimed.resultArtifactByteLimit + 1),
+  );
+  await rename(oversizedPublication.stagingPath, oversizedPublication.path);
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      oversized.claimed.attemptId,
+      oversized.claimed.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+
+  const empty = createClaimedAttempt(domain, "empty-result-directory");
+  const emptyPublication = await prepareResultArtifactPath(
+    domain.stateRoot,
+    empty.claimed.resultArtifact,
+  );
+  await Promise.all([
+    unlink(emptyPublication.path),
+    unlink(emptyPublication.stagingPath),
+  ]);
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      empty.claimed.attemptId,
+      empty.claimed.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+
+  clock.set("2026-08-01T00:00:01.000Z");
+  assert.deepEqual(await domain.state.collectExpiredArtifacts(), {
+    eligible: 6,
+    expired: 6,
+    failed: 0,
+  });
+  assert.equal(await pathExists(interruptedPublication.path), false);
+  assert.equal(await pathExists(interruptedPublication.stagingPath), false);
+  assert.equal(
+    await pathExists(interruptedPublication.publicationDirectory),
+    false,
+  );
+  assert.equal(await pathExists(oversizedPublication.path), false);
+  assert.equal(
+    await pathExists(oversizedPublication.publicationDirectory),
+    false,
+  );
+  assert.equal(await pathExists(emptyPublication.publicationDirectory), false);
+});
+
 test("schema v16 late evidence gains readable retained metadata and later collection", async (t) => {
   const clock = new ControlledClock("2026-09-01T00:00:00.000Z");
   const domain = await createDomain(clock);
@@ -756,6 +840,8 @@ test("schema v16 late evidence gains readable retained metadata and later collec
   const version16 = new DatabaseSync(domain.databasePath);
   try {
     version16.exec(`
+      ALTER TABLE attempt_unknown_outcomes DROP COLUMN termination_evidence;
+      DELETE FROM omqueue_schema_migrations WHERE version = 27;
       DROP TRIGGER jobs_label_immutable;
       ALTER TABLE jobs DROP COLUMN label;
       DELETE FROM omqueue_schema_migrations WHERE version = 26;

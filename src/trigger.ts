@@ -105,6 +105,7 @@ export interface DurableAttempt {
     readonly diagnostic: string;
     readonly exitCode: number | null;
     readonly exitSignal: string | null;
+    readonly terminationEvidence?: "host_reboot";
   };
   readonly lateEvidence?: LateTerminalEvidence;
 }

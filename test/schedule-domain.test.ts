@@ -2234,6 +2234,8 @@ test("populated schema-v22 migration baselines recurring catch-up and preserves 
 
   const version22 = new DatabaseSync(domain.databasePath);
   version22.exec(`
+    ALTER TABLE attempt_unknown_outcomes DROP COLUMN termination_evidence;
+    DELETE FROM omqueue_schema_migrations WHERE version = 27;
     DROP TRIGGER jobs_label_immutable;
     ALTER TABLE jobs DROP COLUMN label;
     DELETE FROM omqueue_schema_migrations WHERE version = 26;

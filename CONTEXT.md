@@ -85,7 +85,7 @@ One execution of a Job. A Job may have multiple Attempts while retaining its ide
 _Avoid_: Duplicate Job, workflow step
 
 **Attempt supervisor**:
-The independent single-Attempt process that owns its Runner process tree, control channel, output capture, and atomic terminal packet. It can outlive and reconnect to a restarted Queue daemon but never writes queue state directly.
+The independent single-Attempt process that owns its Runner process tree, control channel, output capture, atomic terminal packet, and bounded host-boot identity evidence. It can outlive and reconnect to a restarted Queue daemon but never writes queue state directly.
 _Avoid_: Worker pool, Queue daemon, direct database writer
 
 **Attempt process group**:
@@ -101,7 +101,7 @@ A renewable fenced ownership claim bound to one Attempt supervisor, heartbeated 
 _Avoid_: Retry timer, Schedule lateness, Execution timeout, duplicate-execution permission, success evidence
 
 **Execution hold**:
-A non-expiring uncertainty fence attached to a terminal `unknown` outcome when available evidence cannot prove that the original process tree ended. It reserves host capacity, Concurrency key, and Schedule overlap and excludes artifacts from garbage collection until late supervisor evidence confirms termination or an operator explicitly acknowledges possible duplicate effects and releases it; release never relabels the outcome and starts its artifact-retention clock.
+A non-expiring uncertainty fence attached to a terminal `unknown` outcome when available evidence cannot prove that the original process tree ended. It reserves host capacity, Concurrency key, and Schedule overlap and excludes artifacts from garbage collection until late supervisor evidence confirms termination or an operator explicitly acknowledges possible duplicate effects and releases it; release never relabels the outcome and starts its artifact-retention clock. A trusted changed host-boot identity already proves that every process in the prior local tree ended, so startup preserves the unknown outcome without creating a hold and starts artifact retention immediately.
 _Avoid_: Automatic expiry, Job state, outcome rewrite, silent capacity release
 
 **Attempt outcome**:
@@ -141,7 +141,7 @@ An opaque service result that a wrapper may write atomically to the supervisor-p
 _Avoid_: Required result mode, parsed stdout, queue-generated business result, model response contract
 
 **Artifact retention**:
-The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant or an Execution hold's later release, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Active Attempts and Execution holds are excluded, cleanup runs hourly and at daemon startup without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
+The host-wide configurable lifetime for Output and Result artifact bytes, defaulting to seven days from an Attempt's terminal instant or an Execution hold's later release, after which automatic garbage collection preserves structured metadata, size, digest, and the expiry timestamp. Trusted prior-boot reconciliation establishes the terminal instant immediately because host-reboot evidence proves local termination; unresolved uncertainty delays the clock until hold release. Active Attempts and Execution holds are excluded, cleanup runs hourly and at daemon startup without depending on host reboot, and wrappers publish assets that need longer-lived storage to their service destination.
 _Avoid_: Active-artifact collection, broken file reference, permanent Queue archive, reboot-driven cleanup
 
 **Structured history**:
@@ -209,7 +209,7 @@ The exclusive way one Queue daemon is launched: `startup start` delegates backgr
 _Avoid_: Duplicate daemon, hidden background process, manual process discovery, self-daemonization
 
 **Startup recovery**:
-The no-new-effects barrier that, after configuration and Database migration, finalizes pending terminal packets and reconnects or reconciles every prior Attempt before the Scheduler accounts for due Occurrences and the Dispatcher claims Jobs. Read-only status may report `recovering`, effectful protocol requests fail with `QUEUE_RECOVERING` and retry timing, and Startup adapter verification succeeds only after the barrier completes.
+The no-new-effects barrier that, after configuration and Database migration, finalizes pending terminal packets and reconnects or reconciles every prior Attempt before the Scheduler accounts for due Occurrences and the Dispatcher claims Jobs. A trusted supervisor host-boot identity that differs from the current host boot proves local termination: startup records the outcome as `unknown` without an Execution hold or redelivery. Missing, invalid, legacy, or same-boot evidence remains conservatively fenced. Read-only status may report `recovering`, effectful protocol requests fail with `QUEUE_RECOVERING` and retry timing, and Startup adapter verification succeeds only after the barrier completes.
 _Avoid_: Catch-up before Attempt recovery, dispatch during recovery, hidden partial readiness
 
 **Startup adapter**:

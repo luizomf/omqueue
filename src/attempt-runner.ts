@@ -40,7 +40,10 @@ import {
 } from "./definition-readiness.js";
 import type { HostConfiguration } from "./host-config.js";
 import {
+  captureHostBootIdentity,
+  hostBootTransitionProvesProcessTermination,
   inspectProcessIdentity,
+  isHostBootIdentity,
   type ProcessIdentity,
 } from "./process-identity.js";
 import type {
@@ -458,6 +461,7 @@ export interface AttemptRecoveryOptions {
   readonly monotonicNow?: () => number;
   readonly wait?: (milliseconds: number) => Promise<void>;
   readonly onProgress?: (retryAfterMs: number) => void;
+  readonly currentHostBootIdentity?: () => Promise<string>;
 }
 
 export async function recoverAttemptSupervisors(
@@ -469,6 +473,17 @@ export async function recoverAttemptSupervisors(
   const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
   const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const wait = options.wait ?? delay;
+  let currentHostBootIdentity: string | undefined;
+  try {
+    const observedHostBootIdentity = await (
+      options.currentHostBootIdentity ?? captureHostBootIdentity
+    )();
+    if (isHostBootIdentity(observedHostBootIdentity)) {
+      currentHostBootIdentity = observedHostBootIdentity;
+    }
+  } catch {
+    // Missing host-boot evidence must preserve uncertain execution fencing.
+  }
   const initialNames = await readdir(runtimeDirectory);
   await collectTerminalPackets(state, runtimeDirectory, initialNames);
   await collectCancellationAcknowledgements(state, runtimeDirectory);
@@ -520,6 +535,24 @@ export async function recoverAttemptSupervisors(
         continue;
       }
       const record = records.get(attempt.attemptId);
+      if (
+        matchingSupervisor(attempt, record) &&
+        record.hostBootIdentity !== undefined &&
+        currentHostBootIdentity !== undefined &&
+        hostBootTransitionProvesProcessTermination(
+          record.hostBootIdentity,
+          record.supervisorStartEvidence,
+          currentHostBootIdentity,
+        )
+      ) {
+        state.reconcileAttemptUnknown(
+          attempt.attemptId,
+          attempt.ownershipFence,
+          "host_reboot",
+        );
+        activeIds.delete(attempt.attemptId);
+        continue;
+      }
       if (
         matchingSupervisor(attempt, record) &&
         (await supervisorIsAlive(record))

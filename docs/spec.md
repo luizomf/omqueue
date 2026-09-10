@@ -10,6 +10,12 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#172](https://github.com/luizomf/omqueue/issues/172) records bounded trusted
+  host-boot identity in supervisor evidence and lets startup preserve an
+  Attempt's immutable `unknown` outcome with durable `host_reboot` termination
+  evidence and without an Execution hold when a changed boot identity proves
+  that its prior local process tree ended, while legacy,
+  missing, invalid, and same-boot uncertainty remains fenced without redelivery.
 - [#149](https://github.com/luizomf/omqueue/issues/149) adds reversible
   Startup Stop through CLI, stable JSON, and System: Queue-owned bounded active
   Attempt and Execution-hold preflight, admission fencing, exact adapter
@@ -472,6 +478,7 @@ instant.
 193. As an operator, I want one confirmed browser Startup interaction fenced to its complete observation and retained across ambiguous replay, so that transport loss cannot invoke a second action under changed ownership.
 194. As an operator, I want Remove integration isolated from Stop, Restart, Job Cancellation, and durable Queue deletion, with bounded active-Attempt blockers and explicit durable-state preservation before effects, so that platform integration can be removed without hidden Cancellation or data loss.
 195. As an operator, I want Stop to keep installed integration and every durable Queue record while bounded active Attempts and Execution holds fail closed, so that background operation remains stopped until I explicitly Start the same installation.
+196. As an operator, I want startup to treat a trusted changed host-boot identity as proof that a prior local Attempt process tree ended, preserving an unknown outcome with durable `host_reboot` termination evidence and without an Execution hold or redelivery while all weaker evidence remains conservatively fenced.
 
 ## Implementation Decisions
 
@@ -486,7 +493,7 @@ instant.
 - Store bootstrap configuration in the accepted XDG configuration location as strict versioned JSON; validate and replace it atomically, never live-watch it, and require explicit daemon restart for changes.
 - Generate and own launchd/systemd user manifests as platform adapters. Keep platform manifests out of public configuration and leave the core platform-neutral.
 - Use startup modes `startup start` for installed background operation and `daemon run` for attached foreground operation; never self-daemonize.
-- Perform startup in this order: installation lock and configuration, forward-only Database migration, terminal-packet finalization, supervisor reconnect/reconciliation, Schedule catch-up, then Dispatch.
+- Perform startup in this order: installation lock and configuration, forward-only Database migration, terminal-packet finalization, supervisor reconnect/reconciliation, Schedule catch-up, then Dispatch. Persist bounded host-boot identity with new supervisor records; when trusted startup evidence proves a record belongs to a prior boot, reconcile its outcome as `unknown` without an Execution hold or redelivery and start artifact retention immediately. Treat missing, invalid, legacy, or same-boot evidence as uncertain under the existing hold contract.
 - Use transactional forward-only migrations, create one consistent pre-migration backup, retain only the newest such backup, refuse newer schemas, and never auto-downgrade.
 - Model Job Definitions and Schedules as stable identities with immutable revisions and explicit `enabled`, `disabled`, and `archived` administration. Include `completed` for one-time Schedule completion.
 - Make apply documents convergent through stable identity and `baseRevision`; return the existing revision for identical content and reject stale different content.
@@ -502,7 +509,7 @@ instant.
 - Preserve captured evidence at an Output limit breach, terminate the process group through graceful/forced signaling, and keep draining discarded post-limit bytes to avoid pipe deadlock.
 - Treat Result as an optional opaque atomic artifact separate from diagnostic Output.
 - Default resource ceilings to 1 MiB Trigger input, 64 MiB combined Output per Attempt, and 16 MiB Result; Definitions may only lower them.
-- Default artifact retention to seven days after terminal completion or later Execution-hold release, with garbage collection hourly and at startup.
+- Default artifact retention to seven days after terminal completion; start an uncertain `unknown` only at later Execution-hold release, but start a prior-boot `unknown` immediately when trusted host-reboot evidence proves local termination. Run garbage collection hourly and at startup.
 - Keep structured history and Idempotency bindings without automatic expiry in the first delivery; report database size and counts for later policy decisions.
 - Default automatic Retry to one Attempt. When enabled, use deterministic exponential backoff from five seconds to five minutes without jitter unless configured otherwise.
 - Never automatically Retry Cancellation, `unknown`, validation failures, or resource-limit failures; do not inspect exit-code meaning or diagnostic text.
@@ -682,7 +689,7 @@ instant.
 - Dynamic Trigger-derived Concurrency keys, multiple resource locks per Job, priorities, preemption, or Queue partitions.
 - Cron seconds, named months/weekdays, natural-language dates, relative dates, `@daily`, `@reboot`, or other nonstandard aliases.
 - Automatic structured-history pruning in the first delivery.
-- Automatic daemon restart after Host configuration changes, live configuration watching, automatic repair, automatic database downgrade, or automatic release of uncertain execution.
+- Automatic daemon restart after Host configuration changes, live configuration watching, automatic repair, automatic database downgrade, or automatic release of uncertain execution. A trusted changed host-boot identity is confirmed local termination rather than uncertain execution.
 - Destructive deletion of Definitions, Schedules, Jobs, Attempts, or structured history in the first delivery.
 - Mandatory or unique Labels, mutable Job rename, Definition Labels, generic tags, annotations, descriptions, arbitrary metadata, or Label-based authorization and effectful selection.
 - Substring, prefix, fuzzy, case-folded, or Unicode-normalized Label search in this amendment.

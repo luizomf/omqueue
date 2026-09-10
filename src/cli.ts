@@ -2438,6 +2438,11 @@ function renderJobInspection(io: CliIo, inspection: JobInspection): void {
         `    Exit signal: ${attempt.outcome.exitSignal ?? "none"}\n`,
       );
       io.stdout.write(`    Diagnostic: ${attempt.outcome.diagnostic}\n`);
+      if (attempt.outcome.terminationEvidence !== undefined) {
+        io.stdout.write(
+          `    Termination evidence: ${attempt.outcome.terminationEvidence}\n`,
+        );
+      }
     }
     io.stdout.write("  Output\n");
     renderOutputView(io, "stdout", attempt.output.stdout);

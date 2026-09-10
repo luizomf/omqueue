@@ -47,12 +47,255 @@ function linuxStatFields(stat: string): readonly string[] {
 }
 
 let linuxBootId: Promise<string> | undefined;
+let darwinBootIdentity: Promise<string> | undefined;
 
 async function readLinuxBootId(): Promise<string> {
   linuxBootId ??= readFile("/proc/sys/kernel/random/boot_id", "utf8").then(
     (value) => value.trim(),
   );
   return linuxBootId;
+}
+
+export function parseDarwinBootIdentity(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 1152) return undefined;
+  const match =
+    /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\n\{\s*sec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)\s*\}\s+((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(?:[1-9]|[12]\d|3[01])\s+(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\s+\d{4})$/u.exec(
+      value,
+    );
+  if (
+    match?.[1] === undefined ||
+    match[2] === undefined ||
+    match[3] === undefined ||
+    match[4] === undefined
+  ) {
+    return undefined;
+  }
+  const identity = `darwin:${match[1].toLowerCase()}:${match[2]}:${match[3]}`;
+  const renderedBootAt = darwinProcessStartMilliseconds(
+    `darwin:${match[4].trim().split(/\s+/u).join(" ")}`,
+  );
+  const bootAt = darwinBootMilliseconds(identity);
+  return isHostBootIdentity(identity) &&
+    renderedBootAt !== undefined &&
+    bootAt !== undefined &&
+    renderedBootAt === Math.floor(bootAt / 1_000) * 1_000
+    ? identity
+    : undefined;
+}
+
+async function queryDarwinSysctl(name: string): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn("/usr/sbin/sysctl", ["-n", name], {
+      detached: true,
+      env: {
+        LC_ALL: "C",
+        TZ: "UTC0",
+        PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let exceeded = false;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    const append = (current: string, chunk: string): string => {
+      if (current.length + chunk.length > 1024) {
+        exceeded = true;
+        child.kill("SIGKILL");
+        return current;
+      }
+      return current + chunk;
+    };
+    child.stdout.on(
+      "data",
+      (chunk: string) => (stdout = append(stdout, chunk)),
+    );
+    child.stderr.on(
+      "data",
+      (chunk: string) => (stderr = append(stderr, chunk)),
+    );
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0 && !exceeded) resolve(stdout.trim());
+      else
+        reject(
+          new Error(
+            `macOS boot identity is unavailable (${code ?? "signal"}): ${stderr.trim()}`,
+          ),
+        );
+    });
+  });
+}
+
+async function queryDarwinBootIdentity(): Promise<string> {
+  const [bootSessionUuid, bootTime] = await Promise.all([
+    queryDarwinSysctl("kern.bootsessionuuid"),
+    queryDarwinSysctl("kern.boottime"),
+  ]);
+  const identity = parseDarwinBootIdentity(`${bootSessionUuid}\n${bootTime}`);
+  if (identity === undefined)
+    throw new Error("macOS boot identity is malformed");
+  return identity;
+}
+
+async function readDarwinBootIdentity(): Promise<string> {
+  darwinBootIdentity ??= queryDarwinBootIdentity();
+  return darwinBootIdentity;
+}
+
+export function isHostBootIdentity(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 512) return false;
+  if (
+    /^linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(
+      value,
+    )
+  ) {
+    return true;
+  }
+  const darwin =
+    /^darwin:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:([1-9]\d*):(\d{1,6})$/u.exec(
+      value,
+    );
+  return darwin !== null && Number(darwin[2]) <= 999_999;
+}
+
+function darwinProcessStartMilliseconds(
+  processStartEvidence: string,
+): number | undefined {
+  const match =
+    /^darwin:(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([1-9]|[12]\d|3[01]) ((?:[01]\d|2[0-3])):([0-5]\d):([0-5]\d) (\d{4})$/u.exec(
+      processStartEvidence,
+    );
+  if (match === null) return undefined;
+  const month = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+  ].indexOf(match[2] ?? "");
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const year = Number(match[7]);
+  const milliseconds = Date.UTC(year, month, day, hour, minute, second);
+  const date = new Date(milliseconds);
+  return Number.isFinite(milliseconds) &&
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hour &&
+    date.getUTCMinutes() === minute &&
+    date.getUTCSeconds() === second &&
+    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getUTCDay()] ===
+      match[1]
+    ? milliseconds
+    : undefined;
+}
+
+function darwinBootMilliseconds(hostBootIdentity: string): number | undefined {
+  const match =
+    /^darwin:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:([1-9]\d*):(\d{1,6})$/u.exec(
+      hostBootIdentity,
+    );
+  if (match?.[1] === undefined || match[2] === undefined) return undefined;
+  const seconds = Number(match[1]);
+  const microseconds = Number(match[2]);
+  const milliseconds = seconds * 1_000 + microseconds / 1_000;
+  return Number.isSafeInteger(seconds) && Number.isFinite(milliseconds)
+    ? milliseconds
+    : undefined;
+}
+
+export function hostBootIdentityMatchesProcessStartEvidence(
+  hostBootIdentity: unknown,
+  processStartEvidence: unknown,
+): boolean {
+  if (
+    !isHostBootIdentity(hostBootIdentity) ||
+    typeof processStartEvidence !== "string" ||
+    processStartEvidence.length > 512
+  ) {
+    return false;
+  }
+  if (hostBootIdentity.startsWith("linux:")) {
+    const linux =
+      /^(linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9]\d{0,19})$/u.exec(
+        processStartEvidence,
+      );
+    return linux?.[1] === hostBootIdentity;
+  }
+  const processStartedAt = darwinProcessStartMilliseconds(processStartEvidence);
+  const bootStartedAt = darwinBootMilliseconds(hostBootIdentity);
+  return (
+    processStartedAt !== undefined &&
+    bootStartedAt !== undefined &&
+    processStartedAt >= bootStartedAt
+  );
+}
+
+export function hostBootTransitionProvesProcessTermination(
+  recordedHostBootIdentity: unknown,
+  processStartEvidence: unknown,
+  currentHostBootIdentity: unknown,
+): boolean {
+  if (
+    !isHostBootIdentity(recordedHostBootIdentity) ||
+    !isHostBootIdentity(currentHostBootIdentity) ||
+    recordedHostBootIdentity === currentHostBootIdentity ||
+    recordedHostBootIdentity.split(":", 1)[0] !==
+      currentHostBootIdentity.split(":", 1)[0] ||
+    !hostBootIdentityMatchesProcessStartEvidence(
+      recordedHostBootIdentity,
+      processStartEvidence,
+    )
+  ) {
+    return false;
+  }
+  if (recordedHostBootIdentity.startsWith("linux:")) return true;
+  const recordedBootSession = recordedHostBootIdentity.split(":")[1];
+  const currentBootSession = currentHostBootIdentity.split(":")[1];
+  if (
+    recordedBootSession === undefined ||
+    currentBootSession === undefined ||
+    recordedBootSession === currentBootSession
+  ) {
+    return false;
+  }
+  const processStartedAt = darwinProcessStartMilliseconds(
+    processStartEvidence as string,
+  );
+  const currentBootStartedAt = darwinBootMilliseconds(currentHostBootIdentity);
+  return (
+    processStartedAt !== undefined &&
+    currentBootStartedAt !== undefined &&
+    processStartedAt < currentBootStartedAt
+  );
+}
+
+export async function captureHostBootIdentity(): Promise<string> {
+  const identity =
+    process.platform === "linux"
+      ? `linux:${await readLinuxBootId()}`
+      : process.platform === "darwin"
+        ? await readDarwinBootIdentity()
+        : undefined;
+  if (identity === undefined) {
+    throw new Error(`unsupported platform ${process.platform}`);
+  }
+  if (!isHostBootIdentity(identity)) {
+    throw new Error("Host boot identity is malformed");
+  }
+  return identity;
 }
 
 async function readLinuxProcessSnapshot(pid: number): Promise<ProcessSnapshot> {

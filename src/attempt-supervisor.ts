@@ -30,6 +30,7 @@ import {
 import {
   cancelExclusiveProcessGroup,
   captureExclusiveProcessGroup,
+  captureHostBootIdentity,
   captureProcessIdentity,
   ProcessGroupTerminationUnconfirmedError,
   terminateExclusiveProcessGroup,
@@ -499,18 +500,22 @@ async function main(): Promise<void> {
       runtimeDirectory,
       launch.attemptId,
     );
-  const supervisorIdentity = await captureProcessIdentity(process.pid);
+  const [supervisorIdentity, hostBootIdentity] = await Promise.all([
+    captureProcessIdentity(process.pid),
+    captureHostBootIdentity(),
+  ]);
   let heartbeatSequence = 0;
   let heartbeatWork: Promise<void> | undefined;
   const publishHeartbeat = async (): Promise<void> => {
     const nextSequence = heartbeatSequence + 1;
     await publishAttemptSupervisorRecord(supervisorPath, {
-      formatVersion: 1,
+      formatVersion: 2,
       attemptId: launch.attemptId,
       jobId: launch.jobId,
       ownershipFence: launch.ownershipFence,
       supervisorPid: supervisorIdentity.pid,
       supervisorStartEvidence: supervisorIdentity.startEvidence,
+      hostBootIdentity,
       heartbeatSequence: nextSequence,
       heartbeatAt: new Date().toISOString(),
       terminalPacketPath: launch.terminalPacketPath,

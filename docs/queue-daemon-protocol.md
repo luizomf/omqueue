@@ -631,13 +631,13 @@ listening, so no Queue-protocol request can be served against an unmigrated
 database. SQLite and migration files remain internal Queue state rather than a
 client interface.
 
-The current schema version is 26 and the oldest supported existing baseline is
+The current schema version is 27 and the oldest supported existing baseline is
 version 1. A new or empty Queue database is initialized through the ordered
 version 0-to-1, 1-to-2, 2-to-3, 3-to-4, 4-to-5, 5-to-6, 6-to-7, 7-to-8,
 8-to-9, 9-to-10, 10-to-11, 11-to-12, 12-to-13, 13-to-14, 14-to-15, 15-to-16,
 16-to-17, 17-to-18, 18-to-19, 19-to-20, 20-to-21, 21-to-22, 22-to-23,
-23-to-24, 24-to-25, and 25-to-26 steps. Existing supported databases are
-upgraded to version 26 in one transaction and gain
+23-to-24, 24-to-25, 25-to-26, and 26-to-27 steps. Existing supported databases
+are upgraded to version 27 in one transaction and gain
 immutable Definition revisions,
 durable `disabled`/`enabled`/`archived` lifecycle, queued Job snapshots,
 installation-wide Trigger Idempotency bindings, indexed Queue-event catch-up
@@ -698,9 +698,11 @@ remains unlabeled through SQL `NULL`; the migration rewrites neither its content
 hash nor its timing, lifecycle, Occurrence, Job, or Queue-event history. The
 25-to-26 step adds nullable immutable Label storage to Jobs. Existing Jobs and
 Trigger Idempotency bindings remain unlabeled through SQL `NULL`; no Job
-snapshot, binding, lifecycle state, Attempt, or Queue event is rewritten. A
-database already at version 26 is opened idempotently without another migration
-or backup.
+snapshot, binding, lifecycle state, Attempt, or Queue event is rewritten. The 26-to-27
+step preserves all prior unknown outcomes and Execution holds while adding
+nullable immutable `host_reboot` local-termination evidence; prior outcomes
+remain null and conservatively fenced. A database already at version 27 is
+opened idempotently without another migration or backup.
 
 Before upgrading an existing supported older database, OMQueue uses SQLite's
 online backup mechanism to create one consistent owner-private snapshot at
@@ -712,7 +714,7 @@ newly created pre-migration backup, releases daemon ownership, and does not open
 the protocol socket. After an abrupt interruption, the next startup first lets
 SQLite recover the rollback journal, then retries the supported upgrade.
 
-A schema newer than version 26 fails before backup rotation, writable database
+A schema newer than version 27 fails before backup rotation, writable database
 open, migration, or socket handling. `QUEUE_DATABASE_SCHEMA_NEWER` reports the
 observed and supported versions and directs the operator to install a daemon
 that supports the observed version; OMQueue never auto-downgrades. Other startup
@@ -1776,7 +1778,9 @@ state and first collects valid pending Terminal packets. It then gives every
 remaining active Attempt the loaded reconciliation window to acknowledge a
 fenced reconnect request through its private structured control boundary. The
 acknowledgement carries the supervisor's verified PID and operating-system
-process-start evidence; a PID alone, a stale fence, a corrupt record, or an
+process-start evidence. New supervisor records also carry bounded trusted
+host-boot identity: Linux's boot UUID or macOS's stable boot-session UUID plus
+a validated boot instant. A PID alone, a stale fence, a corrupt record, or an
 unacknowledged request cannot refresh ownership. Dispatch starts only after all
 prior Attempts reconnect or the one global reconciliation window closes.
 
@@ -1795,14 +1799,24 @@ heartbeat from the verified matching supervisor into the durable lease instant.
 No new heartbeat for the loaded twenty-second default makes the lease stale and
 starts the loaded thirty-second reconciliation window, without authorizing
 another execution. A later matching heartbeat or reconnect acknowledgement
-renews the same fenced lease. If the window closes without a valid Terminal
-packet or matching live-supervisor evidence, the Queue atomically finalizes the
-Attempt and Job as immutable `unknown`, appends one `JOB_EXECUTION_UNKNOWN`
-event, and creates one non-expiring Execution hold. The hold preserves the
+renews the same fenced lease. During startup, a valid supervisor record whose same-platform trusted
+host-boot identity differs from the current host boot proves that every member
+of its prior local process tree ended only when the complete process-start
+evidence belongs to the recorded boot and, where boot instants are comparable,
+falls before the current boot boundary. The Queue then atomically finalizes
+the Attempt and Job as immutable `unknown`, appends one
+`JOB_EXECUTION_UNKNOWN` event with `terminationEvidence: "host_reboot"`, starts
+artifact retention immediately, and creates no Execution hold or new Attempt.
+
+Otherwise, if the window closes without a valid Terminal packet or matching
+live-supervisor evidence, the Queue atomically finalizes the Attempt and Job as
+immutable `unknown`, appends one `JOB_EXECUTION_UNKNOWN` event, and creates one
+non-expiring Execution hold. Missing, invalid, legacy, unavailable, and
+same-boot evidence stays on this conservative path. The hold preserves the
 captured Job, Definition revision, and Concurrency key for capacity, overlap,
 and artifact-retention consumers. Startup performs this transition before
-becoming ready; runtime stale-lease reconciliation performs the same transition.
-The Job is never redelivered.
+becoming ready; runtime stale-lease reconciliation performs the same uncertain
+transition. Neither path redelivers the Job.
 
 `job inspect` returns the immutable Job summary plus a `snapshot` containing the
 complete captured Definition payload and canonical Trigger input, a derived
@@ -1817,9 +1831,12 @@ Attempt number, including exact claim and terminal timestamps plus mechanical
 outcome code, diagnostic, exit code, and signal when terminal. It also returns
 the current Cancellation request, including direct waiting Cancellation or an
 immutable active late, cancelled, superseded, or unknown resolution. For an uncertain
-Attempt it exposes `EXECUTION_OUTCOME_UNKNOWN`, the current Execution-hold
+Attempt it exposes `EXECUTION_OUTCOME_UNKNOWN`, any current Execution-hold
 status, creation and release timestamps, release reason, duplicate-effect
-acknowledgement, captured Concurrency key, and any attached late evidence. Every Attempt,
+acknowledgement, captured Concurrency key, and any attached late evidence. A
+prior-boot unknown has no hold because trusted host evidence already proved local
+termination, and its outcome carries durable
+`terminationEvidence: "host_reboot"`. Every Attempt,
 including a running Attempt, has an `output` object with separate `stdout` and
 `stderr` views and a `result` field. `result` is normally `null` while absent,
 including ordinary successful commands that publish nothing. A valid published Result is exposed only as its opaque `artifactId`, exact
@@ -2004,11 +2021,17 @@ journey from the latest Attempt then visible.
 ## Artifact retention and garbage collection
 
 The daemon uses the loaded Host configuration's `retention.artifactMs`. A
-terminal Attempt starts that clock at `finishedAt`; an `unknown` Attempt starts
-it only when late evidence or explicit duplicate-effect acknowledgement releases
-its Execution hold. Collection runs after startup recovery and every hour while
-the daemon remains running. Active Attempts and unresolved Execution holds are
-excluded.
+terminal Attempt starts that clock at `finishedAt`. An uncertain `unknown`
+Attempt starts it only when late evidence or explicit duplicate-effect
+acknowledgement releases its Execution hold; a prior-boot `unknown` starts it
+immediately when trusted host evidence confirms local termination, so no hold is
+created. A valid Result publication left unattached by the reboot is registered
+for the same retention deadline without claiming a Result outcome. At that
+deadline, Queue-owned exact-name Result files are also removed when publication
+was interrupted or exceeded its limit; unsafe directory shapes remain untouched
+and retryable rather than authorizing broad deletion. Collection runs after
+startup recovery and every hour while the daemon remains running. Active
+Attempts and unresolved Execution holds are excluded.
 
 Each eligible stdout, stderr, and present Result is deleted independently. A
 filesystem failure leaves that artifact available and retryable without blocking

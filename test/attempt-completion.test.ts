@@ -54,8 +54,13 @@ import {
 } from "../src/result.js";
 import {
   captureExclusiveProcessGroup,
+  captureHostBootIdentity,
   captureProcessIdentity,
+  hostBootIdentityMatchesProcessStartEvidence,
+  hostBootTransitionProvesProcessTermination,
   inspectProcessIdentity,
+  isHostBootIdentity,
+  parseDarwinBootIdentity,
   waitForExclusiveProcessGroupCompletion,
   type ProcessIdentity,
 } from "../src/process-identity.js";
@@ -510,7 +515,10 @@ async function createClaimedAttemptFixture(
   return { stateRoot, hostConfiguration, state, claimed };
 }
 
-test("process identity verification rejects stale start evidence for a live PID", async (t) => {
+test("process and host-boot identity evidence is stable and rejects stale process starts", async (t) => {
+  const hostBootIdentity = await captureHostBootIdentity();
+  assert.equal(isHostBootIdentity(hostBootIdentity), true);
+  assert.equal(await captureHostBootIdentity(), hostBootIdentity);
   const root = await mkdtemp(join(tmpdir(), "omq-process-identity-"));
   const releasePath = join(root, "release");
   const child = spawn(
@@ -530,6 +538,89 @@ test("process identity verification rejects stale start evidence for a live PID"
   });
   assert.ok(child.pid !== undefined);
   const identity = await captureProcessIdentity(child.pid);
+  assert.equal(
+    hostBootIdentityMatchesProcessStartEvidence(
+      hostBootIdentity,
+      identity.startEvidence,
+    ),
+    true,
+  );
+  if (hostBootIdentity.startsWith("linux:")) {
+    assert.equal(
+      hostBootIdentityMatchesProcessStartEvidence(
+        hostBootIdentity,
+        `${identity.startEvidence}:trailing`,
+      ),
+      false,
+    );
+    assert.equal(
+      hostBootIdentityMatchesProcessStartEvidence(
+        hostBootIdentity,
+        `${hostBootIdentity}:not-ticks`,
+      ),
+      false,
+    );
+  }
+  const firstDarwinBoot = "darwin:11111111-1111-1111-1111-111111111111:1000:0";
+  const secondDarwinBoot = "darwin:22222222-2222-2222-2222-222222222222:2000:0";
+  assert.equal(
+    parseDarwinBootIdentity(
+      "11111111-1111-1111-1111-111111111111\n{ sec = 1000, usec = 42 } Thu Jan  1 00:16:40 1970",
+    ),
+    "darwin:11111111-1111-1111-1111-111111111111:1000:42",
+  );
+  assert.equal(
+    parseDarwinBootIdentity(
+      "11111111-1111-1111-1111-111111111111\n{ sec = 1000, usec = 1000000 } Thu Jan 1 00:16:40 1970 trailing",
+    ),
+    undefined,
+  );
+  assert.equal(
+    parseDarwinBootIdentity(
+      "11111111-1111-1111-1111-111111111111\n{ sec = 1000, usec = 0 } Fri Jan 2 00:00:00 1970",
+    ),
+    undefined,
+  );
+  assert.equal(
+    hostBootTransitionProvesProcessTermination(
+      firstDarwinBoot,
+      "darwin:Thu Jan 1 00:20:00 1970",
+      secondDarwinBoot,
+    ),
+    true,
+  );
+  assert.equal(
+    hostBootTransitionProvesProcessTermination(
+      firstDarwinBoot,
+      "darwin:Mon Feb 31 00:20:00 1970",
+      secondDarwinBoot,
+    ),
+    false,
+  );
+  assert.equal(
+    hostBootTransitionProvesProcessTermination(
+      firstDarwinBoot,
+      "darwin:Thu Jan 1 00:20:00 1970",
+      "darwin:22222222-2222-2222-2222-222222222222:1100:0",
+    ),
+    false,
+  );
+  assert.equal(
+    hostBootTransitionProvesProcessTermination(
+      firstDarwinBoot,
+      "darwin:Thu Jan 1 00:20:00 1970",
+      "darwin:11111111-1111-1111-1111-111111111111:2000:0",
+    ),
+    false,
+  );
+  assert.equal(
+    hostBootTransitionProvesProcessTermination(
+      firstDarwinBoot,
+      "darwin:Thu Jan 1 00:20:00 1970",
+      "linux:11111111-1111-1111-1111-111111111111",
+    ),
+    false,
+  );
   const matching = await inspectProcessIdentity(identity);
   assert.equal(matching.state, "alive");
   const stale = await inspectProcessIdentity({
@@ -1740,6 +1831,261 @@ test("runtime reconciliation closes after an unacknowledged reconnect request", 
   assert.equal(reconciliations, 1);
 });
 
+test("startup recovery releases prior-boot Schedule work but fences a same-boot dead supervisor", async (t) => {
+  const configure = (configuration: ReturnType<typeof cloneConfiguration>) => {
+    Object.assign(configuration.dispatcher as { capacity: number }, {
+      capacity: 1,
+    });
+    Object.assign(
+      configuration.supervision as { reconciliationWindowMs: number },
+      { reconciliationWindowMs: 1 },
+    );
+    Object.assign(configuration.retention as { artifactMs: number }, {
+      artifactMs: 1_000,
+    });
+  };
+  const installation = await createInstallation(configure);
+  const { root, stateRoot } = installation;
+  const migration = await runQueueMigrationGate(stateRoot);
+  const hostConfiguration = cloneConfiguration();
+  configure(hostConfiguration);
+  Object.assign(
+    hostConfiguration.supervision as { reconciliationWindowMs: number },
+    { reconciliationWindowMs: 0 },
+  );
+  let now = new Date("2026-09-10T17:00:00.000Z");
+  const state = openQueueState(
+    migration.databasePath,
+    {
+      hostConfiguration,
+      hostConfigurationFile: join(root, "host.json"),
+    },
+    { clock: { now: () => new Date(now) } },
+  );
+  let stateOpen = true;
+  const daemons: RunningDaemon[] = [];
+  t.after(async () => {
+    if (stateOpen) state.close();
+    for (const daemon of daemons) await stopDaemon(daemon);
+    await rm(root, { recursive: true, force: true });
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+      concurrencyKey: "prior-boot-resource",
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+  const schedule = state.applySchedule({
+    definitionId: definition.definitionId,
+    triggerInput: null,
+    timeZone: "UTC",
+    cron: "* * * * *",
+    latePolicy: "fire_once",
+  });
+  state.enableSchedule(schedule.scheduleId);
+  const firstDecision = state
+    .accountDueSchedules()
+    .find(({ occurrence }) => occurrence.scheduleId === schedule.scheduleId);
+  assert.equal(firstDecision?.occurrence.status, "fired");
+  assert.ok(firstDecision?.job !== undefined);
+  const claimedAdmission = { job: firstDecision.job };
+  const claimed = state.claimNextQueuedJob();
+  assert.equal(claimed?.jobId, claimedAdmission.job.jobId);
+  assert.ok(claimed !== undefined);
+  assert.equal(state.claimNextQueuedJob(), undefined);
+
+  const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
+  await ensureOutputArtifactDirectory(stateRoot);
+  const unpublishedResult = await prepareResultArtifactPath(
+    stateRoot,
+    claimed.resultArtifact,
+  );
+  await writeFile(unpublishedResult.stagingPath, "prior result", {
+    mode: 0o600,
+  });
+  await rename(unpublishedResult.stagingPath, unpublishedResult.path);
+  await Promise.all([
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stdout),
+      "prior stdout",
+      { mode: 0o600 },
+    ),
+    writeFile(
+      outputArtifactPath(stateRoot, claimed.outputArtifacts.stderr),
+      "prior stderr",
+      { mode: 0o600 },
+    ),
+  ]);
+  await writeFile(
+    attemptSupervisorPath(runtimeDirectory, claimed.attemptId),
+    JSON.stringify({
+      formatVersion: 2,
+      attemptId: claimed.attemptId,
+      jobId: claimed.jobId,
+      ownershipFence: claimed.ownershipFence,
+      supervisorPid: process.pid,
+      supervisorStartEvidence: "linux:11111111-1111-1111-1111-111111111111:100",
+      hostBootIdentity: "linux:11111111-1111-1111-1111-111111111111",
+      heartbeatSequence: 1,
+      heartbeatAt: "2026-09-10T16:25:00.000Z",
+      terminalPacketPath: join(
+        runtimeDirectory,
+        `${claimed.attemptId}.terminal.json`,
+      ),
+    }),
+    { mode: 0o600 },
+  );
+  const recoveryOptions = {
+    monotonicNow: () => 0,
+    currentHostBootIdentity: async () =>
+      "linux:22222222-2222-2222-2222-222222222222",
+  };
+
+  await recoverAttemptSupervisors(
+    state,
+    stateRoot,
+    hostConfiguration.supervision,
+    recoveryOptions,
+  );
+
+  const inspection = state.inspectJob(claimedAdmission.job.jobId);
+  assert.equal(inspection.job.state, "unknown");
+  assert.equal(inspection.attempts.length, 1);
+  assert.equal(inspection.attempts[0]?.state, "unknown");
+  assert.equal(
+    inspection.attempts[0]?.outcome?.terminationEvidence,
+    "host_reboot",
+  );
+  assert.ok(inspection.attempts[0]?.output.stdout.expiresAt !== null);
+  assert.equal(inspection.executionHold, null);
+  assert.equal(state.listActiveExecutionHolds().length, 0);
+  const status = state.readStatusSummary();
+  assert.equal(status.capacityUsage.available, true);
+  assert.ok(status.capacityUsage.available);
+  assert.equal(status.capacityUsage.value.activeAttempts, 0);
+  assert.equal(status.capacityUsage.value.executionHolds, 0);
+  now = new Date("2026-09-10T17:01:00.000Z");
+  const nextDecision = state
+    .accountDueSchedules()
+    .find(({ occurrence }) => occurrence.scheduleId === schedule.scheduleId);
+  assert.equal(nextDecision?.occurrence.status, "fired");
+  assert.ok(nextDecision?.job !== undefined);
+  const waitingAdmission = { job: nextDecision.job };
+  const secondClaimed = state.claimNextQueuedJob();
+  assert.equal(secondClaimed?.jobId, waitingAdmission.job.jobId);
+  assert.ok(secondClaimed !== undefined);
+  const unknownEvent = state
+    .catchUpEvents(200)
+    .events.find(
+      (event) =>
+        event.jobId === claimedAdmission.job.jobId &&
+        event.eventCode === "JOB_EXECUTION_UNKNOWN",
+    );
+  assert.deepEqual(unknownEvent?.details, {
+    attemptId: claimed.attemptId,
+    attemptNumber: 1,
+    outcomeCode: "EXECUTION_OUTCOME_UNKNOWN",
+    state: "unknown",
+    terminationEvidence: "host_reboot",
+  });
+  assert.deepEqual(await state.collectExpiredArtifacts(), {
+    eligible: 3,
+    expired: 3,
+    failed: 0,
+  });
+  assert.equal(await pathExists(unpublishedResult.path), false);
+  assert.equal(await pathExists(unpublishedResult.publicationDirectory), false);
+  assert.equal(
+    state.inspectJob(claimedAdmission.job.jobId).attempts[0]?.output.stdout
+      .availability,
+    "expired",
+  );
+
+  await writeFile(
+    attemptSupervisorPath(runtimeDirectory, secondClaimed.attemptId),
+    JSON.stringify({
+      formatVersion: 2,
+      attemptId: secondClaimed.attemptId,
+      jobId: secondClaimed.jobId,
+      ownershipFence: secondClaimed.ownershipFence,
+      supervisorPid: 2_147_483_647,
+      supervisorStartEvidence: "linux:22222222-2222-2222-2222-222222222222:200",
+      hostBootIdentity: "linux:22222222-2222-2222-2222-222222222222",
+      heartbeatSequence: 1,
+      heartbeatAt: "2026-09-10T16:26:00.000Z",
+      terminalPacketPath: join(
+        runtimeDirectory,
+        `${secondClaimed.attemptId}.terminal.json`,
+      ),
+    }),
+    { mode: 0o600 },
+  );
+  await recoverAttemptSupervisors(
+    state,
+    stateRoot,
+    hostConfiguration.supervision,
+    recoveryOptions,
+  );
+  const conservativelyFenced = state.inspectJob(waitingAdmission.job.jobId);
+  assert.equal(conservativelyFenced.job.state, "unknown");
+  assert.equal(
+    conservativelyFenced.attempts[0]?.outcome?.terminationEvidence,
+    undefined,
+  );
+  assert.equal(conservativelyFenced.executionHold?.status, "active");
+  assert.equal(state.listActiveExecutionHolds().length, 1);
+  assert.equal(
+    state.releaseExecutionHold(waitingAdmission.job.jobId).executionHold.status,
+    "released",
+  );
+
+  const retried = state.retryJob(
+    claimedAdmission.job.jobId,
+    "prior-boot-manual-retry",
+    true,
+  );
+  assert.equal(retried.job.state, "queued");
+  assert.equal(retried.manualRetry.duplicateEffectsAcknowledged, true);
+  assert.equal(
+    state.inspectJob(claimedAdmission.job.jobId).executionHold,
+    null,
+  );
+
+  state.close();
+  stateOpen = false;
+  const daemon = startDaemon(installation);
+  daemons.push(daemon);
+  await waitForSocket(installation, daemon);
+  const publicStatus = await requestQueueStatus(installation.env);
+  assert.equal(publicStatus.capacity.executionHolds, 0);
+  const publicInspection = await requestQueueJobInspect(
+    installation.env,
+    claimedAdmission.job.jobId,
+  );
+  assert.equal(
+    publicInspection.attempts[0]?.outcome?.terminationEvidence,
+    "host_reboot",
+  );
+  const humanInspection = await runCli(
+    ["job", "inspect", claimedAdmission.job.jobId],
+    installation.env,
+  );
+  assert.equal(humanInspection.code, 0, humanInspection.stderr);
+  assert.match(humanInspection.stdout, /Termination evidence: host_reboot/u);
+});
+
 test("a claim crash becomes durable unknown and late packets attach through daemon recovery", async (t) => {
   const installation = await createInstallation((configuration) => {
     Object.assign(
@@ -1991,11 +2337,17 @@ test("an active supervisor reconnects across daemon restart without relaunch or 
     attemptId,
   );
   let firstSupervisorSequence = 0;
+  let firstSupervisorFormat: number | undefined;
+  let firstSupervisorBootIdentity: string | undefined;
   await waitUntil("first supervisor heartbeat", async () => {
     const record = await readAttemptSupervisorRecord(supervisorPath);
     firstSupervisorSequence = record?.heartbeatSequence ?? 0;
+    firstSupervisorFormat = record?.formatVersion;
+    firstSupervisorBootIdentity = record?.hostBootIdentity;
     return firstSupervisorSequence > 0;
   });
+  assert.equal(firstSupervisorFormat, 2);
+  assert.equal(isHostBootIdentity(firstSupervisorBootIdentity), true);
   const firstLeaseHeartbeat = attemptLeaseHeartbeat(
     installation.databasePath,
     attemptId,

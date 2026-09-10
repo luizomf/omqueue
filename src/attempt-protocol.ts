@@ -16,6 +16,10 @@ import { canonicalJson } from "./canonical-json.js";
 import type { DefinitionCommand } from "./definition.js";
 import { QueueDiagnosticError } from "./diagnostic.js";
 import {
+  hostBootIdentityMatchesProcessStartEvidence,
+  isHostBootIdentity,
+} from "./process-identity.js";
+import {
   prepareOutputArtifactPaths,
   type AttemptOutputArtifactIds,
   type AttemptOutputArtifactPaths,
@@ -81,8 +85,7 @@ export interface AttemptLaunch {
   readonly terminalPacketPath: string;
 }
 
-export interface AttemptSupervisorRecord {
-  readonly formatVersion: 1;
+interface AttemptSupervisorRecordFields {
   readonly attemptId: string;
   readonly jobId: string;
   readonly ownershipFence: string;
@@ -92,6 +95,12 @@ export interface AttemptSupervisorRecord {
   readonly heartbeatAt: string;
   readonly terminalPacketPath: string;
 }
+
+export type AttemptSupervisorRecord = AttemptSupervisorRecordFields &
+  (
+    | { readonly formatVersion: 1; readonly hostBootIdentity?: never }
+    | { readonly formatVersion: 2; readonly hostBootIdentity: string }
+  );
 
 export interface AttemptControlRequest {
   readonly formatVersion: 1;
@@ -987,8 +996,14 @@ export function parseAttemptSupervisorRecord(
 ): AttemptSupervisorRecord | undefined {
   if (
     !isRecord(value) ||
-    Object.keys(value).length !== 9 ||
-    value.formatVersion !== 1 ||
+    (value.formatVersion !== 1 && value.formatVersion !== 2) ||
+    Object.keys(value).length !== (value.formatVersion === 2 ? 10 : 9) ||
+    (value.formatVersion === 2 &&
+      (!isHostBootIdentity(value.hostBootIdentity) ||
+        !hostBootIdentityMatchesProcessStartEvidence(
+          value.hostBootIdentity,
+          value.supervisorStartEvidence,
+        ))) ||
     !isUuid(value.attemptId) ||
     !isUuid(value.jobId) ||
     !isUuid(value.ownershipFence) ||

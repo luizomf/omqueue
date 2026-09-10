@@ -802,4 +802,9 @@ omqueue job execution-hold release <job-id> \
 
 Release preserves the unknown outcome. Inspect the Job and read
 `omqueue job retry --help` and `omqueue job execution-hold release --help`
-before choosing between another Attempt and hold release.
+before choosing between another Attempt and hold release. After startup proves
+from trusted host-boot identity that a prior local process tree ended, the Job
+may be `unknown` with no Execution hold and durable
+`terminationEvidence: "host_reboot"`; no release is then needed, no new Attempt
+was started, artifact retention starts at that reconciliation, and Manual Retry
+still requires explicit duplicate-effect acknowledgement.
