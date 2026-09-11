@@ -138,7 +138,10 @@ explicit authorization.
 GitHub Issues in this private repository are the tracker; use the repository's
 `gh` remote inference. See `docs/agents/issue-tracker.md` and
 `docs/agents/triage-labels.md`. Pull requests are delivery/review artifacts, not
-the request or triage surface.
+the request or triage surface. Before reviewing, updating, or commenting on a
+pull request, verify its current state. Treat merged or closed pull requests as
+read-only historical records: do not modify or comment on them unless explicitly
+requested; put follow-up work in an issue or a new pull request.
 
 Before handoff, capture durable project-relevant learning in the appropriate
 existing artifact when possible. If no artifact is needed, say why rather than
