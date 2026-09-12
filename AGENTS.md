@@ -6,9 +6,11 @@ the product contract, architecture decisions, or safety boundaries below.
 
 ## Non-negotiable rules
 
-1. **Start simple.** Add complexity, dependencies, abstractions, or
-   infrastructure only for a current accepted requirement. Prefer explicit,
-   readable code over cleverness or pattern purity.
+1. **Start simple.** First consider removing or simplifying existing code to
+   solve the current accepted requirement. Add complexity, dependencies,
+   abstractions, or infrastructure only for a concrete current need. Reduce what
+   must be understood and maintained, not just line count; preserve required
+   behavior and safety. Prefer explicit, readable code over pattern purity.
 2. **Understand the accepted request before changing behavior.** Read the live
    issue, `docs/spec.md`, `CONTEXT.md`, applicable ADRs, relevant code, and tests.
    Ask only when behavior, safety, scope, workflow, or authority remains
@@ -153,6 +155,20 @@ creating noise.
 - Prefer cohesive deep modules and precise interfaces. Avoid high cyclomatic
   complexity, deep nesting, god modules, vague utility layers, `any`, speculative
   factories, and abstractions without a current second behavior.
+- Each new layer must identify a present difficulty in use or maintenance that
+  it removes. Prefer small explicit interfaces at real change boundaries; a
+  function or concrete module may be enough. Avoid layers that only forward
+  calls or rename concepts without hiding meaningful complexity. Do not split
+  durable invariants across layers to satisfy an architectural pattern.
+- Prefer the shorter solution when both are equally clear and reliable. Add
+  lines for concrete gains in readability, explicit control flow, removal of
+  duplication, or isolation of an actual dependency. Do not hide behavior in
+  dense expressions or compressed formatting.
+- Make the smallest coherent change, not merely the smallest diff. When a small
+  feature requires edits across unrelated layers, identify the coupling and fix
+  the narrow boundary when practical within the accepted scope. Record larger
+  cleanup separately; avoid parallel implementations, unrelated renames,
+  formatting churn, and speculative extension points.
 - Preserve error context. Validate untrusted boundaries strictly, reject unknown
   fields where the contract is closed, and use explicit public types, stable
   Queue error codes, exact identities/timestamps, bounded evidence, and a next
@@ -198,6 +214,11 @@ There is currently no lint script and no GitHub Actions workflow invoking these
 gates. Prettier also does not cover `AGENTS.md`, `docs/adr/`, or `docs/agents/`.
 For changes confined to those paths, manually inspect Markdown, links, claims,
 and the exact diff; do not run unrelated gates merely for ceremony.
+
+Use the established toolchain. If an expected quality check is absent, report the
+gap and recommend separate setup work rather than adding tooling during unrelated
+maintenance. Never weaken a passing gate or broadly suppress violations to make
+new code pass; keep any necessary exception narrow and document its rationale.
 
 ## Safety and completion
 
