@@ -119,6 +119,14 @@ OMQueue uses spec-anchored development. The default substantial-change flow is:
 
 **accepted spec -> executable issue -> short-lived branch -> PR -> squash merge**
 
+### Worktree location
+
+All new Git worktrees must live under
+`~/sannux-data/worktrees/<repo>/<worktree_name>`. Never create them inside a
+project checkout or as its sibling. This host-local root is excluded from
+`synchosts`; transfer anything needed on another host deliberately. Do not move
+or remove existing worktrees solely to satisfy this policy.
+
 1. Inspect Git status and recent history; read the governing contract and the
    live issue, including comments, dependencies, blockers, and conflicts.
 2. Pick one executable issue within the approved contract and assign it before
