@@ -1795,7 +1795,7 @@ const BROWSER_SCRIPT = `(() => {
         "SCHEDULE_APPLY_INVALID", "SCHEDULE_UPDATE_REJECTED", "SCHEDULE_COMPLETED",
         "SCHEDULE_DEFINITION_NOT_FOUND", "SCHEDULE_DEFINITION_NOT_ENABLED",
         "SCHEDULE_TRIGGER_INPUT_INVALID", "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
-        "SCHEDULE_STATE_MUTATION_FAILED", "QUEUE_RECOVERING"
+        "SCHEDULE_STATE_MUTATION_FAILED", "QUEUE_RECOVERING", "PROTOCOL_FRAME_TOO_LARGE"
       ].includes(body.diagnostic?.code);
       if (response.ok && body.ok === true) {
         // Advance bookkeeping without replacing draft text or the frozen replay.

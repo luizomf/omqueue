@@ -34,14 +34,38 @@ _omqueue_options() {
     if [[ "$option" == "--raw" && " \${COMP_WORDS[*]} " == *" --json "* ]]; then
       continue
     fi
-    if [[ "$command $operation" == "schedule edit" ]]; then
-      case "$option" in
-        --at) [[ " \${COMP_WORDS[*]} " == *" --cron "* ]] && continue ;;
-        --cron) [[ " \${COMP_WORDS[*]} " == *" --at "* ]] && continue ;;
-        --label) [[ " \${COMP_WORDS[*]} " == *" --clear-label "* ]] && continue ;;
-        --clear-label) [[ " \${COMP_WORDS[*]} " == *" --label "* ]] && continue ;;
+    available="$available $option"
+  done
+  _omqueue_words "$available"
+}
+
+# Consume option values before checking exclusions; Labels can contain flags.
+_omqueue_schedule_edit_options() {
+  local index=1 positional=0 word option supplied=" " available=""
+  while (( index < COMP_CWORD )); do
+    word="\${COMP_WORDS[index]}"
+    if [[ "$word" == "--json" ]]; then
+      supplied="$supplied$word "
+      (( index += 1 ))
+    elif (( positional < 3 )); then
+      (( positional += 1, index += 1 ))
+    else
+      supplied="$supplied$word "
+      case "$word" in
+        --at|--cron|--tz|--label) (( index += 2 )) ;;
+        *) (( index += 1 )) ;;
       esac
     fi
+  done
+  if (( positional < 3 || index > COMP_CWORD )); then return; fi
+  for option in --at --cron --tz --label --clear-label --json --help; do
+    [[ "$supplied" == *" $option "* ]] && continue
+    case "$option" in
+      --at) [[ "$supplied" == *" --cron "* ]] && continue ;;
+      --cron) [[ "$supplied" == *" --at "* ]] && continue ;;
+      --label) [[ "$supplied" == *" --clear-label "* ]] && continue ;;
+      --clear-label) [[ "$supplied" == *" --label "* ]] && continue ;;
+    esac
     available="$available $option"
   done
   _omqueue_words "$available"
@@ -177,6 +201,11 @@ _omqueue() {
       ;;
   esac
 
+  if [[ "$command $operation" == "schedule edit" ]]; then
+    _omqueue_schedule_edit_options
+    return
+  fi
+
   if [[ "$prev" == "--state" ]]; then
     _omqueue_job_states
     return
@@ -216,9 +245,6 @@ _omqueue() {
       ;;
     "check "|"event catch-up"|"definition list"|"startup stop"|"startup remove")
       _omqueue_options "--limit --cursor --json --help"
-      ;;
-    "schedule edit")
-      _omqueue_options "--at --cron --tz --label --clear-label --json --help"
       ;;
     "schedule list")
       _omqueue_options "--status --label --limit --cursor --json --help"

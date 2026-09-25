@@ -2734,6 +2734,98 @@ test("Schedule editor creates then saves consecutive edits on the same identity 
   );
 });
 
+test("Schedule editor accepts corrected input after explicit Queue frame rejection", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["--version"],
+        workingDirectory: installation.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: { ...DEFAULT_HOST_CONFIGURATION.resources },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const submissions: string[] = [];
+  const outcomes: { ok: boolean; diagnostic?: { code: string } }[] = [];
+  const browser = scheduleEditorBrowserFixture(
+    script.body,
+    async (path, body) => {
+      const response = await httpRequest(new URL(path, authorized.pageUrl), {
+        headers: authorized.headers,
+        ...(body === undefined ? {} : { method: "POST", body }),
+      });
+      if (body !== undefined) {
+        submissions.push(body);
+        outcomes.push(JSON.parse(response.body));
+      }
+      return response;
+    },
+  );
+  browser.api.open();
+  await browser.drain();
+  browser.element("schedule-editor-definition").value = definition.definitionId;
+  browser.element("schedule-editor-mode").value = "cron";
+  browser.element("schedule-editor-cron").value = "0-58 0-22 1-30 1-11 0-5";
+  browser.element("schedule-editor-zone").value = "UTC";
+  const envelope = {
+    interactionId: "a0000000-0000-4000-8000-000000000001",
+    enable: false,
+    schedule: {
+      definitionId: definition.definitionId,
+      inputDocument: JSON.stringify(""),
+      timeZone: "UTC",
+      latePolicy: "skip",
+      timing: { mode: "cron", cron: "0-58 0-22 1-30 1-11 0-5" },
+    },
+  };
+  // The browser body fits, but canonical cron expansion crosses the Queue frame.
+  const padding =
+    PROTOCOL_FRAME_BYTES - Buffer.byteLength(JSON.stringify(envelope)) - 104;
+  browser.element("schedule-editor-input").value = JSON.stringify(
+    "x".repeat(padding),
+  );
+  await browser.api.save();
+  assert.ok(Buffer.byteLength(submissions[0]!) < PROTOCOL_FRAME_BYTES);
+  assert.equal(outcomes[0]?.diagnostic?.code, "PROTOCOL_FRAME_TOO_LARGE");
+
+  browser.element("schedule-editor-input").value = "{}";
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    outcomes[1]?.ok,
+    true,
+    "an explicit rejection must allow a corrected request",
+  );
+  assert.notEqual(
+    JSON.parse(submissions[0]!).interactionId,
+    JSON.parse(submissions[1]!).interactionId,
+  );
+  const saved = await requestQueueScheduleInspect(
+    installation.env,
+    browser.element("schedule-editor-id").value,
+  );
+  assert.deepEqual(saved.triggerInput, {});
+  assert.equal(saved.status, "disabled");
+});
+
 test("Schedule editor applies exact, relative, and cron timing with convergence, stale protection, partial enablement, and retry safety", async (t) => {
   const installation = await createInstallation();
   const daemon = startCommand(["daemon", "run"], installation.env);

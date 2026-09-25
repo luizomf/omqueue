@@ -257,6 +257,12 @@ exit 93
         `omqueue schedule edit id ${option} `,
       );
     }
+    for (const label of ["'mention --cron now'", "--cron", "--json"]) {
+      assert.equal(
+        await complete(`omqueue schedule edit id --label ${label} --a`),
+        `omqueue schedule edit id --label ${label} --at `,
+      );
+    }
     assert.equal(
       await complete("omqueue schedule edit id --clear-label --lab"),
       "omqueue schedule edit id --clear-label --lab",

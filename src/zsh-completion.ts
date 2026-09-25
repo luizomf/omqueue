@@ -20,14 +20,40 @@ _omqueue_zsh_options() {
     if [[ "$option" == "--raw" && " \${words[*]} " == *" --json "* ]]; then
       continue
     fi
-    if [[ "$command $operation" == "schedule edit" ]]; then
-      case "$option" in
-        --at) [[ " \${words[*]} " == *" --cron "* ]] && continue ;;
-        --cron) [[ " \${words[*]} " == *" --at "* ]] && continue ;;
-        --label) [[ " \${words[*]} " == *" --clear-label "* ]] && continue ;;
-        --clear-label) [[ " \${words[*]} " == *" --label "* ]] && continue ;;
+    available+=("$option")
+  done
+  compadd -- "\${available[@]}"
+}
+
+# Consume option values before checking exclusions; Labels can contain flags.
+_omqueue_zsh_schedule_edit_options() {
+  local -i index=2 positional=0
+  local word option supplied=" "
+  local -a available
+  while (( index < CURRENT )); do
+    word="\${words[index]}"
+    if [[ "$word" == "--json" ]]; then
+      supplied="$supplied$word "
+      (( index += 1 ))
+    elif (( positional < 3 )); then
+      (( positional += 1, index += 1 ))
+    else
+      supplied="$supplied$word "
+      case "$word" in
+        --at|--cron|--tz|--label) (( index += 2 )) ;;
+        *) (( index += 1 )) ;;
       esac
     fi
+  done
+  if (( positional < 3 || index > CURRENT )); then return; fi
+  for option in --at --cron --tz --label --clear-label --json --help; do
+    [[ "$supplied" == *" $option "* ]] && continue
+    case "$option" in
+      --at) [[ "$supplied" == *" --cron "* ]] && continue ;;
+      --cron) [[ "$supplied" == *" --at "* ]] && continue ;;
+      --label) [[ "$supplied" == *" --clear-label "* ]] && continue ;;
+      --clear-label) [[ "$supplied" == *" --label "* ]] && continue ;;
+    esac
     available+=("$option")
   done
   compadd -- "\${available[@]}"
@@ -169,6 +195,11 @@ _omqueue_zsh() {
       ;;
   esac
 
+  if [[ "$command $operation" == "schedule edit" ]]; then
+    _omqueue_zsh_schedule_edit_options
+    return
+  fi
+
   if [[ "$prev" == "--state" ]]; then
     _omqueue_zsh_job_states
     return
@@ -208,9 +239,6 @@ _omqueue_zsh() {
       ;;
     "check "|"event catch-up"|"definition list"|"startup stop"|"startup remove")
       _omqueue_zsh_options "--limit --cursor --json --help"
-      ;;
-    "schedule edit")
-      _omqueue_zsh_options "--at --cron --tz --label --clear-label --json --help"
       ;;
     "schedule list")
       _omqueue_zsh_options "--status --label --limit --cursor --json --help"

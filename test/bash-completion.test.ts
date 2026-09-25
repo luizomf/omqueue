@@ -260,6 +260,17 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     ])
       assert.ok(editOptions.includes(option), option);
     assert.equal(editOptions.includes("--cursor"), false);
+    for (const label of ["mention --cron now", "--cron", "--json"]) {
+      assert.ok(
+        (
+          await complete(
+            ["omqueue", "schedule", "edit", "id", "--label", label, "--a"],
+            6,
+          )
+        ).includes("--at"),
+        `literal Label must not consume a timing option: ${label}`,
+      );
+    }
     assert.deepEqual(
       await complete(["omqueue", "schedule", "edit", "id", "--tz", ""], 5),
       [],
