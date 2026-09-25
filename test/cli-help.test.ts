@@ -58,6 +58,7 @@ const contextualHelp: Record<string, string> = {
     "omqueue event catch-up [--limit <count>] [--cursor <cursor>] [--json]",
   definition: "omqueue definition <command> [options]",
   schedule: "omqueue schedule <command> [options]",
+  "schedule edit": "omqueue schedule edit <schedule-id>",
   trigger:
     "omqueue trigger <definition-id> <input.json> --idempotency-key <key>",
   job: "omqueue job <command> [options]",
@@ -334,6 +335,18 @@ test("Schedule help explains inert revision and lifecycle administration", async
 
 test("Schedule operation help explains safe inputs and effects", async () => {
   const expectations: Readonly<Record<string, readonly RegExp[]>> = {
+    edit: [
+      /--at <ISO-minute>/u,
+      /--cron <five-field-rule>/u,
+      /--tz <IANA-zone>/u,
+      /--label <text>/u,
+      /--clear-label/u,
+      /at least one change/u,
+      /Enabled stays enabled; disabled stays disabled/u,
+      /already accepted Jobs/u,
+      /no automatic retry or rebase/u,
+      /export is for portability, not editing/u,
+    ],
     apply: [
       /One strict UTF-8 JSON portable Schedule apply document/u,
       /creation omit scheduleId and baseRevision/u,
@@ -810,6 +823,7 @@ const offlineHelpCommands = [
   ["definition", "export"],
   ["schedule"],
   ["schedule", "apply"],
+  ["schedule", "edit"],
   ["schedule", "enable"],
   ["schedule", "disable"],
   ["schedule", "archive"],

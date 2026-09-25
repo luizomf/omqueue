@@ -39,6 +39,38 @@ _omqueue_options() {
   _omqueue_words "$available"
 }
 
+# Consume option values before checking exclusions; Labels can contain flags.
+_omqueue_schedule_edit_options() {
+  local index=1 positional=0 word option supplied=" " available=""
+  while (( index < COMP_CWORD )); do
+    word="\${COMP_WORDS[index]}"
+    if [[ "$word" == "--json" ]]; then
+      supplied="$supplied$word "
+      (( index += 1 ))
+    elif (( positional < 3 )); then
+      (( positional += 1, index += 1 ))
+    else
+      supplied="$supplied$word "
+      case "$word" in
+        --at|--cron|--tz|--label) (( index += 2 )) ;;
+        *) (( index += 1 )) ;;
+      esac
+    fi
+  done
+  if (( positional < 3 || index > COMP_CWORD )); then return; fi
+  for option in --at --cron --tz --label --clear-label --json --help; do
+    [[ "$supplied" == *" $option "* ]] && continue
+    case "$option" in
+      --at) [[ "$supplied" == *" --cron "* ]] && continue ;;
+      --cron) [[ "$supplied" == *" --at "* ]] && continue ;;
+      --label) [[ "$supplied" == *" --clear-label "* ]] && continue ;;
+      --clear-label) [[ "$supplied" == *" --label "* ]] && continue ;;
+    esac
+    available="$available $option"
+  done
+  _omqueue_words "$available"
+}
+
 _omqueue_job_states() {
   local states="queued running retry_wait succeeded failed cancel_requested cancelled unknown"
   local prefix="" value="$cur" state matches=""
@@ -116,7 +148,7 @@ _omqueue() {
       ;;
     schedule)
       if (( position == 1 )); then
-        _omqueue_words "apply enable disable archive restore inspect list revisions export --help"
+        _omqueue_words "edit apply enable disable archive restore inspect list revisions export --help"
         return
       fi
       ;;
@@ -169,6 +201,11 @@ _omqueue() {
       ;;
   esac
 
+  if [[ "$command $operation" == "schedule edit" ]]; then
+    _omqueue_schedule_edit_options
+    return
+  fi
+
   if [[ "$prev" == "--state" ]]; then
     _omqueue_job_states
     return
@@ -178,7 +215,7 @@ _omqueue() {
     return
   fi
   case "$prev" in
-    --limit|--cursor|--status|--concurrency-key|--idempotency-key|--recovery-key|--label)
+    --limit|--cursor|--status|--concurrency-key|--idempotency-key|--recovery-key|--label|--at|--cron|--tz)
       return
       ;;
   esac

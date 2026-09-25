@@ -426,11 +426,24 @@ digests, Label, and durable Job result.
 
 ### Create or revise a Schedule in the browser
 
-Choose **Create a Schedule**, or inspect one identity and choose **Revise this
-current Schedule**. The guided form preserves the stable identity and current
-base revision, exact enabled Definition identity, raw JSON Trigger input,
-optional Label, explicit IANA time zone, Late policy, and selected timing mode.
-It never edits the Definition command or interprets Trigger fields.
+Select an existing Schedule and choose **Edit schedule**, change its time or
+optional name (Label), then **Save changes**. The form opens with current values;
+you do not register the work again. Edits change future scheduled work; already
+accepted Jobs and past executions retain what actually ran. Enabled Schedules
+stay enabled and disabled Schedules stay disabled without another enable step.
+
+Timing, time zone, and name lead the form. **Advanced: execution and missed times**
+retains Definition selection, exact JSON Trigger input, and Late policy. Untouched
+values remain unchanged in meaning, including opaque input from external clients.
+**Technical details** contains read-only identity and base revision, managed by
+the console rather than the operator. The editor never changes the Definition's
+command or interprets application-specific input fields.
+
+**Create a Schedule** remains a compact visible action. Creation opens the
+advanced execution fields and offers explicit post-apply enablement. Direct
+identity lookup, including archived Schedules, is under **Advanced: find by
+identity**. Archived Schedules must be restored before ordinary editing; completed
+one-time Schedules remain history and cannot be moved to another instant.
 
 For one-time work, enter an exact ISO 8601 instant with `Z` or a numeric offset
 and zero seconds. For recurring work, enter five numeric cron fields. **Relative
@@ -447,13 +460,25 @@ form values and field-local exact diagnostic paths remain after malformed JSON,
 Label, zone, cron, Trigger-schema, resource-limit, stale-base, recovery, or daemon
 rejection.
 
-Select **After apply succeeds, separately enable future Occurrences** only when
-you intend both steps. The console performs ordinary `schedule apply` first and
-then production `schedule enable`. If enablement fails, the result is durable
+For creation, select **After apply succeeds, separately enable future
+Occurrences** only when you intend both steps. The console performs ordinary
+`schedule apply` first and then production `schedule enable`. If enablement fails, the result is durable
 partial success: the applied Schedule remains disabled and its complete identity,
 revision, exact Queue diagnostic, and repair action are shown. Nothing is rolled
 back. Retry unchanged after transport loss to retain the same browser interaction
 and converted instant; deliberately changed content starts another interaction.
+A successful creation turns the same form into editing that returned identity.
+Every successful save advances its internal base, so the next deliberate edit
+works without reopening or recreating the Schedule. A saved relative delay becomes
+its exact stored instant in the form, so a later name-only edit does not move it;
+newer unsaved timing changes remain untouched. An unchanged resubmission
+retains the original request and interaction; a changed draft uses a new
+interaction only after a known outcome. After browser response loss, **Retry
+unchanged save** resends the original request, not later draft changes. Once its
+outcome is known, save those preserved changes deliberately. A concurrent edit
+requires reloading current details; the console never automatically rebases, and
+your unsaved input remains visible.
+
 Schedule disable, archive, and restore remain outside the content editor and
 appear only after authoritative inspection under **Future Occurrence
 administration**. Before enabling, the Queue requires the current Definition to
@@ -699,6 +724,51 @@ fails with `OUTPUT_FOLLOW_INCOMPLETE`; inspect for late evidence and start a new
 invocation. A Manual Retry accepted after terminal observation also requires a
 new invocation. Follow does not reconnect automatically after daemon loss and
 never reads SQLite, artifact files, runtime files, or process state directly.
+
+## Edit an existing Schedule
+
+Find the work, then change only what you need. No apply document or manually
+chosen revision is required:
+
+```sh
+omqueue schedule list --status enabled,disabled --limit 25
+omqueue schedule edit <schedule-id> --at '2030-06-15T09:30:00-03:00'
+omqueue schedule edit <schedule-id> --cron '30 9 * * 1-5' --tz America/Sao_Paulo
+omqueue schedule edit <schedule-id> --tz UTC
+omqueue schedule edit <schedule-id> --label 'Morning report'
+omqueue schedule edit <schedule-id> --clear-label --json
+```
+
+Supply at least one change option. `--at` and `--cron` are mutually exclusive;
+changing mode removes the previous timing field. Zone-only and Label-only edits
+preserve the timing mode. `--at` requires an ISO instant with an explicit offset
+and whole-minute precision; cron remains numeric five-field syntax. `--label`
+uses the existing exact 256-byte Label contract and cannot accompany
+`--clear-label`. Duplicate, unknown, contradictory, or malformed options fail
+before mutation. An omitted Label option preserves the existing Label.
+
+The CLI inspects the current Schedule and applies a complete document under its
+same identity and observed base revision. Definition reference, opaque Trigger
+input, Late policy, and every unmentioned setting remain unchanged. Enabled stays
+enabled; disabled stays disabled. No provisioning, implicit lifecycle change,
+Cancellation, or replacement Schedule is performed. Identical saves converge
+without another revision. The receipt reports saved timing, zone, Label, status,
+and the complete identity; `--json` returns the ordinary apply result under
+`operation: "schedule edit"`.
+
+A stale edit fails with `SCHEDULE_UPDATE_REJECTED`: reload current details and
+choose your edit again, rather than entering a revision number or overwriting
+someone else's changes. There is no automatic retry or rebase. Observed archived
+Schedules are refused with `SCHEDULE_ARCHIVED`; restore them as disabled before
+ordinary editing. The Queue remains authoritative for races after inspection,
+including a one-time Schedule completing while an edit is in flight. Completed
+one-time timing cannot be changed. Already accepted Jobs and history are never
+rewritten by an edit.
+
+**Portable export is not an edit workflow.** It intentionally omits local identity
+and base revision. Reapplying an edited export without those fields creates a new
+Schedule. Existing `schedule apply`, inspect, export, revision and lifecycle
+interfaces remain available for integrations and advanced administration.
 
 ## Administer Schedules
 

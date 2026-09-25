@@ -1696,9 +1696,19 @@ const BROWSER_SCRIPT = `(() => {
     const requestSequence = ++scheduleDefinitionRequestSequence;
     const select = byId("schedule-editor-definition");
     const current = preferredDefinitionId || select.value;
+    const preserveCurrentSelection = () => {
+      if (current && ![...select.children].some((option) => option.value === current)) {
+        const option = document.createElement("option");
+        option.value = current;
+        option.textContent = "Current Definition · " + current;
+        select.append(option);
+      }
+      if (current) select.value = current;
+    };
     select.disabled = true;
     if (!cursor) {
       select.replaceChildren();
+      preserveCurrentSelection();
       byId("schedule-editor-definition-empty").hidden = false;
       byId("schedule-editor-definition-empty").textContent = "Loading enabled Definitions.";
       byId("schedule-editor-definitions-next").hidden = true;
@@ -1708,26 +1718,21 @@ const BROWSER_SCRIPT = `(() => {
       if (cursor) parameters.set("cursor", cursor);
       const body = await fetchJson("run-definitions-data?" + parameters.toString());
       if (requestSequence !== scheduleDefinitionRequestSequence) return;
+      if (!cursor) select.replaceChildren();
       for (const definition of body.page.definitions) {
         const option = document.createElement("option");
         option.value = definition.definitionId;
         option.textContent = definition.commandExecutable + " · revision " + definition.currentRevision + " · " + definition.definitionId;
         select.append(option);
       }
-      if (current && ![...select.children].some((option) => option.value === current)) {
-        const option = document.createElement("option");
-        option.value = current;
-        option.textContent = "Current Definition · " + current;
-        select.append(option);
-      }
-      if (current) select.value = current;
+      preserveCurrentSelection();
       select.disabled = select.children.length === 0;
       scheduleDefinitionCursor = body.page.nextCursor;
       byId("schedule-editor-definitions-next").hidden = !body.page.hasMore;
       byId("schedule-editor-definition-empty").hidden = select.children.length !== 0;
     } catch (error) {
       if (requestSequence !== scheduleDefinitionRequestSequence) return;
-      select.replaceChildren();
+      preserveCurrentSelection();
       select.disabled = true;
       scheduleDefinitionCursor = undefined;
       byId("schedule-editor-definitions-next").hidden = true;
@@ -1738,7 +1743,10 @@ const BROWSER_SCRIPT = `(() => {
   function openScheduleEditor(schedule) {
     const editor = byId("schedule-editor");
     editor.hidden = false;
-    byId("schedule-editor-heading").textContent = schedule ? "Revise this Schedule" : "Create a Schedule";
+    byId("schedule-editor-heading").textContent = schedule ? "Edit schedule" : "Create a Schedule";
+    byId("schedule-editor-submit").textContent = schedule ? "Save changes" : "Create Schedule";
+    byId("schedule-editor-enable-choice").hidden = Boolean(schedule);
+    byId("schedule-editor-advanced").open = !schedule;
     byId("schedule-editor-id").value = schedule?.scheduleId || "";
     byId("schedule-editor-base").value = schedule ? String(schedule.currentRevision) : "";
     byId("schedule-editor-label").value = schedule?.label || "";
@@ -1765,10 +1773,11 @@ const BROWSER_SCRIPT = `(() => {
     clearScheduleEditorErrors();
     const values = scheduleEditorValues();
     const fingerprint = JSON.stringify(values);
-    if (!pendingScheduleApply || pendingScheduleApply.fingerprint !== fingerprint) {
-      pendingScheduleApply = { interactionId: crypto.randomUUID(), fingerprint };
+    if (!pendingScheduleApply || (pendingScheduleApply.settled && pendingScheduleApply.fingerprint !== fingerprint)) {
+      pendingScheduleApply = { intent: { interactionId: crypto.randomUUID(), ...values }, fingerprint, settled: false };
     }
-    const intent = { interactionId: pendingScheduleApply.interactionId, ...values };
+    const submission = pendingScheduleApply;
+    const intent = submission.intent;
     const submit = byId("schedule-editor-submit");
     submit.disabled = true;
     submit.textContent = "Applying…";
@@ -1779,11 +1788,39 @@ const BROWSER_SCRIPT = `(() => {
         body: JSON.stringify(intent)
       });
       const body = await response.json();
+      if (pendingScheduleApply !== submission) return;
       byId("schedule-editor-evidence").textContent = JSON.stringify(body, null, 2);
+      submission.settled = body.ok === true || [
+        "WEB_SCHEDULE_APPLY_INTENT_INVALID", "TRIGGER_INPUT_MALFORMED",
+        "SCHEDULE_APPLY_INVALID", "SCHEDULE_UPDATE_REJECTED", "SCHEDULE_COMPLETED",
+        "SCHEDULE_DEFINITION_NOT_FOUND", "SCHEDULE_DEFINITION_NOT_ENABLED",
+        "SCHEDULE_TRIGGER_INPUT_INVALID", "SCHEDULE_TRIGGER_INPUT_TOO_LARGE",
+        "SCHEDULE_STATE_MUTATION_FAILED", "QUEUE_RECOVERING", "PROTOCOL_FRAME_TOO_LARGE"
+      ].includes(body.diagnostic?.code);
+      if (response.ok && body.ok === true) {
+        // Advance bookkeeping without replacing draft text or the frozen replay.
+        const { scheduleId: previousId, baseRevision: previousBase, ...fields } = intent.schedule;
+        const timing = body.relativeConversion ? { mode: "at", at: body.relativeConversion.convertedAt } : fields.timing;
+        const schedule = { scheduleId: body.apply.scheduleId, baseRevision: body.apply.revision, ...fields, timing };
+        // Later name-only edits retain the saved instant, not a fresh relative delay.
+        if (body.relativeConversion && JSON.stringify(scheduleEditorValues().schedule.timing) === JSON.stringify(fields.timing)) {
+          byId("schedule-editor-mode").value = "at";
+          byId("schedule-editor-at").value = timing.at;
+          updateScheduleTimingFields();
+        }
+        byId("schedule-editor-id").value = schedule.scheduleId;
+        byId("schedule-editor-base").value = String(schedule.baseRevision);
+        byId("schedule-editor-enable").checked = false;
+        byId("schedule-editor-enable-choice").hidden = true;
+        byId("schedule-editor-heading").textContent = "Edit schedule";
+        submission.fingerprint = JSON.stringify({ enable: false, schedule });
+      }
       if (!response.ok || body.ok !== true) {
         showScheduleEditorDiagnostic(body);
         byId("schedule-editor-result").dataset.tone = "danger";
-        byId("schedule-editor-result").textContent = body.diagnostic ? body.diagnostic.message + " " + body.diagnostic.nextAction : "Schedule apply was rejected; your input is preserved.";
+        byId("schedule-editor-result").textContent = body.diagnostic?.code === "SCHEDULE_UPDATE_REJECTED"
+          ? "This schedule changed after you opened it. Reload its current details before editing again; your unsaved input is preserved."
+          : body.diagnostic ? body.diagnostic.message + " " + body.diagnostic.nextAction : "Schedule apply was rejected; your input is preserved.";
       } else if (body.outcome === "partial_success") {
         showScheduleEditorDiagnostic(body);
         byId("schedule-editor-result").dataset.tone = "warning";
@@ -1802,12 +1839,14 @@ const BROWSER_SCRIPT = `(() => {
       byId("schedule-editor-result").hidden = false;
       byId("schedule-editor-result").focus();
     } catch {
+      if (pendingScheduleApply !== submission) return;
+      submission.settled = false;
       byId("schedule-editor-result").hidden = false;
-      byId("schedule-editor-result").dataset.tone = "danger";
-      byId("schedule-editor-result").textContent = "Browser transport was interrupted. Retry unchanged to preserve this interaction and avoid duplicate Schedules or revisions.";
+      byId("schedule-editor-result").dataset.tone = "warning";
+      byId("schedule-editor-result").textContent = "The save outcome is not confirmed. Retry unchanged to resend the original request, not later draft changes. Your draft is preserved; save those changes only after the original outcome is known.";
     } finally {
       submit.disabled = false;
-      submit.textContent = "Apply Schedule";
+      submit.textContent = pendingScheduleApply && !pendingScheduleApply.settled ? "Retry unchanged save" : byId("schedule-editor-id").value ? "Save changes" : "Create Schedule";
     }
   }
 
@@ -4251,37 +4290,31 @@ function pageDocument(
         <header class="page-heading">
           <p class="eyebrow">Schedules</p>
           <h1 id="schedules-heading">See what runs later</h1>
-          <p>Scan exact timing and future Occurrence status, then inspect one immutable Schedule without predicting its next fire.</p>
+          <p>Select existing work to edit its time or name. Past executions keep what actually ran.</p>
+          <p><button id="schedule-create" class="button" type="button">Create a Schedule</button></p>
           <p class="freshness">Observed <time id="schedules-observed-at">No observation available</time></p>
         </header>
-        <section class="status-panel" data-state="current" aria-labelledby="schedule-purpose">
-          <p class="status-label">Schedule workbench</p>
-          <h2 id="schedule-purpose">Plan future work with exact timing</h2>
-          <p class="summary">Create or revise immutable Schedule content, then choose explicitly whether a separate enable action should allow future Occurrences. A Job already accepted by the Queue remains unchanged.</p>
-          <p class="next-action"><strong>Next:</strong> Create a Schedule, or inspect a current identity before revising it.</p>
-          <p><button id="schedule-create" class="button" type="button">Create a Schedule</button></p>
-        </section>
         <form id="schedule-editor" class="panel definition-editor" aria-labelledby="schedule-editor-heading" novalidate hidden>
-          <header class="detail-heading"><div><p class="eyebrow">Guided Schedule editor</p><h2 id="schedule-editor-heading" tabindex="-1">Create a Schedule</h2><p>Compose canonical timing and exact Definition Trigger input. Applying stores an immutable revision; it never runs work immediately.</p></div></header>
-          <fieldset class="editor-section"><legend>Immutable revision target</legend><div class="editor-fields">
-            <div class="field"><label for="schedule-editor-id">Stable Schedule identity <span aria-hidden="true">(optional for creation)</span></label><input id="schedule-editor-id" autocomplete="off" aria-describedby="schedule-editor-id-help"><p id="schedule-editor-id-help" class="field-help">Leave identity and base empty to create. Revision uses the complete selected identity.</p><p id="schedule-editor-id-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
-            <div class="field"><label for="schedule-editor-base">Base revision <span aria-hidden="true">(required for revision)</span></label><input id="schedule-editor-base" type="number" min="1" step="1" inputmode="numeric"><p class="field-help">A stale different revision is rejected without automatic rebase; your input remains here.</p><p id="schedule-editor-base-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
-          </div></fieldset>
-          <fieldset class="editor-section"><legend>What should run</legend><div class="editor-fields">
-            <div class="field field--wide"><label for="schedule-editor-definition">Enabled Job Definition</label><select id="schedule-editor-definition" required disabled></select><p class="field-help">The complete stable Definition identity selects future work. Its fixed command is not editable here.</p><p id="schedule-editor-definition-empty" class="empty-state">Loading enabled Definitions.</p><p><button id="schedule-editor-definitions-next" class="button button--quiet" type="button" hidden>Load more enabled Definitions</button></p><p id="schedule-editor-definition-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
-            <div class="field field--wide"><label for="schedule-editor-input">Trigger input (exact JSON)</label><textarea id="schedule-editor-input" required spellcheck="false">{}</textarea><p class="field-help">One exact JSON value, retained without wrapper interpretation, coercion, defaults, or field removal and subject to Queue resource limits.</p><p id="schedule-editor-input-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
-            <div class="field field--wide"><label for="schedule-editor-label">Schedule Label <span aria-hidden="true">(optional)</span></label><input id="schedule-editor-label" autocomplete="off"><p class="field-help">Up to 256 UTF-8 bytes of nonblank presentation text, preserved exactly; never used as identity.</p><p id="schedule-editor-label-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
-          </div></fieldset>
+          <header class="detail-heading"><div><h2 id="schedule-editor-heading" tabindex="-1">Create a Schedule</h2><p>Changes affect future scheduled work. Already accepted Jobs and past executions are unchanged.</p></div></header>
+          <div class="field"><label for="schedule-editor-label">Name (Label, optional)</label><input id="schedule-editor-label" autocomplete="off"><p class="field-help">Leave empty for no name. Names are presentation text, not identities.</p><p id="schedule-editor-label-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
           <fieldset class="editor-section"><legend>When it should run</legend><div class="editor-fields">
             <div class="field"><label for="schedule-editor-mode">Timing mode</label><select id="schedule-editor-mode"><option value="at">Exact one-time instant</option><option value="relative">Relative delay</option><option value="cron">Recurring numeric cron</option></select><p class="field-help">Relative convenience is converted once and visibly rounded upward; the Queue receives only an exact instant.</p></div>
             <div class="field"><label for="schedule-editor-zone">IANA time zone</label><input id="schedule-editor-zone" value="UTC" autocomplete="off" spellcheck="false" placeholder="America/Sao_Paulo"><p class="field-help">Required explicitly. Cron daylight-saving behavior remains Queue-owned.</p><p id="schedule-editor-zone-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
             <div id="schedule-editor-at-fields" class="field field--wide"><label for="schedule-editor-at">Exact one-time instant</label><input id="schedule-editor-at" autocomplete="off" spellcheck="false" placeholder="2030-06-15T09:30:00-03:00"><p class="field-help">ISO 8601 with <code>Z</code> or a numeric offset, aligned to a whole minute.</p><p id="schedule-editor-at-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
             <div id="schedule-editor-relative-fields" class="field field--wide" hidden><label for="schedule-editor-delay">Positive relative delay</label><div class="actions"><input id="schedule-editor-delay" inputmode="decimal" autocomplete="off" placeholder="90"><select id="schedule-editor-delay-unit" aria-label="Relative delay unit"><option value="minutes">minutes</option><option value="hours">hours</option><option value="days">days</option></select></div><p class="field-help">Strict positive decimal plus unit. Natural-language dates are rejected; conversion rounds upward so it never runs early.</p><p id="schedule-editor-delay-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
             <div id="schedule-editor-cron-fields" class="field field--wide" hidden><label for="schedule-editor-cron">Five-field numeric cron</label><input id="schedule-editor-cron" value="0 9 * * 1-5" autocomplete="off" spellcheck="false"><p class="field-help">Minute, hour, day of month, month, day of week. Numeric wildcards, lists, ranges, and steps only; no seconds or names.</p><p id="schedule-editor-cron-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
-            <div class="field"><label for="schedule-editor-late-policy">Late policy</label><select id="schedule-editor-late-policy"><option value="skip">Skip missed times</option><option value="fire_once">Fire once for newest missed time</option></select><p class="field-help">Late behavior is explicit and does not change the calendar cadence.</p></div>
           </div></fieldset>
-          <section class="notice" data-tone="warning"><label class="acknowledgement"><input id="schedule-editor-enable" type="checkbox"> <span><strong>After apply succeeds, separately enable future Occurrences.</strong> Enablement freshly checks the Definition and Trigger input. Failure leaves the applied Schedule durably disabled; it is never rolled back.</span></label></section>
-          <div class="actions"><button id="schedule-editor-submit" class="button" type="submit">Apply Schedule</button></div>
+          <details id="schedule-editor-advanced" class="evidence"><summary>Advanced: execution and missed times</summary><div class="evidence__body editor-fields">
+            <div class="field field--wide"><label for="schedule-editor-definition">Enabled Job Definition</label><select id="schedule-editor-definition" required disabled></select><p class="field-help">The current Definition is preserved unless you select another. Its fixed command is not editable here.</p><p id="schedule-editor-definition-empty" class="empty-state">Loading enabled Definitions.</p><p><button id="schedule-editor-definitions-next" class="button button--quiet" type="button" hidden>Load more enabled Definitions</button></p><p id="schedule-editor-definition-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field field--wide"><label for="schedule-editor-input">Trigger input (exact JSON)</label><textarea id="schedule-editor-input" required spellcheck="false">{}</textarea><p class="field-help">Preserved unless you edit it. OMQueue does not interpret application-specific fields.</p><p id="schedule-editor-input-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field"><label for="schedule-editor-late-policy">Late policy</label><select id="schedule-editor-late-policy"><option value="skip">Skip missed times</option><option value="fire_once">Fire once for newest missed time</option></select><p class="field-help">What happens after downtime; unchanged unless you edit it.</p></div>
+          </div></details>
+          <details class="evidence"><summary>Technical details</summary><div class="evidence__body editor-fields">
+            <div class="field"><label for="schedule-editor-id">Schedule identity</label><input id="schedule-editor-id" readonly autocomplete="off"><p class="field-help">Filled automatically when this Schedule is created or selected.</p><p id="schedule-editor-id-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+            <div class="field"><label for="schedule-editor-base">Base revision</label><input id="schedule-editor-base" readonly><p class="field-help">Managed automatically to protect against overwriting another edit. History remains inspectable.</p><p id="schedule-editor-base-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+          </div></details>
+          <section id="schedule-editor-enable-choice" class="notice" data-tone="warning"><label class="acknowledgement"><input id="schedule-editor-enable" type="checkbox"> <span><strong>After apply succeeds, separately enable future Occurrences.</strong> Enablement freshly checks the Definition and Trigger input. Failure leaves the applied Schedule durably disabled; it is never rolled back.</span></label></section>
+          <div class="actions"><button id="schedule-editor-submit" class="button" type="submit">Create Schedule</button></div>
           <p id="schedule-editor-result" class="notice" role="status" tabindex="-1" hidden></p>
           <ul id="schedule-editor-findings" class="finding-list editor-diagnostics" aria-label="Schedule editor diagnostics"></ul>
           <details class="evidence"><summary>Interaction, conversion, revision, diagnostics, and partial outcome evidence</summary><div class="evidence__body"><p>Complete stable identities, revisions, exact converted instant, diagnostic codes, paths, timestamps, and repair actions remain escaped and copyable.</p><pre id="schedule-editor-evidence" class="technical-evidence" tabindex="0">No Schedule apply submitted yet.</pre></div></details>
@@ -4295,10 +4328,12 @@ function pageDocument(
           </div></fieldset>
           <div class="actions"><button class="button" type="submit">Apply filters</button><button id="schedules-restart" class="button button--quiet" type="button">Restart discovery</button></div>
         </form>
-        <form id="schedule-direct" class="panel schedules-toolbar">
-          <div class="field"><label for="schedule-direct-id">Inspect a stable identity directly</label><input id="schedule-direct-id" autocomplete="off" placeholder="Complete Schedule identity"><p class="field-help">Direct inspection includes archived Schedules excluded from normal discovery.</p></div>
-          <div class="actions"><button class="button" type="submit">Inspect identity</button></div>
-        </form>
+        <details class="evidence"><summary>Advanced: find by identity</summary><div class="evidence__body">
+          <form id="schedule-direct" class="schedules-toolbar">
+            <div class="field"><label for="schedule-direct-id">Inspect a stable identity directly</label><input id="schedule-direct-id" autocomplete="off" placeholder="Complete Schedule identity"><p class="field-help">Includes archived Schedules excluded from normal discovery.</p></div>
+            <div class="actions"><button class="button" type="submit">Inspect identity</button></div>
+          </form>
+        </div></details>
         <p id="schedules-loading" class="loading-state" aria-busy="true">Loading a bounded Schedule page.</p>
         <p id="schedules-error" class="notice" data-tone="danger" role="alert" hidden></p>
         <p id="schedules-empty" class="empty-state" hidden><strong>No matching Schedules.</strong> Change an exact filter or inspect a known archived identity.</p>
@@ -4307,6 +4342,7 @@ function pageDocument(
         <details class="evidence"><summary>Exact filters and opaque continuation evidence</summary><div class="evidence__body"><p>The server-issued cursor and exact continuation action remain copyable; the browser does not construct or interpret them.</p><pre id="schedules-page-evidence" class="technical-evidence" tabindex="0">Waiting for bounded Schedule discovery.</pre></div></details>
         <article id="schedule-detail" class="panel schedule-detail" tabindex="-1" hidden aria-labelledby="schedule-detail-title">
           <header class="detail-heading"><div><p class="eyebrow">Selected Schedule</p><h2 id="schedule-detail-title">Select a Schedule</h2><p id="schedule-detail-summary"></p></div><p class="freshness">Observed <time id="schedule-detail-observed-at">No observation available</time></p></header>
+          <p><button id="schedule-edit-current" class="button" type="button" hidden>Edit schedule</button></p>
           <p class="next-action"><strong>Next:</strong> <span id="schedule-detail-action">Select one stable Schedule identity.</span></p>
           <section id="schedule-lifecycle" class="schedule-lifecycle" aria-labelledby="schedule-lifecycle-heading" hidden>
             <p class="eyebrow">Future Occurrence administration</p>
@@ -4333,7 +4369,6 @@ function pageDocument(
               <div class="actions"><form method="dialog"><button class="button button--quiet" type="submit">Keep current status</button></form><button id="schedule-lifecycle-confirm" class="button" type="button">Confirm status change</button></div>
             </div>
           </dialog>
-          <p><button id="schedule-edit-current" class="button" type="button" hidden>Revise this current Schedule</button></p>
           <p id="schedule-detail-error" class="notice" data-tone="danger" role="alert" hidden></p>
           <div id="schedule-overview" class="detail-grid"></div>
           <div class="detail-grid">

@@ -10,6 +10,12 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#174](https://github.com/luizomf/omqueue/issues/174) makes existing Schedule
+  editing an ordinary CLI and Web task: timing, zone, and Label changes preserve
+  identity, status, opaque work and history; revision bookkeeping stays internal
+  or read-only; repeated deliberate Web saves advance their base while unchanged
+  ambiguous transport replays the original request. Existing low-level clients
+  and Queue mechanics remain unchanged.
 - [#172](https://github.com/luizomf/omqueue/issues/172) records bounded trusted
   host-boot identity in supervisor evidence and lets startup preserve an
   Attempt's immutable `unknown` outcome with durable `host_reboot` termination
@@ -480,6 +486,58 @@ instant.
 195. As an operator, I want Stop to keep installed integration and every durable Queue record while bounded active Attempts and Execution holds fail closed, so that background operation remains stopped until I explicitly Start the same installation.
 196. As an operator, I want startup to treat a trusted changed host-boot identity as proof that a prior local Attempt process tree ended, preserving an unknown outcome with durable `host_reboot` termination evidence and without an Execution hold or redelivery while all weaker evidence remains conservatively fenced.
 
+## Everyday Schedule editing (#174)
+
+`omqueue schedule edit <schedule-id>` accepts `--at <ISO-minute>`,
+`--cron <five-field-rule>`, `--tz <IANA-zone>`, `--label <text>`, and
+`--clear-label`, plus explicit `--json`. At least one change is required.
+Duplicate, unknown, contradictory, and malformed options fail before mutation;
+`--at`/`--cron` and `--label`/`--clear-label` are mutually exclusive pairs. A timing
+mode change removes the other field, while zone-only or Label-only editing keeps
+the observed mode. Existing strict instant, cron, zone, and Label validation
+remains authoritative.
+
+The CLI composes current Schedule inspection and ordinary Schedule apply,
+carrying the stable identity and observed base revision without asking the user
+for bookkeeping. Every unmentioned value, especially opaque Trigger input,
+Definition reference and Late policy, remains unchanged. Enabled remains enabled
+and disabled remains disabled. No provisioning, Cancellation, automatic lifecycle
+change, replacement identity, or stale-write retry/rebase is added. Identical
+content converges without a revision. The receipt leads with saved timing, zone,
+Label and status, includes the complete identity, and explains that already
+accepted Jobs are unchanged. Structured success uses `operation: "schedule edit"`
+and the ordinary apply `result`; existing commands and JSON meanings remain
+unchanged. Stale edits retain `SCHEDULE_UPDATE_REJECTED` and instruct the user to
+reload current details before a deliberate new edit. An observed archived
+Schedule is refused by this adapter as `SCHEDULE_ARCHIVED`, with explicit restore
+as disabled guidance. Races after inspection retain existing Queue authority;
+this convenience interface adds no atomic lifecycle fence. Completed one-time
+timing cannot be changed.
+
+The Schedules page leads with discovery and a compact Create action, rather than
+a redundant workbench introduction. Direct identity lookup is advanced. Selected
+work offers **Edit schedule / Save changes**, prefilled with timing, zone and
+optional name first. Stable identity and base revision are read-only under
+technical details; Definition selection, exact Trigger JSON and Late policy stay
+available in an explicit advanced disclosure. Creation opens those execution
+fields and retains its explicit post-apply enable choice. Editing preserves
+status without an enable step, keeps raw input after errors, and uses existing
+Web authorization and ordinary Queue operations.
+
+A successful creation changes the editor to the returned existing identity; a
+successful save advances its internal base for the next deliberate edit. A saved
+relative delay becomes its exact stored instant in the form, unless the user has
+already changed the draft timing; later name-only edits do not restart that delay.
+This bookkeeping does not replace the original frozen request: unchanged replay keeps
+its interaction, while a changed draft starts another interaction only after a
+known outcome. An ambiguous browser response offers **Retry unchanged save**;
+that retries the original request even if later draft fields differ, and leaves
+those changes available for a deliberate save once the outcome is known. A stale
+save preserves unsaved input and asks for reload without automatic rebase. Exact
+history, identities, revisions, diagnostics and refreshed evidence remain
+inspectable. Edits affect future scheduled work; already accepted Jobs and past
+executions retain what actually ran. Pausing a Schedule is not Job Cancellation.
+
 ## Implementation Decisions
 
 - Target one TypeScript package on Node.js 24, with modules separated by Queue responsibility rather than speculative backend abstractions.
@@ -673,6 +731,17 @@ instant.
   validation continuation, duplicate transport, changed replay, disabled races,
   Startup recovery, preserved editor input, asynchronous Job acceptance, closed
   intent shape, and authorization rejection before Queue effects.
+- **Everyday Schedule editing:** through the real CLI and production protocol,
+  verify same identity, timing-mode changes, zone-only and Label add/remove,
+  unchanged opaque input/Definition/Late policy, enabled/disabled preservation,
+  no-op saves, strict option rejection, archived refusal, and controlled stale
+  and due-time completion races. Through the attached loopback Web boundary and
+  browser-script fixtures, cover prefilling, read-only bookkeeping, advanced
+  disclosure, creation-to-edit transition, consecutive saves, response-loss replay
+  with a changed draft, preserved raw input and stale conflict, plus retention of
+  the current Definition when discovery is unavailable. Reuse existing domain
+  history/accepted-Job and Web authorization coverage rather than changing core
+  transitions.
 - **Browser Schedules:** through the same attached console and real temporary Queue, cover exact status and Label filters, duplicate Labels, bounded continuation and mismatch, recurring and completed one-time canonical summaries, archived direct inspection, selected immutable revision, Trigger input, Occurrence completion evidence, fixed Definition command loading, unavailable and empty states, race-fenced selection, and absence of per-row inspection or next-fire prediction. Also cover exact one-time, strict relative upward conversion, cron and IANA/DST validation, exact raw Trigger incompatibility and limits, convergence, stale bases, apply-success/enable-failure durable partial success, interaction replay, closed intent shape, authorization rejection, preserved form state, field-local diagnostics, semantic controls, and desktop and narrow layouts. Cover selected Schedule enable, disable, archive, and restore through the same boundary, including Definition status drift, Trigger incompatibility, completed one-time evidence, repeated action and transport replay, disabled restoration, accepted Jobs and Execution holds remaining unchanged, stale refreshed status, unauthorized requests, lifecycle-valid controls, confirmation warnings, and progressive exact evidence.
 - **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, complete apply shape, disabled creation, ambiguous creation replay, identified convergence, current-base immutable revision, stale rejection, disabled host-unready staging, enabled readiness rejection, resource ceilings, complete bounded enabled-Schedule incompatibility, preserved input and interaction identity, fresh enablement under readiness drift, future-only disablement with accepted Jobs unchanged, bounded enabled-Schedule archive rejection, archived restoration to disabled, lifecycle no-ops, authorization rejection, and concurrent status races through the real Queue and HTTP boundary.
 - **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.

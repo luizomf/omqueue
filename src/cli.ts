@@ -17,7 +17,10 @@ import {
   type QueueDiagnostic,
 } from "./diagnostic.js";
 import { parseDefinitionApplyDocument } from "./definition.js";
-import { parseScheduleApplyDocument } from "./schedule.js";
+import {
+  parseScheduleApplyDocument,
+  parseScheduleApplyPayload,
+} from "./schedule.js";
 import {
   observeStartupStatus,
   removeInstalledQueue,
@@ -167,7 +170,7 @@ Observe:
 
 Manage work:
   definition   Manage immutable Job Definitions
-  schedule     Manage durable Schedules
+  schedule     Find, edit, and manage durable Schedules
   trigger      Create a Job from a Definition
   job          Inspect and recover Jobs
   output       Read or follow captured stdout and stderr
@@ -555,6 +558,7 @@ Usage:
 
 Inputs:
   Required command:
+  edit        Change an existing Schedule's time, zone, or Label
   apply       Create or converge a Schedule from a JSON document
   enable      Enable future Occurrences
   disable     Prevent future Occurrences
@@ -575,6 +579,41 @@ disabled, completed, or archived.
 Configuration and lifecycle operations affect future Occurrences only and never
 cancel or mutate existing Jobs. There is no deletion. Run
 'omqueue schedule <command> --help' for operation details and exact options.
+`,
+  "schedule edit": `Change an existing Schedule without registering it again.
+
+Usage:
+  omqueue schedule edit <schedule-id>
+      [--at <ISO-minute> | --cron <five-field-rule>] [--tz <IANA-zone>]
+      [--label <text> | --clear-label] [--json]
+
+Inputs:
+  <schedule-id>  Complete stable identity from 'omqueue schedule list'.
+
+Options:
+  --at <ISO-minute>         One-time instant with Z or an offset and zero seconds.
+  --cron <five-field-rule>  Numeric five-field recurrence; quote it as one value.
+  --tz <IANA-zone>          Change the time zone; otherwise preserve its value.
+  --label <text>            Set a nonblank Label, at most 256 UTF-8 bytes.
+  --clear-label             Remove the optional Label.
+  --json                    Stable structured output; help stays human text.
+
+Supply at least one change. Duplicate, unknown, or contradictory options fail.
+Changing timing mode replaces the old mode; zone-only and Label-only edits keep
+it. Unmentioned settings, opaque Trigger input, and Definition reference remain.
+The CLI loads the current identity and base revision for you and uses ordinary
+Schedule apply. Enabled stays enabled; disabled stays disabled. Identical saves
+create no new revision. A conflicting edit requires reloading current details;
+there is no automatic retry or rebase. Archived work must be restored first;
+a completed one-time Schedule cannot be moved to another instant.
+
+Only future scheduled work changes; already accepted Jobs and history remain.
+Portable export is for portability, not editing an existing identity.
+
+Examples:
+  omqueue schedule edit <schedule-id> --at '2030-06-15T09:30:00-03:00'
+  omqueue schedule edit <schedule-id> --cron '30 9 * * 1-5' --tz UTC
+  omqueue schedule edit <schedule-id> --label 'Morning report'
 `,
   "schedule apply": `Create or converge an inert Schedule revision.
 
@@ -1290,6 +1329,9 @@ function commandOptionValueIndexes(
       "--limit",
       "--cursor",
     ]);
+  } else if (command[0] === "schedule" && command[1] === "edit") {
+    commandArgumentCount = 3;
+    valueOptions = new Set(["--at", "--cron", "--tz", "--label"]);
   } else if (command[0] === "schedule" && command[1] === "list") {
     commandArgumentCount = 2;
     valueOptions = new Set(["--status", "--label", "--limit", "--cursor"]);
@@ -2056,6 +2098,105 @@ async function runScheduleApply(
         : "unchanged";
     context.io.stdout.write(
       `Schedule ${result.scheduleId} at revision ${result.revision} ${outcome} status=${result.status}.\n`,
+    );
+  }
+  return 0;
+}
+
+async function runScheduleEdit(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+): Promise<number> {
+  const scheduleId = positional[2];
+  if (
+    scheduleId === undefined ||
+    scheduleId.length === 0 ||
+    positional.length < 4
+  ) {
+    throw usageDiagnostic("schedule edit");
+  }
+  const changes = new Map<string, string>();
+  for (let index = 3; index < positional.length; index += 1) {
+    const option = positional[index] as string;
+    if (changes.has(option)) throw usageDiagnostic("schedule edit");
+    if (option === "--clear-label") {
+      changes.set(option, "");
+    } else {
+      const value = positional[index + 1];
+      if (
+        !["--at", "--cron", "--tz", "--label"].includes(option) ||
+        value === undefined
+      ) {
+        throw usageDiagnostic("schedule edit");
+      }
+      changes.set(option, value);
+      index += 1;
+    }
+  }
+  if (
+    (changes.has("--at") && changes.has("--cron")) ||
+    (changes.has("--label") && changes.has("--clear-label"))
+  ) {
+    throw usageDiagnostic("schedule edit");
+  }
+  const current = await requestQueueScheduleInspect(context.env, scheduleId);
+  if (current.status === "archived") {
+    throw new QueueDiagnosticError({
+      code: "SCHEDULE_ARCHIVED",
+      message: "Archived Schedule cannot be edited here.",
+      evidence: { scheduleId, currentRevision: current.currentRevision },
+      nextAction: `Restore it with 'omqueue schedule restore ${scheduleId}', then edit the disabled Schedule.`,
+    });
+  }
+  const label = changes.has("--clear-label")
+    ? undefined
+    : (changes.get("--label") ?? current.label);
+  const timing = changes.has("--at")
+    ? { at: changes.get("--at") }
+    : changes.has("--cron")
+      ? { cron: changes.get("--cron") }
+      : current.at === undefined
+        ? { cron: current.cron }
+        : { at: current.at };
+  const document = parseScheduleApplyPayload({
+    scheduleId,
+    baseRevision: current.currentRevision,
+    definitionId: current.definitionId,
+    triggerInput: current.triggerInput,
+    ...(label === undefined ? {} : { label }),
+    timeZone: changes.get("--tz") ?? current.timeZone,
+    latePolicy: current.latePolicy,
+    ...timing,
+  });
+  const result = await requestQueueScheduleApply(context.env, document).catch(
+    (error: unknown) => {
+      if (
+        isQueueDiagnosticError(error) &&
+        error.diagnostic.code === "SCHEDULE_UPDATE_REJECTED"
+      ) {
+        throw new QueueDiagnosticError(
+          {
+            ...error.diagnostic,
+            message:
+              "This Schedule changed after it was loaded; your edit was not saved.",
+            nextAction: `Reload current details with 'omqueue schedule inspect ${scheduleId}', then deliberately edit again.`,
+          },
+          { cause: error },
+        );
+      }
+      throw error;
+    },
+  );
+  if (json) {
+    renderJson(context.io, { ok: true, operation: "schedule edit", result });
+  } else {
+    const timing =
+      document.at === undefined
+        ? `cron=${terminalSafeJson(document.cron)}`
+        : `at=${document.at}`;
+    context.io.stdout.write(
+      `Saved ${timing} timeZone=${document.timeZone} label=${document.label === undefined ? "(unnamed)" : terminalSafeJson(document.label)} status=${result.status}.\nSchedule: ${result.scheduleId}\nAlready accepted Jobs are unchanged.\n`,
     );
   }
   return 0;
@@ -3633,6 +3774,17 @@ export async function runCli(
     }
 
     if (positional.length >= 2 && positional[0] === "schedule") {
+      if (positional[1] === "edit") {
+        if (
+          argv.filter(
+            (argument, index) =>
+              argument === "--json" && !optionValueIndexes.has(index),
+          ).length > 1
+        ) {
+          throw usageDiagnostic("schedule edit");
+        }
+        return await runScheduleEdit(positional, context, json);
+      }
       if (positional[1] === "apply") {
         return await runScheduleApply(positional, context, json);
       }
