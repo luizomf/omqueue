@@ -915,12 +915,14 @@ async function beforeDeadline<T>(
   monotonicNow: () => number,
 ): Promise<DeadlineResult<T>> {
   const remaining = Math.ceil(deadline - monotonicNow());
-  if (remaining <= 0) return { completed: false };
   return await new Promise<DeadlineResult<T>>((resolveResult, reject) => {
-    const timer = setTimeout(
-      () => resolveResult({ completed: false }),
-      remaining,
-    );
+    const timer =
+      remaining > 0
+        ? setTimeout(() => resolveResult({ completed: false }), remaining)
+        : undefined;
+    // Invocation may have spent the remaining budget, but the started operation
+    // still needs handlers. Late settlement cannot change an incomplete result.
+    if (remaining <= 0) resolveResult({ completed: false });
     operation.then(
       (value) => {
         clearTimeout(timer);

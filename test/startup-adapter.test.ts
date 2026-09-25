@@ -2508,6 +2508,44 @@ test(
   },
 );
 
+test("Startup stop handles rejections when inspection or sleep invocation crosses the deadline", async () => {
+  for (const scenario of ["inspection", "sleep"] as const) {
+    const { service, clock, options } = await installedLaunchdStopFixture();
+    service.bootout = async () => {
+      service.calls.push("bootout");
+      service.current = {
+        loaded: true,
+        state: "SIGTERMed",
+        pid: READY_STATUS.daemon.pid,
+      };
+    };
+    const lateFailure = async (): Promise<never> => {
+      clock.now = 5001;
+      await Promise.resolve();
+      throw new Error("controlled deadline-crossing failure");
+    };
+    service.inspect = async () =>
+      scenario === "inspection" && service.current.state === "SIGTERMed"
+        ? await lateFailure()
+        : service.current;
+    await assert.rejects(
+      stopInstalledQueue({
+        ...options,
+        sleep: scenario === "sleep" ? lateFailure : options.sleep,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof QueueDiagnosticError);
+        assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+        assert.equal(error.diagnostic.evidence.timeoutMs, 5000);
+        return true;
+      },
+    );
+    // Let Node report any leaked rejection while this test still owns the turn.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(service.calls, ["bootout"]);
+  }
+});
+
 test("Startup stop does not accept stopped evidence delivered after its monotonic deadline", async () => {
   const { service, clock, options } = await installedLaunchdStopFixture();
   service.bootout = async () => {
