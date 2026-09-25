@@ -138,10 +138,17 @@ Stop never Cancels work or releases an Execution hold.
 
 After the ownership fence, macOS unloads the launchd user service while retaining
 its plist. Linux uses a fixed `systemctl --user disable --now omqueue.service`
-argument vector and retains the unit file. OMQueue then inspects bounded manager
-state and succeeds only when no service PID is running and systemd does not
-remain enabled. Daemon-independent `startup status` therefore reports an
-installed integration and stopped service.
+argument vector and retains the unit file. OMQueue then observes manager state
+within a five-second monotonic settling budget, rather than treating the first
+terminating observation (such as launchd `SIGTERMed`) as final. It never repeats
+platform stop control. Success still requires no running state or PID, launchd
+unloaded or systemd not enabled, and the retained matching private manifest.
+An observed different PID immediately ends verification without controlling that
+replacement. Persistent state, hanging or failed observation, and manifest drift
+remain `STARTUP_STOP_VERIFICATION_FAILED` with bounded evidence and recovery
+guidance; they never trigger automatic Start or post-control admission resumption.
+Daemon-independent `startup status` therefore reports an installed integration
+and stopped service after verified success.
 
 A platform-control failure before stop verification requests Queue admission
 resumption and reports a Stop retry. If admission resumption itself cannot be
