@@ -2812,6 +2812,59 @@ test("Job mutation responses cannot restore a previous selection or superseded O
     /^succeeded/u,
   );
   assert.equal(browser.element("cancel-action").hidden, true);
+
+  for (const terminalFirst of [true, false]) {
+    const recovering = jobBrowserFixture(script.body);
+    recovering.setFetch(async () => browserJob("retry-race", "failed"));
+    await recovering.api.loadJob("retry-race");
+    recovering.api.openRecovery("retry");
+    const delayed = deferred<unknown>();
+    recovering.setFetch(async () => delayed.promise);
+    const recovery = recovering.api.submitRecovery();
+    recovering.element("recovery-dialog").close();
+    assert.equal(recovering.element("output-start").disabled, false);
+    recovering.api.startOutput();
+    const newerOutput = recovering.sources[0]!;
+    const completed = () =>
+      newerOutput.emit("output-end", {
+        state: "complete",
+        jobId: "retry-race",
+        completion: {
+          inspection: browserJob("retry-race", "succeeded").inspection,
+          attempts: [],
+        },
+      });
+    if (terminalFirst) completed();
+    delayed.resolve({
+      ...browserJob("retry-race", "queued"),
+      recovery: { changed: true },
+    });
+    await recovery;
+    if (!terminalFirst) {
+      assert.equal(
+        newerOutput.closed,
+        false,
+        "recovery must not stop an observation started while its response was pending",
+      );
+      completed();
+    }
+    assert.match(
+      recovering.element("job-detail-summary").textContent,
+      /^succeeded/u,
+    );
+    assert.equal(recovering.element("cancel-action").hidden, true);
+    assert.equal(recovering.element("recovery-action").hidden, true);
+    assert.equal(recovering.element("recovery-result").hidden, false);
+    const evidence = JSON.parse(
+      recovering.element("recovery-evidence").textContent,
+    );
+    assert.equal(evidence.recovery.changed, true);
+    assert.equal(
+      evidence.inspection.job.state,
+      "queued",
+      "mutation evidence remains separate from newer selected evidence",
+    );
+  }
 });
 
 test("Quick Run freezes the previewed form and explicitly edits a new request", async (t) => {
@@ -3015,6 +3068,8 @@ test("Quick Run links known acceptance to real Job and Schedule evidence without
   assert.equal(element("submit").hidden, true);
   await browser.api.submitQuickRun();
   assert.equal(browser.requests.length, 4);
+  // Stopping the daemon does not stop an independent Attempt supervisor.
+  await waitForJobState(installation.env, jobId, "succeeded");
 });
 
 test("Job and Schedule Next keep applied filters while draft changes wait for Apply", async (t) => {

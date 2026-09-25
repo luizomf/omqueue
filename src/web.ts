@@ -1300,6 +1300,7 @@ const BROWSER_SCRIPT = `(() => {
     const intent = pendingRecoveryIntent;
     if (intent.action === "retry" ? !manualRetryEligible(selectedInspection.job.state) : selectedInspection.job.state !== "unknown" || !activeExecutionHold(selectedInspection)) return;
     const requestSequence = inspectionRequestSequence;
+    const observedInspection = selectedInspection;
     const acknowledgementRequired = selectedInspection.job.state === "unknown" || intent.action === "release_hold";
     const body = {
       ...intent,
@@ -1333,8 +1334,7 @@ const BROWSER_SCRIPT = `(() => {
       if (result.ok || result.diagnostic?.code === "RECOVERY_IDEMPOTENCY_CONFLICT") {
         pendingRecoveryIntent = undefined;
       }
-      if (result.ok && outputSource) stopOutput();
-      if (result.inspection) renderInspection({ observedAt: result.observedAt, inspection: result.inspection });
+      if (result.inspection && selectedInspection === observedInspection) renderInspection({ observedAt: result.observedAt, inspection: result.inspection });
       else if (selectedInspection) renderRecoveryChoices(selectedInspection);
       byId("recovery-result").focus();
     } catch {
