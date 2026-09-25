@@ -10,6 +10,11 @@
 
 The following accepted contracts extend or clarify the original delivery:
 
+- [#178](https://github.com/luizomf/omqueue/issues/178) adds native everyday `run`,
+  compact `jobs` / `schedules`, and `logs` journeys through the existing managed
+  Quick Run launcher, bounded lists and Output-follow loop. It preserves literal
+  argv, strict bounded preflight, canonical execution environment, truthful
+  acceptance uncertainty, old structured interfaces and external automation.
 - [#174](https://github.com/luizomf/omqueue/issues/174) makes existing Schedule
   editing an ordinary CLI and Web task: timing, zone, and Label changes preserve
   identity, status, opaque work and history; revision bookkeeping stays internal
@@ -486,6 +491,109 @@ instant.
 195. As an operator, I want Stop to keep installed integration and every durable Queue record while bounded active Attempts and Execution holds fail closed, so that background operation remains stopped until I explicitly Start the same installation.
 196. As an operator, I want startup to treat a trusted changed host-boot identity as proof that a prior local Attempt process tree ended, preserving an unknown outcome with durable `host_reboot` termination evidence and without an Execution hold or redelivery while all weaker evidence remains conservatively fenced.
 
+## Native everyday CLI (#178)
+
+The native interface is:
+
+```text
+omqueue run [--cwd DIR] [--label TEXT] [--concurrency-key KEY]
+  [--stdin] [--json]
+  [--in DURATION | --at ISO_MINUTE | --cron EXPR --tz IANA_ZONE]
+  [--late-policy skip|fire_once] -- EXECUTABLE [ARGS...]
+omqueue jobs [--all | --state STATES] [existing list filters/options]
+omqueue schedules [--all | --status STATUSES] [existing list filters/options]
+omqueue logs JOB_ID [--json | --raw]
+```
+
+`run` owns a narrow token grammar before legacy global flag removal. Its required
+`--` makes every later token literal argv, including help/JSON flags, another
+delimiter, empty strings and shell metacharacters. Pre-delimiter values are
+consumed before interpreting flags. Unknown, duplicate and contradictory options
+fail before effects. Offline help before the delimiter stays human text and
+never reads stdin. No generic parser rewrite or second Runner is introduced.
+
+Cwd defaults to the invocation directory, with relative `--cwd` resolved against
+it and checked as an accessible existing directory. Executables containing `/`
+resolve against selected cwd; bare executables resolve once from caller PATH to
+an absolute executable file while preserving symlink spelling. Missing or
+non-executable targets fail before provisioning. Lookup does not copy PATH,
+credentials or other client environment into execution. No shell synthesis,
+tilde/variable expansion, aliases, functions, custom environment or
+application-specific forwarding is added.
+
+Without `--stdin`, do not read caller input; the target receives EOF. With it,
+require redirected/piped well-formed UTF-8 through EOF, preserve empty versus
+absent input, and reject terminals, invalid encoding and more than 1 MiB of raw
+input. Validate the complete canonical Quick Run payload, including escaped stdin
+and command fields, against the existing 1 MiB ceiling before provisioning.
+Input is durable and unsuitable for Secrets. Use the existing managed Quick Run
+Definition discovery, duplicate refusal, reconciliation, readiness and launcher;
+keep canonical Command environment, 64 MiB Output, 16 MiB Result, one Attempt and
+no timeout. Lower Host ceilings keep their existing rejection behavior.
+
+No timing means immediate asynchronous acceptance, not completion. `--in` is a
+strict positive integer plus m/h/d; one day is exactly 24 hours. Convert once only
+after input/preflight, upward to a whole UTC minute, and retain/report that exact
+instant. The option authorizes noninteractive upward rounding. `--at` requires a
+whole-minute ISO instant with Z or numeric offset and rejects already-past input
+at preflight without predicting later delay/drift. One-time work uses UTC and
+rejects `--tz`; numeric five-field cron requires an explicit IANA zone. Scheduled
+Late policy defaults to `skip`, with `fire_once` explicit. Reject Late policy on
+immediate work. No finite repetition, natural-language parsing, next-fire agenda
+or disabled-creation option is added.
+
+Generate one internal UUID per prepared invocation; separate calls intentionally
+mean new work. Keep one interaction inside the invocation without a caller request
+key, persistent ledger, automatic transport retry or cross-process exactly-once
+claim. Scheduled work applies then enables one ordinary Schedule. Deterministic
+enable rejection exits nonzero with saved disabled identity/revision and repair
+evidence. Unknown enable outcome must not be called disabled; retain the known
+saved identity. Ambiguous submission reports acceptance unknown, warns against
+blind resubmission and exposes bounded known interaction, phase and identities
+without stdin or environment contents. A lost creation response may leave the new
+identity unknown. Never roll back or create a replacement. Shared Quick Run error
+evidence grows only with those bounded mechanical references; existing diagnostic
+codes and Queue operations keep their meanings.
+
+Receipts lead with accepted Job or saved Schedule identity, state or exact timing,
+and useful jobs/logs or schedule inspect/edit commands. `run` JSON success is
+`{ ok: true, operation: "run", result }` using the Quick Run result plus canonical
+`result.timing` for scheduled work. Relative conversion evidence remains in that
+result. Deterministic partial success uses the same envelope with `ok: false` on
+stderr and exits nonzero; ordinary failures preserve `{ ok: false, error }`.
+Success never claims business completion.
+
+`jobs` defaults to one bounded page of 25 active/uncertain Jobs
+(`queued,running,retry_wait,cancel_requested,unknown`). `--all` removes only that
+preset; explicit `--state` replaces it. Retain exact current filters, limit cap,
+canonical ordering and cursor rules. Human rows show full identity, safely quoted
+Label/fallback, state, exact creation instant and latest outcome without every
+artifact reference. Unknown is not confirmed running. `schedules` defaults to 25
+enabled rules; `--all` includes normally discoverable disabled/completed records,
+not archived identities or unbounded history. Explicit `--status` replaces the
+preset. Show full identity, Label, status, exact instant/cron, zone and Late policy,
+without pretending canonical identity ordering predicts next execution. Both
+commands make partial pages and exact Bash/Zsh continuation explicit and use one
+bounded list request with no per-row inspection. `--all` and explicit state/status
+cannot be combined. Their JSON envelopes and old detailed low-level human list
+commands remain unchanged.
+
+`logs` uses the existing follow loop for the latest visible and later eligible
+Attempt Output. Compact human chunks identify Attempt/stream and safely escaped
+UTF-8 or tagged Base64 without repeated artifact IDs. Raw and NDJSON behavior,
+independent streams, backpressure, terminal draining, unknown incompleteness and
+daemon-loss behavior remain unchanged. Ctrl-C stops observation, not execution;
+successful observation is not business success. Leave `output follow` unchanged.
+Static completion honors token/value boundaries and stops OMQueue completion after
+`run`'s delimiter, retaining the Schedule-edit Label collision regression coverage.
+
+`bq`, Daily Paper, Omnews, existing wrappers, protocol operations, schema, domain
+transitions, Scheduler and Runner mechanics remain unchanged. Native run is not a
+transparent substitute for bq's environment forwarding, wider PATH, fallback,
+finite batches or timing defaults. No Definition migration, opaque-input
+interpretation or production service change belongs to this increment. Web
+interaction issues in #176 remain separate.
+
 ## Everyday Schedule editing (#174)
 
 `omqueue schedule edit <schedule-id>` accepts `--at <ISO-minute>`,
@@ -731,6 +839,18 @@ executions retain what actually ran. Pausing a Schedule is not Job Cancellation.
   validation continuation, duplicate transport, changed replay, disabled races,
   Startup recovery, preserved editor input, asynchronous Job acceptance, closed
   intent shape, and authorization rejection before Queue effects.
+- **Native everyday CLI:** through the real CLI, temporary XDG/SQLite and
+  production protocol, verify delimiter/value collisions, literal argv and stdin,
+  bounded raw/canonical UTF-8 preflight, path and symlink lookup, canonical
+  environment, managed reuse/ambiguity, distinct invocations, exact one-time and
+  cron timing, once-only post-input relative conversion, deterministic partial
+  enablement and controlled real-protocol response loss. Check no blind retry or
+  replacement, bounded phase/identity evidence without input, one list request per
+  bounded discovery page, presets/filter composition, unchanged JSON, continuation,
+  safe compact logs and raw/NDJSON equivalence. Reuse the existing Output-follow
+  signal, backpressure, terminal, retry and incomplete-unknown coverage; preserve
+  all old low-level CLI and completion tests. No external integrations enter the
+  hermetic suite.
 - **Everyday Schedule editing:** through the real CLI and production protocol,
   verify same identity, timing-mode changes, zone-only and Label add/remove,
   unchanged opaque input/Definition/Late policy, enabled/disabled preservation,

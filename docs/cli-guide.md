@@ -17,6 +17,147 @@ For exact lifecycle, validation, pagination, Scheduler, Output, and recovery
 contracts and edge cases, use the
 [Queue protocol reference](queue-daemon-protocol.md).
 
+## Run, find, edit, and read everyday work
+
+With a responding Queue, submit a command directly rather than first writing a
+Definition or Trigger document:
+
+```sh
+omqueue run --label 'Report' -- /absolute/path/to/report --format html
+omqueue jobs
+omqueue logs <job-id>
+omqueue schedules
+omqueue schedule edit <schedule-id> --at '2030-06-15T09:30:00-03:00'
+```
+
+`run` returns **acceptance, not completion**. Each invocation intentionally means
+new work; an internal UUID supplies the interaction identity. No manual request
+key, persistent client ledger, automatic transport retry, or cross-process
+exactly-once guarantee is added. The receipt names the accepted Job and useful
+next commands. JSON success is `{ ok: true, operation: "run", result }`, where
+`result` contains the ordinary Quick Run outcome and managed Definition evidence.
+
+### Literal command and standard input
+
+`run` requires `-- EXECUTABLE [ARGS...]`. Every token after that delimiter belongs
+to the executable, including `--help`, `--json`, another `--`, empty strings and
+shell metacharacters. Before it, option values are consumed as values: for example,
+`--label --help` sets that exact Label. Unknown, repeated and contradictory options
+fail before effects. Help before the delimiter remains offline human text, even
+with `--json` or `--stdin`, and never reads standard input.
+
+The default working directory is the invocation directory; `--cwd DIR` resolves
+relative to it and must name an accessible existing directory. An executable
+containing `/` resolves against the selected working directory. A bare executable
+resolves once from the caller's PATH into an absolute executable file, preserving
+symlink spelling. This lookup does **not** forward that PATH or any other client
+environment. The managed launcher uses the canonical Command environment, direct
+executable/argv execution, 1 MiB canonical Trigger input, 64 MiB Output, 16 MiB
+Result, one Attempt and no timeout. Lower Host ceilings retain existing readiness
+rejection. No shell synthesis, tilde/variable expansion, alias/function lookup,
+custom environment or application-specific forwarding is provided.
+
+Without `--stdin`, the CLI does not read caller stdin and the target receives EOF.
+With it, pipe or redirect well-formed UTF-8 through EOF, including an intentionally
+empty value:
+
+```sh
+printf '%s' 'durable input' | omqueue run --stdin -- /usr/bin/wc -c
+omqueue run --stdin -- /absolute/path/to/task < ./input.txt
+```
+
+Terminal and invalid UTF-8 input are rejected. Reading is bounded to 1 MiB and the
+complete canonical Quick Run input must also fit that bound, including executable,
+arguments, cwd and JSON escaping; usable stdin capacity is therefore smaller.
+Preparation completes before managed provisioning. **Input is durable Queue data
+and is unsuitable for Secrets.** `--label TEXT` uses the existing exact Label
+contract; `--concurrency-key KEY` selects a managed Definition with that fixed key.
+Managed discovery, readiness, relocation reconciliation and duplicate refusal
+remain shared with Quick Run; this is not a second Runner.
+
+### Run later
+
+```sh
+omqueue run --in 10m -- /absolute/path/to/task
+omqueue run --at '2030-06-15T09:30:00-03:00' -- /absolute/path/to/task
+omqueue run --cron '30 9 * * 1-5' --tz America/Sao_Paulo -- /absolute/path/to/task
+omqueue run --in 1d --late-policy fire_once -- /absolute/path/to/task
+```
+
+Choose only one timing mode. `--in` accepts a strict positive integer followed by
+`m`, `h` or `d`; a day means exactly 24 hours. After input and preflight, it converts
+once and rounds upward to a whole UTC minute. This noninteractive option
+explicitly authorizes that rounding; the receipt retains the exact converted
+instant. `--at` requires a whole-minute ISO instant with Z or a numeric offset and
+rejects an already-past instant at preflight, without predicting later delay or
+host drift. One-time timing uses UTC and rejects `--tz`. Numeric five-field cron
+requires explicit `--tz`; no next-fire calculation is offered. Scheduled Late
+policy defaults to `skip`; `fire_once` is explicit. Immediate work rejects
+`--late-policy`. There is no finite repetition or disabled-creation option.
+
+Scheduled `run` applies then separately enables one ordinary Schedule. Its receipt
+leads with saved identity, enabled status, canonical timing, zone, Late policy and
+inspect/edit commands. JSON adds that timing under `result.timing`; relative work
+also retains the original conversion evidence. Success still does not mean an
+execution or business result completed.
+
+A deterministic enable rejection exits nonzero with the saved disabled identity,
+revision and exact repair diagnostic: JSON is emitted on stderr as
+`{ ok: false, operation: "run", result }` with `outcome: "partial_success"`.
+No rollback or replacement is attempted. Unknown enable outcome is **not** called
+disabled: the error preserves the known saved identity and phase and directs
+inspection. Ambiguous Trigger or Schedule-apply transport reports acceptance
+unknown, retains bounded known interaction/Definition/Schedule evidence, and warns
+against blind resubmission. Inspect `jobs --all`, `schedules --all`, or the named
+identity after restoring connectivity before deciding what to do. A lost creation
+response can leave an identity unknown; the CLI never invents it. Ordinary errors
+retain the existing `{ ok: false, error }` shape and stable diagnostic codes,
+without copying stdin or environment contents.
+
+### Compact discovery and Output
+
+`jobs` makes one bounded list request with a default page of 25 active or uncertain
+Jobs (`queued,running,retry_wait,cancel_requested,unknown`). Unknown is not proof
+of running execution. `--all` removes this state preset, not the bound; `--state`
+replaces it. Both retain existing exact Label, Concurrency-key, limit and cursor
+rules, with a maximum effective page of 200. Rows show complete identity, safely
+quoted Label or `(unnamed)`, state, exact creation instant and latest outcome,
+without listing every artifact identity.
+
+`schedules` defaults to 25 enabled rules. `--all` includes normally discoverable
+disabled and completed records, never archived identities or unbounded history;
+`--status` replaces the preset. Rows show complete identity, Label, status, exact
+instant or cron, zone and Late policy. Ordering remains canonical identity order,
+not chronological next-to-run order. Both commands avoid per-row inspection and
+make partial pages explicit with exact Bash/Zsh continuation commands. Keep the
+same filters and effective limit while continuing. `--all` cannot accompany an
+explicit state/status filter.
+
+```sh
+omqueue jobs --all --limit 25
+omqueue jobs --state failed,unknown --label 'Report' --json
+omqueue schedules --status enabled,disabled --limit 25
+omqueue logs <job-id> --json
+omqueue logs <job-id> --raw
+```
+
+`jobs --json` and `schedules --json` preserve the exact existing `job list` and
+`schedule list` envelopes, respectively. Their old detailed human commands remain
+available. `logs` uses the same Output-follow loop as `output follow`, beginning
+with the latest visible Attempt and following later eligible Attempts. Human
+chunks identify Attempt/stream and safely escaped UTF-8 or tagged Base64 without
+repeated artifact IDs. NDJSON and explicit raw stdout/stderr retain existing
+semantics, independent stream ordering, backpressure, terminal draining, unknown
+incompleteness and explicit daemon loss. Ctrl-C stops observation, **not execution**;
+successful observation is not business success. `output follow` stays unchanged.
+
+### Existing automation
+
+`bq`, Daily Paper, Omnews and installed consumers stay unchanged. Native `run` is
+not a transparent replacement for `bq`'s application environment, broader PATH,
+fallback mode, finite batches or timing defaults. Do not migrate its Definitions
+or reinterpret its opaque input merely to adopt these task-first commands.
+
 ## Load shell completion
 
 Load the static completion script for the current Bash or Zsh session:
@@ -29,7 +170,9 @@ source <(omqueue completion zsh)
 Choose the command matching the current shell. Add that line to `~/.bashrc` or
 `~/.zshrc` to load it in future sessions. The loaded completion is offline and
 does not discover Queue-owned identities; supply Definition, Schedule, Job, and
-artifact identities from CLI results.
+artifact identities from CLI results. Native command completion consumes option
+values literally and stops interpreting OMQueue options after `run`'s executable
+delimiter. This does not add completion or interpretation of the target command.
 
 ## Configure and start the Queue
 
