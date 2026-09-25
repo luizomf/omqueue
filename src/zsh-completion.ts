@@ -25,6 +25,60 @@ _omqueue_zsh_options() {
   compadd -- "\${available[@]}"
 }
 
+# Native grammar is token/value aware and stops completely at run's delimiter.
+_omqueue_zsh_everyday() {
+  local -i index=2
+  local native word option value_option="" supplied=" " available="" options
+  while (( index < CURRENT )) && [[ "\${words[index]}" == "--json" ]]; do
+    supplied="$supplied--json "
+    (( index += 1 ))
+  done
+  native="\${words[index]}"
+  if (( index >= CURRENT )); then return 1; fi
+  case "$native" in
+    run) options="--cwd --label --concurrency-key --stdin --json --in --at --cron --tz --late-policy --help --" ;;
+    jobs) options="--all --state --concurrency-key --label --limit --cursor --json --help" ;;
+    schedules) options="--all --status --label --limit --cursor --json --help" ;;
+    logs) options="--raw --json --help" ;;
+    *) return 1 ;;
+  esac
+  (( index += 1 ))
+  while (( index < CURRENT )); do
+    word="\${words[index]}"
+    if [[ "$native" == "run" && "$word" == "--" ]]; then return 0; fi
+    supplied="$supplied$word "
+    case "$word" in
+      --cwd|--label|--concurrency-key|--in|--at|--cron|--tz|--late-policy|--state|--status|--limit|--cursor)
+        value_option="$word"
+        (( index += 2 )) ;;
+      *) (( index += 1 )) ;;
+    esac
+  done
+  if (( index > CURRENT )); then
+    case "$value_option" in
+      --late-policy) _omqueue_zsh_words "skip fire_once" ;;
+      --state) _omqueue_zsh_job_states ;;
+      --status) _omqueue_zsh_schedule_statuses ;;
+      --cwd) _files -/ ;;
+    esac
+    return 0
+  fi
+  for option in \${=options}; do
+    [[ "$supplied" == *" $option "* ]] && continue
+    case "$option" in
+      --in|--at|--cron) [[ "$supplied" == *" --in "* || "$supplied" == *" --at "* || "$supplied" == *" --cron "* ]] && continue ;;
+      --tz) [[ "$supplied" == *" --in "* || "$supplied" == *" --at "* ]] && continue ;;
+      --all) [[ "$supplied" == *" --state "* || "$supplied" == *" --status "* ]] && continue ;;
+      --state|--status) [[ "$supplied" == *" --all "* ]] && continue ;;
+      --raw) [[ "$supplied" == *" --json "* ]] && continue ;;
+      --json) [[ "$supplied" == *" --raw "* ]] && continue ;;
+    esac
+    available="$available $option"
+  done
+  _omqueue_zsh_words "$available"
+  return 0
+}
+
 # Consume option values before checking exclusions; Labels can contain flags.
 _omqueue_zsh_schedule_edit_options() {
   local -i index=2 positional=0
@@ -98,6 +152,7 @@ _omqueue_zsh() {
   local -a logical_words
 
   cur="\${words[CURRENT]}"
+  if _omqueue_zsh_everyday; then return; fi
   for word in "\${words[@]}"; do
     if [[ "$word" == "--json" ]]; then
       has_json=true
@@ -119,7 +174,7 @@ _omqueue_zsh() {
   fi
 
   if (( position == 0 )); then
-    top_level="status check watch event definition schedule trigger job output web daemon startup config"
+    top_level="run jobs schedules logs status check watch event definition schedule trigger job output web daemon startup config"
     if [[ "$has_json" == false ]]; then
       top_level="$top_level completion --json"
     fi

@@ -10,7 +10,7 @@ import type { DurableAttempt, JobInspection } from "./trigger.js";
 const OUTPUT_FOLLOW_POLL_MS = 25;
 
 type OutputStream = "stdout" | "stderr";
-export type OutputFollowMode = "human" | "json" | "raw";
+export type OutputFollowMode = "human" | "compact" | "json" | "raw";
 
 export interface OutputFollowWritable {
   write(chunk: string | Uint8Array): unknown;
@@ -348,7 +348,9 @@ async function emitChunk(
   const output =
     mode === "json"
       ? `${terminalSafeJson({ ok: true, operation: "output follow", output: chunk })}\n`
-      : `Output follow: job=${chunk.jobId} attempt=${chunk.attemptNumber} attemptId=${chunk.attemptId} artifact=${chunk.artifactId} stream=${chunk.stream} bytes=${chunk.startByte}..${chunk.endByte} endpoint=${chunk.endpoint} payload=${terminalSafeJson(chunk.payload)}\n`;
+      : mode === "compact"
+        ? `Attempt ${chunk.attemptNumber} ${chunk.stream} [${chunk.startByte}..${chunk.endByte}]: ${terminalSafeJson(chunk.payload)}\n`
+        : `Output follow: job=${chunk.jobId} attempt=${chunk.attemptNumber} attemptId=${chunk.attemptId} artifact=${chunk.artifactId} stream=${chunk.stream} bytes=${chunk.startByte}..${chunk.endByte} endpoint=${chunk.endpoint} payload=${terminalSafeJson(chunk.payload)}\n`;
   return await writeWithBackpressure(io.stdout, output, stopSignal);
 }
 

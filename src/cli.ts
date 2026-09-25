@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { runNativeRun } from "./cli-run.js";
 import { BASH_COMPLETION } from "./bash-completion.js";
 import { ZSH_COMPLETION } from "./zsh-completion.js";
 import type { QueueCheckPage } from "./check.js";
@@ -161,6 +162,12 @@ function renderTopLevelHelp(io: CliIo): void {
 Usage:
   omqueue <command> [options]
 
+Everyday tasks:
+  run          Submit a literal command now or later
+  jobs         Find active or uncertain Jobs
+  schedules    Find enabled Schedule rules
+  logs         Follow a Job's stdout and stderr
+
 Observe:
   status       Show a fast Queue health summary
   check        Run comprehensive Queue diagnostics
@@ -191,6 +198,117 @@ Run 'omqueue <command> --help' for contextual help.
 }
 
 const CONTEXTUAL_HELP: Readonly<Record<string, string>> = {
+  jobs: `Find current Jobs without inspecting every row.
+
+Usage:
+  omqueue jobs [--all | --state STATES] [options]
+
+Inputs:
+  No positional inputs. Defaults to 25 active or uncertain Jobs:
+  queued,running,retry_wait,cancel_requested,unknown. Unknown is not running proof.
+
+Options:
+  --all                  Remove the state preset, not the page bound.
+  --state STATES         Replace the preset with exact comma-separated states.
+  --concurrency-key KEY  Match the exact captured key.
+  --label TEXT           Match an exact Label; never infer identity from a name.
+  --limit COUNT          Bound this page (default 25, capped at 200).
+  --cursor CURSOR        Continue with the same filters and effective limit.
+  --json                 Preserve the existing 'job list' response envelope.
+
+Uses one bounded list request, with no per-row inspection. Human rows show full
+identity, safely quoted Label, state, exact creation instant and latest outcome.
+Partial pages include an exact Bash/Zsh continuation command. --all and --state
+cannot be combined. Ordering remains newest-first, not execution priority.
+Use 'omqueue job list' for the unchanged detailed low-level human presentation.
+`,
+  schedules: `Find scheduled work without predicting a next-fire agenda.
+
+Usage:
+  omqueue schedules [--all | --status STATUSES] [options]
+
+Inputs:
+  No positional inputs. Defaults to one bounded page of 25 enabled Schedules.
+
+Options:
+  --all              Include discoverable disabled/completed records too.
+  --status STATUSES  Replace the preset with enabled,disabled,completed choices.
+  --label TEXT       Match an exact Label, without trimming or normalization.
+  --limit COUNT      Bound this page (default 25, capped at 200).
+  --cursor CURSOR    Continue with the same filters and effective limit.
+  --json             Preserve the existing 'schedule list' response envelope.
+
+--all never includes archived identities or unbounded history, and cannot be
+combined with --status. Uses one bounded list request, with no per-row inspection.
+Rows retain complete ID, Label, status, exact instant or cron, zone and Late policy.
+Canonical identity ordering is not chronological next-to-run ordering. Partial
+pages include exact Bash/Zsh continuation. Use 'omqueue schedule inspect' for one
+identity and 'omqueue schedule edit' to change it without registering again.
+Use 'omqueue schedule list' for the unchanged low-level human presentation.
+`,
+  logs: `Follow one Job's latest visible and later eligible Attempt Output.
+
+Usage:
+  omqueue logs JOB_ID [--json | --raw]
+
+Inputs:
+  JOB_ID  Complete stable Job identity from run, jobs, or job inspection.
+
+Options:
+  --json  Existing output-follow NDJSON, including identities and byte evidence.
+  --raw   Exact stdout/stderr bytes to their separate process descriptors.
+
+Default chunks identify Attempt and stream, with safely escaped UTF-8 or tagged
+Base64, without repeated artifact IDs. The existing follow loop preserves stream
+order independently, backpressure, terminal draining, and unknown incompleteness.
+Daemon loss ends observation; there is no automatic reconnection. Ctrl-C stops
+observation, not execution. Successful observation is not business success.
+'output follow' remains unchanged. A later Manual Retry needs a new observation.
+`,
+  run: `Submit a literal command without manually creating a Definition or JSON.
+
+Usage:
+  omqueue run [--cwd DIR] [--label TEXT] [--concurrency-key KEY] [--stdin]
+      [--json] [--in DURATION | --at ISO_MINUTE | --cron EXPR --tz IANA_ZONE]
+      [--late-policy skip|fire_once] -- EXECUTABLE [ARGS...]
+
+Inputs:
+  -- EXECUTABLE [ARGS...]  Required delimiter; everything after it is literal.
+  No shell expansion, aliases, functions, custom environment, or client Secrets.
+  A bare executable resolves once from caller PATH, without forwarding that PATH.
+  A path containing / resolves against selected cwd, preserving symlink spelling.
+
+Options:
+  --cwd DIR             Existing directory; relative to invocation cwd by default.
+  --label TEXT          Exact optional Label; quote as one value, up to 256 bytes.
+  --concurrency-key KEY  Fixed key; select a separately managed Definition.
+  --stdin               Read redirected UTF-8 through EOF, including empty input.
+                        Input is durable Queue data unsuitable for Secrets.
+                        Reading and full canonical input are bounded to 1 MiB.
+  --json                Stable structured receipt; help stays human text.
+  --in DURATION         Positive integer plus m/h/d; 1d is exactly 24 hours.
+                        Authorizes upward rounding once to a whole UTC minute.
+  --at ISO_MINUTE       Future whole-minute ISO instant with Z or numeric offset.
+  --cron EXPR --tz ZONE Numeric five-field rule and explicit IANA time zone.
+  --late-policy POLICY  Scheduled only: skip (default) or explicit fire_once.
+
+Without --stdin the command receives EOF; terminal input is never accepted.
+One-time timing uses UTC; --tz is only for cron. No finite repetition is offered.
+Immediate run returns acceptance, not completion. Scheduled run applies then
+separately enables one Schedule. A failed or uncertain enable retains its saved
+identity; unknown acceptance warns against blind resubmission, not rollback.
+Each invocation intentionally creates new work, using an internal UUID. There is
+no automatic transport retry, persistent client ledger, or exactly-once claim.
+The managed launcher keeps canonical Command environment, one Attempt, no
+execution timeout, 64 MiB Output and 16 MiB Result ceilings. Host limits still
+apply. Native run does not transparently replace bq's environment or timing rules.
+
+Examples:
+  omqueue run --label 'Report' -- /usr/bin/printf '%s\\n' 'literal *'
+  printf 'durable input' | omqueue run --stdin -- /usr/bin/wc -c
+  omqueue run --in 10m -- /absolute/path/to/task
+  omqueue run --cron '30 9 * * 1-5' --tz UTC -- /absolute/path/to/task
+`,
   web: `Launch the secured attached local operator console.
 
 Usage:
@@ -1312,7 +1430,14 @@ function commandOptionValueIndexes(
   const command = argv.filter((argument) => argument !== "--json");
   let commandArgumentCount: number;
   let valueOptions: ReadonlySet<string>;
-  if (command[0] === "trigger") {
+  if (command[0] === "jobs" || command[0] === "schedules") {
+    commandArgumentCount = 1;
+    valueOptions = new Set(
+      command[0] === "jobs"
+        ? ["--state", "--concurrency-key", "--label", "--limit", "--cursor"]
+        : ["--status", "--label", "--limit", "--cursor"],
+    );
+  } else if (command[0] === "trigger") {
     commandArgumentCount = 3;
     valueOptions = new Set([
       "--idempotency-key",
@@ -2313,12 +2438,81 @@ function parseSchedulePageArguments(
   return { limit, ...(cursor === undefined ? {} : { cursor }) };
 }
 
-async function runScheduleList(
+async function runEverydayList(
   positional: readonly string[],
   context: CliContext,
   json: boolean,
 ): Promise<number> {
-  let limit = 50;
+  const jobs = positional[0] === "jobs";
+  const filter = jobs ? "--state" : "--status";
+  const allowed = new Set(
+    jobs
+      ? ["--state", "--concurrency-key", "--label", "--limit", "--cursor"]
+      : ["--status", "--label", "--limit", "--cursor"],
+  );
+  const supplied = new Set<string>();
+  const options: string[] = [];
+  for (let index = 1; index < positional.length; index += 1) {
+    const option = positional[index] as string;
+    if (supplied.has(option)) throw usageDiagnostic(positional[0]);
+    supplied.add(option);
+    if (option === "--all") continue;
+    const value = positional[++index];
+    if (!allowed.has(option) || value === undefined)
+      throw usageDiagnostic(positional[0]);
+    options.push(option, value);
+  }
+  if (supplied.has("--all") && supplied.has(filter))
+    throw usageDiagnostic(positional[0]);
+  const mode = supplied.has("--all") ? "all" : "compact";
+  return jobs
+    ? runJobList(["job", "list", ...options], context, json, mode)
+    : runScheduleList(["schedule", "list", ...options], context, json, mode);
+}
+
+function renderCompactContinuation(
+  io: CliIo,
+  response: {
+    readonly hasMore: boolean;
+    readonly nextCursor?: string;
+    readonly nextAction: string;
+  },
+  command: readonly string[],
+): void {
+  io.stdout.write(
+    response.hasMore
+      ? "Partial page: more matching records are available.\n"
+      : "Page complete: no further matching records at this observation.\n",
+  );
+  if (response.nextCursor === undefined) {
+    io.stdout.write(`Next action: ${response.nextAction}\n`);
+    return;
+  }
+  // UTF-8 byte escapes also work in macOS Bash 3, which lacks Unicode escapes.
+  const quote = (value: string): string => {
+    if (/^[A-Za-z0-9_./,:=-]+$/u.test(value)) return value;
+    let escaped = "";
+    for (const byte of Buffer.from(value, "utf8")) {
+      if (byte < 0x20 || byte >= 0x7f)
+        escaped += `\\x${byte.toString(16).padStart(2, "0")}`;
+      else if (byte === 0x27 || byte === 0x5c)
+        escaped += `\\${String.fromCharCode(byte)}`;
+      else escaped += String.fromCharCode(byte);
+    }
+    return `$'${escaped}'`;
+  };
+  io.stdout.write(
+    `Next: ${[...command, "--cursor", response.nextCursor].map(quote).join(" ")}\n`,
+  );
+}
+
+async function runScheduleList(
+  positional: readonly string[],
+  context: CliContext,
+  json: boolean,
+  mode: "legacy" | "compact" | "all" = "legacy",
+): Promise<number> {
+  let limit = mode === "legacy" ? 50 : 25;
   let cursor: string | undefined;
   let status: string | undefined;
   let label: string | undefined;
@@ -2347,7 +2541,7 @@ async function runScheduleList(
     context.env,
     limit,
     cursor,
-    status,
+    status ?? (mode === "compact" ? "enabled" : undefined),
     label,
   );
   if (json) {
@@ -2356,6 +2550,26 @@ async function runScheduleList(
       operation: "schedule list",
       ...response,
     });
+  } else if (mode !== "legacy") {
+    context.io.stdout.write(
+      "Schedules in canonical identity order, not a next-to-run agenda.\n",
+    );
+    for (const schedule of response.schedules) {
+      context.io.stdout.write(
+        `${schedule.scheduleId} ${schedule.label === undefined ? "(unnamed)" : terminalSafeJson(schedule.label)} ${schedule.status} ${schedule.at === undefined ? `cron=${terminalSafeJson(schedule.cron)}` : `at=${schedule.at}`} zone=${schedule.timeZone} latePolicy=${schedule.latePolicy}\n`,
+      );
+    }
+    if (response.schedules.length === 0)
+      context.io.stdout.write("No matching Schedules on this page.\n");
+    renderCompactContinuation(context.io, response, [
+      "omqueue",
+      "schedules",
+      ...(mode === "all" ? ["--all"] : []),
+      ...(status === undefined ? [] : ["--status", status]),
+      "--limit",
+      String(limit),
+      ...(label === undefined ? [] : ["--label", label]),
+    ]);
   } else {
     for (const schedule of response.schedules) {
       const timing =
@@ -2632,8 +2846,9 @@ async function runJobList(
   positional: readonly string[],
   context: CliContext,
   json: boolean,
+  mode: "legacy" | "compact" | "all" = "legacy",
 ): Promise<number> {
-  let limit = 50;
+  let limit = mode === "legacy" ? 50 : 25;
   let cursor: string | undefined;
   let state: string | undefined;
   let concurrencyKey: string | undefined;
@@ -2668,7 +2883,10 @@ async function runJobList(
     context.env,
     limit,
     cursor,
-    state,
+    state ??
+      (mode === "compact"
+        ? "queued,running,retry_wait,cancel_requested,unknown"
+        : undefined),
     concurrencyKey,
     label,
   );
@@ -2678,6 +2896,31 @@ async function runJobList(
       operation: "job list",
       ...response,
     });
+    return 0;
+  }
+  if (mode !== "legacy") {
+    context.io.stdout.write(
+      "Jobs in canonical newest-first order. Unknown is not confirmed running.\n",
+    );
+    for (const job of response.jobs) {
+      context.io.stdout.write(
+        `${job.jobId} ${job.label === undefined ? "(unnamed)" : terminalSafeJson(job.label)} ${job.state} createdAt=${job.createdAt} outcome=${job.latestAttempt?.outcomeCode ?? "none"}\n`,
+      );
+    }
+    if (response.jobs.length === 0)
+      context.io.stdout.write("No matching Jobs on this page.\n");
+    renderCompactContinuation(context.io, response, [
+      "omqueue",
+      "jobs",
+      ...(mode === "all" ? ["--all"] : []),
+      ...(state === undefined ? [] : ["--state", state]),
+      "--limit",
+      String(limit),
+      ...(concurrencyKey === undefined
+        ? []
+        : ["--concurrency-key", concurrencyKey]),
+      ...(label === undefined ? [] : ["--label", label]),
+    ]);
     return 0;
   }
   for (const job of response.jobs) {
@@ -2872,6 +3115,7 @@ async function runOutputFollow(
   positional: readonly string[],
   context: CliContext,
   json: boolean,
+  compact = false,
 ): Promise<number> {
   if (
     positional[0] !== "output" ||
@@ -2887,7 +3131,13 @@ async function runOutputFollow(
     raw = true;
   }
   if (raw && json) throw usageDiagnostic();
-  const mode: OutputFollowMode = raw ? "raw" : json ? "json" : "human";
+  const mode: OutputFollowMode = raw
+    ? "raw"
+    : json
+      ? "json"
+      : compact
+        ? "compact"
+        : "human";
   await followJobOutput(context.env, context.io, jobId, mode);
   return 0;
 }
@@ -3267,6 +3517,39 @@ export async function runCli(
   argv: readonly string[],
   context: CliContext = defaultContext,
 ): Promise<number> {
+  // Run owns its token grammar before legacy flag removal can alter literal argv.
+  const runIndex =
+    argv[0] === "run" ? 0 : argv[0] === "--json" && argv[1] === "run" ? 1 : -1;
+  if (runIndex >= 0) {
+    const outcome = await runNativeRun(
+      [...argv.slice(0, runIndex), ...argv.slice(runIndex + 1)],
+      context.env,
+    );
+    if (outcome.kind === "help") {
+      renderContextualHelp(context.io, "run");
+      return 0;
+    }
+    if (outcome.kind === "rejected") {
+      renderDiagnostic(context.io, outcome.diagnostic, outcome.json);
+      return 2;
+    }
+    const partial = outcome.result.outcome === "partial_success";
+    if (outcome.json)
+      renderJson(
+        context.io,
+        { ok: !partial, operation: "run", result: outcome.result },
+        partial,
+      );
+    else {
+      context.io.stdout.write(outcome.human);
+      if (
+        outcome.result.outcome === "partial_success" &&
+        outcome.result.enableDiagnostic !== undefined
+      )
+        renderDiagnostic(context.io, outcome.result.enableDiagnostic, false);
+    }
+    return partial ? 2 : 0;
+  }
   const optionValueIndexes = commandOptionValueIndexes(argv);
   const json = argv.some(
     (argument, index) =>
@@ -3295,6 +3578,19 @@ export async function runCli(
       if (key === undefined) throw usageDiagnostic();
       renderContextualHelp(context.io, key);
       return 0;
+    }
+
+    if (positional[0] === "logs") {
+      return await runOutputFollow(
+        ["output", "follow", ...positional.slice(1)],
+        context,
+        json,
+        true,
+      );
+    }
+
+    if (positional[0] === "jobs" || positional[0] === "schedules") {
+      return await runEverydayList(positional, context, json);
     }
 
     if (positional[0] === "completion") {

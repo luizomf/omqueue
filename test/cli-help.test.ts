@@ -48,6 +48,10 @@ async function runCommand(
 }
 
 const contextualHelp: Record<string, string> = {
+  run: "omqueue run [--cwd DIR]",
+  jobs: "omqueue jobs [--all | --state STATES] [options]",
+  schedules: "omqueue schedules [--all | --status STATUSES] [options]",
+  logs: "omqueue logs JOB_ID [--json | --raw]",
   completion: "omqueue completion <shell>",
   web: "omqueue web [--json]",
   status: "omqueue status [--json]",
@@ -123,6 +127,10 @@ test("top-level help presents the command groups without requiring a Queue insta
       /^OMQueue — durable local Job queue and Scheduler\n/u,
     );
     assert.match(result.stdout, /Usage:\n  omqueue <command> \[options\]/u);
+    assert.match(result.stdout, /Everyday tasks:\n  run/u);
+    assert.match(result.stdout, /jobs\s+Find active or uncertain/u);
+    assert.match(result.stdout, /schedules\s+Find enabled/u);
+    assert.match(result.stdout, /logs\s+Follow a Job/u);
     assert.match(result.stdout, /Observe:\n  status/u);
     assert.match(result.stdout, /Manage work:\n  definition/u);
     assert.match(
@@ -802,7 +810,52 @@ test("event catch-up help explains retained finite page and cursor semantics", a
   assert.equal(result.stdout.startsWith("{"), false);
 });
 
+test("everyday discovery and logs help explain presets, unchanged structured data and observation boundaries", async () => {
+  for (const [name, patterns] of [
+    [
+      "jobs",
+      [
+        /25/u,
+        /queued,running,retry_wait,cancel_requested,unknown/u,
+        /--all/u,
+        /one bounded/u,
+        /job list/u,
+      ],
+    ],
+    [
+      "schedules",
+      [
+        /enabled/u,
+        /--all/u,
+        /archived/u,
+        /one bounded/u,
+        /next-fire/u,
+        /schedule list/u,
+      ],
+    ],
+    [
+      "logs",
+      [
+        /Ctrl-C stops observation/u,
+        /not execution/u,
+        /NDJSON/u,
+        /unknown/u,
+        /business success/u,
+      ],
+    ],
+  ] as const) {
+    const result = await runCommand([name, "--json", "--help"]);
+    assert.equal(result.code, 0, result.stderr);
+    const normalized = result.stdout.replace(/\s+/gu, " ");
+    for (const pattern of patterns) assert.match(normalized, pattern);
+  }
+});
+
 const offlineHelpCommands = [
+  ["run"],
+  ["jobs"],
+  ["schedules"],
+  ["logs"],
   ["completion"],
   ["web"],
   ["status"],

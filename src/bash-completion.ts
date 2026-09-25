@@ -39,6 +39,59 @@ _omqueue_options() {
   _omqueue_words "$available"
 }
 
+# Native grammar is token/value aware and stops completely at run's delimiter.
+_omqueue_everyday() {
+  local index=1 native word option value_option="" supplied=" " available="" options
+  while (( index < COMP_CWORD )) && [[ "\${COMP_WORDS[index]}" == "--json" ]]; do
+    supplied="$supplied--json "
+    (( index += 1 ))
+  done
+  native="\${COMP_WORDS[index]}"
+  if (( index >= COMP_CWORD )); then return 1; fi
+  case "$native" in
+    run) options="--cwd --label --concurrency-key --stdin --json --in --at --cron --tz --late-policy --help --" ;;
+    jobs) options="--all --state --concurrency-key --label --limit --cursor --json --help" ;;
+    schedules) options="--all --status --label --limit --cursor --json --help" ;;
+    logs) options="--raw --json --help" ;;
+    *) return 1 ;;
+  esac
+  (( index += 1 ))
+  while (( index < COMP_CWORD )); do
+    word="\${COMP_WORDS[index]}"
+    if [[ "$native" == "run" && "$word" == "--" ]]; then return 0; fi
+    supplied="$supplied$word "
+    case "$word" in
+      --cwd|--label|--concurrency-key|--in|--at|--cron|--tz|--late-policy|--state|--status|--limit|--cursor)
+        value_option="$word"
+        (( index += 2 )) ;;
+      *) (( index += 1 )) ;;
+    esac
+  done
+  if (( index > COMP_CWORD )); then
+    case "$value_option" in
+      --late-policy) _omqueue_words "skip fire_once" ;;
+      --state) _omqueue_job_states ;;
+      --status) _omqueue_schedule_statuses ;;
+      --cwd) _omqueue_files ;;
+    esac
+    return 0
+  fi
+  for option in $options; do
+    [[ "$supplied" == *" $option "* ]] && continue
+    case "$option" in
+      --in|--at|--cron) [[ "$supplied" == *" --in "* || "$supplied" == *" --at "* || "$supplied" == *" --cron "* ]] && continue ;;
+      --tz) [[ "$supplied" == *" --in "* || "$supplied" == *" --at "* ]] && continue ;;
+      --all) [[ "$supplied" == *" --state "* || "$supplied" == *" --status "* ]] && continue ;;
+      --state|--status) [[ "$supplied" == *" --all "* ]] && continue ;;
+      --raw) [[ "$supplied" == *" --json "* ]] && continue ;;
+      --json) [[ "$supplied" == *" --raw "* ]] && continue ;;
+    esac
+    available="$available $option"
+  done
+  _omqueue_words "$available"
+  return 0
+}
+
 # Consume option values before checking exclusions; Labels can contain flags.
 _omqueue_schedule_edit_options() {
   local index=1 positional=0 word option supplied=" " available=""
@@ -106,6 +159,7 @@ _omqueue() {
   local -a logical_words
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
+  if _omqueue_everyday; then return; fi
   logical_words=()
   index=1
   while (( index <= COMP_CWORD )); do
@@ -125,7 +179,7 @@ _omqueue() {
   fi
 
   if (( position == 0 )); then
-    top_level="status check watch event definition schedule trigger job output web daemon startup config"
+    top_level="run jobs schedules logs status check watch event definition schedule trigger job output web daemon startup config"
     if [[ "$has_json" == false ]]; then
       top_level="$top_level completion --json"
     fi

@@ -195,6 +195,87 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     assert.ok(topLevel.includes("completion"));
     assert.ok(topLevel.includes("--json"));
 
+    for (const name of ["run", "jobs", "schedules", "logs"])
+      assert.ok(topLevel.includes(name));
+    const runOptions = await complete(["omqueue", "run", "--"], 2);
+    for (const option of [
+      "--cwd",
+      "--label",
+      "--concurrency-key",
+      "--stdin",
+      "--json",
+      "--in",
+      "--at",
+      "--cron",
+      "--tz",
+      "--late-policy",
+      "--",
+    ])
+      assert.ok(runOptions.includes(option), option);
+    for (const label of ["--", "--json", "--cron", "mention --in now"]) {
+      assert.ok(
+        (
+          await complete(["omqueue", "run", "--label", label, "--c"], 4)
+        ).includes("--cwd"),
+      );
+    }
+    assert.deepEqual(await complete(["omqueue", "run", "--", ""], 3), []);
+    assert.deepEqual(
+      await complete(["omqueue", "run", "--", "command", "--j"], 4),
+      [],
+    );
+    assert.deepEqual(
+      await complete(["omqueue", "run", "--in", "1m", "--late-policy", ""], 5),
+      ["skip", "fire_once"],
+    );
+    assert.equal(
+      (await complete(["omqueue", "run", "--in", "1m", "--"], 4)).includes(
+        "--cron",
+      ),
+      false,
+    );
+    assert.ok((await complete(["omqueue", "jobs", "--"], 2)).includes("--all"));
+    assert.deepEqual(await complete(["omqueue", "jobs", "--state", "unk"], 3), [
+      "unknown",
+    ]);
+    assert.equal(
+      (await complete(["omqueue", "jobs", "--all", "--"], 3)).includes(
+        "--state",
+      ),
+      false,
+    );
+    assert.ok(
+      (
+        await complete(["omqueue", "jobs", "--label", "--all", "--s"], 4)
+      ).includes("--state"),
+    );
+    assert.deepEqual(
+      await complete(["omqueue", "schedules", "--status", "ena"], 3),
+      ["enabled"],
+    );
+    assert.ok(
+      (await complete(["omqueue", "logs", "id", "--"], 3)).includes("--raw"),
+    );
+    assert.equal(
+      (await complete(["omqueue", "logs", "id", "--raw", "--"], 4)).includes(
+        "--json",
+      ),
+      false,
+    );
+
+    assert.equal(
+      (await complete(["omqueue", "logs", "--json", "id", "--r"], 4)).includes(
+        "--raw",
+      ),
+      false,
+    );
+    assert.equal(
+      (await complete(["omqueue", "logs", "--raw", "id", "--j"], 4)).includes(
+        "--json",
+      ),
+      false,
+    );
+
     const webOptions = await complete(["omqueue", "web", "--"], 2);
     assert.ok(webOptions.includes("--json"));
     assert.ok(webOptions.includes("--help"));
