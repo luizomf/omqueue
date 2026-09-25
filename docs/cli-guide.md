@@ -270,11 +270,17 @@ bounded response and continuation action.
 Open **Jobs** to query pages of 25 Jobs in deterministic newest-first order.
 Public-state checkboxes preserve the existing OR-set filter; exact Label and
 Concurrency-key fields compose with it using AND. **Next older page** follows
-only the server-issued opaque continuation. **Restart from newest** deliberately
-discards that continuation so changing live membership is never mixed into an
-older page journey.
+only the server-issued opaque continuation with the filters already applied to
+that page. In both Jobs and Schedules, changing draft filter controls does not
+change **Next**. Apply the filters or restart discovery to begin a new query
+without the previous cursor. **Restart from newest** also avoids mixing changed
+live membership into an older page journey.
 
-Select one row by its stable Job identity to issue one supported `job inspect`.
+Select one row or open a direct Job link by its stable identity to issue one
+supported `job inspect`. While another Job loads, or if it is unavailable, the
+previous Job is no longer actionable. Late responses cannot restore that older
+selection. Terminal Output refresh updates both the selected evidence and its
+lifecycle-valid controls.
 The detail shows the complete captured Definition and canonical Trigger input
 plus the Definition identity, immutable revision, and snapshot hash, lifecycle
 next-action description, complete supported Attempt history, outcomes and
@@ -530,10 +536,19 @@ Trigger input.
 
 One deliberate interaction remains stable through relative preview, apply,
 optional enablement, and exact browser transport retries. Replay creates neither
-another Job nor another Schedule identity or revision. A changed or deliberate
-repeated command requires **Start another Quick Run**. Immediate success returns
-the stable Job identity and initial state without waiting for Dispatch or
-completion.
+another Job nor another Schedule identity or revision. Command and timing fields
+lock at the first preview or submission so the visible values match that request.
+After a preview, use **Edit as new request** to unlock the preserved values and
+choose different work; a new relative request receives a new conversion. Editing
+is unavailable while a request is in flight. After an unconfirmed submission,
+retry unchanged to preserve its identity. Choosing a new request instead requires
+confirmation that earlier effects are not undone and duplicate work is possible.
+
+Known success offers **Open Job and logs** or **Open Schedule**, including a
+Schedule whose enablement was rejected. It no longer promotes replay. Choose
+**Start another Quick Run** only for deliberate new work. Immediate acceptance
+returns the stable Job identity and initial state without waiting for Dispatch
+or completion.
 
 ### Trigger an existing Job Definition from Run
 
