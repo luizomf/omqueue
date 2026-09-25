@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   observeStartupStatus,
   removeInstalledQueue,
@@ -126,8 +126,11 @@ class BrowserTestElement {
   readonly dataset: Record<string, string> = {};
   readonly attributes = new Map<string, string>();
   readonly children: BrowserTestElement[] = [];
+  private parent?: BrowserTestElement;
+  private readonly listeners = new Map<string, () => void>();
   hidden = false;
   disabled = false;
+  readOnly = false;
   checked = false;
   textContent = "";
   modalOpen = false;
@@ -145,12 +148,23 @@ class BrowserTestElement {
     this.attributes.delete(name);
   }
   replaceChildren(...children: BrowserTestElement[]): void {
-    this.children.splice(0, this.children.length, ...children);
+    this.children.splice(0, this.children.length);
+    this.append(...children);
   }
   append(...children: BrowserTestElement[]): void {
+    for (const child of children) child.parent = this;
     this.children.push(...children);
   }
-  addEventListener(): void {}
+  remove(): void {
+    if (this.parent)
+      this.parent.children.splice(this.parent.children.indexOf(this), 1);
+  }
+  addEventListener(name: string, listener: () => void): void {
+    this.listeners.set(name, listener);
+  }
+  click(): void {
+    this.listeners.get("click")?.();
+  }
   focus(): void {}
   reset(): void {}
   scrollIntoView(): void {}
@@ -386,8 +400,32 @@ ${marker}`,
 }
 
 interface ScheduleEditorBrowserTestApi {
-  open(schedule?: unknown): void;
+  open(schedule?: unknown, definition?: unknown): void;
+  load(scheduleId: string): Promise<void>;
+  openSelected(): void;
   save(): Promise<void>;
+  editCommand(): void;
+  raw(): void;
+  guided(): void;
+  changeDefinition(): void;
+  addArgument(value?: string): void;
+}
+
+function scheduleEditorControl(tag: string): BrowserTestElement {
+  const element = new BrowserTestElement();
+  let value = "";
+  Object.defineProperty(element, "value", {
+    get: () => value,
+    set: (next: string) => {
+      value =
+        tag === "input"
+          ? next.replace(/[\r\n]/gu, "")
+          : tag === "textarea"
+            ? next.replace(/\r\n?/gu, "\n")
+            : next;
+    },
+  });
+  return element;
 }
 
 function scheduleEditorBrowserFixture(
@@ -402,13 +440,29 @@ function scheduleEditorBrowserFixture(
   assert.ok(scriptBody.includes(marker));
   const instrumented = scriptBody.replace(
     marker,
-    `  globalThis.scheduleEditorTest = { open: openScheduleEditor, save: applyScheduleFromEditor };\n  return;\n${marker}`,
+    `  globalThis.scheduleEditorTest = {
+      open: openScheduleEditor, save: applyScheduleFromEditor, load: loadSchedule,
+      openSelected() { openScheduleEditor(selectedScheduleInspection, selectedScheduleDefinition); },
+      editCommand() { syncScheduleCommand(); },
+      raw() { setScheduleInputMode(false); },
+      guided() { setScheduleInputMode(true); },
+      changeDefinition() { changeScheduleCommandDefinition(); },
+      addArgument(value) { addScheduleCommandArgument(value); syncScheduleCommand(); }
+    };\n  return;\n${marker}`,
   );
   const elements = new Map<string, BrowserTestElement>();
   const element = (id: string): BrowserTestElement => {
     let current = elements.get(id);
     if (current === undefined) {
-      current = new BrowserTestElement();
+      current = scheduleEditorControl(
+        [
+          "schedule-command-executable",
+          "schedule-command-cwd",
+          "schedule-editor-label",
+        ].includes(id)
+          ? "input"
+          : "textarea",
+      );
       if (id === "schedule-editor-definition") {
         const select = current;
         let selected = "";
@@ -432,7 +486,7 @@ function scheduleEditorBrowserFixture(
   const context: Record<string, unknown> = {
     document: {
       getElementById: element,
-      createElement: () => new BrowserTestElement(),
+      createElement: scheduleEditorControl,
       querySelectorAll: () => [],
     },
     location: { pathname: "/console/schedules" },
@@ -3139,6 +3193,652 @@ test("Job and Schedule Next keep applied filters while draft changes wait for Ap
       "?limit=25",
     );
   }
+});
+
+async function scheduledCommandBrowser(t: TestContext, recurring = false) {
+  const installation = await createInstallation();
+  const clock = new ControlledClock();
+  const controller = new AbortController();
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    onReady: ready,
+  });
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web) await stopCommand(web);
+    controller.abort();
+    await daemon;
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await readyPromise;
+  const created = await runCommand(
+    [
+      "run",
+      "--json",
+      "--cwd",
+      installation.root,
+      "--label",
+      "Scheduled command",
+      ...(recurring
+        ? ["--cron", "* * * * *", "--tz", "UTC"]
+        : ["--at", "2099-01-01T00:00:00Z"]),
+      "--",
+      process.execPath,
+      "-e",
+      "process.exit(0)",
+      "",
+      " literal * ; $HOME 👋 ",
+    ],
+    installation.env,
+  );
+  assert.equal(created.code, 0, created.stderr);
+  const { result } = JSON.parse(created.stdout) as {
+    result: {
+      schedule: { scheduleId: string };
+      definition: { definitionId: string };
+    };
+  };
+  const original = await requestQueueScheduleInspect(
+    installation.env,
+    result.schedule.scheduleId,
+  );
+  const definition = await requestQueueDefinitionInspect(
+    installation.env,
+    original.definitionId,
+  );
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const submitted: string[] = [];
+  let loseResponse = false;
+  const browser = scheduleEditorBrowserFixture(
+    script.body,
+    async (path, body) => {
+      if (body !== undefined) {
+        assert.equal(path, "schedule-apply");
+        submitted.push(body);
+      }
+      const response = await httpRequest(new URL(path, authorized.pageUrl), {
+        headers: authorized.headers,
+        ...(body === undefined ? {} : { method: "POST", body }),
+      });
+      if (body !== undefined && loseResponse) {
+        loseResponse = false;
+        throw new Error("Lost saved response");
+      }
+      return response;
+    },
+  );
+  await browser.api.load(original.scheduleId);
+  browser.api.openSelected();
+  await browser.drain();
+  return {
+    installation,
+    clock,
+    original,
+    definition,
+    browser,
+    submitted,
+    loseNextSave() {
+      loseResponse = true;
+    },
+  };
+}
+
+test("Scheduled Quick Run command fields preserve literal values and edit only one shared-Definition Schedule", async (t) => {
+  const { installation, clock, original, definition, browser } =
+    await scheduledCommandBrowser(t, true);
+  const sibling = await requestQueueScheduleApply(installation.env, {
+    definitionId: original.definitionId,
+    triggerInput: original.triggerInput,
+    at: "2099-01-02T00:00:00Z",
+    timeZone: "UTC",
+    latePolicy: "skip",
+    label: "Sibling",
+  });
+  const siblingBefore = await requestQueueScheduleInspect(
+    installation.env,
+    sibling.scheduleId,
+  );
+  clock.advance(60_000 - (clock.now().getTime() % 60_000));
+  let jobs = await requestQueueJobList(installation.env);
+  for (let attempt = 0; jobs.jobs.length === 0 && attempt < 100; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    jobs = await requestQueueJobList(installation.env);
+  }
+  assert.equal(
+    jobs.jobs.length,
+    1,
+    "the original Schedule Occurrence creates one Job",
+  );
+  const pastJob = jobs.jobs[0]!;
+  await waitForJobState(installation.env, pastJob.jobId, "succeeded");
+  const pastSnapshot = (
+    await requestQueueJobInspect(installation.env, pastJob.jobId)
+  ).snapshot;
+  assert.equal(browser.element("schedule-command-fields").hidden, false);
+  assert.equal(
+    browser.element("schedule-command-executable").value,
+    process.execPath,
+  );
+  assert.match(
+    browser.element("schedule-definition-revision").textContent,
+    /launcher.*Edit schedule/u,
+  );
+  assert.equal(
+    browser.element("schedule-command-cwd").value,
+    (original.triggerInput as { cwd: string }).cwd,
+  );
+  assert.equal(browser.element("schedule-editor-input").readOnly, true);
+  assert.equal(
+    browser.element("schedule-command-stdin-present").checked,
+    false,
+  );
+  const argument = (index: number) =>
+    browser.element("schedule-command-argv").children[index]!.children[0]!;
+  assert.equal(argument(2).value, "");
+  assert.equal(argument(3).value, " literal * ; $HOME 👋 ");
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    browser.element("schedule-editor-base").value,
+    "1",
+    "no-op converges",
+  );
+  browser.element("schedule-command-executable").value = "/usr/bin/printf";
+  browser.element("schedule-command-stdin-present").checked = true;
+  browser.element("schedule-command-stdin").value = "";
+  browser.api.addArgument(" extra | $(literal) ");
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  let saved = await requestQueueScheduleInspect(
+    installation.env,
+    original.scheduleId,
+  );
+  assert.equal(saved.currentRevision, 2);
+  assert.equal(saved.status, "enabled");
+  assert.equal(saved.at, original.at);
+  assert.equal(saved.cron, original.cron);
+  assert.equal(saved.label, original.label);
+  assert.deepEqual(saved.triggerInput, {
+    ...(original.triggerInput as object),
+    executable: "/usr/bin/printf",
+    argv: [
+      "-e",
+      "process.exit(0)",
+      "",
+      " literal * ; $HOME 👋 ",
+      " extra | $(literal) ",
+    ],
+    stdin: "",
+  });
+  argument(0).value = "first\nsecond";
+  browser.element("schedule-command-argv").children[4]!.children[1]!.click();
+  browser.element("schedule-command-stdin").value = " input\n👋 ";
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  saved = await requestQueueScheduleInspect(
+    installation.env,
+    original.scheduleId,
+  );
+  assert.equal(saved.currentRevision, 3);
+  assert.equal(
+    (saved.triggerInput as { argv: string[] }).argv[0],
+    "first\nsecond",
+  );
+  assert.equal((saved.triggerInput as { argv: string[] }).argv.length, 4);
+  assert.equal((saved.triggerInput as { stdin: string }).stdin, " input\n👋 ");
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, original.scheduleId))
+      .currentRevision,
+    3,
+  );
+  browser.element("schedule-command-stdin-present").checked = false;
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    Object.hasOwn(
+      (await requestQueueScheduleInspect(installation.env, original.scheduleId))
+        .triggerInput as object,
+      "stdin",
+    ),
+    false,
+  );
+  assert.deepEqual(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        original.scheduleId,
+        1,
+      )
+    ).triggerInput,
+    original.triggerInput,
+  );
+  assert.deepEqual(
+    await requestQueueScheduleInspect(installation.env, sibling.scheduleId),
+    siblingBefore,
+  );
+  assert.deepEqual(
+    await requestQueueDefinitionInspect(
+      installation.env,
+      original.definitionId,
+    ),
+    definition,
+  );
+  assert.deepEqual(
+    (await requestQueueJobInspect(installation.env, pastJob.jobId)).snapshot,
+    pastSnapshot,
+  );
+  assert.equal(
+    (await requestQueueJobList(installation.env)).jobs.length,
+    1,
+    "editing never reruns accepted work",
+  );
+});
+
+test("Scheduled command edits reject unsupported guided values before apply and preserve corrected drafts through unknown and stale saves", async (t) => {
+  const {
+    installation,
+    original,
+    definition,
+    browser,
+    submitted,
+    loseNextSave,
+  } = await scheduledCommandBrowser(t);
+  browser.element("schedule-command-executable").value = "bad\0executable";
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    submitted.length,
+    0,
+    "invalid guided command must not be saved as future work",
+  );
+  assert.match(
+    browser.element("schedule-command-error").textContent,
+    /executable|command/u,
+  );
+  browser.element("schedule-command-executable").value = "/usr/bin/printf";
+  browser.api.editCommand();
+  loseNextSave();
+  await browser.api.save();
+  const frozen = submitted.at(-1);
+  browser.element("schedule-command-executable").value = "/usr/bin/true";
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(submitted.at(-1), frozen);
+  assert.equal(
+    browser.element("schedule-command-executable").value,
+    "/usr/bin/true",
+  );
+  assert.equal(browser.element("schedule-editor-base").value, "2");
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(browser.element("schedule-editor-base").value, "3");
+  await requestQueueScheduleApply(installation.env, {
+    scheduleId: original.scheduleId,
+    baseRevision: 3,
+    definitionId: original.definitionId,
+    triggerInput: original.triggerInput,
+    at: "2099-01-02T00:00:00Z",
+    timeZone: original.timeZone,
+    latePolicy: original.latePolicy,
+    label: "Concurrent edit",
+  });
+  browser.element("schedule-command-executable").value = "/usr/bin/printf";
+  browser.api.editCommand();
+  await browser.api.save();
+  assert.match(
+    browser.element("schedule-editor-result").textContent,
+    /Reload/u,
+  );
+  assert.equal(browser.element("schedule-editor-base").value, "3");
+  assert.equal(
+    browser.element("schedule-command-executable").value,
+    "/usr/bin/printf",
+  );
+  await requestQueueScheduleDisable(installation.env, original.scheduleId);
+  browser.api.open(
+    await requestQueueScheduleInspect(installation.env, original.scheduleId),
+    definition,
+  );
+  await browser.drain();
+  browser.element("schedule-command-stdin-present").checked = true;
+  browser.element("schedule-command-stdin").value = "";
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  const disabled = await requestQueueScheduleInspect(
+    installation.env,
+    original.scheduleId,
+  );
+  assert.equal(disabled.status, "disabled");
+  assert.equal(disabled.currentRevision, 5);
+  assert.equal((disabled.triggerInput as { stdin: string }).stdin, "");
+});
+
+test("Scheduled command raw/guided transitions keep one draft and explicitly leave guided mode on Definition changes", async (t) => {
+  const { installation, original, definition, browser } =
+    await scheduledCommandBrowser(t);
+  browser.element("schedule-command-executable").value = "/usr/bin/printf";
+  browser.api.editCommand();
+  browser.api.raw();
+  assert.equal(browser.element("schedule-command-fields").hidden, true);
+  assert.equal(browser.element("schedule-editor-input").readOnly, false);
+  assert.equal(
+    JSON.parse(browser.element("schedule-editor-input").value).executable,
+    "/usr/bin/printf",
+  );
+  const document =
+    '{ "argv": ["", "raw\\nline", " ; $HOME * "], "cwd": "/tmp", "executable": "/usr/bin/true", "stdin": "" }';
+  browser.element("schedule-editor-input").value = document;
+  browser.api.guided();
+  assert.equal(browser.element("schedule-command-fields").hidden, false);
+  assert.equal(
+    browser.element("schedule-command-executable").value,
+    "/usr/bin/true",
+  );
+  assert.equal(browser.element("schedule-command-stdin-present").checked, true);
+  assert.equal(
+    browser.element("schedule-command-argv").children[1]!.children[0]!.value,
+    "raw\nline",
+  );
+  assert.equal(
+    browser.element("schedule-editor-input").value,
+    document,
+    "entering guided mode does not rewrite raw text",
+  );
+  browser.element("schedule-editor-label").value = "Name only";
+  await browser.api.save();
+  await browser.drain();
+  assert.deepEqual(
+    (await requestQueueScheduleInspect(installation.env, original.scheduleId))
+      .triggerInput,
+    JSON.parse(document),
+  );
+
+  const other = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: installation.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: { ...DEFAULT_HOST_CONFIGURATION.resources },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, other.definitionId);
+  browser.api.open(
+    await requestQueueScheduleInspect(installation.env, original.scheduleId),
+    definition,
+  );
+  await browser.drain();
+  browser.element("schedule-command-executable").value = "/usr/bin/printf";
+  browser.api.editCommand();
+  const commandDraft = browser.element("schedule-editor-input").value;
+  browser.element("schedule-editor-definition").value = other.definitionId;
+  browser.api.changeDefinition();
+  assert.match(
+    browser.element("schedule-command-mode").textContent,
+    /Definition selection changed/u,
+  );
+  assert.equal(browser.element("schedule-command-fields").hidden, true);
+  assert.equal(browser.element("schedule-editor-input").value, commandDraft);
+  browser.api.guided();
+  assert.equal(browser.element("schedule-command-fields").hidden, true);
+  browser.element("schedule-editor-input").value =
+    '{ "application": ["opaque", ""] }';
+  await browser.api.save();
+  await browser.drain();
+  const saved = await requestQueueScheduleInspect(
+    installation.env,
+    original.scheduleId,
+  );
+  assert.equal(saved.definitionId, other.definitionId);
+  assert.deepEqual(saved.triggerInput, { application: ["opaque", ""] });
+  assert.equal(saved.status, "enabled");
+});
+
+test("Scheduled command recognition requires matching marker and closed shape and preserves browser-normalized values through exact JSON", async (t) => {
+  const { installation, original, definition, browser } =
+    await scheduledCommandBrowser(t);
+  const input = original.triggerInput as {
+    executable: string;
+    argv: string[];
+    cwd: string;
+  };
+  for (const candidate of [
+    { ...input, extra: true },
+    { ...input, stdin: null },
+    { ...input, argv: [1] },
+    { ...input, executable: "" },
+    { ...input, cwd: "relative" },
+    { executable: input.executable, argv: [] },
+    { bq: { command: input.executable } },
+    null,
+    [input],
+  ]) {
+    browser.api.open({ ...original, triggerInput: candidate }, definition);
+    await browser.drain();
+    assert.equal(browser.element("schedule-command-fields").hidden, true);
+    assert.equal(browser.element("schedule-editor-input").readOnly, false);
+    assert.deepEqual(
+      JSON.parse(browser.element("schedule-editor-input").value),
+      candidate,
+    );
+  }
+  for (const evidence of [
+    undefined,
+    null,
+    { ...definition, definitionId: "another-definition" },
+    {
+      ...definition,
+      command: {
+        ...definition.command,
+        arguments: ["launcher", "omqueue:managed-quick-run:v2"],
+      },
+    },
+    {
+      ...definition,
+      command: { ...definition.command, arguments: ["bq", "run"] },
+    },
+    {
+      ...definition,
+      command: {
+        ...definition.command,
+        arguments: ["launcher", "omqueue:managed-quick-run:v1", "extra"],
+      },
+    },
+  ]) {
+    browser.api.open(original, evidence);
+    await browser.drain();
+    assert.equal(browser.element("schedule-command-fields").hidden, true);
+    assert.equal(browser.element("schedule-editor-input").readOnly, false);
+    assert.deepEqual(
+      JSON.parse(browser.element("schedule-editor-input").value),
+      input,
+    );
+  }
+  for (const candidate of [
+    { ...input, argv: ["first\r\nsecond", "", "tail\r"] },
+    { ...input, stdin: "\r\nline\rfinal\n" },
+    { ...input, executable: "/tmp/exe\nname" },
+    { ...input, cwd: "/tmp/dir\rname" },
+  ]) {
+    const created = await requestQueueScheduleApply(installation.env, {
+      definitionId: original.definitionId,
+      triggerInput: candidate,
+      at: "2099-01-01T00:00:00Z",
+      timeZone: "UTC",
+      latePolicy: "skip",
+    });
+    const inspection = await requestQueueScheduleInspect(
+      installation.env,
+      created.scheduleId,
+    );
+    browser.api.open(inspection, definition);
+    await browser.drain();
+    assert.equal(browser.element("schedule-command-fields").hidden, true);
+    assert.match(
+      browser.element("schedule-command-mode").textContent,
+      /line endings/u,
+    );
+    const raw = browser.element("schedule-editor-input").value;
+    browser.element("schedule-editor-label").value = "Only name changed";
+    await browser.api.save();
+    await browser.drain();
+    assert.equal(browser.element("schedule-editor-input").value, raw);
+    const saved = await requestQueueScheduleInspect(
+      installation.env,
+      created.scheduleId,
+    );
+    assert.deepEqual(saved.triggerInput, candidate);
+    assert.equal(saved.status, "disabled");
+    assert.equal(saved.at, inspection.at);
+  }
+});
+
+test("Scheduled command-only edits preserve an unedited Label even when its input control normalizes line breaks", async (t) => {
+  const { installation, original, definition, browser } =
+    await scheduledCommandBrowser(t);
+  const label = " first\r\nsecond 👋 ";
+  await requestQueueScheduleApply(installation.env, {
+    scheduleId: original.scheduleId,
+    baseRevision: 1,
+    definitionId: original.definitionId,
+    triggerInput: original.triggerInput,
+    at: original.at!,
+    timeZone: original.timeZone,
+    latePolicy: original.latePolicy,
+    label,
+  });
+  browser.api.open(
+    await requestQueueScheduleInspect(installation.env, original.scheduleId),
+    definition,
+  );
+  await browser.drain();
+  assert.equal(
+    browser.element("schedule-editor-label").value,
+    " firstsecond 👋 ",
+  );
+  browser.element("schedule-command-executable").value = "/usr/bin/printf";
+  browser.api.editCommand();
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, original.scheduleId))
+      .label,
+    label,
+  );
+});
+
+test("Selected Schedule retains opaque editing when its related Definition evidence is unavailable", async (t) => {
+  const { original } = await scheduledCommandBrowser(t);
+  const installation = await createInstallation("oq-");
+  const runtimeRoot = join(
+    installation.env.XDG_RUNTIME_DIR as string,
+    "omqueue",
+  );
+  await mkdir(runtimeRoot, { recursive: true, mode: 0o700 });
+  const operations: string[] = [];
+  const queue = createNetServer((socket) => {
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("end", () => {
+      const request = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        operation: string;
+      };
+      operations.push(request.operation);
+      socket.end(
+        JSON.stringify(
+          request.operation === "schedule inspect"
+            ? { protocolVersion: 1, ok: true, result: original }
+            : {
+                protocolVersion: 1,
+                ok: false,
+                error: {
+                  code: "QUEUE_DAEMON_UNAVAILABLE",
+                  message: "Definition evidence unavailable.",
+                  evidence: {},
+                  nextAction: "Restore the Queue and reload selected evidence.",
+                },
+              },
+        ) + "\n",
+      );
+    });
+  });
+  const socketPath = join(runtimeRoot, "queue.sock");
+  await new Promise<void>((resolve, reject) => {
+    queue.once("error", reject);
+    queue.listen(socketPath, resolve);
+  });
+  await chmod(socketPath, 0o600);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web) await stopCommand(web);
+    await new Promise<void>((resolve) => queue.close(() => resolve()));
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const response = await httpRequest(
+    new URL(
+      "schedule-data?scheduleId=" + original.scheduleId,
+      authorized.pageUrl,
+    ),
+    { headers: authorized.headers },
+  );
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(operations, ["schedule inspect", "definition inspect"]);
+  const projection = JSON.parse(response.body) as {
+    definition: unknown;
+    definitionDiagnostic: { code: string };
+  };
+  assert.equal(projection.definition, null);
+  assert.equal(
+    projection.definitionDiagnostic.code,
+    "QUEUE_DAEMON_UNAVAILABLE",
+  );
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const browser = scheduleEditorBrowserFixture(script.body, async (path) =>
+    httpRequest(new URL(path, authorized.pageUrl), {
+      headers: authorized.headers,
+    }),
+  );
+  await browser.api.load(original.scheduleId);
+  assert.equal(
+    browser.element("schedule-detail-title").textContent,
+    original.label,
+  );
+  browser.api.openSelected();
+  await browser.drain();
+  assert.equal(browser.element("schedule-command-fields").hidden, true);
+  assert.equal(browser.element("schedule-editor-input").readOnly, false);
+  assert.deepEqual(
+    JSON.parse(browser.element("schedule-editor-input").value),
+    original.triggerInput,
+  );
+  assert.match(
+    browser.element("schedule-definition-command").textContent,
+    /unavailable/u,
+  );
 });
 
 test("Schedule editor creates then saves consecutive edits on the same identity through real Web and Queue boundaries", async (t) => {

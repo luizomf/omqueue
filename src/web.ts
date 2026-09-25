@@ -299,6 +299,7 @@ p { max-width: 68ch; }
 .field label, .filter-legend { font-size: 0.85rem; font-weight: 750; color: #dce6f7; }
 .field input,
 .field textarea,
+.argv-row textarea,
 .field select {
   width: 100%; min-height: 2.65rem; padding: 0.55rem 0.65rem;
   border: 1px solid #53627d; border-radius: 0.45rem; background: #090e1a; color: #f4f7fc;
@@ -316,6 +317,7 @@ p { max-width: 68ch; }
 .argv-fields { display: grid; gap: 0.55rem; }
 .argv-row { display: flex; gap: 0.55rem; align-items: center; }
 .argv-row input { flex: 1 1 auto; }
+.argv-row textarea { flex: 1 1 auto; min-width: 0; min-height: 3.5rem; resize: vertical; }
 .argv-row .button { flex: 0 0 auto; }
 .advanced-run-lane { margin-top: 2rem; }
 .advanced-run-lane > summary { cursor: pointer; font-weight: 800; }
@@ -1413,6 +1415,7 @@ const BROWSER_SCRIPT = `(() => {
   function renderScheduleDetail(body) {
     const schedule = body.inspection;
     selectedScheduleInspection = schedule;
+    selectedScheduleDefinition = body.definition;
     byId("schedule-detail-title").textContent = schedule.label === undefined ? "(unnamed)" : schedule.label;
     byId("schedule-detail-summary").textContent = schedule.status + " · " + scheduleTiming(schedule) + " · " + schedule.timeZone;
     byId("schedule-detail-action").textContent = scheduleAction(schedule);
@@ -1430,8 +1433,14 @@ const BROWSER_SCRIPT = `(() => {
       copyable("Created", schedule.createdAt)
     );
     byId("schedule-trigger-input").textContent = JSON.stringify(schedule.triggerInput, null, 2);
-    byId("schedule-definition-command").textContent = JSON.stringify(body.definition.command, null, 2);
-    byId("schedule-definition-revision").textContent = "Definition revision " + body.definition.revision + " was loaded for this selected Schedule view.";
+    byId("schedule-definition-command").textContent = body.definition
+      ? JSON.stringify(body.definition.command, null, 2)
+      : "Related Definition evidence is unavailable. Trigger input remains opaque exact JSON. " + (body.definitionDiagnostic?.nextAction || "Reload selected evidence.");
+    byId("schedule-definition-revision").textContent = body.definition
+      ? "Definition revision " + body.definition.revision + " was loaded for this selected Schedule view." +
+        (supportedScheduleCommandDefinition(schedule, body.definition) && scheduleCommandInput(JSON.stringify(schedule.triggerInput))
+          ? " This is the shared managed launcher, not the target command. Choose Edit schedule to edit this Schedule's command input." : "")
+      : "No related Definition revision is claimed.";
     byId("schedule-occurrence-empty").hidden = schedule.completion !== null;
     byId("schedule-occurrence-evidence").textContent = JSON.stringify(schedule.completion, null, 2);
     byId("schedule-detail-evidence").textContent = JSON.stringify(body, null, 2);
@@ -1572,6 +1581,7 @@ const BROWSER_SCRIPT = `(() => {
   }
   function clearScheduleDetailEvidence(message) {
     selectedScheduleInspection = undefined;
+    selectedScheduleDefinition = undefined;
     byId("schedule-edit-current").hidden = true;
     byId("schedule-lifecycle").hidden = true;
     for (const id of ["schedule-enable", "schedule-disable", "schedule-archive", "schedule-restore"]) byId(id).hidden = true;
@@ -1665,12 +1675,106 @@ const BROWSER_SCRIPT = `(() => {
   let pendingScheduleApply;
   let pendingScheduleLifecycle;
   let selectedScheduleInspection;
+  let selectedScheduleDefinition;
+  let scheduleEditorLabel;
+  let scheduleCommandDefinitionId;
+  let scheduleCommandGuided = false;
+  function supportedScheduleCommandDefinition(schedule, definition) {
+    return schedule && definition?.definitionId === schedule.definitionId &&
+      Array.isArray(definition.command?.arguments) && definition.command.arguments.length === 2 &&
+      definition.command.arguments[1] === "omqueue:managed-quick-run:v1";
+  }
+  // Presentation recognition only: the v1 launcher's closed input shape, never arbitrary wrapper decoding.
+  function scheduleCommandInput(document) {
+    try {
+      const input = JSON.parse(document);
+      if (!input || typeof input !== "object" || Array.isArray(input) ||
+        Object.keys(input).some((key) => !["executable", "argv", "cwd", "stdin"].includes(key)) ||
+        typeof input.executable !== "string" || !input.executable || input.executable.includes("\\0") ||
+        !Array.isArray(input.argv) || input.argv.some((arg) => typeof arg !== "string" || arg.includes("\\0")) ||
+        typeof input.cwd !== "string" || !input.cwd.startsWith("/") || input.cwd.includes("\\0") ||
+        (Object.hasOwn(input, "stdin") && typeof input.stdin !== "string")) return;
+      return input;
+    } catch {}
+  }
+  function addScheduleCommandArgument(value = "") {
+    const row = document.createElement("div");
+    row.className = "argv-row";
+    const input = document.createElement("textarea");
+    input.value = value;
+    input.rows = 2;
+    input.spellcheck = false;
+    input.setAttribute("aria-label", "Literal argument");
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "button button--quiet";
+    remove.textContent = "Remove argument";
+    remove.addEventListener("click", () => { row.remove(); syncScheduleCommand(); });
+    row.append(input, remove);
+    byId("schedule-command-argv").append(row);
+  }
+  function syncScheduleCommand() {
+    if (!scheduleCommandGuided) return;
+    const hasStdin = byId("schedule-command-stdin-present").checked;
+    byId("schedule-command-stdin").disabled = !hasStdin;
+    byId("schedule-editor-input").value = JSON.stringify({
+      executable: byId("schedule-command-executable").value,
+      argv: [...byId("schedule-command-argv").children].map((row) => row.children[0].value),
+      cwd: byId("schedule-command-cwd").value,
+      ...(hasStdin ? { stdin: byId("schedule-command-stdin").value } : {})
+    }, null, 2);
+  }
+  function setScheduleInputMode(guided) {
+    if (!guided) syncScheduleCommand();
+    scheduleCommandGuided = false;
+    const raw = byId("schedule-editor-input");
+    raw.readOnly = false;
+    byId("schedule-command-fields").hidden = true;
+    byId("schedule-command-raw").hidden = true;
+    const supportedDefinition = scheduleCommandDefinitionId && scheduleCommandDefinitionId === byId("schedule-editor-definition").value;
+    byId("schedule-command-guided").hidden = !supportedDefinition;
+    const note = byId("schedule-command-mode");
+    note.textContent = "Exact JSON mode. No supported managed Quick Run command is identified for this Definition and input; opaque fields are preserved in Advanced.";
+    if (!guided) {
+      byId("schedule-editor-advanced").open = true;
+      note.textContent = "Exact JSON mode. Your command draft is preserved in Advanced; only that JSON is submitted. Use command fields explicitly to return when supported.";
+      return;
+    }
+    if (!supportedDefinition) return;
+    const input = scheduleCommandInput(raw.value);
+    if (!input) return;
+    // Text inputs strip CR/LF and textareas normalize CR. Never round-trip those originals through controls.
+    if (/[\\r\\n]/u.test(input.executable + input.cwd) || input.argv.some((arg) => arg.includes("\\r")) || input.stdin?.includes("\\r")) {
+      note.textContent = "Exact JSON mode preserves line endings that browser command fields would normalize. Edit escaped values in Advanced; timing/name-only saves leave them unchanged.";
+      return;
+    }
+    byId("schedule-command-executable").value = input.executable;
+    byId("schedule-command-cwd").value = input.cwd;
+    byId("schedule-command-argv").replaceChildren();
+    input.argv.forEach(addScheduleCommandArgument);
+    byId("schedule-command-stdin-present").checked = Object.hasOwn(input, "stdin");
+    byId("schedule-command-stdin").value = input.stdin ?? "";
+    byId("schedule-command-stdin").disabled = !Object.hasOwn(input, "stdin");
+    scheduleCommandGuided = true;
+    raw.readOnly = true;
+    byId("schedule-command-fields").hidden = false;
+    byId("schedule-command-raw").hidden = false;
+    byId("schedule-command-guided").hidden = true;
+    note.textContent = "Command fields edit only this Schedule's input, not its shared managed Definition. Exact JSON below is a read-only view of the same draft.";
+  }
+  function changeScheduleCommandDefinition() {
+    setScheduleInputMode(false);
+    byId("schedule-command-mode").textContent = "Definition selection changed. Your exact JSON draft is preserved; review it against the selected Definition before saving. Guided editing requires supported selected Definition evidence.";
+  }
   function scheduleEditorValues() {
     const mode = byId("schedule-editor-mode").value;
+    const displayedLabel = byId("schedule-editor-label").value;
+    const label = scheduleEditorLabel && displayedLabel === scheduleEditorLabel.displayed
+      ? scheduleEditorLabel.original : displayedLabel;
     const schedule = {
       ...(byId("schedule-editor-id").value === "" ? {} : { scheduleId: byId("schedule-editor-id").value }),
       ...(byId("schedule-editor-base").value === "" ? {} : { baseRevision: Number(byId("schedule-editor-base").value) }),
-      ...(byId("schedule-editor-label").value === "" ? {} : { label: byId("schedule-editor-label").value }),
+      ...(label === undefined || label === "" ? {} : { label }),
       definitionId: byId("schedule-editor-definition").value,
       inputDocument: byId("schedule-editor-input").value,
       timeZone: byId("schedule-editor-zone").value,
@@ -1684,6 +1788,7 @@ const BROWSER_SCRIPT = `(() => {
     return { enable: byId("schedule-editor-enable").checked, schedule };
   }
   function clearScheduleEditorErrors() {
+    byId("schedule-command-error").hidden = true;
     for (const id of ["schedule-editor-id", "schedule-editor-base", "schedule-editor-label", "schedule-editor-definition", "schedule-editor-input", "schedule-editor-zone", "schedule-editor-at", "schedule-editor-delay", "schedule-editor-cron"]) {
       byId(id).removeAttribute("aria-invalid");
       byId(id).removeAttribute("aria-errormessage");
@@ -1778,7 +1883,7 @@ const BROWSER_SCRIPT = `(() => {
       byId("schedule-editor-definition-empty").textContent = "Enabled Definitions are unavailable. " + (error.diagnostic ? error.diagnostic.nextAction : "Retry this page.");
     }
   }
-  function openScheduleEditor(schedule) {
+  function openScheduleEditor(schedule, definition) {
     const editor = byId("schedule-editor");
     editor.hidden = false;
     byId("schedule-editor-heading").textContent = schedule ? "Edit schedule" : "Create a Schedule";
@@ -1788,6 +1893,8 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-editor-id").value = schedule?.scheduleId || "";
     byId("schedule-editor-base").value = schedule ? String(schedule.currentRevision) : "";
     byId("schedule-editor-label").value = schedule?.label || "";
+    scheduleEditorLabel = { original: schedule?.label, displayed: byId("schedule-editor-label").value };
+    byId("schedule-editor-label-note").hidden = !schedule?.label || schedule.label === scheduleEditorLabel.displayed;
     byId("schedule-editor-definition").value = schedule?.definitionId || "";
     byId("schedule-editor-input").value = schedule ? JSON.stringify(schedule.triggerInput, null, 2) : "{}";
     byId("schedule-editor-zone").value = schedule?.timeZone || "UTC";
@@ -1804,12 +1911,22 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-editor-evidence").textContent = "No Schedule apply submitted yet.";
     updateScheduleTimingFields();
     void loadScheduleEditorDefinitions(schedule?.definitionId);
+    scheduleCommandGuided = false;
+    scheduleCommandDefinitionId = supportedScheduleCommandDefinition(schedule, definition) ? schedule.definitionId : undefined;
+    setScheduleInputMode(true);
     editor.scrollIntoView({ behavior: "smooth", block: "start" });
     byId("schedule-editor-heading").focus?.();
   }
   async function applyScheduleFromEditor() {
     clearScheduleEditorErrors();
     const values = scheduleEditorValues();
+    if (scheduleCommandGuided && (!pendingScheduleApply || pendingScheduleApply.settled) && !scheduleCommandInput(values.schedule.inputDocument)) {
+      const error = byId("schedule-command-error");
+      error.hidden = false;
+      error.textContent = "Correct the command before saving: a non-empty executable, literal arguments without null bytes, and an absolute working directory are required. Your draft is preserved; no save was submitted.";
+      error.focus();
+      return;
+    }
     const fingerprint = JSON.stringify(values);
     if (!pendingScheduleApply || (pendingScheduleApply.settled && pendingScheduleApply.fingerprint !== fingerprint)) {
       pendingScheduleApply = { intent: { interactionId: crypto.randomUUID(), ...values }, fingerprint, settled: false };
@@ -3157,9 +3274,15 @@ const BROWSER_SCRIPT = `(() => {
   } else if (currentRoute === "schedules") {
     byId("schedule-create").addEventListener("click", () => openScheduleEditor());
     byId("schedule-edit-current").addEventListener("click", () => {
-      if (selectedScheduleInspection) openScheduleEditor(selectedScheduleInspection);
+      if (selectedScheduleInspection) openScheduleEditor(selectedScheduleInspection, selectedScheduleDefinition);
     });
     byId("schedule-editor-mode").addEventListener("change", updateScheduleTimingFields);
+    byId("schedule-editor-label").addEventListener("input", () => { scheduleEditorLabel = undefined; byId("schedule-editor-label-note").hidden = true; });
+    byId("schedule-command-fields").addEventListener("input", syncScheduleCommand);
+    byId("schedule-command-add").addEventListener("click", () => { addScheduleCommandArgument(); syncScheduleCommand(); });
+    byId("schedule-command-raw").addEventListener("click", () => setScheduleInputMode(false));
+    byId("schedule-command-guided").addEventListener("click", () => setScheduleInputMode(true));
+    byId("schedule-editor-definition").addEventListener("change", changeScheduleCommandDefinition);
     byId("schedule-editor-definitions-next").addEventListener("click", () => {
       if (scheduleDefinitionCursor) void loadScheduleEditorDefinitions(undefined, scheduleDefinitionCursor);
     });
@@ -4367,13 +4490,13 @@ function pageDocument(
         <header class="page-heading">
           <p class="eyebrow">Schedules</p>
           <h1 id="schedules-heading">See what runs later</h1>
-          <p>Select existing work to edit its time or name. Past executions keep what actually ran.</p>
+          <p>Select existing work to edit its time, name, or supported Quick Run command. Past executions keep what actually ran.</p>
           <p><button id="schedule-create" class="button" type="button">Create a Schedule</button></p>
           <p class="freshness">Observed <time id="schedules-observed-at">No observation available</time></p>
         </header>
         <form id="schedule-editor" class="panel definition-editor" aria-labelledby="schedule-editor-heading" novalidate hidden>
           <header class="detail-heading"><div><h2 id="schedule-editor-heading" tabindex="-1">Create a Schedule</h2><p>Changes affect future scheduled work. Already accepted Jobs and past executions are unchanged.</p></div></header>
-          <div class="field"><label for="schedule-editor-label">Name (Label, optional)</label><input id="schedule-editor-label" autocomplete="off"><p class="field-help">Leave empty for no name. Names are presentation text, not identities.</p><p id="schedule-editor-label-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
+          <div class="field"><label for="schedule-editor-label">Name (Label, optional)</label><input id="schedule-editor-label" autocomplete="off"><p class="field-help">Leave empty for no name. Names are presentation text, not identities.</p><p id="schedule-editor-label-note" class="field-help" hidden>Line breaks in the original Label are not shown by this field. They stay unchanged unless you edit the name.</p><p id="schedule-editor-label-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
           <fieldset class="editor-section"><legend>When it should run</legend><div class="editor-fields">
             <div class="field"><label for="schedule-editor-mode">Timing mode</label><select id="schedule-editor-mode"><option value="at">Exact one-time instant</option><option value="relative">Relative delay</option><option value="cron">Recurring numeric cron</option></select><p class="field-help">Relative convenience is converted once and visibly rounded upward; the Queue receives only an exact instant.</p></div>
             <div class="field"><label for="schedule-editor-zone">IANA time zone</label><input id="schedule-editor-zone" value="UTC" autocomplete="off" spellcheck="false" placeholder="America/Sao_Paulo"><p class="field-help">Required explicitly. Cron daylight-saving behavior remains Queue-owned.</p><p id="schedule-editor-zone-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
@@ -4381,6 +4504,19 @@ function pageDocument(
             <div id="schedule-editor-relative-fields" class="field field--wide" hidden><label for="schedule-editor-delay">Positive relative delay</label><div class="actions"><input id="schedule-editor-delay" inputmode="decimal" autocomplete="off" placeholder="90"><select id="schedule-editor-delay-unit" aria-label="Relative delay unit"><option value="minutes">minutes</option><option value="hours">hours</option><option value="days">days</option></select></div><p class="field-help">Strict positive decimal plus unit. Natural-language dates are rejected; conversion rounds upward so it never runs early.</p><p id="schedule-editor-delay-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
             <div id="schedule-editor-cron-fields" class="field field--wide" hidden><label for="schedule-editor-cron">Five-field numeric cron</label><input id="schedule-editor-cron" value="0 9 * * 1-5" autocomplete="off" spellcheck="false"><p class="field-help">Minute, hour, day of month, month, day of week. Numeric wildcards, lists, ranges, and steps only; no seconds or names.</p><p id="schedule-editor-cron-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
           </div></fieldset>
+          <section class="editor-section" aria-labelledby="schedule-command-heading">
+            <h3 id="schedule-command-heading">Scheduled command</h3>
+            <p id="schedule-command-mode" class="field-help" role="status"></p>
+            <div id="schedule-command-fields" hidden>
+              <div class="field"><label for="schedule-command-executable">Target executable</label><input id="schedule-command-executable" autocomplete="off" spellcheck="false"></div>
+              <fieldset class="editor-section"><legend>Literal arguments</legend><p class="field-help">Each field is one argument, including an empty field. No shell, tilde or variable expansion. Line feeds are literal.</p><div id="schedule-command-argv" class="argv-fields"></div><button id="schedule-command-add" class="button button--quiet" type="button">Add literal argument</button></fieldset>
+              <div class="field"><label for="schedule-command-cwd">Absolute working directory</label><input id="schedule-command-cwd" autocomplete="off" spellcheck="false"></div>
+              <label class="checkbox-row"><input id="schedule-command-stdin-present" type="checkbox"> Supply standard input (including empty text)</label>
+              <div class="field"><label for="schedule-command-stdin">UTF-8 standard input</label><textarea id="schedule-command-stdin" spellcheck="false"></textarea><p class="field-help">Unchecked means absent; checked with no text means an explicit empty string. Input becomes durable Queue data: do not enter Secrets. No binary or interactive input, environment map or application forwarding.</p></div>
+            </div>
+            <p id="schedule-command-error" class="field-help" data-tone="danger" role="alert" tabindex="-1" hidden></p>
+            <div class="actions"><button id="schedule-command-raw" class="button button--quiet" type="button" hidden>Edit exact JSON</button><button id="schedule-command-guided" class="button button--quiet" type="button" hidden>Use command fields</button></div>
+          </section>
           <details id="schedule-editor-advanced" class="evidence"><summary>Advanced: execution and missed times</summary><div class="evidence__body editor-fields">
             <div class="field field--wide"><label for="schedule-editor-definition">Enabled Job Definition</label><select id="schedule-editor-definition" required disabled></select><p class="field-help">The current Definition is preserved unless you select another. Its fixed command is not editable here.</p><p id="schedule-editor-definition-empty" class="empty-state">Loading enabled Definitions.</p><p><button id="schedule-editor-definitions-next" class="button button--quiet" type="button" hidden>Load more enabled Definitions</button></p><p id="schedule-editor-definition-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
             <div class="field field--wide"><label for="schedule-editor-input">Trigger input (exact JSON)</label><textarea id="schedule-editor-input" required spellcheck="false">{}</textarea><p class="field-help">Preserved unless you edit it. OMQueue does not interpret application-specific fields.</p><p id="schedule-editor-input-error" data-schedule-editor-error class="field-help" data-tone="danger" role="alert" hidden></p></div>
@@ -5080,11 +5216,20 @@ async function scheduleProjectionForIdentity(
   scheduleId: string,
 ) {
   const inspection = await requestQueueScheduleInspect(env, scheduleId);
-  const definition = await requestQueueDefinitionInspect(
-    env,
-    inspection.definitionId,
-  );
-  return { observedAt: new Date().toISOString(), inspection, definition };
+  try {
+    const definition = await requestQueueDefinitionInspect(
+      env,
+      inspection.definitionId,
+    );
+    return { observedAt: new Date().toISOString(), inspection, definition };
+  } catch (error) {
+    return {
+      observedAt: new Date().toISOString(),
+      inspection,
+      definition: null,
+      definitionDiagnostic: asDiagnostic(error),
+    };
+  }
 }
 
 async function scheduleInspectionProjection(
