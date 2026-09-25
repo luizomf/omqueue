@@ -204,7 +204,12 @@ Restart succeed only after platform-service PID and ready Queue owner agree. Sto
 first obtains Queue-owned bounded active Attempt and Execution-hold evidence,
 pauses new admission only when blocker-free, disables and stops or unloads the
 owned service, verifies persistent stopped state, and retains the manifest and all
-durable Queue state for explicit later Start. A visually isolated
+durable Queue state for explicit later Start. After platform stop control, it
+observes termination for at most five monotonic seconds without repeating control.
+A different service PID, failed or timed-out observation, a still-running service,
+loaded launchd service, enabled systemd service, or changed retained manifest
+remains explicit unverified post-control evidence, never success or permission to
+stop another owner. A visually isolated
 dangerous-administration area separately offers Remove
 integration only for a matching installed adapter-owned Queue. Its confirmation
 names the exact platform integration and states that Host configuration, Jobs,

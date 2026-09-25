@@ -2315,6 +2315,297 @@ test("Startup stop retains launchd and systemd integration and durable state unt
   }
 });
 
+async function installedLaunchdStopFixture() {
+  const install = await installation();
+  const service = new ControlledLaunchdService();
+  const clock = { now: 0 };
+  const options = {
+    env: install.env,
+    platform: "darwin",
+    service,
+    command: {
+      executable: "/absolute/node",
+      arguments: ["/omqueue.js", "daemon", "run", "--json"],
+    },
+    installationUser: { uid: 501, username: "operator" },
+    status: async () => READY_STATUS,
+    monotonicNow: () => clock.now,
+    sleep: async (milliseconds: number) => {
+      clock.now += milliseconds;
+    },
+    blockers: async () => ({
+      activeAttemptCount: 0,
+      activeAttempts: [],
+      hasMore: false,
+      admissionPaused: true,
+      limit: 50,
+    }),
+    cancelPreparation: async () => {
+      throw new Error("post-control observation must not resume admission");
+    },
+  };
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), READY_STATUS]),
+  });
+  service.calls.length = 0;
+  return { install, service, clock, options };
+}
+
+test("Startup stop waits for launchd termination to settle without repeating platform control", async () => {
+  const { install, service, clock, options } =
+    await installedLaunchdStopFixture();
+  const manifest = await readFile(install.manifestPath);
+  let stopping = false;
+  service.bootout = async () => {
+    service.calls.push("bootout");
+    stopping = true;
+  };
+  service.inspect = async () =>
+    !stopping
+      ? service.current
+      : clock.now >= 200
+        ? { loaded: false, state: "not_loaded" }
+        : clock.now >= 100
+          ? { loaded: true, state: "stopped" }
+          : { loaded: true, state: "SIGTERMed", pid: READY_STATUS.daemon.pid };
+  const result = await stopInstalledQueue(options);
+  assert.equal(result.service.state, "stopped");
+  assert.equal(result.service.previousPid, READY_STATUS.daemon.pid);
+  assert.equal(result.manifestRetained, true);
+  assert.deepEqual(
+    service.calls,
+    ["bootout"],
+    "termination is observed, never requested twice",
+  );
+  assert.ok(clock.now >= 200 && clock.now <= 5000);
+  assert.deepEqual(await readFile(install.manifestPath), manifest);
+});
+
+test("Startup stop waits for systemd to have neither a PID nor enabled background startup", async () => {
+  const install = await installation();
+  const service = new ControlledSystemdService();
+  let now = 0;
+  let stopping = false;
+  const options = {
+    env: install.env,
+    platform: "linux",
+    service,
+    command: {
+      executable: "/absolute/node",
+      arguments: ["/omqueue.js", "daemon", "run", "--json"],
+    },
+    installationUser: { uid: 1000, username: "operator" },
+    status: async () => SYSTEMD_READY_STATUS,
+    monotonicNow: () => now,
+    sleep: async (milliseconds: number) => {
+      now += milliseconds;
+    },
+    blockers: async () => ({
+      activeAttemptCount: 0,
+      activeAttempts: [],
+      admissionPaused: true,
+      hasMore: false,
+      limit: 50,
+    }),
+  };
+  await startInstalledQueue({
+    ...options,
+    status: sequencedStatus([unavailable(), SYSTEMD_READY_STATUS]),
+  });
+  const manifest = await readFile(systemdManifestPath(install));
+  service.calls.length = 0;
+  service.disableStop = async () => {
+    service.calls.push("disableStop");
+    stopping = true;
+  };
+  service.inspect = async () =>
+    !stopping
+      ? service.current
+      : now >= 100
+        ? { loaded: true, enabled: now < 200, state: "stopped" }
+        : {
+            loaded: true,
+            enabled: true,
+            state: "deactivating",
+            pid: SYSTEMD_READY_STATUS.daemon.pid,
+          };
+  const result = await stopInstalledQueue(options);
+  assert.equal(result.service.state, "stopped");
+  assert.ok(now >= 200 && now <= 5000);
+  assert.deepEqual(service.calls, ["disableStop"]);
+  assert.deepEqual(await readFile(systemdManifestPath(install)), manifest);
+});
+
+test(
+  "Startup stop bounds post-control observation and preserves last evidence on failure",
+  { timeout: 5000 },
+  async () => {
+    for (const scenario of [
+      "persistent",
+      "inspection-fails",
+      "inspection-hangs",
+      "sleep-hangs",
+    ] as const) {
+      const { service, clock, options } = await installedLaunchdStopFixture();
+      service.bootout = async () => {
+        service.calls.push("bootout");
+        service.current = {
+          loaded: true,
+          state: "SIGTERMed",
+          pid: READY_STATUS.daemon.pid,
+        };
+      };
+      service.inspect = async () => {
+        if (scenario === "inspection-fails" && clock.now >= 100)
+          throw new Error("inspection failed after termination began");
+        if (
+          service.current.state === "SIGTERMed" &&
+          scenario === "inspection-hangs"
+        ) {
+          clock.now = 4999;
+          return await new Promise<PlatformServiceState>(() => undefined);
+        }
+        return service.current;
+      };
+      const sleep =
+        scenario === "sleep-hangs"
+          ? async () => {
+              clock.now = 4999;
+              await new Promise<void>(() => undefined);
+            }
+          : options.sleep;
+      await assert.rejects(
+        stopInstalledQueue({ ...options, sleep }),
+        (error: unknown) => {
+          assert.ok(error instanceof QueueDiagnosticError);
+          assert.equal(
+            error.diagnostic.code,
+            "STARTUP_STOP_VERIFICATION_FAILED",
+          );
+          if (scenario === "inspection-fails") {
+            assert.ok(error.cause instanceof QueueDiagnosticError);
+            assert.equal(
+              error.cause.diagnostic.code,
+              "STARTUP_SERVICE_INSPECTION_FAILED",
+            );
+          } else assert.equal(error.diagnostic.evidence.timeoutMs, 5000);
+          assert.equal(
+            error.diagnostic.evidence.servicePid,
+            READY_STATUS.daemon.pid,
+          );
+          assert.equal(
+            error.diagnostic.evidence.serviceState,
+            scenario === "inspection-hangs" ? "running" : "SIGTERMed",
+          );
+          assert.match(error.diagnostic.nextAction, /startup start/u);
+          return true;
+        },
+      );
+      assert.deepEqual(service.calls, ["bootout"]);
+      if (scenario === "persistent") assert.equal(clock.now, 5000);
+    }
+  },
+);
+
+test("Startup stop does not accept stopped evidence delivered after its monotonic deadline", async () => {
+  const { service, clock, options } = await installedLaunchdStopFixture();
+  service.bootout = async () => {
+    service.calls.push("bootout");
+    service.current = {
+      loaded: true,
+      state: "SIGTERMed",
+      pid: READY_STATUS.daemon.pid,
+    };
+  };
+  service.inspect = async () => {
+    if (service.current.state !== "SIGTERMed") return service.current;
+    await Promise.resolve();
+    clock.now = 5001;
+    return { loaded: false, state: "not_loaded" };
+  };
+  await assert.rejects(stopInstalledQueue(options), (error: unknown) => {
+    assert.ok(error instanceof QueueDiagnosticError);
+    assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+    assert.equal(error.diagnostic.evidence.timeoutMs, 5000);
+    return true;
+  });
+  assert.deepEqual(service.calls, ["bootout"]);
+});
+
+test("Startup stop refuses a replacement service observed during termination without controlling it", async () => {
+  const { service, clock, options } = await installedLaunchdStopFixture();
+  service.bootout = async () => {
+    service.calls.push("bootout");
+    service.current = {
+      loaded: true,
+      state: "SIGTERMed",
+      pid: READY_STATUS.daemon.pid,
+    };
+  };
+  service.inspect = async () =>
+    clock.now >= 200
+      ? { loaded: false, state: "not_loaded" }
+      : clock.now >= 100
+        ? { loaded: true, state: "running", pid: 4200 }
+        : service.current;
+  await assert.rejects(stopInstalledQueue(options), (error: unknown) => {
+    assert.ok(error instanceof QueueDiagnosticError);
+    assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+    assert.equal(error.diagnostic.evidence.servicePid, 4200);
+    assert.equal(
+      error.diagnostic.evidence.expectedServicePid,
+      READY_STATUS.daemon.pid,
+    );
+    return true;
+  });
+  assert.ok(
+    clock.now < 200,
+    "replacement ownership is not waited out into apparent success",
+  );
+  assert.deepEqual(service.calls, ["bootout"]);
+});
+
+test("Startup stop rejects manifest drift encountered while termination settles", async () => {
+  const { install, service, clock, options } =
+    await installedLaunchdStopFixture();
+  service.bootout = async () => {
+    service.calls.push("bootout");
+    service.current = {
+      loaded: true,
+      state: "SIGTERMed",
+      pid: READY_STATUS.daemon.pid,
+    };
+  };
+  service.inspect = async () => {
+    if (clock.now >= 100) {
+      await writeFile(install.manifestPath, "changed manifest", {
+        mode: 0o600,
+      });
+      return { loaded: false, state: "not_loaded" };
+    }
+    return service.current;
+  };
+  await assert.rejects(stopInstalledQueue(options), (error: unknown) => {
+    assert.ok(error instanceof QueueDiagnosticError);
+    assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+    assert.equal(
+      error.diagnostic.evidence.manifestErrorCode,
+      "STARTUP_MANIFEST_DRIFT",
+    );
+    assert.equal(
+      JSON.stringify(error.diagnostic).includes("changed manifest"),
+      false,
+    );
+    return true;
+  });
+  assert.deepEqual(service.calls, ["bootout"]);
+  assert.equal(
+    await readFile(install.manifestPath, "utf8"),
+    "changed manifest",
+  );
+});
+
 test("Startup stop reports active Attempt and Execution-hold pages without pausing or Cancelling work", async () => {
   const install = await installation();
   const service = new ControlledSystemdService();
@@ -2661,50 +2952,18 @@ test("Startup stop reports post-control verification as partial with exact retai
 });
 
 test("Startup stop rejects a launchd service that remains loaded without a PID", async () => {
-  const install = await installation();
-  const service = new ControlledLaunchdService();
-  const command = {
-    executable: "/absolute/node",
-    arguments: ["/omqueue.js", "daemon", "run", "--json"],
-  } as const;
-  const options = {
-    env: install.env,
-    platform: "darwin",
-    service,
-    command,
-    installationUser: { uid: 501, username: "operator" },
-    status: async () => READY_STATUS,
-  } as const;
-  await startInstalledQueue({
-    ...options,
-    status: sequencedStatus([unavailable(), READY_STATUS]),
-  });
+  const { service, clock, options } = await installedLaunchdStopFixture();
   service.bootout = async () => {
     service.calls.push("bootout");
     service.current = { loaded: true, state: "stopped" };
   };
-  await assert.rejects(
-    stopInstalledQueue({
-      ...options,
-      blockers: async (_env, _ownerId, _pid, limit) => ({
-        activeAttemptCount: 0,
-        executionHoldCount: 0,
-        blockerCount: 0,
-        limit,
-        activeAttempts: [],
-        executionHolds: [],
-        blockers: [],
-        admissionPaused: true,
-        hasMore: false,
-      }),
-    }),
-    (error: unknown) => {
-      assert.ok(error instanceof QueueDiagnosticError);
-      assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
-      assert.equal(error.diagnostic.evidence.serviceLoaded, true);
-      return true;
-    },
-  );
+  await assert.rejects(stopInstalledQueue(options), (error: unknown) => {
+    assert.ok(error instanceof QueueDiagnosticError);
+    assert.equal(error.diagnostic.code, "STARTUP_STOP_VERIFICATION_FAILED");
+    assert.equal(error.diagnostic.evidence.serviceLoaded, true);
+    return true;
+  });
+  assert.equal(clock.now, 5000);
 });
 
 test("Startup stop treats a missing post-control manifest as partial verification", async () => {
@@ -3241,7 +3500,7 @@ test("real CLI startup restart and remove human and JSON modes carry equivalent 
   }
 });
 
-test("safe removal and reinstall preserve real Job, Attempt, artifact, and Queue-event history through the production protocol", async (t) => {
+test("settling CLI Stop, removal and reinstall preserve real Job, Attempt, artifact, and Queue-event history", async (t) => {
   const install = await installation();
   await applyHostConfiguration(
     JSON.stringify(DEFAULT_HOST_CONFIGURATION),
@@ -3309,6 +3568,87 @@ test("safe removal and reinstall preserve real Job, Attempt, artifact, and Queue
   const eventsBeforeRemoval = await requestQueueEventCatchUp(install.env, 200);
   const configPath = join(install.root, "config", "omqueue", "config.json");
   const configBeforeRemoval = await readFile(configPath);
+  const manifestBeforeStop = await readFile(install.manifestPath);
+  const bootout = service.bootout.bind(service);
+  const inspect = service.inspect.bind(service);
+  const running = service.current;
+  let stopping = false;
+  let elapsed = 0;
+  let stopEffects = 0;
+  service.bootout = async () => {
+    stopEffects += 1;
+    await bootout();
+    stopping = true;
+  };
+  service.inspect = async () =>
+    stopping && elapsed < 200
+      ? { ...running, state: "SIGTERMed" }
+      : await inspect();
+  let stdout = "";
+  let stderr = "";
+  const code = await runCli(["startup", "stop", "--json"], {
+    env: install.env,
+    io: {
+      stdout: { write: (chunk) => (stdout += chunk.toString()) },
+      stderr: { write: (chunk) => (stderr += chunk.toString()) },
+    },
+    readDocument: readFile,
+    validate: () => {
+      throw new Error("not used");
+    },
+    apply: applyHostConfiguration,
+    startupStop: (env) =>
+      stopInstalledQueue({
+        env,
+        platform: "darwin",
+        service,
+        installationUser,
+        monotonicNow: () => elapsed,
+        sleep: async (milliseconds) => {
+          elapsed += milliseconds;
+        },
+      }),
+  });
+  assert.equal(code, 0, stderr);
+  assert.equal(stderr, "");
+  const stopped = JSON.parse(stdout) as {
+    ok: boolean;
+    result: StartupStopResult;
+  };
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.result.service.state, "stopped");
+  assert.equal(stopEffects, 1);
+  assert.ok(elapsed >= 200);
+  assert.deepEqual(await readFile(install.manifestPath), manifestBeforeStop);
+  assert.deepEqual(await readFile(configPath), configBeforeRemoval);
+  service.bootout = bootout;
+  service.inspect = inspect;
+  const stoppedStatus = await observeStartupStatus({
+    env: install.env,
+    platform: "darwin",
+    service,
+    installationUser,
+  });
+  assert.equal(stoppedStatus.platformService.state, "stopped");
+  assert.equal(stoppedStatus.queue.state, "unavailable");
+  await startInstalledQueue({
+    env: install.env,
+    platform: "darwin",
+    service,
+    installationUser,
+  });
+  assert.deepEqual(
+    await requestQueueJobInspect(install.env, job.jobId),
+    beforeRemoval,
+  );
+  assert.deepEqual(
+    await requestQueueOutputRead(install.env, stdoutArtifactId),
+    outputBeforeRemoval,
+  );
+  assert.deepEqual(
+    (await requestQueueEventCatchUp(install.env, 200)).events,
+    eventsBeforeRemoval.events,
+  );
 
   const removed = await removeInstalledQueue({
     env: install.env,

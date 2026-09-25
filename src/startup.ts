@@ -32,6 +32,8 @@ export const LAUNCHD_MANIFEST_NAME = `${LAUNCHD_LABEL}.plist`;
 export const SYSTEMD_UNIT_NAME = "omqueue.service";
 const STARTUP_READINESS_TIMEOUT_MS = 60_000;
 const STARTUP_READINESS_POLL_MS = 100;
+const STARTUP_STOP_TIMEOUT_MS = 5_000;
+const STARTUP_STOP_POLL_MS = 100;
 const PLATFORM_CONTROL_TIMEOUT_MS = 5_000;
 const PLATFORM_CONTROL_OUTPUT_BYTES = 8 * 1024;
 const DIAGNOSTIC_OUTPUT_BYTES = 2 * 1024;
@@ -1552,6 +1554,8 @@ export interface StartupStopOptions extends Omit<
   "manifestFileOperations"
 > {
   readonly command?: StartupStartOptions["command"];
+  readonly monotonicNow?: () => number;
+  readonly sleep?: (milliseconds: number) => Promise<void>;
 }
 
 interface InstalledAdapterContext {
@@ -2553,13 +2557,45 @@ export async function stopInstalledQueue(
     await failBeforePlatformControl(error, ownershipFence, true);
   }
 
-  let stopped: PlatformServiceState;
+  let stopped = ownershipFence;
+  let verifiedStopped = false;
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const sleep =
+    options.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
   try {
-    stopped = await inspectService(
-      context.service,
-      context.manifestPath,
-      "stop",
-    );
+    const deadline = monotonicNow() + STARTUP_STOP_TIMEOUT_MS;
+    while (monotonicNow() < deadline) {
+      const observation = await beforeDeadline(
+        inspectService(context.service, context.manifestPath, "stop"),
+        deadline,
+        monotonicNow,
+      );
+      if (!observation.completed) break;
+      stopped = observation.value;
+      if (
+        stopped.state !== "running" &&
+        stopped.pid === undefined &&
+        (context.service.platform === "launchd"
+          ? !stopped.loaded
+          : stopped.enabled !== true)
+      ) {
+        verifiedStopped = monotonicNow() < deadline;
+        break;
+      }
+      // A different service owner is not the old daemon still terminating.
+      if (stopped.pid !== undefined && stopped.pid !== ownershipFence.pid)
+        break;
+      const remaining = deadline - monotonicNow();
+      if (remaining <= 0) break;
+      const slept = await beforeDeadline(
+        sleep(Math.min(STARTUP_STOP_POLL_MS, remaining)),
+        deadline,
+        monotonicNow,
+      );
+      if (!slept.completed) break;
+    }
   } catch (error) {
     throw new QueueDiagnosticError(
       {
@@ -2569,7 +2605,7 @@ export async function stopInstalledQueue(
         evidence: serviceDiagnosticEvidence(
           context.service,
           context.manifestPath,
-          ownershipFence,
+          stopped,
         ),
         nextAction:
           "Inspect the identified owner-local platform service. Run 'omqueue startup start' to restore and verify the retained installation; retry 'omqueue startup stop' only after ownership matches again.",
@@ -2577,21 +2613,20 @@ export async function stopInstalledQueue(
       { cause: error },
     );
   }
-  if (
-    stopped.state === "running" ||
-    stopped.pid !== undefined ||
-    (context.service.platform === "launchd" && stopped.loaded) ||
-    (context.service.platform === "systemd" && stopped.enabled === true)
-  ) {
+  if (!verifiedStopped) {
     throw new QueueDiagnosticError({
       code: "STARTUP_STOP_VERIFICATION_FAILED",
       message:
         "Platform control did not confirm persistent stopped Startup state.",
-      evidence: serviceDiagnosticEvidence(
-        context.service,
-        context.manifestPath,
-        stopped,
-      ),
+      evidence: {
+        ...serviceDiagnosticEvidence(
+          context.service,
+          context.manifestPath,
+          stopped,
+        ),
+        timeoutMs: STARTUP_STOP_TIMEOUT_MS,
+        expectedServicePid: serviceState.pid,
+      },
       nextAction:
         "Inspect the identified owner-local platform service. Run 'omqueue startup start' to restore and verify the retained installation; retry 'omqueue startup stop' only after ownership matches again.",
     });
