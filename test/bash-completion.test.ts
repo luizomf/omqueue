@@ -263,6 +263,19 @@ test("loaded Bash completion stays static while completing grammar, values, and 
       false,
     );
 
+    assert.equal(
+      (await complete(["omqueue", "logs", "--json", "id", "--r"], 4)).includes(
+        "--raw",
+      ),
+      false,
+    );
+    assert.equal(
+      (await complete(["omqueue", "logs", "--raw", "id", "--j"], 4)).includes(
+        "--json",
+      ),
+      false,
+    );
+
     const webOptions = await complete(["omqueue", "web", "--"], 2);
     assert.ok(webOptions.includes("--json"));
     assert.ok(webOptions.includes("--help"));

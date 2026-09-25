@@ -56,10 +56,6 @@ _omqueue_everyday() {
     *) return 1 ;;
   esac
   (( index += 1 ))
-  if [[ "$native" == "logs" ]]; then
-    if (( index >= COMP_CWORD )); then return 0; fi
-    (( index += 1 ))
-  fi
   while (( index < COMP_CWORD )); do
     word="\${COMP_WORDS[index]}"
     if [[ "$native" == "run" && "$word" == "--" ]]; then return 0; fi

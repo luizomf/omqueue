@@ -43,10 +43,6 @@ _omqueue_zsh_everyday() {
     *) return 1 ;;
   esac
   (( index += 1 ))
-  if [[ "$native" == "logs" ]]; then
-    if (( index >= CURRENT )); then return 0; fi
-    (( index += 1 ))
-  fi
   while (( index < CURRENT )); do
     word="\${words[index]}"
     if [[ "$native" == "run" && "$word" == "--" ]]; then return 0; fi

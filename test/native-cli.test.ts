@@ -21,6 +21,7 @@ import {
   DEFAULT_HOST_CONFIGURATION,
 } from "../src/host-config.js";
 import {
+  PROTOCOL_FRAME_BYTES,
   requestQueueDefinitionApply,
   requestQueueDefinitionDisable,
   requestQueueDefinitionEnable,
@@ -138,6 +139,7 @@ async function proxyQueue(
   hooks: {
     before?: (request: Record<string, unknown>) => Promise<void>;
     drop?: (request: Record<string, unknown>) => boolean;
+    reply?: (request: Record<string, unknown>, response: Buffer) => Buffer;
   } = {},
 ) {
   const runtime = join(current.root, "p");
@@ -168,7 +170,7 @@ async function proxyQueue(
           upstream.once("close", () => resolve(Buffer.concat(received)));
         });
         if (hooks.drop?.(request) === true) socket.end();
-        else socket.end(response);
+        else socket.end(hooks.reply?.(request, response) ?? response);
       })().catch((error: unknown) => {
         errors.push(error);
         socket.destroy();
@@ -458,82 +460,134 @@ test("native scheduled run converts once after input preflight, reports exact ti
 });
 
 test("native run retains bounded known identities on ambiguous submission without retry or replacement", async () => {
-  for (const phase of ["trigger", "schedule apply", "schedule enable"]) {
-    const current = await installation();
-    const proxy = await proxyQueue(current, {
-      drop: (request) => request.operation === phase,
-    });
-    try {
-      const output = await command(
-        proxy.env,
-        current.root,
-        [
-          "run",
-          "--json",
-          "--stdin",
-          ...(phase === "trigger" ? [] : ["--at", "2099-01-01T00:00:00Z"]),
-          "--",
-          process.execPath,
-          "-e",
-          "process.exit(0)",
-        ],
-        Buffer.from("UNIQUE_STDIN_NOT_EVIDENCE"),
-      );
-      assert.equal(output.code, 2, output.stderr);
-      const diagnostic = (
-        JSON.parse(output.stderr) as { error: QueueDiagnostic }
-      ).error;
-      assert.equal(diagnostic.code, "PROTOCOL_RESPONSE_MALFORMED");
-      assert.equal(diagnostic.evidence.phase, phase.replace(" ", "_"));
-      assert.match(
-        String(diagnostic.evidence.interactionId),
-        /^[0-9a-f-]{36}$/u,
-      );
-      assert.equal(
-        diagnostic.evidence.definitionId,
-        (await requestQueueDefinitionList(current.env)).definitions[0]
-          ?.definitionId,
-      );
-      assert.match(diagnostic.nextAction, /Do not blindly resubmit/u);
-      assert.doesNotMatch(output.stderr, /UNIQUE_STDIN_NOT_EVIDENCE/u);
-      assert.equal(
-        proxy.operations.filter((operation) => operation === phase).length,
-        1,
-      );
-      const schedules = (await requestQueueScheduleList(current.env)).schedules;
-      const jobs = (await requestQueueJobList(current.env)).jobs;
-      if (phase === "trigger") {
-        assert.match(diagnostic.message, /acceptance is unknown/u);
-        assert.equal(jobs.length, 1);
-        assert.equal(schedules.length, 0);
-        await terminal(
-          current.env,
-          (jobs[0] ?? assert.fail("missing accepted Job")).jobId,
+  for (const replyKind of ["lost", "oversized"]) {
+    for (const phase of ["trigger", "schedule apply", "schedule enable"]) {
+      const current = await installation();
+      const proxy = await proxyQueue(current, {
+        drop: (request) => replyKind === "lost" && request.operation === phase,
+        reply: (request, response) =>
+          replyKind === "oversized" && request.operation === phase
+            ? Buffer.alloc(PROTOCOL_FRAME_BYTES + 2, 120)
+            : response,
+      });
+      try {
+        const output = await command(
+          proxy.env,
+          current.root,
+          [
+            "run",
+            "--json",
+            "--stdin",
+            ...(phase === "trigger" ? [] : ["--at", "2099-01-01T00:00:00Z"]),
+            "--",
+            process.execPath,
+            "-e",
+            "process.exit(0)",
+          ],
+          Buffer.from("UNIQUE_STDIN_NOT_EVIDENCE"),
         );
-      } else {
-        assert.equal(jobs.length, 0);
-        assert.equal(schedules.length, 1);
-        if (phase === "schedule enable") {
-          assert.equal(
-            diagnostic.evidence.scheduleId,
-            schedules[0]?.scheduleId,
-          );
-          assert.equal(diagnostic.evidence.scheduleRevision, 1);
-          assert.equal(schedules[0]?.status, "enabled");
-          assert.match(diagnostic.message, /enable outcome is unknown/u);
-          assert.doesNotMatch(diagnostic.message, /disabled/u);
-          assert.match(diagnostic.nextAction, /omqueue schedule inspect/u);
-        } else {
-          assert.equal(diagnostic.evidence.scheduleId, undefined);
-          assert.equal(schedules[0]?.status, "disabled");
+        assert.equal(output.code, 2, output.stderr);
+        const diagnostic = (
+          JSON.parse(output.stderr) as { error: QueueDiagnostic }
+        ).error;
+        assert.equal(
+          diagnostic.code,
+          replyKind === "lost"
+            ? "PROTOCOL_RESPONSE_MALFORMED"
+            : "PROTOCOL_RESPONSE_TOO_LARGE",
+        );
+        assert.equal(diagnostic.evidence.phase, phase.replace(" ", "_"));
+        assert.match(
+          String(diagnostic.evidence.interactionId),
+          /^[0-9a-f-]{36}$/u,
+        );
+        assert.equal(
+          diagnostic.evidence.definitionId,
+          (await requestQueueDefinitionList(current.env)).definitions[0]
+            ?.definitionId,
+        );
+        assert.match(diagnostic.nextAction, /Do not blindly resubmit/u);
+        assert.doesNotMatch(output.stderr, /UNIQUE_STDIN_NOT_EVIDENCE/u);
+        assert.equal(
+          proxy.operations.filter((operation) => operation === phase).length,
+          1,
+        );
+        const schedules = (await requestQueueScheduleList(current.env))
+          .schedules;
+        const jobs = (await requestQueueJobList(current.env)).jobs;
+        if (phase === "trigger") {
           assert.match(diagnostic.message, /acceptance is unknown/u);
+          assert.equal(jobs.length, 1);
+          assert.equal(schedules.length, 0);
+          await terminal(
+            current.env,
+            (jobs[0] ?? assert.fail("missing accepted Job")).jobId,
+          );
+        } else {
+          assert.equal(jobs.length, 0);
+          assert.equal(schedules.length, 1);
+          if (phase === "schedule enable") {
+            assert.equal(
+              diagnostic.evidence.scheduleId,
+              schedules[0]?.scheduleId,
+            );
+            assert.equal(diagnostic.evidence.scheduleRevision, 1);
+            assert.equal(schedules[0]?.status, "enabled");
+            assert.match(diagnostic.message, /enable outcome is unknown/u);
+            assert.doesNotMatch(diagnostic.message, /disabled/u);
+            assert.match(diagnostic.nextAction, /omqueue schedule inspect/u);
+          } else {
+            assert.equal(diagnostic.evidence.scheduleId, undefined);
+            assert.equal(schedules[0]?.status, "disabled");
+            assert.match(diagnostic.message, /acceptance is unknown/u);
+          }
         }
+      } finally {
+        await proxy.stop();
+        await current.stop();
       }
-    } finally {
-      await proxy.stop();
-      await current.stop();
     }
   }
+});
+
+test("native run preserves authoritative Queue revision evidence after concurrent Definition changes", async (t) => {
+  const current = await installation();
+  const proxy = await proxyQueue(current, {
+    before: async (request) => {
+      if (request.operation === "trigger") {
+        await requestQueueDefinitionApply(current.env, {
+          ...quickRunDefinitionDocument(),
+          definitionId: String(request.definitionId),
+          baseRevision: 1,
+          triggerInputSchema: {
+            $schema: "https://json-schema.org/draft/2020-12/schema",
+            type: "string",
+          },
+        });
+      }
+    },
+  });
+  t.after(async () => {
+    try {
+      await proxy.stop();
+    } finally {
+      await current.stop();
+    }
+  });
+  const output = await command(proxy.env, current.root, [
+    "run",
+    "--json",
+    "--",
+    process.execPath,
+  ]);
+  assert.equal(output.code, 2, output.stderr);
+  const diagnostic = (JSON.parse(output.stderr) as { error: QueueDiagnostic })
+    .error;
+  assert.equal(diagnostic.code, "TRIGGER_INPUT_INVALID", output.stderr);
+  assert.equal(diagnostic.evidence.phase, "trigger");
+  assert.equal(diagnostic.evidence.definitionRevision, 2);
+  assert.equal(diagnostic.validation?.definitionRevision, 2);
+  assert.equal((await requestQueueJobList(current.env)).jobs.length, 0);
 });
 
 test("native scheduled run reports deterministic enable rejection without replacing the saved identity", async (t) => {
@@ -593,6 +647,21 @@ test("native scheduled run reports deterministic enable rejection without replac
       .length,
     1,
   );
+  const human = await command(proxy.env, current.root, [
+    "run",
+    "--at",
+    "2099-01-01T00:00:00Z",
+    "--",
+    process.execPath,
+  ]);
+  assert.equal(human.code, 2, human.stderr);
+  const second = (await requestQueueScheduleList(current.env)).schedules.find(
+    ({ scheduleId }) => scheduleId !== saved.scheduleId,
+  );
+  assert.ok(second);
+  assert.ok(human.stdout.includes(second.scheduleId));
+  assert.match(human.stdout, /Saved revision: 1\b/u);
+  assert.match(human.stdout, /disabled \(enable rejected\)/u);
 });
 
 test("native run fails closed on existing managed ambiguity without claiming external wrapper Definitions", async (t) => {
@@ -1063,6 +1132,7 @@ test("native run rejects malformed preparation and bounded UTF-8 input before pr
       ["--in", "1.5h"],
       ["--in", "10s"],
       ["--in", "9007199254740992d"],
+      ["--in", "3000000d"],
       ["--at", "2000-01-01T00:00:00Z"],
       ["--at", "2099-01-01T00:00:01Z"],
       ["--at", "2099-01-01T00:00:00"],

@@ -317,6 +317,14 @@ exit 93
       await complete("omqueue logs id --raw --js"),
       "omqueue logs id --raw --js",
     );
+    assert.equal(
+      await complete("omqueue logs --json id --ra"),
+      "omqueue logs --json id --ra",
+    );
+    assert.equal(
+      await complete("omqueue logs --raw id --js"),
+      "omqueue logs --raw id --js",
+    );
     assert.equal(await complete("omqueue output f"), "omqueue output follow ");
     assert.equal(
       await complete("omqueue output read artifact --ra"),

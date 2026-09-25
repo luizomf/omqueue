@@ -609,11 +609,12 @@ export async function submitQuickRunSubmission(
     );
   } catch (error) {
     if (!isQueueDiagnosticError(error)) throw error;
-    // Preserve only bounded mechanical evidence, never the command input or environment.
+    // Add bounded progress without replacing authoritative Queue evidence.
+    // Never include command input or environment in this context.
     throw new QueueDiagnosticError(
       {
         ...error.diagnostic,
-        evidence: { ...error.diagnostic.evidence, ...progress },
+        evidence: { ...progress, ...error.diagnostic.evidence },
       },
       { cause: error },
     );

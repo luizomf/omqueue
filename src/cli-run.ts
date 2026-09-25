@@ -318,15 +318,17 @@ function receipt(
     kind: "submitted",
     json,
     result: { ...result, timing },
-    human: `Saved Schedule ${result.schedule.scheduleId}: ${result.enable?.status ?? "disabled (enable rejected)"}\nTiming: ${timing.at ?? JSON.stringify(timing.cron)} zone=${timing.timeZone} latePolicy=${timing.latePolicy}\n${result.relativeConversion === undefined ? "" : "Relative delay rounded upward once to the reported UTC instant.\n"}Saved scheduled work is not a completed execution.\nNext: omqueue schedule inspect ${result.schedule.scheduleId}\nEdit: omqueue schedule edit ${result.schedule.scheduleId} ${timing.cron === undefined ? "--at <ISO-minute>" : "--cron '<five-field-rule>'"}\n`,
+    human: `Saved Schedule ${result.schedule.scheduleId}: ${result.enable?.status ?? "disabled (enable rejected)"}\nSaved revision: ${result.schedule.revision}\nTiming: ${timing.at ?? JSON.stringify(timing.cron)} zone=${timing.timeZone} latePolicy=${timing.latePolicy}\n${result.relativeConversion === undefined ? "" : "Relative delay rounded upward once to the reported UTC instant.\n"}Saved scheduled work is not a completed execution.\nNext: omqueue schedule inspect ${result.schedule.scheduleId}\nEdit: omqueue schedule edit ${result.schedule.scheduleId} ${timing.cron === undefined ? "--at <ISO-minute>" : "--cron '<five-field-rule>'"}\n`,
   };
 }
 
 function runDiagnostic(diagnostic: QueueDiagnostic): QueueDiagnostic {
   if (
-    !["QUEUE_DAEMON_UNAVAILABLE", "PROTOCOL_RESPONSE_MALFORMED"].includes(
-      diagnostic.code,
-    )
+    ![
+      "QUEUE_DAEMON_UNAVAILABLE",
+      "PROTOCOL_RESPONSE_MALFORMED",
+      "PROTOCOL_RESPONSE_TOO_LARGE",
+    ].includes(diagnostic.code)
   )
     return diagnostic;
   const phase = diagnostic.evidence.phase;
@@ -372,6 +374,15 @@ export async function runNativeRun(
       );
     // Only now, after bounded input and preflight, resolve relative timing once.
     const interaction = new QuickRunInteractions(1, () => now).bind(intent);
+    if (intent.timing?.mode === "relative") {
+      parseScheduleApplyPayload({
+        definitionId: "quick-run-preflight",
+        triggerInput: quickRunInput(intent),
+        at: interaction.resolvedTiming?.at,
+        timeZone: intent.timeZone,
+        latePolicy: intent.latePolicy,
+      });
+    }
     const result = await submitQuickRunSubmission(
       env,
       intent,
