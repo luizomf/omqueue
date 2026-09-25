@@ -597,6 +597,31 @@ values remain unchanged in meaning, including opaque input from external clients
 the console rather than the operator. The editor never changes the Definition's
 command or interprets application-specific input fields.
 
+Schedules created by Web or native **Quick Run** also offer **Scheduled command**
+fields when the selected Definition marker and input shape are recognized. Change
+the executable, add/remove literal arguments, or change the absolute working
+directory and optional UTF-8 standard input, then save the same Schedule. Each
+argument field is one literal value, including empty strings and line feeds—not a
+shell command. There is no tilde/variable expansion or environment forwarding.
+The shared managed launcher Definition and other Schedules stay unchanged.
+
+Check **Supply standard input** to include a string, even when empty; uncheck it
+to omit stdin. Input becomes durable Queue data and is unsuitable for Secrets.
+Binary and interactive input are unsupported. Exact JSON in Advanced is a
+read-only view of the command draft while guided fields are active. Choose
+**Edit exact JSON** to edit that same draft directly, or **Use command fields**
+to return after strict shape validation. Changing the Definition explicitly
+switches to exact JSON and preserves your input for review; reload its selected
+evidence before expecting guided editing for a different Definition.
+
+Unrecognized versions, unknown fields, unavailable Definition evidence and
+application/bq payloads stay opaque. Values containing CR/CRLF, or line breaks in
+executable/cwd, also stay in exact JSON with an explanation: browser controls
+could otherwise normalize them. Use JSON escapes for those values. A time/name-only
+save preserves them exactly. Original Label line breaks are also retained on
+unrelated edits; the form explains when its single-line name field cannot display
+them. Editing the name explicitly replaces that Label.
+
 **Create a Schedule** remains a compact visible action. Creation opens the
 advanced execution fields and offers explicit post-apply enablement. Direct
 identity lookup, including archived Schedules, is under **Advanced: find by

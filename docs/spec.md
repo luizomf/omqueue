@@ -660,6 +660,49 @@ history, identities, revisions, diagnostics and refreshed evidence remain
 inspectable. Edits affect future scheduled work; already accepted Jobs and past
 executions retain what actually ran. Pausing a Schedule is not Job Cancellation.
 
+### Structured scheduled Quick Run command input (#179)
+
+For one selected Schedule, the ordinary editor offers command fields only when
+its related observed Definition has the supported `omqueue:managed-quick-run:v1`
+marker in its two-element launcher argument vector and the input strictly matches
+that version's closed shape: nonempty executable, literal string argv, absolute
+cwd, and optional string stdin. Null bytes are disallowed in executable, argv and
+cwd. Recognition is contextual presentation, not authorization or a claim about
+arbitrary wrapper meaning. The shared launcher remains exact technical evidence,
+explicitly distinguished from the scheduled target command.
+
+Name and timing remain first. Executable, repeatable literal arguments (including
+empty strings and line feeds), cwd and optional durable UTF-8 stdin edit only this
+Schedule's Trigger input. A separate stdin presence choice preserves absent versus
+explicit empty input. No shell interpretation, environment forwarding, expansion,
+binary or interactive input, executable denylist, provisioning, reconciliation,
+Definition mutation, implicit enablement, replacement Schedule or Job rerun is
+added. The same ordinary Schedule apply preserves identity, current status,
+reference, unedited metadata, history, convergence, base-revision checks and frozen
+interaction replay. Already accepted Job snapshots remain unchanged.
+
+One exact JSON document is authoritative. In command mode it is a read-only
+progressive view synchronized by guided edits. **Edit exact JSON** explicitly
+leaves command mode without dropping the draft; **Use command fields** validates
+and projects that same document without rewriting it. Changing the Definition
+explicitly leaves command mode and retains the JSON for review. A different
+Definition requires fresh selected evidence before guided recognition; discovery
+rows never trigger per-row inspection. Invalid guided command values preserve the
+draft and are rejected before a new save; an ambiguous pending save still replays
+its original request, not the changed draft. A background post-save inspection
+refreshes selected evidence without moving keyboard focus away from the receipt or
+next edit; deliberate selected inspection still receives focus.
+
+Unsupported markers, versions, shapes or unknown fields, mismatched or missing
+Definition evidence, and arbitrary application/bq input remain opaque JSON. A
+successful selected Schedule read can retain its evidence when the related
+Definition read fails, with a null Definition and exact diagnostic, never guessed
+command content. Browser-normalized values also remain explicitly in JSON mode:
+CR anywhere in command strings, or LF in executable/cwd, cannot silently pass
+through text controls. Timing/name-only saves preserve those originals. An
+untouched Label similarly retains its original line breaks even if its single-line
+control cannot display them; editing the name deliberately replaces that value.
+
 ## Implementation Decisions
 
 - Target one TypeScript package on Node.js 24, with modules separated by Queue responsibility rather than speculative backend abstractions.
