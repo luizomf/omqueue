@@ -162,6 +162,107 @@ class BrowserTestElement {
   }
 }
 
+function jobBrowserFixture(scriptBody: string) {
+  const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
+  assert.ok(scriptBody.includes(marker));
+  const elements = new Map<string, BrowserTestElement>();
+  const element = (id: string): BrowserTestElement => {
+    let current = elements.get(id);
+    if (!current) elements.set(id, (current = new BrowserTestElement()));
+    return current;
+  };
+  const selectors = new Map<string, BrowserTestElement[]>();
+  class OutputSource {
+    static instances: OutputSource[] = [];
+    readonly listeners = new Map<string, (event: { data: string }) => void>();
+    closed = false;
+    constructor(readonly path: string) {
+      OutputSource.instances.push(this);
+    }
+    addEventListener(
+      name: string,
+      listener: (event: { data: string }) => void,
+    ) {
+      this.listeners.set(name, listener);
+    }
+    close() {
+      this.closed = true;
+    }
+    emit(name: string, data: unknown) {
+      this.listeners.get(name)?.({ data: JSON.stringify(data) });
+    }
+  }
+  let fetchHandler = async (
+    _path: string,
+    _body?: string,
+  ): Promise<unknown> => {
+    throw new Error("Unexpected browser fetch");
+  };
+  let identity = 0;
+  const timers: Array<() => void> = [];
+  const context: Record<string, unknown> = {
+    document: {
+      getElementById: element,
+      createElement: () => new BrowserTestElement(),
+      querySelectorAll: (selector: string) => selectors.get(selector) ?? [],
+    },
+    location: { pathname: "/console/jobs" },
+    crypto: {
+      randomUUID: () =>
+        `a0000000-0000-4000-8000-${String(++identity).padStart(12, "0")}`,
+    },
+    URLSearchParams,
+    EventSource: OutputSource,
+    setTimeout: (callback: () => void) => timers.push(callback),
+    fetch: async (path: string, options?: { body?: string }) => {
+      const body = await fetchHandler(path, options?.body);
+      return { ok: true, json: async () => body };
+    },
+  };
+  new Script(
+    scriptBody.replace(
+      marker,
+      `  globalThis.jobBrowserTest = { loadJob, loadJobs, loadSchedules, openCancellation, submitCancellation, openRecovery, submitRecovery, startOutput };\n  return;\n${marker}`,
+    ),
+  ).runInNewContext(context);
+  return {
+    api: context.jobBrowserTest as {
+      loadJob(jobId: string, button?: BrowserTestElement): Promise<void>;
+      loadJobs(cursor?: string): Promise<void>;
+      loadSchedules(cursor?: string): Promise<void>;
+      openCancellation(): void;
+      submitCancellation(): Promise<void>;
+      openRecovery(action: string): void;
+      submitRecovery(): Promise<void>;
+      startOutput(): void;
+    },
+    element,
+    selectors,
+    sources: OutputSource.instances,
+    timers,
+    setFetch(handler: typeof fetchHandler) {
+      fetchHandler = handler;
+    },
+  };
+}
+
+function browserJob(jobId: string, state = "queued") {
+  return {
+    ok: true,
+    observedAt: "2030-01-01T00:00:00.000Z",
+    inspection: {
+      job: {
+        jobId,
+        state,
+        label: jobId,
+        createdAt: "2030-01-01T00:00:00.000Z",
+      },
+      snapshot: { definition: {}, triggerInput: {} },
+      attempts: [],
+    },
+  };
+}
+
 interface RecoveryBrowserTestApi {
   setInspection(inspection: unknown): void;
   openRecovery(action: "retry" | "release_hold"): void;
@@ -388,7 +489,14 @@ function triggerBrowserFixture(scriptBody: string): {
   readonly elements: Map<string, BrowserTestElement>;
   readonly requests: Array<{ readonly path: string; readonly body: string }>;
   readonly quickRunArguments: BrowserTestElement[];
-  setFetch(handler: () => Promise<Readonly<Record<string, unknown>>>): void;
+  setFetch(
+    handler: (
+      path: string,
+      body?: string,
+    ) => Promise<Readonly<Record<string, unknown>>>,
+  ): void;
+  readonly confirmations: string[];
+  confirmNewRequest(allow: boolean): void;
 } {
   const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
   assert.equal(scriptBody.includes(marker), true);
@@ -416,10 +524,19 @@ ${marker}`,
   };
   const requests: Array<{ readonly path: string; readonly body: string }> = [];
   const quickRunArguments: BrowserTestElement[] = [];
-  let fetchHandler = async (): Promise<Readonly<Record<string, unknown>>> => {
+  let fetchHandler = async (
+    _path: string,
+    _body?: string,
+  ): Promise<Readonly<Record<string, unknown>>> => {
     throw new Error("Unexpected Trigger browser fetch.");
   };
+  const confirmations: string[] = [];
+  let allowNew = false;
   const context: Record<string, unknown> = {
+    confirm: (message: string) => {
+      confirmations.push(message);
+      return allowNew;
+    },
     document: {
       getElementById: (id: string) => element(id),
       createElement: () => new BrowserTestElement(),
@@ -444,7 +561,7 @@ ${marker}`,
     },
     fetch: async (path: string, options?: { readonly body?: string }) => {
       requests.push({ path, body: options?.body ?? "" });
-      const body = await fetchHandler();
+      const body = await fetchHandler(path, options?.body);
       return {
         ok: body.ok === true,
         json: async () => body,
@@ -474,6 +591,9 @@ ${marker}`,
     "quick-run-preview",
     "quick-run-preview-time",
     "quick-run-form",
+    "quick-run-fields",
+    "quick-run-bound",
+    "quick-run-destination",
     "quick-run-submit",
     "quick-run-new",
     "quick-run-error",
@@ -505,6 +625,10 @@ ${marker}`,
     elements,
     requests,
     quickRunArguments,
+    confirmations,
+    confirmNewRequest(allow) {
+      allowNew = allow;
+    },
     setFetch(handler): void {
       fetchHandler = handler;
     },
@@ -2460,6 +2584,506 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
   );
   assert.equal(unavailable.statusCode, 503);
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
+});
+
+test("Job direct links inspect without a source row and fence unavailable and late selections", async (t) => {
+  const installation = await createInstallation();
+  const authorized = await startAuthorizedWeb(installation.env);
+  t.after(async () => {
+    await stopCommand(authorized.web);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const browser = jobBrowserFixture(script.body);
+  const jobA = "a1000000-0000-4000-8000-000000000001";
+  const paths: string[] = [];
+  browser.setFetch(async (path) => {
+    paths.push(path);
+    return browserJob(jobA);
+  });
+  await browser.api.loadJob(jobA);
+  assert.deepEqual(paths, [`job-data?jobId=${jobA}`]);
+  assert.equal(browser.element("job-detail-title").textContent, jobA);
+  assert.equal(browser.element("cancel-action").hidden, false);
+  browser.api.openCancellation();
+  assert.equal(browser.element("cancel-dialog").modalOpen, true);
+  browser.api.startOutput();
+  const source = browser.sources[0]!;
+  const lateA = deferred<unknown>();
+  browser.setFetch(async () => lateA.promise);
+  const loadingA = browser.api.loadJob(jobA);
+  assert.equal(browser.element("cancel-action").hidden, true);
+  assert.equal(browser.element("cancel-dialog").modalOpen, false);
+  assert.equal(browser.element("output-start").disabled, true);
+  const jobB = "b1000000-0000-4000-8000-000000000002";
+  browser.setFetch(async () => {
+    throw new Error("Missing Job");
+  });
+  await browser.api.loadJob(jobB);
+  browser.api.openCancellation();
+  await browser.api.submitCancellation();
+  browser.api.openRecovery("retry");
+  browser.api.startOutput();
+  assert.equal(browser.element("cancel-dialog").modalOpen, false);
+  assert.equal(browser.element("recovery-dialog").modalOpen, false);
+  assert.equal(browser.element("cancel-action").hidden, true);
+  assert.equal(browser.element("recovery-action").hidden, true);
+  assert.equal(browser.sources.length, 1);
+  lateA.resolve(browserJob(jobA));
+  await loadingA;
+  source.emit("output-end", {
+    state: "complete",
+    jobId: jobA,
+    completion: {
+      inspection: browserJob(jobA, "failed").inspection,
+      attempts: [],
+    },
+  });
+  assert.equal(
+    browser.element("job-detail-title").textContent,
+    "Selected Job is unavailable",
+  );
+  assert.equal(browser.element("cancel-action").hidden, true);
+  assert.equal(browser.element("recovery-action").hidden, true);
+  const row = new BrowserTestElement();
+  browser.setFetch(async () => browserJob(jobB));
+  await browser.api.loadJob(jobB, row);
+  assert.equal(row.attributes.get("aria-current"), "true");
+  assert.equal(browser.element("job-detail-title").textContent, jobB);
+  browser.api.startOutput();
+  const currentSource = browser.sources[1]!;
+  currentSource.emit("output-end", {
+    state: "complete",
+    jobId: jobB,
+    observedAt: "2030-01-01T00:01:00.000Z",
+    completion: {
+      inspection: browserJob(jobB, "failed").inspection,
+      attempts: [],
+    },
+  });
+  assert.match(browser.element("job-detail-summary").textContent, /^failed/u);
+  assert.equal(browser.element("cancel-action").hidden, true);
+  assert.equal(browser.element("recovery-action").hidden, false);
+  browser.api.openCancellation();
+  assert.equal(browser.element("cancel-dialog").modalOpen, false);
+  browser.api.openRecovery("retry");
+  assert.equal(browser.element("recovery-dialog").modalOpen, true);
+  assert.equal(browser.element("recovery-job-identity").textContent, jobB);
+});
+
+test("Job mutation responses cannot restore a previous selection or superseded Output lifecycle", async (t) => {
+  const installation = await createInstallation();
+  const authorized = await startAuthorizedWeb(installation.env);
+  t.after(async () => {
+    await stopCommand(authorized.web);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  for (const action of ["cancel", "retry"] as const) {
+    for (const lost of [false, true]) {
+      const browser = jobBrowserFixture(script.body);
+      browser.setFetch(async () =>
+        browserJob("job-a", action === "cancel" ? "running" : "failed"),
+      );
+      await browser.api.loadJob("job-a");
+      if (action === "cancel") browser.api.openCancellation();
+      else browser.api.openRecovery("retry");
+      const delayed = deferred<unknown>();
+      const intents: string[] = [];
+      browser.setFetch(async (_path, body) => {
+        intents.push(body!);
+        const value = await delayed.promise;
+        if (lost) throw new Error("lost");
+        return value;
+      });
+      const submission =
+        action === "cancel"
+          ? browser.api.submitCancellation()
+          : browser.api.submitRecovery();
+      browser.setFetch(async () => browserJob("job-b", "succeeded"));
+      await browser.api.loadJob("job-b");
+      delayed.resolve({
+        ...browserJob("job-a", "queued"),
+        cancellation: { changed: true },
+        recovery: { changed: true },
+      });
+      await submission;
+      assert.equal(
+        browser.element("job-detail-title").textContent,
+        "job-b",
+        `${action}, lost=${lost}`,
+      );
+      assert.equal(browser.element("cancel-action").hidden, true);
+      assert.equal(browser.element("recovery-action").hidden, true);
+      assert.equal(browser.element("cancel-result").hidden, true);
+      assert.equal(browser.element("recovery-result").hidden, true);
+      browser.setFetch(async () =>
+        browserJob("job-a", action === "cancel" ? "running" : "failed"),
+      );
+      await browser.api.loadJob("job-a");
+      if (action === "cancel") browser.api.openCancellation();
+      else browser.api.openRecovery("retry");
+      browser.setFetch(async (_path, body) => {
+        intents.push(body!);
+        return {
+          ...browserJob("job-a", "queued"),
+          cancellation: { changed: true },
+          recovery: { changed: true },
+        };
+      });
+      if (action === "cancel") await browser.api.submitCancellation();
+      else await browser.api.submitRecovery();
+      assert.equal(
+        intents[0],
+        intents[1],
+        "returning to a Job retains its unchanged pending interaction",
+      );
+    }
+  }
+  const browser = jobBrowserFixture(script.body);
+  browser.setFetch(async () => browserJob("job-a", "running"));
+  await browser.api.loadJob("job-a");
+  browser.api.openCancellation();
+  browser.setFetch(async () => ({
+    ...browserJob("job-a", "cancel_requested"),
+    cancellation: { changed: true },
+  }));
+  await browser.api.submitCancellation();
+  const refreshing = deferred<unknown>();
+  browser.setFetch(async () => {
+    await refreshing.promise;
+    throw new Error("old refresh failed");
+  });
+  browser.timers.shift()!();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  browser.setFetch(async () => browserJob("job-b", "failed"));
+  await browser.api.loadJob("job-b");
+  refreshing.resolve(undefined);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(
+    browser.element("cancel-evidence").textContent,
+    "No Cancellation requested from this selected Job view.",
+  );
+  browser.api.startOutput();
+  const oldOutput = browser.sources[0]!;
+  browser.api.openRecovery("retry");
+  browser.setFetch(async () => ({
+    ...browserJob("job-b", "queued"),
+    recovery: { changed: true },
+  }));
+  await browser.api.submitRecovery();
+  oldOutput.emit("output-end", {
+    state: "complete",
+    jobId: "job-b",
+    completion: {
+      inspection: browserJob("job-b", "failed").inspection,
+      attempts: [],
+    },
+  });
+  assert.match(browser.element("job-detail-summary").textContent, /^queued/u);
+  assert.equal(browser.element("recovery-action").hidden, true);
+
+  browser.setFetch(async () => browserJob("job-c", "running"));
+  await browser.api.loadJob("job-c");
+  browser.api.startOutput();
+  browser.api.openCancellation();
+  const cancelling = deferred<unknown>();
+  browser.setFetch(async () => cancelling.promise);
+  const cancellation = browser.api.submitCancellation();
+  browser.sources[1]!.emit("output-end", {
+    state: "complete",
+    jobId: "job-c",
+    completion: {
+      inspection: browserJob("job-c", "succeeded").inspection,
+      attempts: [],
+    },
+  });
+  cancelling.resolve({
+    ...browserJob("job-c", "running"),
+    cancellation: { changed: true },
+  });
+  await cancellation;
+  assert.match(
+    browser.element("job-detail-summary").textContent,
+    /^succeeded/u,
+  );
+  assert.equal(browser.element("cancel-action").hidden, true);
+});
+
+test("Quick Run freezes the previewed form and explicitly edits a new request", async (t) => {
+  const installation = await createInstallation();
+  const authorized = await startAuthorizedWeb(installation.env);
+  t.after(async () => {
+    await stopCommand(authorized.web);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const browser = triggerBrowserFixture(script.body);
+  const element = (id: string) => browser.elements.get("quick-run-" + id)!;
+  element("executable").value = "/usr/bin/printf";
+  element("cwd").value = installation.root;
+  element("stdin").value = "opaque <input>";
+  element("label").value = "exact Label";
+  element("concurrency").value = "key";
+  element("timing").value = "relative";
+  element("delay").value = "15";
+  element("delay-unit").value = "minutes";
+  element("zone").value = "UTC";
+  element("late-policy").value = "skip";
+  element("enable").checked = true;
+  const arg = new BrowserTestElement();
+  arg.value = "literal * ;";
+  browser.quickRunArguments.push(arg);
+  const pending = deferred<Readonly<Record<string, unknown>>>();
+  browser.setFetch(async () => pending.promise);
+  const preview = browser.api.submitQuickRun();
+  assert.equal(element("fields").disabled, true);
+  browser.api.startNewQuickRun();
+  await browser.api.submitQuickRun();
+  assert.equal(browser.requests.length, 1);
+  pending.resolve({
+    ok: true,
+    relativeConversion: { convertedAt: "2030-01-01T00:15:00.000Z" },
+  });
+  await preview;
+  assert.equal(element("fields").disabled, true);
+  assert.equal(element("new").hidden, false);
+  assert.equal(element("new").disabled, false);
+  assert.equal(element("new").textContent, "Edit as new request");
+  assert.equal(element("submit").textContent, "Confirm Schedule");
+  assert.equal(element("preview-time").textContent, "2030-01-01T00:15:00.000Z");
+  const previewBody = JSON.parse(browser.requests[0]!.body) as Record<
+    string,
+    unknown
+  >;
+  browser.api.startNewQuickRun();
+  assert.equal(element("fields").disabled, false);
+  assert.equal(element("preview").hidden, true);
+  element("timing").value = "now";
+  element("executable").value = "/usr/bin/true";
+  browser.setFetch(async () => {
+    throw new Error("lost response");
+  });
+  await browser.api.submitQuickRun();
+  const submitted = JSON.parse(browser.requests[1]!.body) as Record<
+    string,
+    unknown
+  >;
+  assert.notEqual(submitted.interactionId, previewBody.interactionId);
+  assert.equal(submitted.timing, undefined);
+  assert.equal(submitted.executable, "/usr/bin/true");
+  assert.equal(submitted.stdin, "opaque <input>");
+  assert.deepEqual(submitted.argv, ["literal * ;"]);
+  assert.equal(element("fields").disabled, true);
+  browser.api.startNewQuickRun();
+  assert.match(browser.confirmations[0]!, /duplicate/u);
+  browser.setFetch(async () => ({
+    ok: true,
+    result: {
+      outcome: "job_accepted",
+      job: { jobId: "created-job", state: "queued" },
+    },
+  }));
+  await browser.api.submitQuickRun();
+  assert.equal(browser.requests[1]!.body, browser.requests[2]!.body);
+  browser.api.startNewQuickRun();
+  browser.setFetch(async () => {
+    throw new Error("unconfirmed request");
+  });
+  await browser.api.submitQuickRun();
+  browser.confirmNewRequest(true);
+  browser.api.startNewQuickRun();
+  assert.equal(element("fields").disabled, false);
+  assert.equal(browser.api.pendingQuickRunIntent(), undefined);
+  assert.equal(browser.requests.length, 4, "editing never submits new work");
+});
+
+test("Quick Run links known acceptance to real Job and Schedule evidence without promoting resubmission", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const browser = triggerBrowserFixture(script.body);
+  const element = (id: string) => browser.elements.get("quick-run-" + id)!;
+  element("executable").value = process.execPath;
+  element("cwd").value = installation.root;
+  element("label").value = "linked Quick Run";
+  element("timing").value = "now";
+  for (const value of ["-e", "process.stdout.write('literal <output>')"]) {
+    const arg = new BrowserTestElement();
+    arg.value = value;
+    browser.quickRunArguments.push(arg);
+  }
+  let loseResponse = true;
+  browser.setFetch(async (path, body) => {
+    const result = await httpRequest(new URL(path, authorized.pageUrl), {
+      method: "POST",
+      headers: authorized.headers,
+      body: body!,
+    });
+    assert.equal(result.statusCode, 200, result.body);
+    if (loseResponse) {
+      loseResponse = false;
+      throw new Error("accepted response lost");
+    }
+    return JSON.parse(result.body) as Record<string, unknown>;
+  });
+  await browser.api.submitQuickRun();
+  assert.equal(element("submit").hidden, false);
+  await browser.api.submitQuickRun();
+  assert.equal(browser.requests[0]!.body, browser.requests[1]!.body);
+  assert.equal(element("destination").hidden, false);
+  assert.equal(element("destination").textContent, "Open Job and logs");
+  const jobId = new URL(
+    element("destination").href,
+    authorized.pageUrl,
+  ).searchParams.get("jobId")!;
+  assert.equal(
+    (await requestQueueJobInspect(installation.env, jobId)).job.label,
+    "linked Quick Run",
+  );
+  assert.equal(element("submit").hidden, true);
+  await browser.api.submitQuickRun();
+  assert.equal(browser.requests.length, 2);
+  const jobs = await requestQueueJobList(
+    installation.env,
+    25,
+    undefined,
+    undefined,
+    undefined,
+    "linked Quick Run",
+  );
+  assert.equal(jobs.jobs.length, 1);
+  const jobBrowser = jobBrowserFixture(script.body);
+  jobBrowser.setFetch(
+    async (path) =>
+      JSON.parse(
+        (
+          await httpRequest(new URL(path, authorized.pageUrl), {
+            headers: authorized.headers,
+          })
+        ).body,
+      ) as unknown,
+  );
+  await jobBrowser.api.loadJob(jobId);
+  assert.equal(
+    jobBrowser.element("job-detail-title").textContent,
+    "linked Quick Run",
+  );
+  assert.equal(jobBrowser.element("output-start").disabled, false);
+
+  browser.api.startNewQuickRun();
+  assert.equal(element("submit").hidden, false);
+  assert.equal(element("destination").hidden, true);
+  element("timing").value = "relative";
+  element("delay").value = "60";
+  element("delay-unit").value = "minutes";
+  element("zone").value = "UTC";
+  element("late-policy").value = "skip";
+  element("enable").checked = true;
+  await browser.api.submitQuickRun();
+  const converted = element("preview-time").textContent;
+  await browser.api.submitQuickRun();
+  assert.equal(browser.requests[2]!.body, browser.requests[3]!.body);
+  assert.equal(element("destination").textContent, "Open Schedule");
+  const scheduleId = new URL(
+    element("destination").href,
+    authorized.pageUrl,
+  ).searchParams.get("scheduleId")!;
+  const schedule = await requestQueueScheduleInspect(
+    installation.env,
+    scheduleId,
+  );
+  assert.equal(schedule.at, converted);
+  assert.equal(schedule.status, "enabled");
+  assert.equal(element("submit").hidden, true);
+  await browser.api.submitQuickRun();
+  assert.equal(browser.requests.length, 4);
+});
+
+test("Job and Schedule Next keep applied filters while draft changes wait for Apply", async (t) => {
+  const installation = await createInstallation();
+  const authorized = await startAuthorizedWeb(installation.env);
+  t.after(async () => {
+    await stopCommand(authorized.web);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  for (const kind of ["jobs", "schedules"] as const) {
+    const browser = jobBrowserFixture(script.body);
+    const state = new BrowserTestElement();
+    state.value = kind === "jobs" ? "running" : "enabled";
+    browser.selectors.set(
+      kind === "jobs"
+        ? 'input[name="state"]:checked'
+        : 'input[name="schedule-status"]:checked',
+      [state],
+    );
+    const label = browser.element(
+      kind === "jobs" ? "label-filter" : "schedule-label-filter",
+    );
+    label.value = " applied <Label> ";
+    browser.element("concurrency-filter").value = " exact Key ";
+    const paths: string[] = [];
+    browser.setFetch(async (path) => {
+      paths.push(path);
+      return {
+        ok: true,
+        page: { [kind]: [], hasMore: true, nextCursor: "opaque+cursor/=" },
+      };
+    });
+    const load =
+      kind === "jobs" ? browser.api.loadJobs : browser.api.loadSchedules;
+    await load();
+    label.value = "draft Label";
+    state.value = kind === "jobs" ? "failed" : "disabled";
+    browser.element("concurrency-filter").value = "draft Key";
+    await load("opaque+cursor/=");
+    const next = new URL(paths[1]!, "http://fixture.invalid").searchParams;
+    assert.equal(next.get("label"), " applied <Label> ", kind);
+    assert.equal(
+      next.get(kind === "jobs" ? "state" : "status"),
+      kind === "jobs" ? "running" : "enabled",
+    );
+    assert.equal(next.get("cursor"), "opaque+cursor/=");
+    assert.equal(next.get("limit"), "25");
+    if (kind === "jobs")
+      assert.equal(next.get("concurrencyKey"), " exact Key ");
+    await load();
+    const applied = new URL(paths[2]!, "http://fixture.invalid").searchParams;
+    assert.equal(applied.get("label"), "draft Label");
+    assert.equal(applied.get("cursor"), null);
+    assert.equal(
+      applied.get(kind === "jobs" ? "state" : "status"),
+      kind === "jobs" ? "failed" : "disabled",
+    );
+    label.value = "";
+    browser.selectors.clear();
+    browser.element("concurrency-filter").value = "";
+    await load();
+    assert.equal(
+      new URL(paths[3]!, "http://fixture.invalid").search,
+      "?limit=25",
+    );
+  }
 });
 
 test("Schedule editor creates then saves consecutive edits on the same identity through real Web and Queue boundaries", async (t) => {
@@ -6874,7 +7498,7 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   assert.equal(scheduleElement("quick-run-new").hidden, false);
   assert.match(
     scheduleElement("quick-run-error").textContent,
-    /Start another Quick Run before previewing corrected timing/u,
+    /Edit as new request before previewing corrected timing/u,
   );
   scheduleElement("quick-run-delay").value = "15";
   await scheduleBrowser.api.submitQuickRun();

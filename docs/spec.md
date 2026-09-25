@@ -211,7 +211,11 @@ status refresh to stay live. Disconnect, expired cursor, and changed daemon
 source evidence remains explicit until a complete supported-state
 resynchronization finishes. Recent Dashboard Jobs and one Jobs destination use
 bounded canonical Job summaries, exact existing filters, opaque continuation,
-and on-demand inspection of one stable Job identity. A selected Job can start
+and on-demand inspection of one stable Job identity, including direct links without
+a source row. Loading or unavailable selection clears actionable Job state;
+late inspection, Cancellation, recovery, and Output responses cannot restore a
+previous selection or superseded lifecycle controls. Terminal Output evidence
+updates the selected inspection and its valid actions together. A selected Job can start
 one browser Output observation at the latest Attempt then visible, follow later
 eligible Attempts through independent stdout and stderr byte cursors, and stop
 only after proven terminal totals drain or explicit incomplete or daemon-loss
@@ -256,7 +260,14 @@ with an explicit IANA zone and Late policy. Apply precedes optional explicit
 enablement; failed enablement reports the durable disabled Schedule identity and
 revision with the exact Queue repair action. Exact replay creates no additional
 Schedule identity or revision, and finite repeated one-time batches remain
-unavailable. Run also retains one explicit Advanced Trigger Definition lane
+unavailable. Quick Run locks all command and timing fields to the first preview
+or submission. **Edit as new request** explicitly unlocks the preserved values
+and discards the prior preview; it is unavailable during an in-flight request.
+After an unconfirmed submission, unchanged retry retains the complete request
+and interaction; abandoning it for new work requires duplicate-effect confirmation.
+Known success instead links to the Job and logs or saved Schedule, including
+partial enablement success, and offers deliberate **Start another Quick Run**,
+not promoted replay. Run also retains one explicit Advanced Trigger Definition lane
 over the production manual Trigger operation. It discovers enabled Definitions
 through bounded canonical pages,
 preserves exact JSON editor and optional Job Label input, binds one browser
@@ -267,6 +278,9 @@ waiting for execution. Bounded Dashboard Schedule evidence and a Schedules
 journey preserve canonical status and exact Label filtering, opaque
 continuation, archived exclusion, exact timing, time zone, Late policy,
 Definition identity, and one-time completion links without per-row inspection.
+Jobs and Schedules continuation uses the filters applied to that page, never
+unsubmitted draft filter changes. Applying filters or restarting discovery starts
+a new bounded query without the prior cursor.
 Only one selected stable Schedule identity loads its immutable revision, Trigger
 input, available completion Occurrence evidence, and current fixed Definition
 command through supported Queue reads. A guided editor creates or revises

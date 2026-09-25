@@ -930,15 +930,9 @@ const BROWSER_SCRIPT = `(() => {
     byId("output-follow-evidence").textContent = JSON.stringify(outputEvidence, null, 2);
   }
   function refreshObservedLifecycle(completion, observedAt) {
-    if (!completion || completion.inspection.job.jobId !== selectedOutputJobId) return;
-    const inspection = completion.inspection;
-    const job = inspection.job;
-    byId("job-detail-summary").textContent = job.state.replace("_", " ") + " · " + relativeAge(job.createdAt);
-    byId("job-detail-action").textContent = jobAction(job, inspection);
-    byId("attempt-history").replaceChildren(...inspection.attempts.map(attemptCard));
-    byId("no-attempts").hidden = inspection.attempts.length !== 0;
-    byId("job-detail-evidence").textContent = JSON.stringify({ observedAt, inspection }, null, 2);
-    setTime("job-detail-observed-at", observedAt);
+    if (!completion || completion.inspection.job.jobId !== selectedOutputJobId ||
+      completion.inspection.job.jobId !== selectedInspection?.job.jobId) return;
+    renderInspection({ observedAt, inspection: completion.inspection });
     outputEvidence.completion = completion.attempts;
   }
   function finishOutput(source, event) {
@@ -1106,10 +1100,25 @@ const BROWSER_SCRIPT = `(() => {
     const eligible = cancellationEligible(job.state);
     byId("cancel-action").hidden = !eligible;
     byId("cancel-open").hidden = !eligible;
+    if (!eligible) byId("cancel-dialog").close();
+    if (!manualRetryEligible(job.state)) byId("recovery-dialog").close();
     byId("cancel-open").textContent = pendingCancellationIntent && pendingCancellationIntent.jobId === job.jobId
       ? "Retry Cancellation"
       : "Cancel Job";
     renderRecoveryChoices(inspection);
+  }
+  function clearJobSelection() {
+    selectedInspection = undefined;
+    outputSource?.close();
+    outputSource = undefined;
+    selectedOutputJobId = undefined;
+    byId("output-start").disabled = true;
+    byId("output-stop").disabled = true;
+    byId("cancel-action").hidden = true;
+    byId("cancel-open").hidden = true;
+    byId("recovery-action").hidden = true;
+    byId("cancel-dialog").close();
+    byId("recovery-dialog").close();
   }
   async function loadJob(jobId, button) {
     const preserveCancellationEvidence = selectedInspection?.job.jobId === jobId &&
@@ -1117,9 +1126,9 @@ const BROWSER_SCRIPT = `(() => {
     const preserveRecoveryEvidence = selectedInspection?.job.jobId === jobId &&
       (recoveryEvidence !== undefined || pendingRecoveryIntent?.jobId === jobId);
     const requestSequence = ++inspectionRequestSequence;
-    outputSource?.close();
-    outputSource = undefined;
-    selectedOutputJobId = undefined;
+    clearJobSelection();
+    byId("cancel-result").hidden = true;
+    byId("recovery-result").hidden = true;
     const detail = byId("job-detail");
     detail.hidden = false;
     detail.setAttribute("aria-busy", "true");
@@ -1132,12 +1141,14 @@ const BROWSER_SCRIPT = `(() => {
     byId("job-detail-evidence").textContent = "Loading selected Job evidence.";
     setTime("job-detail-observed-at", "");
     document.querySelectorAll(".job-row[aria-current]").forEach((row) => row.removeAttribute("aria-current"));
-    button.setAttribute("aria-current", "true");
+    if (button) button.setAttribute("aria-current", "true");
     try {
       const body = await fetchJson("job-data?jobId=" + encodeURIComponent(jobId));
       if (requestSequence !== inspectionRequestSequence) return;
       renderInspection(body);
       resetOutput(body.inspection.job.jobId);
+      byId("cancel-result").hidden = !preserveCancellationEvidence;
+      byId("recovery-result").hidden = !preserveRecoveryEvidence;
       if (!preserveCancellationEvidence) {
         cancellationEvidence = undefined;
         byId("cancel-result").hidden = true;
@@ -1165,6 +1176,8 @@ const BROWSER_SCRIPT = `(() => {
     if (!pendingCancellationIntent || pendingCancellationIntent.jobId !== job.jobId) {
       pendingCancellationIntent = { interactionId: crypto.randomUUID(), jobId: job.jobId };
     }
+    byId("cancel-confirm").disabled = false;
+    byId("cancel-confirm").textContent = "Request Cancellation";
     byId("cancel-job-identity").textContent = job.jobId;
     byId("cancel-behavior").textContent = job.state === "running"
       ? "This Job is active. OMQueue records the request, asks the Attempt supervisor to terminate its controlled process tree gracefully, forces termination after the configured grace period when needed, and reports Cancellation only after termination is confirmed."
@@ -1172,11 +1185,14 @@ const BROWSER_SCRIPT = `(() => {
     byId("cancel-dialog").showModal();
   }
   async function refreshCancellation(jobId) {
-    while (selectedInspection && selectedInspection.job.jobId === jobId && selectedInspection.job.state === "cancel_requested") {
+    const requestSequence = inspectionRequestSequence;
+    const current = () => requestSequence === inspectionRequestSequence && selectedInspection?.job.jobId === jobId && selectedInspection.job.state === "cancel_requested";
+    while (current()) {
       await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!current()) return;
       try {
         const body = await fetchJson("job-data?jobId=" + encodeURIComponent(jobId));
-        if (!selectedInspection || selectedInspection.job.jobId !== jobId) return;
+        if (!current()) return;
         renderInspection(body);
         if (body.inspection.job.state !== "cancel_requested") {
           byId("cancel-result").dataset.tone = body.inspection.job.state === "cancelled" ? "success" : "warning";
@@ -1192,6 +1208,7 @@ const BROWSER_SCRIPT = `(() => {
           return;
         }
       } catch (error) {
+        if (!current()) return;
         byId("cancel-result").dataset.tone = "danger";
         byId("cancel-result").textContent = "Cancellation was accepted, but terminal evidence could not be refreshed. " + (error.diagnostic ? error.diagnostic.nextAction : "Inspect the selected Job again.");
         cancellationEvidence = { ...cancellationEvidence, terminalRefreshError: error };
@@ -1201,8 +1218,10 @@ const BROWSER_SCRIPT = `(() => {
     }
   }
   async function submitCancellation() {
-    if (!pendingCancellationIntent) return;
+    if (!pendingCancellationIntent || selectedInspection?.job.jobId !== pendingCancellationIntent.jobId || !cancellationEligible(selectedInspection.job.state)) return;
     const intent = pendingCancellationIntent;
+    const requestSequence = inspectionRequestSequence;
+    const observedInspection = selectedInspection;
     byId("cancel-confirm").disabled = true;
     byId("cancel-confirm").textContent = "Requesting Cancellation…";
     try {
@@ -1212,6 +1231,7 @@ const BROWSER_SCRIPT = `(() => {
         body: JSON.stringify(intent)
       });
       const body = await response.json();
+      if (requestSequence !== inspectionRequestSequence) return;
       byId("cancel-dialog").close();
       byId("cancel-result").hidden = false;
       byId("cancel-result").dataset.tone = body.ok ? "success" : "danger";
@@ -1222,16 +1242,17 @@ const BROWSER_SCRIPT = `(() => {
         : body.diagnostic.message + " " + body.diagnostic.nextAction;
       cancellationEvidence = body;
       byId("cancel-evidence").textContent = JSON.stringify(cancellationEvidence, null, 2);
-      if (body.inspection) renderInspection({ observedAt: body.observedAt, inspection: body.inspection });
-      if (body.ok && body.inspection.job.state === "cancel_requested") {
-        void refreshCancellation(body.inspection.job.jobId);
-      } else if (body.ok || (body.inspection && !cancellationEligible(body.inspection.job.state))) {
+      if (body.inspection && selectedInspection === observedInspection) renderInspection({ observedAt: body.observedAt, inspection: body.inspection });
+      if (body.ok && selectedInspection.job.state === "cancel_requested") {
+        void refreshCancellation(intent.jobId);
+      } else if (body.ok || !cancellationEligible(selectedInspection.job.state)) {
         pendingCancellationIntent = undefined;
       } else {
         byId("cancel-open").textContent = "Retry Cancellation";
       }
       byId("cancel-result").focus();
     } catch (error) {
+      if (requestSequence !== inspectionRequestSequence) return;
       byId("cancel-dialog").close();
       byId("cancel-result").hidden = false;
       byId("cancel-result").dataset.tone = "danger";
@@ -1241,8 +1262,10 @@ const BROWSER_SCRIPT = `(() => {
       byId("cancel-open").textContent = "Retry Cancellation";
       byId("cancel-result").focus();
     } finally {
-      byId("cancel-confirm").disabled = false;
-      byId("cancel-confirm").textContent = "Request Cancellation";
+      if (requestSequence === inspectionRequestSequence) {
+        byId("cancel-confirm").disabled = false;
+        byId("cancel-confirm").textContent = "Request Cancellation";
+      }
     }
   }
   function openRecovery(action) {
@@ -1273,13 +1296,16 @@ const BROWSER_SCRIPT = `(() => {
     byId("recovery-dialog").showModal();
   }
   async function submitRecovery() {
-    if (!pendingRecoveryIntent || !selectedInspection) return;
+    if (!pendingRecoveryIntent || selectedInspection?.job.jobId !== pendingRecoveryIntent.jobId) return;
     const intent = pendingRecoveryIntent;
+    if (intent.action === "retry" ? !manualRetryEligible(selectedInspection.job.state) : selectedInspection.job.state !== "unknown" || !activeExecutionHold(selectedInspection)) return;
+    const requestSequence = inspectionRequestSequence;
     const acknowledgementRequired = selectedInspection.job.state === "unknown" || intent.action === "release_hold";
     const body = {
       ...intent,
       ...(acknowledgementRequired ? { acknowledgeDuplicateEffects: byId("recovery-ack").checked } : {})
     };
+    if (outputSource) stopOutput();
     byId("recovery-confirm").disabled = true;
     byId("recovery-confirm").textContent = "Submitting recovery…";
     try {
@@ -1289,6 +1315,7 @@ const BROWSER_SCRIPT = `(() => {
         body: JSON.stringify(body)
       });
       const result = await response.json();
+      if (requestSequence !== inspectionRequestSequence) return;
       byId("recovery-dialog").close();
       byId("recovery-result").hidden = false;
       byId("recovery-result").dataset.tone = result.ok ? "success" : "danger";
@@ -1306,10 +1333,12 @@ const BROWSER_SCRIPT = `(() => {
       if (result.ok || result.diagnostic?.code === "RECOVERY_IDEMPOTENCY_CONFLICT") {
         pendingRecoveryIntent = undefined;
       }
+      if (result.ok && outputSource) stopOutput();
       if (result.inspection) renderInspection({ observedAt: result.observedAt, inspection: result.inspection });
       else if (selectedInspection) renderRecoveryChoices(selectedInspection);
       byId("recovery-result").focus();
     } catch {
+      if (requestSequence !== inspectionRequestSequence) return;
       byId("recovery-dialog").close();
       byId("recovery-result").hidden = false;
       byId("recovery-result").dataset.tone = "danger";
@@ -1319,16 +1348,20 @@ const BROWSER_SCRIPT = `(() => {
       renderRecoveryChoices(selectedInspection);
       byId("recovery-result").focus();
     } finally {
-      const required = selectedInspection?.job.state === "unknown" || intent.action === "release_hold";
-      byId("recovery-confirm").disabled = required && !byId("recovery-ack").checked;
-      byId("recovery-confirm").textContent = intent.action === "retry" ? "Request Manual Retry" : "Release Execution hold";
+      if (requestSequence === inspectionRequestSequence) {
+        const required = selectedInspection?.job.state === "unknown" || intent.action === "release_hold";
+        byId("recovery-confirm").disabled = required && !byId("recovery-ack").checked;
+        byId("recovery-confirm").textContent = intent.action === "retry" ? "Request Manual Retry" : "Release Execution hold";
+      }
     }
   }
   let listCursor;
+  let appliedJobFilters;
   let listRequestSequence = 0;
   async function loadJobs(cursor) {
     const requestSequence = ++listRequestSequence;
     inspectionRequestSequence += 1;
+    clearJobSelection();
     const view = jobsView;
     view.setAttribute("aria-busy", "true");
     byId("jobs-loading").hidden = false;
@@ -1338,15 +1371,16 @@ const BROWSER_SCRIPT = `(() => {
     byId("jobs-next").disabled = true;
     byId("jobs-page-status").textContent = "Loading a bounded Job page";
     byId("job-detail").hidden = true;
-    outputSource?.close();
-    outputSource = undefined;
-    const parameters = new URLSearchParams({ limit: "25" });
-    const states = [...document.querySelectorAll('input[name="state"]:checked')].map((input) => input.value);
-    if (states.length) parameters.set("state", states.join(","));
-    const label = byId("label-filter").value;
-    const concurrencyKey = byId("concurrency-filter").value;
-    if (label !== "") parameters.set("label", label);
-    if (concurrencyKey !== "") parameters.set("concurrencyKey", concurrencyKey);
+    if (!cursor || !appliedJobFilters) {
+      appliedJobFilters = new URLSearchParams({ limit: "25" });
+      const states = [...document.querySelectorAll('input[name="state"]:checked')].map((input) => input.value);
+      if (states.length) appliedJobFilters.set("state", states.join(","));
+      const label = byId("label-filter").value;
+      const concurrencyKey = byId("concurrency-filter").value;
+      if (label !== "") appliedJobFilters.set("label", label);
+      if (concurrencyKey !== "") appliedJobFilters.set("concurrencyKey", concurrencyKey);
+    }
+    const parameters = new URLSearchParams(appliedJobFilters);
     if (cursor) parameters.set("cursor", cursor);
     try {
       const body = await fetchJson("jobs-data?" + parameters.toString());
@@ -1373,6 +1407,7 @@ const BROWSER_SCRIPT = `(() => {
   }
 
   let scheduleListCursor;
+  let appliedScheduleFilters;
   let scheduleListRequestSequence = 0;
   let scheduleInspectionRequestSequence = 0;
   function renderScheduleDetail(body) {
@@ -1593,11 +1628,14 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedules-page-evidence").textContent = "Loading current bounded Schedule evidence.";
     setTime("schedules-observed-at", "");
     if (!preserveSelectedDetail) byId("schedule-detail").hidden = true;
-    const parameters = new URLSearchParams({ limit: "25" });
-    const statuses = [...document.querySelectorAll('input[name="schedule-status"]:checked')].map((input) => input.value);
-    const label = byId("schedule-label-filter").value;
-    if (statuses.length) parameters.set("status", statuses.join(","));
-    if (label !== "") parameters.set("label", label);
+    if ((!cursor && !preserveSelectedDetail) || !appliedScheduleFilters) {
+      appliedScheduleFilters = new URLSearchParams({ limit: "25" });
+      const statuses = [...document.querySelectorAll('input[name="schedule-status"]:checked')].map((input) => input.value);
+      const label = byId("schedule-label-filter").value;
+      if (statuses.length) appliedScheduleFilters.set("status", statuses.join(","));
+      if (label !== "") appliedScheduleFilters.set("label", label);
+    }
+    const parameters = new URLSearchParams(appliedScheduleFilters);
     if (cursor) parameters.set("cursor", cursor);
     try {
       const body = await fetchJson("schedules-data?" + parameters.toString());
@@ -1851,6 +1889,9 @@ const BROWSER_SCRIPT = `(() => {
   }
 
   let pendingQuickRunIntent;
+  let quickRunBusy = false;
+  let quickRunUnconfirmed = false;
+  let quickRunAccepted = false;
   function addQuickRunArgument(value = "") {
     const row = document.createElement("div");
     row.className = "argv-row";
@@ -1917,7 +1958,15 @@ const BROWSER_SCRIPT = `(() => {
     byId("quick-run-error").hidden = true;
   }
   function startNewQuickRun() {
+    if (quickRunBusy) return;
+    if (quickRunUnconfirmed && !confirm("The previous request may already have affected Queue state. A new request does not undo it and can duplicate work. Start a new request instead of retrying unchanged?")) return;
     pendingQuickRunIntent = undefined;
+    quickRunUnconfirmed = false;
+    quickRunAccepted = false;
+    byId("quick-run-submit").hidden = false;
+    byId("quick-run-destination").hidden = true;
+    byId("quick-run-fields").disabled = false;
+    byId("quick-run-bound").hidden = true;
     clearQuickRunErrors();
     byId("quick-run-result").hidden = true;
     byId("quick-run-new").hidden = true;
@@ -1927,9 +1976,17 @@ const BROWSER_SCRIPT = `(() => {
     byId("quick-run-executable").focus();
   }
   async function submitQuickRunIntent() {
+    if (quickRunBusy || quickRunAccepted) return;
     pendingQuickRunIntent ||= quickRunFormIntent();
     const intent = pendingQuickRunIntent;
     const submit = byId("quick-run-submit");
+    quickRunBusy = true;
+    byId("quick-run-fields").disabled = true;
+    byId("quick-run-new").disabled = true;
+    byId("quick-run-new").hidden = false;
+    byId("quick-run-new").textContent = "Edit as new request";
+    byId("quick-run-bound").hidden = false;
+    byId("quick-run-bound").textContent = "These fields are locked to this request. Retries submit exactly these values. Use Edit as new request to change them.";
     clearQuickRunErrors();
     if (intent.timing?.mode === "relative" && !intent.previewed) {
       submit.disabled = true;
@@ -1954,14 +2011,17 @@ const BROWSER_SCRIPT = `(() => {
         const notice = byId("quick-run-error");
         notice.hidden = false;
         notice.dataset.tone = "danger";
-        notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged. Use Start another Quick Run before previewing corrected timing.";
+        notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are locked. Use Edit as new request before previewing corrected timing.";
         byId("quick-run-new").hidden = false;
         submit.textContent = "Retry same timing preview";
         return;
       } finally {
+        quickRunBusy = false;
+        byId("quick-run-new").disabled = false;
         submit.disabled = false;
       }
     }
+    quickRunUnconfirmed = true;
     byId("quick-run-form").setAttribute("aria-busy", "true");
     submit.disabled = true;
     submit.textContent = intent.timing ? "Applying Schedule…" : "Accepting without waiting…";
@@ -1973,6 +2033,7 @@ const BROWSER_SCRIPT = `(() => {
       });
       const body = await response.json();
       if (!response.ok || body.ok !== true) throw body;
+      quickRunUnconfirmed = false;
       const result = body.result;
       const outcome = result.outcome || (result.job ? "job_accepted" : undefined);
       const notice = byId("quick-run-result");
@@ -1984,11 +2045,21 @@ const BROWSER_SCRIPT = `(() => {
           ? "Schedule " + result.schedule.scheduleId + " revision " + result.schedule.revision + " was durably applied but remains disabled. " + result.enableDiagnostic.code + ": " + result.enableDiagnostic.message + " " + result.enableDiagnostic.nextAction
           : "Scheduled durably as Schedule " + result.schedule.scheduleId + " revision " + result.schedule.revision + (outcome === "schedule_applied_and_enabled" ? " and enabled for future Occurrences." : " and left disabled as requested.");
       byId("quick-run-evidence").textContent = JSON.stringify(body, null, 2);
-      byId("quick-run-submit").textContent = "Replay accepted Quick Run";
+      quickRunAccepted = true;
+      submit.hidden = true;
+      const destination = byId("quick-run-destination");
+      destination.hidden = false;
+      destination.textContent = outcome === "job_accepted" ? "Open Job and logs" : "Open Schedule";
+      destination.href = outcome === "job_accepted"
+        ? "jobs?jobId=" + encodeURIComponent(result.job.jobId)
+        : "schedules?scheduleId=" + encodeURIComponent(result.schedule.scheduleId);
+      byId("quick-run-bound").textContent = "This request is complete. Open its saved evidence below. Start another Quick Run only for deliberate new work.";
+      byId("quick-run-new").textContent = "Start another Quick Run";
       byId("quick-run-new").hidden = false;
       notice.focus();
     } catch (error) {
       const diagnostic = error.diagnostic || { code: "WEB_QUICK_RUN_TRANSPORT_INTERRUPTED", message: "Browser transport was interrupted.", evidence: {}, nextAction: "Retry this unchanged Quick Run." };
+      if (diagnostic.code === "WEB_QUICK_RUN_INTENT_INVALID") quickRunUnconfirmed = false;
       const path = String(diagnostic.evidence?.path || "");
       const argumentIndex = path.match(/^\\/argv\\/(\\d+)$/)?.[1];
       const field = path.includes("executable") ? "executable" : path.includes("cwd") ? "cwd" : path.includes("stdin") ? "stdin" : path.includes("label") ? "label" : path.includes("concurrency") ? "concurrency" : path.includes("timeZone") ? "zone" : path.includes("latePolicy") ? "late-policy" : path.includes("delay") ? "delay" : path.includes("cron") ? "cron" : path.includes("at") || path.includes("timing") ? "at" : undefined;
@@ -1997,12 +2068,14 @@ const BROWSER_SCRIPT = `(() => {
       const notice = byId("quick-run-error");
       notice.hidden = false;
       notice.dataset.tone = diagnostic.code === "QUEUE_DAEMON_UNAVAILABLE" || diagnostic.code === "QUEUE_RECOVERING" ? "warning" : "danger";
-      notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are unchanged. Use Start another Quick Run before submitting corrected or changed work.";
+      notice.textContent = diagnostic.code + ": " + diagnostic.message + " " + diagnostic.nextAction + " Your command fields are locked. Retry unchanged to preserve this request identity, or explicitly Edit as new request; a new request does not undo earlier effects.";
       byId("quick-run-evidence").textContent = JSON.stringify(error, null, 2);
       byId("quick-run-submit").textContent = "Retry same Quick Run";
       byId("quick-run-new").hidden = false;
       notice.focus();
     } finally {
+      quickRunBusy = false;
+      byId("quick-run-new").disabled = false;
       byId("quick-run-form").removeAttribute("aria-busy");
       submit.disabled = false;
     }
@@ -4131,6 +4204,7 @@ function pageDocument(
         <section class="panel run-lane quick-run-lane" aria-labelledby="quick-run-form-heading">
           <h2 id="quick-run-form-heading">Command task</h2>
           <form id="quick-run-form" class="run-form" novalidate>
+            <fieldset id="quick-run-fields" class="editor-section"><legend>Command and timing</legend>
             <div class="field"><label for="quick-run-executable">Target executable</label><input id="quick-run-executable" required autocomplete="off" placeholder="/usr/bin/printf"><p class="field-help">One opaque executable value. No shell expression is synthesized.</p></div>
             <fieldset class="editor-section"><legend>Literal arguments</legend><div id="quick-run-argv" class="argv-fields"></div><p id="quick-run-argv-empty" class="empty-state">No arguments. Add fields only for arguments the executable should receive.</p><button id="quick-run-add-argument" class="button button--quiet" type="button">Add literal argument</button></fieldset>
             <div class="field"><label for="quick-run-cwd">Absolute working directory</label><input id="quick-run-cwd" required autocomplete="off" placeholder="/Users/me/project"></div>
@@ -4145,10 +4219,13 @@ function pageDocument(
               <div id="quick-run-cron-field" class="field" hidden><label for="quick-run-cron">Numeric five-field cron</label><input id="quick-run-cron" autocomplete="off" placeholder="0 9 * * 1-5"><p class="field-help">No seconds, names, aliases, natural language, or browser next-fire prediction.</p></div>
               <div id="quick-run-schedule-options" hidden><div class="field"><label for="quick-run-zone">IANA time zone</label><input id="quick-run-zone" value="UTC" autocomplete="off" placeholder="America/Sao_Paulo"></div><div class="field"><label for="quick-run-late-policy">Late policy</label><select id="quick-run-late-policy"><option value="skip">Skip missed Occurrences</option><option value="fire_once">Fire once for the newest missed Occurrence</option></select></div><label class="checkbox-row"><input id="quick-run-enable" type="checkbox" checked> Enable after durable apply</label><p class="field-help">Apply happens first. If enablement fails, the disabled Schedule identity, revision, exact diagnostic, and repair action remain visible. Finite repeated one-time batches are unavailable.</p></div>
             </fieldset>
+            </fieldset>
+            <p id="quick-run-bound" class="field-help" role="status" hidden></p>
             <div class="actions"><button id="quick-run-submit" class="button" type="submit">Run command</button><button id="quick-run-new" class="button button--quiet" type="button" hidden>Start another Quick Run</button></div>
           </form>
           <p id="quick-run-error" class="notice" data-tone="danger" role="alert" tabindex="-1" hidden></p>
           <p id="quick-run-result" class="notice" role="status" tabindex="-1" hidden></p>
+          <a id="quick-run-destination" class="button" hidden></a>
           <details class="evidence"><summary>Managed Definition, Schedule or Job, and interaction evidence</summary><div class="evidence__body"><p>Complete Definition, Schedule, and Job identities; immutable and current revisions; status; readiness; fixed limits; Retry; no-timeout; Concurrency key; timing conversion; diagnostics; and interaction identity remain inspectable and copyable.</p><pre id="quick-run-evidence" class="technical-evidence" tabindex="0">No Quick Run interaction yet.</pre></div></details>
         </section>
         <details class="evidence advanced-run-lane">
