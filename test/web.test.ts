@@ -3257,6 +3257,7 @@ async function scheduledCommandBrowser(t: TestContext, recurring = false) {
   });
   const submitted: string[] = [];
   let loseResponse = false;
+  let selectedRefreshGate: Promise<void> | undefined;
   const browser = scheduleEditorBrowserFixture(
     script.body,
     async (path, body) => {
@@ -3264,10 +3265,15 @@ async function scheduledCommandBrowser(t: TestContext, recurring = false) {
         assert.equal(path, "schedule-apply");
         submitted.push(body);
       }
+      const gate = path.startsWith("schedule-data?")
+        ? selectedRefreshGate
+        : undefined;
+      if (gate) selectedRefreshGate = undefined;
       const response = await httpRequest(new URL(path, authorized.pageUrl), {
         headers: authorized.headers,
         ...(body === undefined ? {} : { method: "POST", body }),
       });
+      if (gate) await gate;
       if (body !== undefined && loseResponse) {
         loseResponse = false;
         throw new Error("Lost saved response");
@@ -3288,8 +3294,54 @@ async function scheduledCommandBrowser(t: TestContext, recurring = false) {
     loseNextSave() {
       loseResponse = true;
     },
+    holdNextSelectedRefresh() {
+      const gate = deferred<void>();
+      selectedRefreshGate = gate.promise;
+      return () => gate.resolve(undefined);
+    },
   };
 }
+
+test("Scheduled command editing retains keyboard focus when a post-save inspection arrives", async (t) => {
+  const { installation, original, browser, holdNextSelectedRefresh } =
+    await scheduledCommandBrowser(t);
+  let focused = "";
+  for (const id of [
+    "schedule-detail",
+    "schedule-editor-result",
+    "schedule-command-cwd",
+  ]) {
+    browser.element(id).focus = () => {
+      focused = id;
+    };
+  }
+  await browser.api.load(original.scheduleId);
+  assert.equal(
+    focused,
+    "schedule-detail",
+    "deliberate inspection still receives focus",
+  );
+  browser.api.openSelected();
+  await browser.drain();
+  const releaseRefresh = holdNextSelectedRefresh();
+  await browser.api.save();
+  assert.equal(focused, "schedule-editor-result");
+  browser.element("schedule-command-cwd").focus();
+  releaseRefresh();
+  await browser.drain();
+  assert.equal(
+    focused,
+    "schedule-command-cwd",
+    "background evidence must not interrupt the next keyboard edit",
+  );
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, original.scheduleId))
+      .currentRevision,
+    original.currentRevision,
+  );
+  await browser.api.load(original.scheduleId);
+  assert.equal(focused, "schedule-detail");
+});
 
 test("Scheduled Quick Run command fields preserve literal values and edit only one shared-Definition Schedule", async (t) => {
   const { installation, clock, original, definition, browser } =

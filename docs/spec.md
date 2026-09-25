@@ -689,7 +689,9 @@ explicitly leaves command mode and retains the JSON for review. A different
 Definition requires fresh selected evidence before guided recognition; discovery
 rows never trigger per-row inspection. Invalid guided command values preserve the
 draft and are rejected before a new save; an ambiguous pending save still replays
-its original request, not the changed draft.
+its original request, not the changed draft. A background post-save inspection
+refreshes selected evidence without moving keyboard focus away from the receipt or
+next edit; deliberate selected inspection still receives focus.
 
 Unsupported markers, versions, shapes or unknown fields, mismatched or missing
 Definition evidence, and arbitrary application/bq input remain opaque JSON. A

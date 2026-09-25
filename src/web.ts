@@ -1595,7 +1595,7 @@ const BROWSER_SCRIPT = `(() => {
     byId("schedule-detail-evidence").textContent = message;
     clearScheduleLifecycleOutcome(message);
   }
-  async function loadSchedule(scheduleId, button) {
+  async function loadSchedule(scheduleId, button, focusDetail = true) {
     const requestSequence = ++scheduleInspectionRequestSequence;
     const detail = byId("schedule-detail");
     detail.hidden = false;
@@ -1612,7 +1612,7 @@ const BROWSER_SCRIPT = `(() => {
       if (requestSequence !== scheduleInspectionRequestSequence) return;
       renderScheduleDetail(body);
       detail.removeAttribute("aria-busy");
-      detail.focus();
+      if (focusDetail) detail.focus();
     } catch (error) {
       if (requestSequence !== scheduleInspectionRequestSequence) return;
       byId("schedule-detail-title").textContent = "Selected Schedule is unavailable";
@@ -1981,7 +1981,7 @@ const BROWSER_SCRIPT = `(() => {
         byId("schedule-editor-result").dataset.tone = "warning";
         byId("schedule-editor-result").textContent = "Schedule was durably applied but could not be enabled. It remains " + body.durableSchedule.status + " as " + body.durableSchedule.scheduleId + " at revision " + body.durableSchedule.revision + ". " + body.enableDiagnostic.nextAction;
         void loadSchedules();
-        void loadSchedule(body.apply.scheduleId);
+        void loadSchedule(body.apply.scheduleId, undefined, false);
       } else {
         byId("schedule-editor-result").dataset.tone = "success";
         const conversion = body.relativeConversion ? " Relative delay rounded upward to " + body.relativeConversion.convertedAt + "." : "";
@@ -1989,7 +1989,7 @@ const BROWSER_SCRIPT = `(() => {
           ? "Schedule applied and separately enabled for future Occurrences." + conversion
           : "Schedule applied durably and is " + body.apply.status + "." + (body.apply.status === "disabled" ? " Enable future Occurrences separately when ready." : "") + conversion;
         void loadSchedules();
-        void loadSchedule(body.apply.scheduleId);
+        void loadSchedule(body.apply.scheduleId, undefined, false);
       }
       byId("schedule-editor-result").hidden = false;
       byId("schedule-editor-result").focus();
