@@ -243,6 +243,54 @@ test("loaded Bash completion stays static while completing grammar, values, and 
     assert.ok(scheduleListOptions.includes("--label"));
     assert.equal(scheduleListOptions.includes("--state"), false);
 
+    assert.ok(
+      (await complete(["omqueue", "schedule", ""], 2)).includes("edit"),
+    );
+    const editOptions = await complete(
+      ["omqueue", "schedule", "edit", "id", "--"],
+      4,
+    );
+    for (const option of [
+      "--at",
+      "--cron",
+      "--tz",
+      "--label",
+      "--clear-label",
+      "--json",
+    ])
+      assert.ok(editOptions.includes(option), option);
+    assert.equal(editOptions.includes("--cursor"), false);
+    assert.deepEqual(
+      await complete(["omqueue", "schedule", "edit", "id", "--tz", ""], 5),
+      [],
+    );
+    assert.equal(
+      (
+        await complete(
+          [
+            "omqueue",
+            "schedule",
+            "edit",
+            "id",
+            "--at",
+            "2099-01-01T00:00:00Z",
+            "--",
+          ],
+          6,
+        )
+      ).includes("--cron"),
+      false,
+    );
+    assert.equal(
+      (
+        await complete(
+          ["omqueue", "schedule", "edit", "id", "--clear-label", "--"],
+          5,
+        )
+      ).includes("--label"),
+      false,
+    );
+
     const outputOperations = await complete(["omqueue", "output", ""], 2);
     assert.ok(outputOperations.includes("read"));
     assert.ok(outputOperations.includes("follow"));

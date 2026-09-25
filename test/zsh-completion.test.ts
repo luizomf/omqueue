@@ -241,6 +241,30 @@ exit 93
       await complete("omqueue schedule list --lab"),
       "omqueue schedule list --label ",
     );
+    assert.equal(
+      await complete("omqueue schedule ed"),
+      "omqueue schedule edit ",
+    );
+    for (const [prefix, option] of [
+      ["--a", "--at"],
+      ["--cr", "--cron"],
+      ["--t", "--tz"],
+      ["--lab", "--label"],
+      ["--cl", "--clear-label"],
+    ]) {
+      assert.equal(
+        await complete(`omqueue schedule edit id ${prefix}`),
+        `omqueue schedule edit id ${option} `,
+      );
+    }
+    assert.equal(
+      await complete("omqueue schedule edit id --clear-label --lab"),
+      "omqueue schedule edit id --clear-label --lab",
+    );
+    assert.equal(
+      await complete("omqueue schedule edit id --at 2099-01-01T00:00:00Z --cr"),
+      "omqueue schedule edit id --at 2099-01-01T00:00:00Z --cr",
+    );
     assert.equal(await complete("omqueue output f"), "omqueue output follow ");
     assert.equal(
       await complete("omqueue output read artifact --ra"),

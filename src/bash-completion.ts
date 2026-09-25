@@ -34,6 +34,14 @@ _omqueue_options() {
     if [[ "$option" == "--raw" && " \${COMP_WORDS[*]} " == *" --json "* ]]; then
       continue
     fi
+    if [[ "$command $operation" == "schedule edit" ]]; then
+      case "$option" in
+        --at) [[ " \${COMP_WORDS[*]} " == *" --cron "* ]] && continue ;;
+        --cron) [[ " \${COMP_WORDS[*]} " == *" --at "* ]] && continue ;;
+        --label) [[ " \${COMP_WORDS[*]} " == *" --clear-label "* ]] && continue ;;
+        --clear-label) [[ " \${COMP_WORDS[*]} " == *" --label "* ]] && continue ;;
+      esac
+    fi
     available="$available $option"
   done
   _omqueue_words "$available"
@@ -116,7 +124,7 @@ _omqueue() {
       ;;
     schedule)
       if (( position == 1 )); then
-        _omqueue_words "apply enable disable archive restore inspect list revisions export --help"
+        _omqueue_words "edit apply enable disable archive restore inspect list revisions export --help"
         return
       fi
       ;;
@@ -178,7 +186,7 @@ _omqueue() {
     return
   fi
   case "$prev" in
-    --limit|--cursor|--status|--concurrency-key|--idempotency-key|--recovery-key|--label)
+    --limit|--cursor|--status|--concurrency-key|--idempotency-key|--recovery-key|--label|--at|--cron|--tz)
       return
       ;;
   esac
@@ -208,6 +216,9 @@ _omqueue() {
       ;;
     "check "|"event catch-up"|"definition list"|"startup stop"|"startup remove")
       _omqueue_options "--limit --cursor --json --help"
+      ;;
+    "schedule edit")
+      _omqueue_options "--at --cron --tz --label --clear-label --json --help"
       ;;
     "schedule list")
       _omqueue_options "--status --label --limit --cursor --json --help"

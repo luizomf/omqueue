@@ -1039,6 +1039,13 @@ and oversized text fail at `/label` before mutation as
 the Label in a later revision. Unknown fields and unsupported forms use the same
 bounded code with a path and correction action.
 
+The CLI convenience operation `omqueue schedule edit <schedule-id>` composes
+ordinary `schedule inspect` and `schedule apply`; it adds no protocol operation.
+It accepts timing (`--at` or `--cron`), `--tz`, and `--label` or `--clear-label`,
+preserving unmentioned values and supplying the inspected identity/base revision.
+See [everyday Schedule editing](cli-guide.md#edit-an-existing-schedule). Existing
+portable export intentionally omits local identity and is not an edit workflow.
+
 Creation returns a stable `scheduleId` at immutable revision 1 with status
 `disabled`. An update carries both `scheduleId` and `baseRevision`. Content
 identical to the current canonical revision returns that current revision with

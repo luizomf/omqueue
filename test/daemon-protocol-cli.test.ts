@@ -39,6 +39,7 @@ import {
   requestQueueJobInspect,
   requestQueueJobList,
   requestQueueScheduleApply,
+  requestQueueScheduleArchive,
   requestQueueScheduleDisable,
   requestQueueScheduleEnable,
   requestQueueScheduleExport,
@@ -4175,6 +4176,418 @@ test("real CLI reports the foreground daemon status with private socket evidence
     Date.parse(protocol.result.overall.observedAt) >=
       Date.parse(response.status.overall.observedAt),
   );
+});
+
+test("Schedule edit CLI changes timing on the same identity without changing opaque work or status", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  const triggerInput = {
+    message: "literal input",
+    nested: [null, { text: "  unchanged\n" }],
+  };
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput,
+    label: "Original name",
+    at: "2099-01-01T09:00:00Z",
+    timeZone: "UTC",
+    latePolicy: "fire_once",
+  });
+  const edit = await runCommand(
+    [
+      "schedule",
+      "edit",
+      schedule.scheduleId,
+      "--at",
+      "2099-01-02T09:30:00-03:00",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(edit.code, 0, edit.stderr);
+  const body = JSON.parse(edit.stdout) as {
+    operation: string;
+    result: {
+      scheduleId: string;
+      revision: number;
+      status: string;
+      created: boolean;
+    };
+  };
+  assert.equal(body.operation, "schedule edit");
+  assert.equal(body.result.scheduleId, schedule.scheduleId);
+  assert.equal(body.result.revision, 2);
+  assert.equal(body.result.created, false);
+  assert.equal(body.result.status, "disabled");
+  const current = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  assert.equal(current.at, "2099-01-02T12:30:00.000Z");
+  assert.equal(current.cron, undefined);
+  assert.equal(current.definitionId, definition.definitionId);
+  assert.deepEqual(current.triggerInput, triggerInput);
+  assert.equal(current.label, "Original name");
+  assert.equal(current.timeZone, "UTC");
+  assert.equal(current.latePolicy, "fire_once");
+  assert.equal(
+    (await requestQueueScheduleList(installation.env)).schedules.length,
+    1,
+  );
+  assert.equal((await requestQueueJobList(installation.env)).jobs.length, 0);
+  assert.equal(
+    (
+      await requestQueueScheduleInspect(
+        installation.env,
+        schedule.scheduleId,
+        1,
+      )
+    ).at,
+    "2099-01-01T09:00:00.000Z",
+  );
+});
+
+test("Schedule edit CLI preserves enabled state across mode, zone, Label and no-op saves", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { message: "kept" },
+    at: "2099-01-01T00:00:00Z",
+    timeZone: "UTC",
+    latePolicy: "skip",
+  });
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  for (const entry of [
+    {
+      options: [
+        "--cron",
+        "30 9 * * 1-5",
+        "--tz",
+        "America/Sao_Paulo",
+        "--label",
+        "Morning",
+      ],
+      revision: 2,
+      cron: "30 9 * * 1,2,3,4,5",
+      zone: "America/Sao_Paulo",
+      label: "Morning",
+    },
+    {
+      options: ["--tz", "UTC"],
+      revision: 3,
+      cron: "30 9 * * 1,2,3,4,5",
+      zone: "UTC",
+      label: "Morning",
+    },
+    {
+      options: ["--label", "--json"],
+      revision: 4,
+      cron: "30 9 * * 1,2,3,4,5",
+      zone: "UTC",
+      label: "--json",
+    },
+    {
+      options: ["--label", "--help"],
+      revision: 5,
+      cron: "30 9 * * 1,2,3,4,5",
+      zone: "UTC",
+      label: "--help",
+    },
+    {
+      options: ["--clear-label"],
+      revision: 6,
+      cron: "30 9 * * 1,2,3,4,5",
+      zone: "UTC",
+      label: undefined,
+    },
+    {
+      options: ["--clear-label"],
+      revision: 6,
+      cron: "30 9 * * 1,2,3,4,5",
+      zone: "UTC",
+      label: undefined,
+    },
+    {
+      options: ["--at", "2099-01-02T12:00:00Z"],
+      revision: 7,
+      cron: undefined,
+      zone: "UTC",
+      label: undefined,
+    },
+  ]) {
+    const result = await runCommand(
+      ["schedule", "edit", schedule.scheduleId, ...entry.options, "--json"],
+      installation.env,
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).result.revision, entry.revision);
+    const current = await requestQueueScheduleInspect(
+      installation.env,
+      schedule.scheduleId,
+    );
+    assert.equal(current.status, "enabled");
+    assert.equal(current.cron, entry.cron);
+    assert.equal(current.timeZone, entry.zone);
+    assert.equal(current.label, entry.label);
+    assert.deepEqual(current.triggerInput, { message: "kept" });
+    assert.equal(current.definitionId, definition.definitionId);
+    assert.equal(current.latePolicy, "skip");
+    assert.equal(
+      current.at,
+      entry.cron === undefined ? "2099-01-02T12:00:00.000Z" : undefined,
+    );
+  }
+  const human = await runCommand(
+    ["schedule", "edit", schedule.scheduleId, "--label", "Readable name"],
+    installation.env,
+  );
+  assert.equal(human.code, 0, human.stderr);
+  for (const evidence of [
+    schedule.scheduleId,
+    "2099-01-02T12:00:00.000Z",
+    "UTC",
+    "Readable name",
+    "enabled",
+    "Already accepted Jobs are unchanged",
+  ]) {
+    assert.ok(human.stdout.includes(evidence), evidence);
+  }
+});
+
+test("Schedule edit CLI rejects malformed options and archived work without mutation", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startDaemon(installation);
+  t.after(async () => {
+    await stopDaemon(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForSocket(installation.socketPath, daemon);
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  const schedule = await requestQueueScheduleApply(installation.env, {
+    definitionId: definition.definitionId,
+    triggerInput: { untouched: true },
+    at: "2099-01-01T00:00:00Z",
+    timeZone: "UTC",
+    latePolicy: "skip",
+  });
+  const before = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  for (const options of [
+    [],
+    ["--at"],
+    ["--wat", "value"],
+    ["--at", "not-a-date"],
+    ["--at", "2099-01-01T00:00:01Z"],
+    ["--cron", "@daily"],
+    ["--tz", "Not/A_Zone"],
+    ["--label", " "],
+    ["--label", "é".repeat(129)],
+    ["--at", "2099-01-01T00:00:00Z", "--cron", "* * * * *"],
+    ["--label", "x", "--clear-label"],
+    ["--clear-label", "--clear-label"],
+    ["--tz", "UTC", "--tz", "UTC"],
+    ["--label", "x", "--label", "y"],
+    ["--at", "2099-01-01T00:00:00Z", "--at", "2099-01-02T00:00:00Z"],
+    ["--cron", "0 9 * * *", "--cron", "0 10 * * *"],
+    ["--label", "x", "--json", "--json"],
+  ]) {
+    const rejected = await runCommand(
+      ["schedule", "edit", schedule.scheduleId, ...options],
+      installation.env,
+    );
+    assert.equal(rejected.code, 2, JSON.stringify(options));
+    assert.match(rejected.stderr, /CLI_USAGE_INVALID|SCHEDULE_APPLY_INVALID/u);
+    assert.deepEqual(
+      await requestQueueScheduleInspect(installation.env, schedule.scheduleId),
+      before,
+    );
+  }
+  await requestQueueScheduleArchive(installation.env, schedule.scheduleId);
+  const archived = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  const rejected = await runCommand(
+    [
+      "schedule",
+      "edit",
+      schedule.scheduleId,
+      "--label",
+      "must not change",
+      "--json",
+    ],
+    installation.env,
+  );
+  assert.equal(rejected.code, 2, rejected.stderr);
+  assert.equal(JSON.parse(rejected.stderr).error.code, "SCHEDULE_ARCHIVED");
+  assert.deepEqual(
+    await requestQueueScheduleInspect(installation.env, schedule.scheduleId),
+    archived,
+  );
+});
+
+test("Schedule edit CLI preserves concurrent edits and Queue-authoritative completion races", async (t) => {
+  const installation = await createInstallation();
+  const clock = new ControlledClock(new Date("2098-01-01T00:00:00Z"));
+  const controller = new AbortController();
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolve) => (ready = resolve));
+  const daemon = runForegroundDaemon({
+    env: installation.env,
+    clock,
+    stopSignal: controller.signal,
+    onReady: ready,
+  });
+  await readyPromise;
+  const proxyRuntime = join(installation.root, "proxy");
+  const proxySocket = join(proxyRuntime, "omqueue", "queue.sock");
+  await mkdir(dirname(proxySocket), { recursive: true, mode: 0o700 });
+  let afterInspection: (() => Promise<void>) | undefined;
+  const proxyErrors: unknown[] = [];
+  // Delay delivery of a real inspection to put a competing Queue transition
+  // deterministically between the CLI's read and its ordinary apply request.
+  const proxy = createServer({ allowHalfOpen: true }, (socket) => {
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.once("end", () => {
+      void (async () => {
+        const input = Buffer.concat(chunks);
+        const response = await exchangeProtocolFrame(
+          installation.socketPath,
+          input,
+        );
+        if (
+          JSON.parse(input.toString("utf8")).operation === "schedule inspect" &&
+          afterInspection !== undefined
+        ) {
+          const transition = afterInspection;
+          afterInspection = undefined;
+          await transition();
+        }
+        socket.end(response);
+      })().catch((error: unknown) => {
+        proxyErrors.push(error);
+        socket.destroy();
+      });
+    });
+  });
+  await new Promise<void>((resolve) => proxy.listen(proxySocket, resolve));
+  await chmod(proxySocket, 0o600);
+  t.after(async () => {
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    controller.abort();
+    await daemon;
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    definitionDocument(),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const document = {
+    definitionId: definition.definitionId,
+    triggerInput: { message: "immutable input" },
+    at: "2099-01-01T00:00:00Z",
+    timeZone: "UTC",
+    latePolicy: "skip" as const,
+  };
+  const schedule = await requestQueueScheduleApply(installation.env, document);
+  afterInspection = async () => {
+    await requestQueueScheduleApply(installation.env, {
+      ...document,
+      scheduleId: schedule.scheduleId,
+      baseRevision: 1,
+      label: "Other editor",
+    });
+  };
+  const clientEnv = { ...installation.env, XDG_RUNTIME_DIR: proxyRuntime };
+  const stale = await runCommand(
+    ["schedule", "edit", schedule.scheduleId, "--label", "My edit", "--json"],
+    clientEnv,
+  );
+  assert.equal(stale.code, 2, stale.stderr);
+  const diagnostic = JSON.parse(stale.stderr).error;
+  assert.equal(diagnostic.code, "SCHEDULE_UPDATE_REJECTED");
+  assert.match(diagnostic.nextAction, /reload|Reload/u);
+  assert.equal(diagnostic.evidence.baseRevision, 1);
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, schedule.scheduleId))
+      .label,
+    "Other editor",
+  );
+  assert.equal(
+    (await requestQueueScheduleRevisions(installation.env, schedule.scheduleId))
+      .revisions.length,
+    2,
+  );
+
+  await requestQueueScheduleEnable(installation.env, schedule.scheduleId);
+  await requestQueueDefinitionDisable(
+    installation.env,
+    definition.definitionId,
+  );
+  afterInspection = async () => {
+    clock.set("2099-01-01T00:00:00Z");
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (
+        (
+          await requestQueueScheduleInspect(
+            installation.env,
+            schedule.scheduleId,
+          )
+        ).status === "completed"
+      )
+        return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail("Schedule did not complete at its controlled due instant.");
+  };
+  const completed = await runCommand(
+    [
+      "schedule",
+      "edit",
+      schedule.scheduleId,
+      "--at",
+      "2099-01-02T00:00:00Z",
+      "--json",
+    ],
+    clientEnv,
+  );
+  assert.equal(completed.code, 2, completed.stderr);
+  assert.equal(JSON.parse(completed.stderr).error.code, "SCHEDULE_COMPLETED");
+  const final = await requestQueueScheduleInspect(
+    installation.env,
+    schedule.scheduleId,
+  );
+  assert.equal(final.status, "completed");
+  assert.equal(final.at, document.at.replace("Z", ".000Z"));
+  assert.equal(final.currentRevision, 2);
+  assert.deepEqual(proxyErrors, []);
 });
 
 test("Schedule protocol and CLI administer inert immutable revisions with human and JSON parity", async (t) => {

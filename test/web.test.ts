@@ -284,6 +284,88 @@ ${marker}`,
   };
 }
 
+interface ScheduleEditorBrowserTestApi {
+  open(schedule?: unknown): void;
+  save(): Promise<void>;
+}
+
+function scheduleEditorBrowserFixture(
+  scriptBody: string,
+  fetchHandler: (path: string, body?: string) => Promise<HttpResult>,
+): {
+  api: ScheduleEditorBrowserTestApi;
+  element(id: string): BrowserTestElement;
+  drain(): Promise<void>;
+} {
+  const marker = '  dashboardView.hidden = currentRoute !== "dashboard";';
+  assert.ok(scriptBody.includes(marker));
+  const instrumented = scriptBody.replace(
+    marker,
+    `  globalThis.scheduleEditorTest = { open: openScheduleEditor, save: applyScheduleFromEditor };\n  return;\n${marker}`,
+  );
+  const elements = new Map<string, BrowserTestElement>();
+  const element = (id: string): BrowserTestElement => {
+    let current = elements.get(id);
+    if (current === undefined) {
+      current = new BrowserTestElement();
+      if (id === "schedule-editor-definition") {
+        const select = current;
+        let selected = "";
+        Object.defineProperty(select, "value", {
+          get: () =>
+            select.children.find((option) => option.value === selected)
+              ?.value ??
+            select.children[0]?.value ??
+            "",
+          set: (value: string) => {
+            selected = value;
+          },
+        });
+      }
+      elements.set(id, current);
+    }
+    return current;
+  };
+  const pending = new Set<Promise<unknown>>();
+  let identity = 0;
+  const context: Record<string, unknown> = {
+    document: {
+      getElementById: element,
+      createElement: () => new BrowserTestElement(),
+      querySelectorAll: () => [],
+    },
+    location: { pathname: "/console/schedules" },
+    crypto: {
+      randomUUID: () =>
+        `a0000000-0000-4000-8000-${String(++identity).padStart(12, "0")}`,
+    },
+    URLSearchParams,
+    fetch: (path: string, options?: { body?: string }) => {
+      const response = fetchHandler(path, options?.body).then((result) => ({
+        ok: result.statusCode === 200,
+        json: async () => JSON.parse(result.body) as unknown,
+      }));
+      pending.add(response);
+      void response.then(
+        () => pending.delete(response),
+        () => pending.delete(response),
+      );
+      return response;
+    },
+  };
+  new Script(instrumented).runInNewContext(context);
+  return {
+    api: context.scheduleEditorTest as ScheduleEditorBrowserTestApi,
+    element,
+    async drain() {
+      do {
+        await Promise.all([...pending]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } while (pending.size > 0);
+    },
+  };
+}
+
 interface TriggerBrowserTestApi {
   submitQuickRun(): Promise<void>;
   startNewQuickRun(): void;
@@ -2380,6 +2462,278 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
   assert.match(unavailable.body, /QUEUE_DAEMON_UNAVAILABLE/u);
 });
 
+test("Schedule editor creates then saves consecutive edits on the same identity through real Web and Queue boundaries", async (t) => {
+  const installation = await createInstallation();
+  const daemon = startCommand(["daemon", "run"], installation.env);
+  let web: RunningCommand | undefined;
+  t.after(async () => {
+    if (web !== undefined) await stopCommand(web);
+    await stopCommand(daemon);
+    await rm(installation.root, { recursive: true, force: true });
+  });
+  await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
+  const authorized = await startAuthorizedWeb(installation.env);
+  web = authorized.web;
+  const definition = await requestQueueDefinitionApply(
+    installation.env,
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: installation.root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 2048,
+        resultArtifactBytes: 4096,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  await requestQueueDefinitionEnable(installation.env, definition.definitionId);
+  const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
+    headers: authorized.headers,
+  });
+  const submitted: string[] = [];
+  let loseSaveResponse = false;
+  let unavailableDefinitionDiscovery = false;
+  const browser = scheduleEditorBrowserFixture(
+    script.body,
+    async (path, body) => {
+      if (
+        path.startsWith("run-definitions-data") &&
+        unavailableDefinitionDiscovery
+      ) {
+        return {
+          statusCode: 503,
+          headers: {},
+          body: JSON.stringify({
+            ok: false,
+            diagnostic: {
+              message: "Unavailable",
+              nextAction: "Retry discovery.",
+            },
+          }),
+        };
+      }
+      if (body !== undefined) submitted.push(body);
+      const response = await httpRequest(new URL(path, authorized.pageUrl), {
+        headers: authorized.headers,
+        ...(body === undefined ? {} : { method: "POST", body }),
+      });
+      if (body !== undefined && loseSaveResponse) {
+        loseSaveResponse = false;
+        throw new Error("Simulated browser response loss after durable save.");
+      }
+      return response;
+    },
+  );
+  browser.api.open();
+  await browser.drain();
+  browser.element("schedule-editor-definition").value = definition.definitionId;
+  const rawInput =
+    '{\n  "literal": [null, " keep spacing ", {"opaque": true}]\n}';
+  browser.element("schedule-editor-input").value = rawInput;
+  browser.element("schedule-editor-mode").value = "cron";
+  browser.element("schedule-editor-cron").value = "0 9 * * 1-5";
+  browser.element("schedule-editor-zone").value = "UTC";
+  browser.element("schedule-editor-enable").checked = true;
+  await browser.api.save();
+  await browser.drain();
+  const scheduleId = browser.element("schedule-editor-id").value;
+  assert.notEqual(
+    scheduleId,
+    "",
+    "successful creation must become editing the returned identity",
+  );
+  assert.equal(browser.element("schedule-editor-base").value, "1");
+  assert.equal(
+    browser.element("schedule-editor-submit").textContent,
+    "Save changes",
+  );
+  assert.equal(browser.element("schedule-editor-enable-choice").hidden, true);
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    submitted[1],
+    submitted[0],
+    "unchanged save replays the frozen creation request",
+  );
+  for (const [index, cron] of ["30 9 * * 1-5", "0 10 * * 1-5"].entries()) {
+    browser.element("schedule-editor-cron").value = cron;
+    await browser.api.save();
+    await browser.drain();
+    assert.equal(
+      browser.element("schedule-editor-base").value,
+      String(index + 2),
+    );
+    const current = await requestQueueScheduleInspect(
+      installation.env,
+      scheduleId,
+    );
+    assert.equal(current.currentRevision, index + 2);
+    assert.equal(current.status, "enabled");
+    assert.deepEqual(current.triggerInput, JSON.parse(rawInput));
+    assert.equal(current.definitionId, definition.definitionId);
+    assert.equal(browser.element("schedule-editor-input").value, rawInput);
+    assert.equal(browser.element("schedule-editor-id").value, scheduleId);
+  }
+  assert.equal(
+    new Set(submitted.map((body) => JSON.parse(body).interactionId)).size,
+    3,
+  );
+  browser.api.open(
+    await requestQueueScheduleInspect(installation.env, scheduleId),
+  );
+  await browser.drain();
+  assert.equal(
+    browser.element("schedule-editor-cron").value,
+    "0 10 * * 1,2,3,4,5",
+  );
+  assert.equal(browser.element("schedule-editor-base").value, "3");
+  assert.equal(
+    browser.element("schedule-editor-heading").textContent,
+    "Edit schedule",
+  );
+
+  browser.element("schedule-editor-cron").value = "30 10 * * 1-5";
+  loseSaveResponse = true;
+  await browser.api.save();
+  assert.match(
+    browser.element("schedule-editor-result").textContent,
+    /Retry unchanged/u,
+  );
+  assert.equal(
+    browser.element("schedule-editor-submit").textContent,
+    "Retry unchanged save",
+  );
+  const lostRequest = submitted.at(-1);
+  browser.element("schedule-editor-label").value = "Draft after interruption";
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    submitted.at(-1),
+    lostRequest,
+    "unknown outcome must replay the original request even when draft fields changed",
+  );
+  assert.equal(browser.element("schedule-editor-base").value, "4");
+  assert.equal(
+    browser.element("schedule-editor-label").value,
+    "Draft after interruption",
+  );
+  await browser.api.save();
+  await browser.drain();
+  const afterDraft = await requestQueueScheduleInspect(
+    installation.env,
+    scheduleId,
+  );
+  assert.equal(afterDraft.currentRevision, 5);
+  assert.equal(afterDraft.label, "Draft after interruption");
+
+  browser.element("schedule-editor-input").value = "{ invalid json";
+  await browser.api.save();
+  assert.equal(
+    browser.element("schedule-editor-input").value,
+    "{ invalid json",
+  );
+  assert.equal(browser.element("schedule-editor-base").value, "5");
+  browser.element("schedule-editor-input").value = rawInput;
+  browser.element("schedule-editor-label").value = "Repaired input";
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(browser.element("schedule-editor-base").value, "6");
+  await requestQueueScheduleApply(installation.env, {
+    scheduleId,
+    baseRevision: 6,
+    definitionId: definition.definitionId,
+    triggerInput: JSON.parse(rawInput) as unknown,
+    cron: "0 11 * * *",
+    timeZone: "UTC",
+    latePolicy: "skip",
+    label: "Concurrent edit",
+  });
+  browser.element("schedule-editor-cron").value = "0 12 * * *";
+  await browser.api.save();
+  assert.match(
+    browser.element("schedule-editor-result").textContent,
+    /changed[\s\S]*Reload/u,
+  );
+  assert.equal(browser.element("schedule-editor-cron").value, "0 12 * * *");
+  assert.equal(browser.element("schedule-editor-base").value, "6");
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, scheduleId)).label,
+    "Concurrent edit",
+  );
+
+  await requestQueueScheduleDisable(installation.env, scheduleId);
+  unavailableDefinitionDiscovery = true;
+  browser.api.open(
+    await requestQueueScheduleInspect(installation.env, scheduleId),
+  );
+  await browser.drain();
+  assert.equal(
+    browser.element("schedule-editor-definition").value,
+    definition.definitionId,
+    "failed discovery must not discard the selected Schedule's reference",
+  );
+  browser.element("schedule-editor-label").value = "";
+  await browser.api.save();
+  await browser.drain();
+  const disabled = await requestQueueScheduleInspect(
+    installation.env,
+    scheduleId,
+  );
+  assert.equal(disabled.status, "disabled");
+  assert.equal(disabled.label, undefined);
+  assert.equal(disabled.definitionId, definition.definitionId);
+  assert.deepEqual(disabled.triggerInput, JSON.parse(rawInput));
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, scheduleId))
+      .currentRevision,
+    disabled.currentRevision,
+  );
+
+  unavailableDefinitionDiscovery = false;
+  browser.api.open();
+  await browser.drain();
+  browser.element("schedule-editor-definition").value = definition.definitionId;
+  browser.element("schedule-editor-mode").value = "relative";
+  browser.element("schedule-editor-delay").value = "10";
+  browser.element("schedule-editor-delay-unit").value = "minutes";
+  await browser.api.save();
+  await browser.drain();
+  const relativeId = browser.element("schedule-editor-id").value;
+  const relative = await requestQueueScheduleInspect(
+    installation.env,
+    relativeId,
+  );
+  assert.equal(
+    browser.element("schedule-editor-mode").value,
+    "at",
+    "a later name-only save must not reinterpret the original relative delay",
+  );
+  assert.equal(browser.element("schedule-editor-at").value, relative.at);
+  const relativeRequest = submitted.at(-1);
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    submitted.at(-1),
+    relativeRequest,
+    "unchanged replay must still use the frozen relative request",
+  );
+  browser.element("schedule-editor-label").value =
+    "Name only after relative creation";
+  await browser.api.save();
+  await browser.drain();
+  assert.equal(
+    (await requestQueueScheduleInspect(installation.env, relativeId)).at,
+    relative.at,
+  );
+});
+
 test("Schedule editor applies exact, relative, and cron timing with convergence, stale protection, partial enablement, and retry safety", async (t) => {
   const installation = await createInstallation();
   const daemon = startCommand(["daemon", "run"], installation.env);
@@ -2398,6 +2752,37 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
     { headers: authorized.headers },
   );
   assert.equal(schedulePage.statusCode, 200);
+  for (const field of ["id", "base"]) {
+    assert.match(
+      schedulePage.body,
+      new RegExp(`<input id="schedule-editor-${field}"[^>]*readonly`, "u"),
+    );
+  }
+  assert.match(
+    schedulePage.body,
+    /<details[^>]*><summary>Advanced: execution and missed times<\/summary>[\s\S]*?id="schedule-editor-definition"[\s\S]*?id="schedule-editor-input"[\s\S]*?<\/details>/u,
+  );
+  assert.match(
+    schedulePage.body,
+    /<details[^>]*><summary>Technical details<\/summary>[\s\S]*?id="schedule-editor-base"[\s\S]*?<\/details>/u,
+  );
+  assert.match(
+    schedulePage.body,
+    /<details[^>]*><summary>Advanced: find by identity<\/summary>[\s\S]*?id="schedule-direct"[\s\S]*?<\/details>/u,
+  );
+  assert.doesNotMatch(schedulePage.body, /Schedule workbench/u);
+  assert.match(
+    schedulePage.body,
+    /id="schedule-edit-current"[^>]*>Edit schedule<\/button>/u,
+  );
+  assert.ok(
+    schedulePage.body.indexOf('id="schedule-editor-label"') <
+      schedulePage.body.indexOf('id="schedule-editor-definition"'),
+  );
+  assert.ok(
+    schedulePage.body.indexOf('id="schedule-editor-mode"') <
+      schedulePage.body.indexOf('id="schedule-editor-definition"'),
+  );
   assert.match(
     schedulePage.body,
     /<h2 id="schedule-editor-heading" tabindex="-1">Create a Schedule/u,
