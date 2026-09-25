@@ -464,9 +464,19 @@ export interface QuickRunSubmissionOptions {
   ) => Promise<void>;
 }
 
+interface QuickRunProgress {
+  phase: string;
+  readonly interactionId: string;
+  definitionId?: string;
+  definitionRevision?: number;
+  scheduleId?: string;
+  scheduleRevision?: number;
+}
+
 async function prepareQuickRunDefinition(
   env: NodeJS.ProcessEnv,
   intent: QuickRunIntent,
+  progress: QuickRunProgress,
   launcherUrl?: URL,
   options: QuickRunSubmissionOptions = {},
 ): Promise<QuickRunManagedEvidence> {
@@ -478,28 +488,38 @@ async function prepareQuickRunDefinition(
   await options.afterDiscovery?.(matches);
   let created = false;
   if (matches.length === 0) {
+    progress.phase = "definition_apply";
     const creation: DefinitionApplyResult = await requestQueueDefinitionApply(
       env,
       desired,
     );
     created = creation.created;
+    progress.definitionId = creation.definitionId;
+    progress.definitionRevision = creation.revision;
+    progress.phase = "definition_discovery";
     matches = await discoverManaged(env, intent.concurrencyKey);
   }
   let definition = soleManaged(matches);
+  progress.definitionId = definition.definitionId;
+  progress.definitionRevision = definition.currentRevision;
   await options.afterSelection?.(definition);
   let reconciled = false;
   if (canonicalJson(currentPayload(definition)) !== canonicalJson(desired)) {
-    await requestQueueDefinitionApply(env, {
+    progress.phase = "definition_reconcile";
+    const applied = await requestQueueDefinitionApply(env, {
       ...desired,
       definitionId: definition.definitionId,
       baseRevision: definition.currentRevision,
     });
     reconciled = true;
+    progress.definitionRevision = applied.revision;
+    progress.phase = "definition_inspect";
     definition = await requestQueueDefinitionInspect(
       env,
       definition.definitionId,
     );
   }
+  progress.phase = "definition_readiness";
   const readiness = await requestQueueDefinitionReadiness(
     env,
     definition.definitionId,
@@ -528,7 +548,9 @@ async function prepareQuickRunDefinition(
   }
   let enable: DefinitionEnableResult | undefined;
   if (definition.status === "disabled") {
+    progress.phase = "definition_enable";
     enable = await requestQueueDefinitionEnable(env, definition.definitionId);
+    progress.phase = "definition_inspect";
     definition = await requestQueueDefinitionInspect(
       env,
       definition.definitionId,
@@ -545,7 +567,7 @@ async function prepareQuickRunDefinition(
   };
 }
 
-function quickRunInput(intent: QuickRunIntent): QuickRunTriggerInput {
+export function quickRunInput(intent: QuickRunIntent): QuickRunTriggerInput {
   return {
     executable: intent.executable,
     argv: intent.argv,
@@ -572,9 +594,44 @@ export async function submitQuickRunSubmission(
   options: QuickRunSubmissionOptions = {},
   interaction?: QuickRunInteraction,
 ): Promise<QuickRunSubmissionResult> {
+  const progress: QuickRunProgress = {
+    phase: "definition_discovery",
+    interactionId: intent.interactionId,
+  };
+  try {
+    return await performQuickRunSubmission(
+      env,
+      intent,
+      progress,
+      launcherUrl,
+      options,
+      interaction,
+    );
+  } catch (error) {
+    if (!isQueueDiagnosticError(error)) throw error;
+    // Preserve only bounded mechanical evidence, never the command input or environment.
+    throw new QueueDiagnosticError(
+      {
+        ...error.diagnostic,
+        evidence: { ...error.diagnostic.evidence, ...progress },
+      },
+      { cause: error },
+    );
+  }
+}
+
+async function performQuickRunSubmission(
+  env: NodeJS.ProcessEnv,
+  intent: QuickRunIntent,
+  progress: QuickRunProgress,
+  launcherUrl?: URL,
+  options: QuickRunSubmissionOptions = {},
+  interaction?: QuickRunInteraction,
+): Promise<QuickRunSubmissionResult> {
   const managed = await prepareQuickRunDefinition(
     env,
     intent,
+    progress,
     launcherUrl,
     options,
   );
@@ -594,6 +651,7 @@ export async function submitQuickRunSubmission(
       latePolicy: intent.latePolicy,
     });
     let schedule: ScheduleApplyResult;
+    progress.phase = "schedule_apply";
     if (interaction?.scheduleApply !== undefined) {
       schedule = interaction.scheduleApply;
     } else {
@@ -606,6 +664,8 @@ export async function submitQuickRunSubmission(
         if (interaction !== undefined) delete interaction.scheduleApplyPending;
       }
     }
+    progress.scheduleId = schedule.scheduleId;
+    progress.scheduleRevision = schedule.revision;
     await options.afterScheduleApply?.(schedule);
     if (intent.enable !== true) {
       return {
@@ -618,6 +678,7 @@ export async function submitQuickRunSubmission(
           : { relativeConversion: resolvedTiming.relativeConversion }),
       };
     }
+    progress.phase = "schedule_enable";
     try {
       let enable = interaction?.scheduleEnable;
       if (enable === undefined) {
@@ -661,6 +722,7 @@ export async function submitQuickRunSubmission(
       };
     }
   }
+  progress.phase = "trigger";
   const job = await requestQueueTrigger(
     env,
     managed.definition.definitionId,

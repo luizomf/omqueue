@@ -271,6 +271,52 @@ exit 93
       await complete("omqueue schedule edit id --at 2099-01-01T00:00:00Z --cr"),
       "omqueue schedule edit id --at 2099-01-01T00:00:00Z --cr",
     );
+    assert.equal(await complete("omqueue ru"), "omqueue run ");
+    assert.equal(await complete("omqueue run --cw"), "omqueue run --cwd ");
+    assert.equal(
+      await complete("omqueue run --label --json --cr"),
+      "omqueue run --label --json --cron ",
+    );
+    assert.equal(
+      await complete("omqueue run --label -- --cw"),
+      "omqueue run --label -- --cwd ",
+    );
+    assert.equal(
+      await complete("omqueue run -- command --js"),
+      "omqueue run -- command --js",
+    );
+    assert.equal(
+      await complete("omqueue run --in 1m --cr"),
+      "omqueue run --in 1m --cr",
+    );
+    assert.equal(
+      await complete("omqueue run --in 1m --late-policy fire_o"),
+      "omqueue run --in 1m --late-policy fire_once ",
+    );
+    assert.equal(
+      await complete("omqueue jobs --state unk"),
+      "omqueue jobs --state unknown ",
+    );
+    assert.equal(
+      await complete("omqueue jobs --all --sta"),
+      "omqueue jobs --all --sta",
+    );
+    assert.equal(
+      await complete("omqueue jobs --label --all --sta"),
+      "omqueue jobs --label --all --state ",
+    );
+    assert.equal(
+      await complete("omqueue schedules --status ena"),
+      "omqueue schedules --status enabled ",
+    );
+    assert.equal(
+      await complete("omqueue logs id --ra"),
+      "omqueue logs id --raw ",
+    );
+    assert.equal(
+      await complete("omqueue logs id --raw --js"),
+      "omqueue logs id --raw --js",
+    );
     assert.equal(await complete("omqueue output f"), "omqueue output follow ");
     assert.equal(
       await complete("omqueue output read artifact --ra"),
