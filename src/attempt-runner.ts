@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readdir, unlink } from "node:fs/promises";
+import { lstat, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -57,6 +57,7 @@ const SUPERVISOR_PATH = fileURLToPath(
   new URL("./attempt-supervisor.js", import.meta.url),
 );
 const POLL_INTERVAL_MS = 100;
+const RUNTIME_DIRECTORY_RESCAN_MS = 1_000;
 
 export interface AttemptRunner {
   pauseAdmission(): void;
@@ -65,6 +66,8 @@ export interface AttemptRunner {
 }
 
 export interface AttemptRunnerOptions {
+  /** Narrow observer for bounded runtime-directory enumeration. */
+  readonly onRuntimeDirectoryRead?: () => void;
   /** Narrow deterministic seam for the atomic claim boundary. */
   readonly afterClaim?: (attempt: ClaimedAttempt) => Promise<void>;
   /** Narrow observer for the one-read-per-tick supervisor-record invariant. */
@@ -607,6 +610,37 @@ export function startAttemptRunner(
   const pendingReconnects = new Map<string, PendingReconnect>();
   const reconciliationDeadlines = new Map<string, number>();
   const executionTimeoutDeadlines = new Map<string, number>();
+  let runtimeDirectoryFingerprint: string | undefined;
+  let runtimeDirectoryScannedAt = -Infinity;
+  let runtimeEvidenceNames: string[] = [];
+
+  const readRuntimeEvidenceNames = async (
+    runtimeDirectory: string,
+  ): Promise<readonly string[]> => {
+    // Observe before enumerating so a concurrent publication invalidates the
+    // next tick. The periodic scan also covers coarse filesystem timestamps.
+    const metadata = await lstat(runtimeDirectory, { bigint: true });
+    const fingerprint = `${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
+    const now = monotonicNow();
+    if (
+      fingerprint !== runtimeDirectoryFingerprint ||
+      now - runtimeDirectoryScannedAt >= RUNTIME_DIRECTORY_RESCAN_MS
+    ) {
+      const names = await readdir(runtimeDirectory);
+      runtimeEvidenceNames = names.filter((name) => {
+        const canonicalName =
+          observedAttemptRuntimeEvidenceCanonicalName(name) ?? name;
+        return (
+          isTerminalPacketFileName(canonicalName) ||
+          isSupervisorRecordFileName(canonicalName)
+        );
+      });
+      runtimeDirectoryFingerprint = fingerprint;
+      runtimeDirectoryScannedAt = now;
+      options.onRuntimeDirectoryRead?.();
+    }
+    return runtimeEvidenceNames;
+  };
 
   const requestElapsedExecutionTimeouts = (): void => {
     const active = state.listActiveExecutionTimeouts?.() ?? [];
@@ -768,7 +802,7 @@ export function startAttemptRunner(
     ticking = true;
     try {
       const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
-      const names = await readdir(runtimeDirectory);
+      const names = await readRuntimeEvidenceNames(runtimeDirectory);
       await collectTerminalPackets(
         state,
         runtimeDirectory,

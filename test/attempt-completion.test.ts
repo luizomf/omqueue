@@ -483,10 +483,11 @@ async function createClaimedAttemptFixture(
   await mkdir(stateRoot, { mode: 0o700 });
   const migration = await runQueueMigrationGate(stateRoot);
   const hostConfiguration = cloneConfiguration();
-  const state = openQueueState(migration.databasePath, {
-    hostConfiguration,
-    hostConfigurationFile: join(root, "host.json"),
-  });
+  const state = openQueueState(
+    migration.databasePath,
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+    { clock: { now: () => new Date("2026-08-08T12:00:04.000Z") } },
+  );
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
       command: {
@@ -1192,6 +1193,7 @@ test("production Dispatcher quarantines malformed, oversized, and unsafe private
       mode: 0o640,
     }),
   ]);
+  await chmod(outsideTarget, 0o640);
   await Promise.all([
     symlink(outsideTarget, join(runtimeDirectory, unsafeTerminalName)),
     symlink(outsideTarget, join(runtimeDirectory, unsafeSupervisorName)),
@@ -1205,15 +1207,16 @@ test("production Dispatcher quarantines malformed, oversized, and unsafe private
     unsafeTerminalName,
     unsafeSupervisorName,
   ];
-  await waitUntil("private Attempt evidence quarantine", async () =>
-    (
-      await Promise.all(
-        canonicalNames.map(
-          async (name) => !(await pathExists(join(runtimeDirectory, name))),
-        ),
-      )
-    ).every(Boolean),
-  );
+  await waitUntil("private Attempt evidence quarantine", async () => {
+    const names = await readdir(runtimeDirectory);
+    return canonicalNames.every((canonicalName) =>
+      names.some(
+        (name) =>
+          name.startsWith(`.${canonicalName}.`) &&
+          name.endsWith(".quarantined"),
+      ),
+    );
+  });
 
   const names = await readdir(runtimeDirectory);
   const quarantinedNames = canonicalNames.map((canonicalName) => {
@@ -1307,9 +1310,11 @@ test("production Dispatcher quarantines stale and malformed records before later
     { home: root, user: "omqueue-test", logname: "omqueue-test" },
     { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
   );
-  await waitUntil(
-    "stale terminal evidence quarantine",
-    async () => !(await pathExists(terminalPath)),
+  await waitUntil("stale terminal evidence quarantine", async () =>
+    (await readdir(runtimeDirectory)).some(
+      (name) =>
+        name.startsWith(`.${terminalName}.`) && name.endsWith(".quarantined"),
+    ),
   );
   assert.equal(state.inspectJob(claimed.jobId).job.state, "running");
   const quarantined = (await readdir(runtimeDirectory)).filter(
@@ -1321,7 +1326,11 @@ test("production Dispatcher quarantines stale and malformed records before later
   await writeFile(terminalPath, "{malformed", { mode: 0o600 });
   await waitUntil(
     "malformed terminal evidence quarantine",
-    async () => !(await pathExists(terminalPath)),
+    async () =>
+      (await readdir(runtimeDirectory)).filter(
+        (name) =>
+          name.startsWith(`.${terminalName}.`) && name.endsWith(".quarantined"),
+      ).length === 2,
   );
   const quarantinedBeforeValid = (await readdir(runtimeDirectory)).filter(
     (name) =>
@@ -1442,6 +1451,7 @@ test("production Dispatcher quarantines terminal evidence with permanently unsaf
       const outsideBytes = `unsafe-${artifactKind}-target`;
       const outsideTarget = join(root, `${artifactKind}-outside`);
       await writeFile(outsideTarget, outsideBytes, { mode: 0o640 });
+      await chmod(outsideTarget, 0o640);
       const stdoutPath = outputArtifactPath(
         stateRoot,
         claimed.outputArtifacts.stdout,
@@ -1616,6 +1626,86 @@ test("production Dispatcher retries partial artifacts before finalizing terminal
   assert.equal(inspection.attempts[0]?.output.stdout.totalBytes, 3);
   assert.equal(inspection.attempts[0]?.result?.totalBytes, 3);
   assert.equal(await pathExists(terminalPath), false);
+});
+
+test("idle Dispatcher bounds enumeration of unchanged retained Attempt directories", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-idle-enumeration-"));
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  const migration = await runQueueMigrationGate(stateRoot);
+  const context = {
+    hostConfiguration: cloneConfiguration(),
+    hostConfigurationFile: join(root, "host.json"),
+  };
+  const state = openQueueState(migration.databasePath, context);
+  let runner: ReturnType<typeof startAttemptRunner> | undefined;
+  t.after(async () => {
+    runner?.stop();
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const directory = await ensureAttemptRuntimeDirectory(stateRoot);
+  for (let index = 0; index < 64; index += 1) {
+    await mkdir(join(directory, `${randomUUID()}.tmp`), { mode: 0o700 });
+  }
+  let monotonic = 0;
+  let ticks = 0;
+  let scans = 0;
+  runner = startAttemptRunner(
+    {
+      ...state,
+      claimNextQueuedJob() {
+        const result = state.claimNextQueuedJob();
+        ticks += 1;
+        return result;
+      },
+    },
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    context,
+    { now: () => new Date(), monotonicNow: () => monotonic },
+    {
+      onRuntimeDirectoryRead: () => {
+        scans += 1;
+      },
+    },
+  );
+  await waitUntil("three completed idle Dispatcher ticks", () => ticks >= 3);
+  assert.equal(scans, 1, "unchanged entries must not be enumerated each tick");
+
+  monotonic = 1_000;
+  const previousTicks = ticks;
+  await waitUntil(
+    "periodic fallback enumeration",
+    () => ticks >= previousTicks + 2,
+  );
+  assert.equal(
+    scans,
+    2,
+    "unchanged metadata still gets a bounded fallback scan",
+  );
+  assert.equal(
+    (await readdir(directory)).length,
+    64,
+    "retained data is untouched",
+  );
+
+  // Keep the fallback clock fixed: only directory invalidation can discover
+  // this late evidence when no Attempt is active.
+  const lateName = `${randomUUID()}.terminal.json`;
+  await writeFile(join(directory, lateName), "{malformed", { mode: 0o600 });
+  await waitUntil("late evidence discovered between fallback scans", async () =>
+    (await readdir(directory)).some(
+      (name) =>
+        name.startsWith(`.${lateName}.`) && name.endsWith(".quarantined"),
+    ),
+  );
+  runner.stop();
+  assert.ok(scans >= 3);
+  assert.equal(
+    (await readdir(directory)).filter((name) => name.endsWith(".tmp")).length,
+    64,
+  );
 });
 
 test("production Dispatcher reads one supervisor record at most once per tick", async (t) => {

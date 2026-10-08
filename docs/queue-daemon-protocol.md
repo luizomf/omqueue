@@ -1581,6 +1581,14 @@ are released; raising it permits future claims. Neither change terminates,
 cancels, or otherwise mutates active work, and disk changes require an explicit
 daemon restart before affecting admission.
 
+The Dispatcher reuses evidence filenames while the Attempt runtime directory's
+identity and timestamps remain unchanged, with a fresh scan at least every
+second of polling as a fallback for coarse filesystem timestamps. This avoids
+repeatedly enumerating retained temporary entries on every idle tick. Evidence
+contents are still read and validated on each applicable tick; startup recovery
+always discovers entries afresh. This optimization does not delete temporary
+files, expire history, or change Job admission and fencing.
+
 ## Command execution, Attempt inspection, Output, and Result
 
 The daemon claims queued Jobs into immutable Attempts and launches one detached,

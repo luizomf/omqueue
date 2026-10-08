@@ -715,6 +715,7 @@ control cannot display them; editing the name deliberately replaces that value.
 - Do not add a generic storage adapter until a second durable backend creates observable variation.
 - Run every Attempt under an independent supervisor process. The supervisor owns exactly one process group, Output capture, control channel, Result path, lease heartbeat, and atomic terminal packet; only the Queue daemon writes SQLite.
 - Fence Attempt ownership and terminal packets so stale or duplicate supervisors cannot finalize newer work.
+- Avoid enumerating unchanged retained Attempt runtime entries on every Dispatcher tick. Directory identity or timestamp changes invalidate cached evidence names; a monotonic one-second fallback scan must still discover late publications on filesystems with coarse timestamps. Never cache evidence contents or skip their existing validation, fencing, or retry rules. Startup recovery always performs fresh discovery.
 - Use monotonic time for durations, leases, backoff, and grace periods; persist UTC instants for audit and restart recovery.
 - Separate durable XDG state from ephemeral XDG runtime entries, with a private runtime fallback when the platform runtime directory is unavailable.
 - Use `0700` for private directories and `0600` for sensitive files and sockets. Remove a stale-looking socket only after installation ownership is locked and the previous daemon identity is confirmed dead.
