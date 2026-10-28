@@ -176,6 +176,59 @@ delimiter. This does not add completion or interpretation of the target command.
 
 ## Configure and start the Queue
 
+### One-command Linux setup
+
+From a trusted source checkout, as the normal account that will own the Queue:
+
+```sh
+npm run setup:linux
+```
+
+Prerequisites: Node.js 24 or newer and npm on PATH, Bash, systemd with a reachable
+user manager (normally provided by logging in), and network access to install the
+locked npm dependencies. The command asks for `sudo` only if it needs to enable
+lingering for this account, so the user service can start at boot and survive
+logout. Do **not** run the setup command itself with `sudo`.
+
+Setup installs dependencies, builds the checkout, creates private Queue paths,
+and initializes the shared default Host configuration **only when absent**.
+Existing configuration bytes, Jobs, Schedules, and history are retained. It
+installs a Node-pinned launcher at `~/.local/bin/omqueue`, delegates to
+`startup start`, and requires a healthy production `check`. It does not submit a
+test Job, configure `bq`, reboot the machine, or claim application execution
+succeeded. Repeat the same command after rebuilding the environment; an unchanged
+user-service manifest does not cause a restart. After updating code in the same
+checkout, explicitly run `omqueue startup restart` to load the new build.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH" # Add to your shell profile if needed.
+omqueue status
+omqueue check
+```
+
+Keep the checkout and selected Node executable in place: the launcher and service
+pin them. An existing different `~/.local/bin/omqueue` is never overwritten;
+inspect and move that file explicitly if you want this launcher instead. Existing
+wrappers earlier on PATH remain earlier; use `~/.local/bin/omqueue` explicitly to
+select this installation.
+
+Setup tightens modes on its fixed, real, current-user-owned configuration/state
+roots, runtime roots, database sidecars, configuration, user unit, and launcher.
+It does not recursively walk history or change arbitrary parent directories.
+Symlinks, hard-linked files, foreign ownership, or inaccessible entries are
+reported together before permission repairs; setup never runs `chown`, takes
+over a system service, or deletes the database. An existing system-level
+`omqueue.service` blocks setup until an administrator resolves it. For a damaged
+installation, back up the Queue and resolve the service identity before repairing
+only the identified entries; `chmod` cannot fix a wrong owner.
+
+If the user manager is unavailable, log in normally as that account. On a
+headless host an administrator may need to enable lingering and start that
+account's `user@UID.service` first. Then rerun setup; do not install OMQueue as a
+system-wide root service.
+
+### Manual configuration and startup
+
 Create a strict version 1 Host configuration as described in
 [Host configuration](host-configuration.md), then validate and apply it:
 
@@ -198,6 +251,31 @@ omqueue startup status
 omqueue startup start
 omqueue startup stop
 ```
+
+Run these commands as the account that owns the Queue, **without `sudo`**.
+`startup start` creates the private startup manifest and enables the user service;
+do not copy or link that manifest into `/etc/systemd/system`. On Linux, direct
+service commands must use `systemctl --user`, not `sudo systemctl`: the latter
+controls a different service manager and can run the same Queue as root.
+
+For manual Linux installation without the setup command, enable lingering once
+for the same account to start at boot and keep running after logout. This is the
+administrator step; Queue commands still run without `sudo`:
+
+```sh
+sudo loginctl enable-linger "$(id -un)"
+omqueue startup start
+omqueue status
+omqueue check
+```
+
+If startup reports `PRIVATE_PATH_UNSAFE`, first check that the service runs as the
+Queue's owner. In particular, `expectedUid: 0` against another user's home is a
+warning to fix the service identity, **not** to transfer that user's Queue to root.
+Restore only the affected OMQueue entries to the intended owner; do not delete the
+database, recursively change the home directory, or alternate ownership to satisfy
+two competing services. Private Queue directories use `0700`, and sensitive files
+use `0600`.
 
 `startup status` remains useful before the Queue responds. It independently
 reports manifest installation or drift, bounded launchd/systemd state, Queue
