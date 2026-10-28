@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   chmod,
   link,
@@ -14,11 +15,44 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setupLinux, type LinuxSetupContext } from "../src/linux-setup.js";
+import { runCli } from "../src/cli.js";
+import {
+  applyHostConfiguration,
+  parseHostConfiguration,
+} from "../src/host-config.js";
+
+async function checkResponse(healthy: boolean): Promise<string> {
+  let stdout = "";
+  const code = await runCli(["check", "--json"], {
+    env: {},
+    io: {
+      stdout: { write: (chunk) => (stdout += chunk) },
+      stderr: { write: () => assert.fail("unexpected CLI error") },
+    },
+    readDocument: readFile,
+    validate: parseHostConfiguration,
+    apply: applyHostConfiguration,
+    check: async () => ({
+      healthy,
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      summary: [],
+      sources: [],
+      findingCount: healthy ? 0 : 1,
+      findings: [],
+      hasMore: false,
+      limit: 50,
+      nextAction: "test observation",
+    }),
+  });
+  assert.equal(code, 0);
+  return stdout;
+}
 
 async function fixture(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), "omqueue-setup-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const calls: string[][] = [];
+  const healthyCheck = await checkResponse(true);
   const context: LinuxSetupContext = {
     env: { HOME: home },
     platform: "linux",
@@ -31,8 +65,7 @@ async function fixture(t: TestContext) {
       calls.push([executable, ...args]);
       if (args.includes("LoadState")) return "not-found\n";
       if (args.includes("Linger")) return "yes\n";
-      if (args[1] === "check")
-        return JSON.stringify({ ok: true, check: { health: "healthy" } });
+      if (args[1] === "check") return healthyCheck;
       return "";
     },
   };
@@ -193,12 +226,12 @@ test("Linux setup enables and verifies lingering only when absent", async (t) =>
 
 test("Linux setup never reports a degraded check as verified", async (t) => {
   const { context } = await fixture(t);
+  const degradedCheck = await checkResponse(false);
   await assert.rejects(
     setupLinux({
       ...context,
       run(executable, args) {
-        if (args[1] === "check")
-          return JSON.stringify({ ok: true, check: { health: "degraded" } });
+        if (args[1] === "check") return degradedCheck;
         return context.run(executable, args);
       },
     }),
@@ -221,4 +254,46 @@ test("Linux setup preserves an invalid existing configuration and does not start
     calls.some((args) => args.includes("startup")),
     false,
   );
+});
+
+test("installed CLI restores setup's runtime default in a headless environment", async (t) => {
+  const { context, home } = await fixture(t);
+  const runtime = join(home, "runtime");
+  await mkdir(runtime, { mode: 0o700 });
+  await mkdir(join(home, "checkout/dist/src"), { recursive: true });
+  await writeFile(
+    context.cli,
+    'console.log(process.env.XDG_RUNTIME_DIR ?? "unset");',
+  );
+  const bin = await setupLinux({
+    ...context,
+    env: { ...context.env, XDG_RUNTIME_DIR: runtime },
+  });
+  const missing = spawnSync(bin, [], { env: { HOME: home }, encoding: "utf8" });
+  assert.equal(missing.status, 0);
+  assert.equal(missing.stdout.trim(), runtime);
+  const explicit = spawnSync(bin, [], {
+    env: { HOME: home, XDG_RUNTIME_DIR: "/explicit-runtime" },
+    encoding: "utf8",
+  });
+  assert.equal(explicit.status, 0);
+  assert.equal(explicit.stdout.trim(), "/explicit-runtime");
+});
+
+test("Linux setup rejects an unsafe runtime candidate before repairing other paths even when its parent is unusable", async (t) => {
+  const { context, home } = await fixture(t);
+  const state = join(home, ".local/state/omqueue");
+  const runtime = join(home, "public-runtime");
+  await mkdir(runtime);
+  await chmod(runtime, 0o755);
+  const configured = {
+    ...context,
+    env: { ...context.env, XDG_RUNTIME_DIR: runtime },
+  };
+  await setupLinux(configured);
+  await symlink(state, join(runtime, "omqueue"));
+  await chmod(state, 0o755);
+  await assert.rejects(setupLinux(configured), /Unsafe installation entries/);
+  assert.equal((await lstat(state)).mode & 0o777, 0o755);
+  assert.equal((await lstat(runtime)).mode & 0o777, 0o755);
 });

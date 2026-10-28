@@ -102,14 +102,8 @@ async function preparePrivateModes(context: LinuxSetupContext): Promise<void> {
     [join(home, ".local/bin/omqueue"), "file", 0o700],
   ];
   if (env.XDG_RUNTIME_DIR && isAbsolute(env.XDG_RUNTIME_DIR)) {
-    const parent = await lstat(env.XDG_RUNTIME_DIR).catch(() => undefined);
-    if (
-      parent?.isDirectory() &&
-      parent.uid === uid &&
-      (parent.mode & 0o7777) === 0o700
-    ) {
-      entries.push([join(env.XDG_RUNTIME_DIR, "omqueue"), "directory", 0o700]);
-    }
+    // Root resolution inspects this child even when its parent forces fallback.
+    entries.push([join(env.XDG_RUNTIME_DIR, "omqueue"), "directory", 0o700]);
   }
   const unsafe: string[] = [];
   const repairs: Array<{
@@ -203,7 +197,8 @@ export async function setupLinux(context: LinuxSetupContext): Promise<string> {
     "--value",
   ]);
   const bin = join(context.home, ".local", "bin", "omqueue");
-  const wrapper = `#!/bin/sh\n# OMQueue Linux setup launcher\nexec ${quote(context.node)} ${quote(context.cli)} "$@"\n`;
+  const runtimeDefault = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+  const wrapper = `#!/bin/sh\n# OMQueue Linux setup launcher\nif [ -z "\${XDG_RUNTIME_DIR:-}" ]; then\n  export XDG_RUNTIME_DIR=${quote(runtimeDefault)}\nfi\nexec ${quote(context.node)} ${quote(context.cli)} "$@"\n`;
   async function checkLauncher(): Promise<void> {
     try {
       const info = await lstat(bin);
@@ -295,8 +290,8 @@ export async function setupLinux(context: LinuxSetupContext): Promise<string> {
   run(context.node, [context.cli, "status", "--json"]);
   const check = JSON.parse(
     run(context.node, [context.cli, "check", "--json"]),
-  ) as { check?: { health?: string } };
-  if (check.check?.health !== "healthy") {
+  ) as { ok?: boolean; check?: { healthy?: boolean } };
+  if (check.ok !== true || check.check?.healthy !== true) {
     throw new Error(
       "Startup responded, but Queue check is not healthy. Run omqueue check --json and resolve its findings; setup has not deleted or reset Queue state.",
     );

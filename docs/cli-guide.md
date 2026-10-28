@@ -207,7 +207,9 @@ omqueue check
 ```
 
 Keep the checkout and selected Node executable in place: the launcher and service
-pin them. An existing different `~/.local/bin/omqueue` is never overwritten;
+pin them. When `XDG_RUNTIME_DIR` is missing, setup uses `/run/user/UID`; the
+installed launcher restores that same runtime default for later headless calls
+while respecting an explicit caller override. An existing different `~/.local/bin/omqueue` is never overwritten;
 inspect and move that file explicitly if you want this launcher instead. Existing
 wrappers earlier on PATH remain earlier; use `~/.local/bin/omqueue` explicitly to
 select this installation.
