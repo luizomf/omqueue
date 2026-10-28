@@ -2,12 +2,16 @@
 
 OMQueue has one bootstrap Host configuration at
 `${XDG_CONFIG_HOME:-$HOME/.config}/omqueue/config.json`. The document is strict,
-versioned JSON. The CLI is currently the only supported writer:
+versioned JSON. The CLI validates and replaces existing configuration:
 
 ```sh
 omqueue config validate ./host.json
 omqueue config apply ./host.json
 ```
+
+The [Linux setup command](cli-guide.md#one-command-linux-setup) can also create
+this document from the shared defaults when absent; it never replaces an existing
+document, even when invalid.
 
 Add `--json` to either command for stable structured output. `apply` validates the
 whole input before writing a temporary private file and atomically replacing
@@ -149,7 +153,10 @@ OMQueue-owned configuration, state, and runtime directories have mode `0700`.
 The Host configuration and temporary replacement files have mode `0600`.
 Existing owned entries with a different owner, type, or mode fail with
 `PRIVATE_PATH_UNSAFE`; the diagnostic includes the path, evidence, and an exact
-repair action. OMQueue does not repair an unsafe existing entry automatically.
+repair action. Ordinary Queue/configuration commands do not repair an unsafe
+existing entry automatically. Explicit Linux setup can tighten modes on its fixed
+set of real current-user-owned entries, but refuses foreign owners and unsafe
+links rather than taking ownership or deleting state.
 
 ## Stable configuration diagnostics
 

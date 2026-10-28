@@ -4,7 +4,18 @@ OMQueue is a durable, per-user, per-host local Job queue and Scheduler for macOS
 
 The project is under initial implementation and has no runtime release yet.
 
-Build the TypeScript CLI, apply Host configuration, and run one attached Queue:
+On Linux with Node.js 24+, npm, and a systemd user manager, prepare the checkout
+and start the per-user Queue with one command, **without sudo**:
+
+```sh
+npm run setup:linux
+```
+
+It preserves existing configuration/history and installs `~/.local/bin/omqueue`.
+See [Linux setup](docs/cli-guide.md#one-command-linux-setup) for prerequisites,
+boot startup, PATH, repeat runs, and safe ownership recovery.
+
+Alternatively, build the TypeScript CLI, apply Host configuration, and run one attached Queue:
 
 ```sh
 npm install
