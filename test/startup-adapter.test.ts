@@ -388,6 +388,10 @@ test("startup start writes a deterministic private launchd manifest and converge
   assert.match(manifest, /<string>\/absolute\/node<\/string>/u);
   assert.match(manifest, /<string>\/absolute\/omqueue\.js<\/string>/u);
   assert.match(manifest, /<string>daemon<\/string>\s*<string>run<\/string>/u);
+  assert.match(
+    manifest,
+    /<key>ProcessType<\/key>\s*<string>Standard<\/string>/u,
+  );
   assert.doesNotMatch(
     manifest,
     /ignored-client-user|ignored-client-logname|UNRELATED_SECRET|must-not-enter-manifest/u,

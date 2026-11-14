@@ -292,7 +292,7 @@ ${argumentsXml}
 ${environmentXml}
   </dict>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
