@@ -8,6 +8,7 @@ import {
   open,
   readFile,
   rename,
+  rm,
   unlink,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -475,6 +476,36 @@ export function attemptExecutionTimeoutAcknowledgementPath(
 
 export function attemptRuntimeDirectory(stateRoot: string): string {
   return join(stateRoot, ATTEMPT_RUNTIME_DIRECTORY_NAME);
+}
+
+const ATTEMPT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/**
+ * Remove a terminal Attempt's private temporary directory (its Command's
+ * TMPDIR). Returns true when nothing remains. A symlink, foreign owner or
+ * non-directory is left untouched and reported as false. Recursive removal
+ * unlinks links inside the tree without following them.
+ */
+export async function removeAttemptTemporaryDirectory(
+  stateRoot: string,
+  attemptId: string,
+): Promise<boolean> {
+  if (!ATTEMPT_ID_PATTERN.test(attemptId)) return false;
+  const path = join(attemptRuntimeDirectory(stateRoot), `${attemptId}.tmp`);
+  try {
+    const metadata = await lstat(path);
+    if (
+      !metadata.isDirectory() ||
+      metadata.uid !== (process.getuid?.() ?? -1)
+    ) {
+      return false;
+    }
+    await rm(path, { recursive: true });
+    return true;
+  } catch (error) {
+    return errorCode(error) === "ENOENT";
+  }
 }
 
 export async function ensureAttemptRuntimeDirectory(
