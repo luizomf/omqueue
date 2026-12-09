@@ -13,6 +13,7 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { Script } from "node:vm";
 import { test, type TestContext } from "node:test";
 import {
@@ -2169,15 +2170,16 @@ test("Dashboard preserves independent loading, recovering, degraded, partial, an
 });
 
 test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and source change, and bounds browser backpressure", async (t) => {
-  const installation = await createInstallation("omqueue-web-live-test-", 1);
+  // Default event retention keeps the console on its per-event path, so a
+  // paused browser really fills its socket; the cursor-expiry phase below
+  // lowers retention explicitly.
+  const installation = await createInstallation("omqueue-web-live-test-");
   let daemon = startCommand(["daemon", "run"], installation.env);
   let web: RunningCommand | undefined;
   let stream: DashboardStream | undefined;
-  let backpressureProbe: DashboardStream | undefined;
-  let stationaryProbe: DashboardStream | undefined;
+  let probe: DashboardStream | undefined;
   t.after(async () => {
-    if (stationaryProbe !== undefined) await stationaryProbe.close();
-    if (backpressureProbe !== undefined) await backpressureProbe.close();
+    if (probe !== undefined) await probe.close();
     if (stream !== undefined) await stream.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
@@ -2260,47 +2262,62 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
       0) >= 2,
   );
 
+  // A paused browser blocks publication only once the socket buffers between
+  // it and the console fill, which takes a host-dependent number of events.
+  // Write bounded batches until further Queue changes stop moving the shared
+  // projection: publication is then held by the paused browser.
   stream.pause();
-  const backpressureWrites = Array.from({ length: 80 }, (_, index) =>
-    requestQueueDefinitionApply(
-      installation.env,
-      definitionDocument(`backpressure-${index}`),
-    ),
-  );
-  await Promise.all(backpressureWrites);
-  backpressureProbe = await openDashboardStream(pageUrl, cookie);
-  const blockedProjection = await backpressureProbe.next(
-    (projection) => projection.phase === "stale",
-    "browser-backpressured stale projection",
-  );
-  await Promise.all(
-    Array.from({ length: 20 }, (_, index) =>
-      requestQueueDefinitionApply(
-        installation.env,
-        definitionDocument(`stationary-backpressure-${index}`),
+  let definitions = 2;
+  const writeBatch = async (): Promise<void> => {
+    const first = definitions;
+    definitions += 20;
+    await Promise.all(
+      Array.from({ length: 20 }, (_, index) =>
+        requestQueueDefinitionApply(
+          installation.env,
+          definitionDocument(`backpressure-${first + index}`),
+        ),
       ),
-    ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  };
+  const sharedProjection = async (): Promise<DashboardProjection> => {
+    probe = await openDashboardStream(pageUrl, cookie);
+    const projection = await probe.next(
+      () => true,
+      "browser-backpressured projection",
+    );
+    await probe.close();
+    probe = undefined;
+    return projection;
+  };
+  await writeBatch();
+  let blockedProjection = await sharedProjection();
+  let stationary = false;
+  for (let batch = 0; batch < 100 && !stationary; batch += 1) {
+    await writeBatch();
+    const laterProjection = await sharedProjection();
+    stationary = isDeepStrictEqual(
+      laterProjection.synchronization,
+      blockedProjection.synchronization,
+    );
+    blockedProjection = laterProjection;
+  }
+  assert.ok(
+    stationary,
+    "Dashboard publication was never held by the paused browser",
   );
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  stationaryProbe = await openDashboardStream(pageUrl, cookie);
-  const stationaryProjection = await stationaryProbe.next(
-    () => true,
-    "stationary browser-backpressured projection",
+  assert.ok(
+    (blockedProjection.synchronization.replayedThroughSequence ?? 0) <
+      definitions,
+    "a held projection must lag the durable Queue events",
   );
-  assert.deepEqual(
-    stationaryProjection.synchronization,
-    blockedProjection.synchronization,
-  );
-  await stationaryProbe.close();
-  stationaryProbe = undefined;
-  await backpressureProbe.close();
-  backpressureProbe = undefined;
   stream.resume();
   const drained = await stream.next(
     (projection) =>
       projection.phase === "current" &&
-      projection.status?.durableRecords.counts?.definitions === 102 &&
-      (projection.synchronization.replayedThroughSequence ?? 0) >= 102,
+      projection.status?.durableRecords.counts?.definitions === definitions &&
+      (projection.synchronization.replayedThroughSequence ?? 0) >= definitions,
     "backpressured Dashboard drain",
   );
   assert.ok(drained.synchronization.confirmedCursor !== undefined);
@@ -2338,6 +2355,18 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
       projection.synchronization.reason === "disconnect",
     "second explicit disconnected projection",
   );
+  // Retain one event so the next writes expire the console's cursor.
+  const lowRetention = JSON.parse(
+    await readFile(installation.configFile, "utf8"),
+  ) as HostConfiguration;
+  (lowRetention.retention as { eventCount: number }).eventCount = 1;
+  const lowRetentionDocument = join(installation.root, "low-retention.json");
+  await writeFile(lowRetentionDocument, JSON.stringify(lowRetention), "utf8");
+  const lowered = await runCommand(
+    ["config", "apply", lowRetentionDocument, "--json"],
+    installation.env,
+  );
+  assert.equal(lowered.code, 0, lowered.stderr);
   daemon = startCommand(["daemon", "run"], installation.env);
   await waitForOutput(
     daemon,
@@ -2388,7 +2417,10 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
   assert.ok(
     resynchronized.synchronization.resynchronizationCompletedAt !== undefined,
   );
-  assert.equal(resynchronized.status?.durableRecords.counts?.definitions, 110);
+  assert.equal(
+    resynchronized.status?.durableRecords.counts?.definitions,
+    definitions + 8,
+  );
   assert.ok(resynchronized.synchronization.completedAt !== undefined);
   assert.ok(resynchronized.synchronization.confirmedCursor !== undefined);
   assert.equal(
