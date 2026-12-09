@@ -2296,8 +2296,10 @@ A successful result is a Diagnostic page containing `healthy`, exact
 summary counts by stable code and severity, self-contained `findings`, the
 effective `limit`, and continuation metadata. Each finding identifies its
 source, code, severity, concise message, bounded evidence, direct references,
-and exact `nextAction`. The default page stops at the first of 50 findings or 64
-KiB. An explicit count is capped at 200; no response exceeds the absolute 1 MiB
+and exact `nextAction`. Severity is `error` or `info`: only `error` findings make
+`healthy` false or a source `degraded`. Readiness findings for archived
+Definitions, which cannot run until restored, are `info`. The default page stops
+at the first of 50 findings or 64 KiB. An explicit count is capped at 200; no response exceeds the absolute 1 MiB
 check bound or the enclosing protocol-frame bound.
 
 A partial result has `hasMore: true`, opaque `nextCursor`, structured

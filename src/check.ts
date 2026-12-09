@@ -39,10 +39,14 @@ export interface QueueCheckReference {
   readonly id: string;
 }
 
+// Errors make the Queue check unhealthy. Info findings report evidence that
+// cannot affect execution, such as readiness of archived Definitions.
+export type QueueCheckSeverity = "error" | "info";
+
 export interface QueueCheckFinding {
   readonly source: QueueCheckSource;
   readonly code: string;
-  readonly severity: "error";
+  readonly severity: QueueCheckSeverity;
   readonly message: string;
   readonly evidence: Readonly<Record<string, string | number | boolean>>;
   readonly references: readonly QueueCheckReference[];
@@ -51,7 +55,7 @@ export interface QueueCheckFinding {
 
 export interface QueueCheckSummaryEntry {
   readonly code: string;
-  readonly severity: "error";
+  readonly severity: QueueCheckSeverity;
   readonly count: number;
 }
 
@@ -767,7 +771,7 @@ function definitionSource(context: QueueCheckContext): SourceEvaluation {
         findings.push({
           source: "definition",
           code: finding.code,
-          severity: "error",
+          severity: evaluation.status === "archived" ? "info" : "error",
           message: finding.message,
           evidence: {
             definitionId: evaluation.definitionId,
@@ -818,13 +822,17 @@ function definitionSource(context: QueueCheckContext): SourceEvaluation {
 function summarize(
   findings: readonly QueueCheckFinding[],
 ): readonly QueueCheckSummaryEntry[] {
-  const counts = new Map<string, number>();
-  for (const finding of findings) {
-    counts.set(finding.code, (counts.get(finding.code) ?? 0) + 1);
+  const counts = new Map<string, QueueCheckSummaryEntry>();
+  for (const { code, severity } of findings) {
+    const key = `${code}\u0000${severity}`;
+    const count = (counts.get(key)?.count ?? 0) + 1;
+    counts.set(key, { code, severity, count });
   }
-  return [...counts.entries()]
-    .map(([code, count]) => ({ code, severity: "error" as const, count }))
-    .sort((left, right) => left.code.localeCompare(right.code));
+  return [...counts.values()].sort(
+    (left, right) =>
+      left.code.localeCompare(right.code) ||
+      left.severity.localeCompare(right.severity),
+  );
 }
 
 export async function evaluateQueueCheck(
@@ -848,13 +856,15 @@ export async function evaluateQueueCheck(
   ];
   const findings = sourceEvaluations.flatMap((source) => source.findings);
   const summary = summarize(findings);
+  const isError = (finding: QueueCheckFinding): boolean =>
+    finding.severity === "error";
   const sources = sourceEvaluations.map((source) => ({
     source: source.source,
     health: source.unavailable
       ? ("unavailable" as const)
-      : source.findings.length === 0
-        ? ("healthy" as const)
-        : ("degraded" as const),
+      : source.findings.some(isError)
+        ? ("degraded" as const)
+        : ("healthy" as const),
     checkedCount: source.checkedCount,
     findingCount: source.findings.length,
   }));
@@ -873,7 +883,7 @@ export async function evaluateQueueCheck(
     )
     .digest("hex");
   return {
-    healthy: findings.length === 0,
+    healthy: !findings.some(isError),
     checkedAt,
     summary,
     sources,

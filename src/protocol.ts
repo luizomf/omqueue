@@ -6988,7 +6988,14 @@ function isQueueCheckPage(value: unknown): value is QueueCheckPage {
     typeof value.healthy !== "boolean" ||
     !isExactUtcInstant(value.checkedAt) ||
     !Array.isArray(value.summary) ||
-    !value.summary.every((entry) => isDiagnosticSummaryEntry(entry)) ||
+    !value.summary.every(
+      (entry) =>
+        isRecord(entry) &&
+        typeof entry.code === "string" &&
+        entry.code.length > 0 &&
+        (entry.severity === "error" || entry.severity === "info") &&
+        isPositiveSafeInteger(entry.count),
+    ) ||
     !Array.isArray(value.sources) ||
     !value.sources.every(
       (source) =>
@@ -7019,7 +7026,7 @@ function isQueueCheckPage(value: unknown): value is QueueCheckPage {
           finding.source === "definition") &&
         typeof finding.code === "string" &&
         finding.code.length > 0 &&
-        finding.severity === "error" &&
+        (finding.severity === "error" || finding.severity === "info") &&
         typeof finding.message === "string" &&
         finding.message.length > 0 &&
         isRecord(finding.evidence) &&
@@ -7040,7 +7047,14 @@ function isQueueCheckPage(value: unknown): value is QueueCheckPage {
   ) {
     return false;
   }
-  if (value.healthy !== (value.findingCount === 0)) return false;
+  if (
+    value.healthy !==
+    !value.summary.some(
+      (entry) => isRecord(entry) && entry.severity === "error",
+    )
+  ) {
+    return false;
+  }
   if (value.hasMore) {
     return (
       isRecord(value.nextRequest) &&

@@ -373,6 +373,92 @@ test("healthy Queue check evaluates every source through the real daemon and CLI
   }
 });
 
+test("archived Definition readiness findings are informational and keep the Queue check healthy", async (t) => {
+  const installation = await createInstallation();
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration: installation.configuration,
+    hostConfigurationFile: join(
+      installation.root,
+      "config",
+      "omqueue",
+      "config.json",
+    ),
+  });
+  try {
+    const archived = state.applyDefinition(
+      unreadyDefinition("missing", "archived"),
+    );
+    state.archiveDefinition(archived.definitionId);
+  } finally {
+    state.close();
+  }
+  const daemon = await startDaemon(installation);
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const check = await requestQueueCheck(installation.env);
+  assert.equal(check.healthy, true);
+  assert.ok(check.findingCount > 0);
+  assert.ok(check.findings.every((finding) => finding.severity === "info"));
+  assert.ok(
+    check.findings.every(
+      (finding) => finding.evidence.definitionStatus === "archived",
+    ),
+  );
+  assert.ok(check.summary.every((entry) => entry.severity === "info"));
+  assert.ok(check.sources.every((source) => source.health === "healthy"));
+
+  const human = await runCommand(["check"], installation.env);
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /^Check: healthy /u);
+  assert.match(human.stdout, / \[info\] source=definition:/u);
+});
+
+test("an unready disabled Definition stays an error alongside informational archived findings", async (t) => {
+  const installation = await createInstallation();
+  const migration = await runQueueMigrationGate(installation.stateRoot);
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration: installation.configuration,
+    hostConfigurationFile: join(
+      installation.root,
+      "config",
+      "omqueue",
+      "config.json",
+    ),
+  });
+  try {
+    const archived = state.applyDefinition(
+      unreadyDefinition("missing", "archived"),
+    );
+    state.archiveDefinition(archived.definitionId);
+    state.applyDefinition(unreadyDefinition("missing", "disabled"));
+  } finally {
+    state.close();
+  }
+  const daemon = await startDaemon(installation);
+  t.after(async () => {
+    await daemon.stop();
+    await rm(installation.root, { recursive: true, force: true });
+  });
+
+  const check = await requestQueueCheck(installation.env);
+  assert.equal(check.healthy, false);
+  const severities = new Set(
+    check.findings.map(
+      (finding) =>
+        `${String(finding.evidence.definitionStatus)}:${finding.severity}`,
+    ),
+  );
+  assert.deepEqual([...severities].sort(), ["archived:info", "disabled:error"]);
+  assert.equal(
+    check.sources.find((source) => source.source === "definition")?.health,
+    "degraded",
+  );
+});
+
 test("Queue check remains available while Startup recovery is in progress", async (t) => {
   const installation = await createInstallation();
   const controller = new AbortController();
