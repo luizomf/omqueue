@@ -2,7 +2,14 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, open, readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
-import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import {
+  entryType,
+  isQueueDiagnosticError,
+  ownershipMismatchAction,
+  QueueDiagnosticError,
+  type PrivateEntryFacts,
+  type QueueDiagnostic,
+} from "./diagnostic.js";
 import { scheduleCalendarMinuteAt } from "./schedule.js";
 
 export const QUEUE_DATABASE_NAME = "queue.sqlite3";
@@ -1843,36 +1850,62 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+export function privateFileDiagnostic(
+  path: string,
+  purpose: string,
+  entry: PrivateEntryFacts,
+  uid: number | undefined,
+): QueueDiagnostic | undefined {
+  const actualMode = entry.mode & 0o7777;
+  const evidence = {
+    path,
+    expectedType: "file",
+    actualType: entry.type === "file" ? "file" : "other",
+    expectedUid: uid ?? "unavailable",
+    actualUid: entry.uid,
+    expectedMode: "0600",
+    actualMode: actualMode.toString(8).padStart(4, "0"),
+  };
+  const message = `Queue ${purpose} is not an owner-private file.`;
+  if (uid === undefined || entry.type !== "file") {
+    return {
+      code: "PRIVATE_PATH_UNSAFE",
+      message,
+      evidence,
+      nextAction: `Move ${JSON.stringify(path)} aside for inspection, then rerun 'omqueue daemon run'.`,
+    };
+  }
+  if (entry.uid !== uid) {
+    return {
+      code: "PRIVATE_PATH_UNSAFE",
+      message,
+      evidence,
+      nextAction: ownershipMismatchAction(path, entry.uid, uid),
+    };
+  }
+  if (actualMode !== 0o600) {
+    return {
+      code: "PRIVATE_PATH_UNSAFE",
+      message,
+      evidence,
+      nextAction: `Run chmod 600 ${shellQuote(path)} as the installation owner, then rerun 'omqueue daemon run'.`,
+    };
+  }
+  return undefined;
+}
+
 async function inspectPrivateFile(
   path: string,
   purpose: string,
 ): Promise<void> {
   const stat = await lstat(path);
-  const uid = process.getuid?.();
-  const actualType = stat.isFile() ? "file" : "other";
-  const actualMode = stat.mode & 0o7777;
-  if (
-    uid === undefined ||
-    !stat.isFile() ||
-    stat.isSymbolicLink() ||
-    stat.uid !== uid ||
-    actualMode !== 0o600
-  ) {
-    throw new QueueDiagnosticError({
-      code: "PRIVATE_PATH_UNSAFE",
-      message: `Queue ${purpose} is not an owner-private file.`,
-      evidence: {
-        path,
-        expectedType: "file",
-        actualType,
-        expectedUid: uid ?? "unavailable",
-        actualUid: stat.uid,
-        expectedMode: "0600",
-        actualMode: actualMode.toString(8).padStart(4, "0"),
-      },
-      nextAction: `Move ${JSON.stringify(path)} aside for inspection or run chmod 600 ${shellQuote(path)} as the installation owner, then rerun 'omqueue daemon run'.`,
-    });
-  }
+  const diagnostic = privateFileDiagnostic(
+    path,
+    purpose,
+    { type: entryType(stat), uid: stat.uid, mode: stat.mode },
+    process.getuid?.(),
+  );
+  if (diagnostic !== undefined) throw new QueueDiagnosticError(diagnostic);
 }
 
 async function syncPath(path: string): Promise<void> {
