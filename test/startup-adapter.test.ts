@@ -37,12 +37,14 @@ import {
   generateSystemdUnit,
   LAUNCHD_LABEL,
   LAUNCHD_MANIFEST_NAME,
+  LaunchdUserService,
   observeStartupStatus,
   removeInstalledQueue,
   restartInstalledQueue,
   startInstalledQueue,
   stopInstalledQueue,
   SYSTEMD_UNIT_NAME,
+  type LaunchctlRunner,
   type LaunchdStartupService,
   type PlatformServiceState,
   type StartupRemoveResult,
@@ -415,6 +417,87 @@ test("startup start writes a deterministic private launchd manifest and converge
   assert.equal(second.manifestChanged, false);
   assert.equal((await stat(install.manifestPath)).ino, firstInode);
   assert.deepEqual(service.calls, ["inspect", "inspect"]);
+});
+
+// Scripted launchctl: bootout succeeds at once, but `print` keeps finding
+// the service for `listedAfterBootout` more calls, as launchd does while it
+// finishes unloading asynchronously.
+function scriptedLaunchctl(listedAfterBootout: number): {
+  readonly runner: LaunchctlRunner;
+  readonly calls: string[];
+} {
+  const calls: string[] = [];
+  let bootedOut = false;
+  let listed = listedAfterBootout;
+  const runner: LaunchctlRunner = async ([operation]) => {
+    calls.push(operation ?? "");
+    if (operation === "bootout") {
+      bootedOut = true;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (operation === "bootstrap") {
+      return bootedOut && listed > 0
+        ? {
+            exitCode: 5,
+            stdout: "",
+            stderr: "Bootstrap failed: 5: Input/output error",
+          }
+        : { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (bootedOut && listed <= 0) {
+      return {
+        exitCode: 113,
+        stdout: "",
+        stderr: `Could not find service "${LAUNCHD_LABEL}" in domain`,
+      };
+    }
+    listed -= 1;
+    return {
+      exitCode: 0,
+      stdout: "\tstate = running\n\tpid = 4242\n",
+      stderr: "",
+    };
+  };
+  return { runner, calls };
+}
+
+test("launchd bootout waits until launchd stops listing the service, so bootstrap does not race it", async () => {
+  const launchctl = scriptedLaunchctl(3);
+  const service = new LaunchdUserService(
+    501,
+    {},
+    { launchctl: launchctl.runner, bootoutPollMs: 1 },
+  );
+  await service.bootout();
+  assert.deepEqual(launchctl.calls, [
+    "bootout",
+    "print",
+    "print",
+    "print",
+    "print",
+  ]);
+  assert.deepEqual(await service.inspect(), {
+    loaded: false,
+    state: "not_loaded",
+  });
+  await service.bootstrap("/manifest.plist");
+});
+
+test("launchd bootout reports a service that is still listed after the bounded wait", async () => {
+  const launchctl = scriptedLaunchctl(Number.POSITIVE_INFINITY);
+  const service = new LaunchdUserService(
+    501,
+    {},
+    { launchctl: launchctl.runner, bootoutSettleMs: 30, bootoutPollMs: 5 },
+  );
+  await assert.rejects(service.bootout(), (error: unknown) => {
+    assert.ok(error instanceof QueueDiagnosticError);
+    assert.equal(error.diagnostic.code, "STARTUP_SERVICE_CONTROL_FAILED");
+    assert.equal(error.diagnostic.evidence.operation, "boot out");
+    assert.match(error.diagnostic.nextAction, /startup start/u);
+    return true;
+  });
+  assert.equal(launchctl.calls.includes("bootstrap"), false);
 });
 
 test("changed manifest is installed before controlled bootout and bootstrap", async () => {

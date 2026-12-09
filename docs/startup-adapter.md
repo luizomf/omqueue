@@ -73,7 +73,10 @@ Repeated calls converge byte-identical manifest content without replacing the
 file or restarting an already running matching service.
 
 On macOS, a new service is bootstrapped. Changed manifest content is written
-before the owned service is booted out and bootstrapped again. An unchanged,
+before the owned service is booted out and bootstrapped again. Because
+`launchctl bootout` can return before launchd finishes unloading, every boot out
+waits up to 10 seconds until `launchctl print` no longer finds the service; if
+it is still listed, the command fails without bootstrapping. An unchanged,
 loaded, stopped service is kick-started.
 
 On Linux, OMQueue uses only fixed `/usr/bin/systemctl --user` executable and

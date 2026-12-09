@@ -35,6 +35,10 @@ const STARTUP_READINESS_POLL_MS = 100;
 const STARTUP_STOP_TIMEOUT_MS = 5_000;
 const STARTUP_STOP_POLL_MS = 100;
 const PLATFORM_CONTROL_TIMEOUT_MS = 5_000;
+// launchctl bootout can return before launchd finishes unloading the service;
+// a bootstrap in that window fails with exit 5 and leaves the Queue stopped.
+const LAUNCHD_BOOTOUT_SETTLE_MS = 10_000;
+const LAUNCHD_BOOTOUT_POLL_MS = 100;
 const PLATFORM_CONTROL_OUTPUT_BYTES = 8 * 1024;
 const DIAGNOSTIC_OUTPUT_BYTES = 2 * 1024;
 const FIXED_PATH =
@@ -185,6 +189,17 @@ interface PlatformControlResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+}
+
+export type LaunchctlRunner = (
+  arguments_: readonly string[],
+  environment: Readonly<Record<string, string>>,
+) => Promise<PlatformControlResult>;
+
+export interface LaunchdUserServiceOptions {
+  readonly launchctl?: LaunchctlRunner;
+  readonly bootoutSettleMs?: number;
+  readonly bootoutPollMs?: number;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -640,23 +655,34 @@ function launchctlFailure(
   });
 }
 
-class LaunchdUserService implements LaunchdStartupService {
+export class LaunchdUserService implements LaunchdStartupService {
   readonly platform = "launchd" as const;
   readonly label = LAUNCHD_LABEL;
   readonly target: string;
   readonly #domain: string;
   readonly #environment: Readonly<Record<string, string>>;
+  readonly #launchctl: LaunchctlRunner;
+  readonly #bootoutSettleMs: number;
+  readonly #bootoutPollMs: number;
 
-  constructor(uid: number, environment: Readonly<Record<string, string>>) {
+  constructor(
+    uid: number,
+    environment: Readonly<Record<string, string>>,
+    options: LaunchdUserServiceOptions = {},
+  ) {
     this.#domain = `gui/${uid}`;
     this.target = `${this.#domain}/${this.label}`;
     this.#environment = environment;
+    this.#launchctl = options.launchctl ?? runLaunchctl;
+    this.#bootoutSettleMs =
+      options.bootoutSettleMs ?? LAUNCHD_BOOTOUT_SETTLE_MS;
+    this.#bootoutPollMs = options.bootoutPollMs ?? LAUNCHD_BOOTOUT_POLL_MS;
   }
 
   async inspect(): Promise<PlatformServiceState> {
     let result: PlatformControlResult;
     try {
-      result = await runLaunchctl(["print", this.target], this.#environment);
+      result = await this.#launchctl(["print", this.target], this.#environment);
     } catch (error) {
       throw new QueueDiagnosticError(
         {
@@ -703,7 +729,7 @@ class LaunchdUserService implements LaunchdStartupService {
   }
 
   async bootstrap(manifestPath: string): Promise<void> {
-    const result = await runLaunchctl(
+    const result = await this.#launchctl(
       ["bootstrap", this.#domain, manifestPath],
       this.#environment,
     );
@@ -713,17 +739,34 @@ class LaunchdUserService implements LaunchdStartupService {
   }
 
   async bootout(): Promise<void> {
-    const result = await runLaunchctl(
+    const result = await this.#launchctl(
       ["bootout", this.target],
       this.#environment,
     );
     if (result.exitCode !== 0) {
       throw launchctlFailure("boot out", this.target, result);
     }
+    const deadline = performance.now() + this.#bootoutSettleMs;
+    while ((await this.inspect()).loaded) {
+      if (performance.now() >= deadline) {
+        throw new QueueDiagnosticError({
+          code: "STARTUP_SERVICE_CONTROL_FAILED",
+          message:
+            "launchd still lists the OMQueue user service after boot out.",
+          evidence: {
+            operation: "boot out",
+            target: this.target,
+            settleMs: this.#bootoutSettleMs,
+          },
+          nextAction: `Wait until '/bin/launchctl print ${this.target}' no longer finds the service, then run 'omqueue startup start'.`,
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.#bootoutPollMs));
+    }
   }
 
   async kickstart(): Promise<void> {
-    const result = await runLaunchctl(
+    const result = await this.#launchctl(
       ["kickstart", this.target],
       this.#environment,
     );
