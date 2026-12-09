@@ -543,8 +543,10 @@ application-specific forwarding is added.
 Without `--stdin`, do not read caller input; the target receives EOF. With it,
 require redirected/piped well-formed UTF-8 through EOF, preserve empty versus
 absent input, and reject terminals, invalid encoding and more than 1 MiB of raw
-input. Validate the complete canonical Quick Run payload, including escaped stdin
-and command fields, against the existing 1 MiB ceiling before provisioning.
+input. A target that exits or closes stdin before reading all input keeps its
+own exit outcome. Validate the complete canonical Quick Run payload, including
+escaped stdin and command fields, against the existing 1 MiB ceiling before
+provisioning.
 Input is durable and unsuitable for Secrets. Use the existing managed Quick Run
 Definition discovery, duplicate refusal, reconciliation, readiness and launcher;
 keep canonical Command environment, 64 MiB Output, 16 MiB Result, one Attempt and

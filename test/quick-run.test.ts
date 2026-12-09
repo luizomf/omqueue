@@ -213,6 +213,61 @@ test("packaged Quick Run launcher rejects unsupported fields and forwards direct
   assert.equal(observed.env.OMQUEUE_JOB_ID, "job-test");
 });
 
+test("packaged Quick Run launcher keeps a fast non-reading Command's exit outcome when it closes stdin early", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omqueue-quick-run-epipe-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const launcher = fileURLToPath(
+    new URL("../src/quick-run-launcher.js", import.meta.url),
+  );
+  const environment: NodeJS.ProcessEnv = {
+    HOME: root,
+    USER: "quick-run-user",
+    LOGNAME: "quick-run-user",
+    PATH: "/usr/bin:/bin",
+    OMQUEUE_JOB_ID: "job-test",
+    OMQUEUE_ATTEMPT_ID: "attempt-test",
+    OMQUEUE_DEFINITION_ID: "definition-test",
+    OMQUEUE_DEFINITION_REVISION: "1",
+    OMQUEUE_RESULT_PATH: join(root, "result"),
+    OMQUEUE_TEMP_DIR: root,
+    TMPDIR: root,
+    TMP: root,
+    TEMP: root,
+  };
+  // Input far larger than any pipe buffer guarantees the Command exits before
+  // the launcher can finish writing it, so the write observes EPIPE.
+  const input = "x".repeat(4 * 1024 * 1024);
+  for (const expectedCode of [0, 3]) {
+    const child = spawn(
+      process.execPath,
+      [launcher, QUICK_RUN_PACKAGE_MARKER],
+      { env: environment, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const output: Buffer[] = [];
+    const errors: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => output.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => errors.push(chunk));
+    child.stdin.end(
+      JSON.stringify({
+        executable: process.execPath,
+        argv: [
+          "-e",
+          `process.stdout.write("fast-ok\\n"); process.exit(${expectedCode});`,
+        ],
+        cwd: root,
+        stdin: input,
+      }),
+    );
+    const code = await new Promise<number | null>((resolve) =>
+      child.once("close", resolve),
+    );
+    const stderr = Buffer.concat(errors).toString("utf8");
+    assert.equal(code, expectedCode, stderr);
+    assert.equal(stderr, "");
+    assert.equal(Buffer.concat(output).toString("utf8"), "fast-ok\n");
+  }
+});
+
 test("Quick Run provisions, reuses, reconciles, preserves lifecycle boundaries, keys, limits, Labels, and Idempotency", async (t) => {
   const current = await installation();
   t.after(current.stop);
