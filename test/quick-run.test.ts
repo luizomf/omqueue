@@ -584,34 +584,39 @@ test("Quick Run rejects unsupported finite repetition and incomplete scheduling 
 test("Quick Run fails closed for observed duplicates and permits one selected late-race interaction before later refusal", async (t) => {
   const current = await installation();
   t.after(current.stop);
-  let releaseFirstDiscovery!: () => void;
-  let releaseSecondDiscovery!: () => void;
-  let releaseFirstSelection!: () => void;
-  const firstDiscovery = new Promise<void>(
-    (resolve) => (releaseFirstDiscovery = resolve),
-  );
-  const secondDiscovery = new Promise<void>(
-    (resolve) => (releaseSecondDiscovery = resolve),
-  );
-  const firstSelection = new Promise<void>(
-    (resolve) => (releaseFirstSelection = resolve),
-  );
-  let discovered = 0;
-  const afterDiscovery = async (): Promise<void> => {
-    discovered += 1;
-    await (discovered === 1 ? firstDiscovery : secondDiscovery);
+  // Gate each invocation by identity, not by which discovery reply arrives
+  // first: concurrent replies may arrive in either order.
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => (resolve = done));
+    return { promise, resolve };
   };
+  const firstDiscovered = deferred();
+  const secondDiscovered = deferred();
+  const firstSelected = deferred();
+  const releaseFirstDiscovery = deferred();
+  const releaseSecondDiscovery = deferred();
+  const releaseFirstSelection = deferred();
   const first = submitQuickRun(current.env, intent(current.root), undefined, {
-    afterDiscovery,
-    afterSelection: async () => firstSelection,
+    afterDiscovery: async () => {
+      firstDiscovered.resolve();
+      await releaseFirstDiscovery.promise;
+    },
+    afterSelection: async () => {
+      firstSelected.resolve();
+      await releaseFirstSelection.promise;
+    },
   });
   const second = submitQuickRun(current.env, intent(current.root), undefined, {
-    afterDiscovery,
+    afterDiscovery: async () => {
+      secondDiscovered.resolve();
+      await releaseSecondDiscovery.promise;
+    },
   });
-  while (discovered < 2) await new Promise((resolve) => setTimeout(resolve, 5));
-  releaseFirstDiscovery();
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  releaseSecondDiscovery();
+  await Promise.all([firstDiscovered.promise, secondDiscovered.promise]);
+  releaseFirstDiscovery.resolve();
+  await firstSelected.promise;
+  releaseSecondDiscovery.resolve();
   await assert.rejects(
     second,
     (error: unknown) =>
@@ -619,7 +624,7 @@ test("Quick Run fails closed for observed duplicates and permits one selected la
       error.diagnostic.code === "QUICK_RUN_MANAGED_DEFINITION_AMBIGUOUS" &&
       String(error.diagnostic.evidence.candidateDefinitionIds).includes(","),
   );
-  releaseFirstSelection();
+  releaseFirstSelection.resolve();
   const accepted = await first;
   assert.ok(accepted.job.jobId);
   await waitForTerminal(current.env, accepted.job.jobId);
