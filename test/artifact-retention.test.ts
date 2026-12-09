@@ -768,6 +768,40 @@ test("prior-boot retention removes interrupted and oversized unattached Result p
   assert.equal(await pathExists(emptyPublication.publicationDirectory), false);
 });
 
+test("prior-boot retention reports an unattached Result publication it cannot safely remove", async (t) => {
+  const clock = new ControlledClock("2026-08-01T00:00:00.000Z");
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+
+  const unexpected = createClaimedAttempt(domain, "unexpected-result-entry");
+  const publication = await prepareResultArtifactPath(
+    domain.stateRoot,
+    unexpected.claimed.resultArtifact,
+  );
+  const foreignPath = join(publication.publicationDirectory, "foreign");
+  await writeFile(foreignPath, "not a Result publication", { mode: 0o600 });
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      unexpected.claimed.attemptId,
+      unexpected.claimed.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+
+  clock.set("2026-08-01T00:00:01.000Z");
+  assert.deepEqual(await domain.state.collectExpiredArtifacts(), {
+    eligible: 2,
+    expired: 2,
+    failed: 1,
+  });
+  assert.equal(await pathExists(foreignPath), true);
+  assert.equal(await pathExists(publication.publicationDirectory), true);
+});
+
 test("schema v16 late evidence gains readable retained metadata and later collection", async (t) => {
   const clock = new ControlledClock("2026-09-01T00:00:00.000Z");
   const domain = await createDomain(clock);

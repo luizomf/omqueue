@@ -20,6 +20,7 @@ import {
   opendir,
   rmdir,
   unlink,
+  type FileHandle,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { outputArtifactDirectory } from "./output.js";
@@ -27,8 +28,14 @@ import { outputArtifactDirectory } from "./output.js";
 const RESULT_FILE_NAME = "result";
 const RESULT_STAGING_FILE_NAME = `${RESULT_FILE_NAME}.atomic`;
 const MAX_VALID_RESULT_PUBLICATION_ENTRIES = 2;
+// Runs with the publication directory as cwd and the parent's descriptor for
+// it as fd 3. Refusing unless both name the same directory pins removal to the
+// opened directory, like unlinkat, even if its path is replaced meanwhile.
 const REMOVE_RESULT_PUBLICATION_SCRIPT = String.raw`
 const fs = require("node:fs");
+const pinned = fs.fstatSync(3, { bigint: true });
+const current = fs.lstatSync(".", { bigint: true });
+if (!pinned.isDirectory() || pinned.dev !== current.dev || pinned.ino !== current.ino) process.exit(2);
 const names = fs.readdirSync(".");
 if (names.length > 2 || names.some((name) => name !== "result" && name !== "result.atomic")) process.exit(2);
 for (const name of names) {
@@ -464,7 +471,7 @@ export async function removeUnattachedResultPublicationIfSafe(
   artifactId: string,
 ): Promise<boolean> {
   const publicationDirectory = resultArtifactDirectory(stateRoot, artifactId);
-  let handle;
+  let handle: FileHandle | undefined;
   try {
     handle = await open(
       publicationDirectory,
@@ -478,21 +485,15 @@ export async function removeUnattachedResultPublicationIfSafe(
     ) {
       return false;
     }
-    const descriptorRoot =
-      process.platform === "linux"
-        ? `/proc/self/fd/${handle.fd}`
-        : process.platform === "darwin"
-          ? `/dev/fd/${handle.fd}`
-          : undefined;
-    if (descriptorRoot === undefined) return false;
+    const directoryDescriptor = handle.fd;
     const removed = await new Promise<boolean>((resolve) => {
       const child = spawn(
         process.execPath,
         ["-e", REMOVE_RESULT_PUBLICATION_SCRIPT],
         {
-          cwd: descriptorRoot,
+          cwd: publicationDirectory,
           env: {},
-          stdio: "ignore",
+          stdio: ["ignore", "ignore", "ignore", directoryDescriptor],
         },
       );
       child.once("error", () => resolve(false));
@@ -509,8 +510,11 @@ export async function removeUnattachedResultPublicationIfSafe(
       await rmdir(publicationDirectory);
     }
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Nothing remains to remove when the publication directory is absent.
+    return (
+      handle === undefined && (error as { code?: unknown }).code === "ENOENT"
+    );
   } finally {
     await handle?.close().catch(() => undefined);
   }
