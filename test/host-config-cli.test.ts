@@ -386,6 +386,9 @@ test("safe XDG runtime is used without changing parent permissions", async () =>
   await mkdir(configHome, { mode: 0o755 });
   await mkdir(stateHome, { mode: 0o755 });
   await mkdir(runtimeHome, { mode: 0o700 });
+  // mkdir modes are masked by the inherited umask; set the fixtures exactly.
+  await chmod(configHome, 0o755);
+  await chmod(stateHome, 0o755);
   await chmod(runtimeHome, 0o700);
   const document = await writeDocument(home);
 

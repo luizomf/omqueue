@@ -92,6 +92,17 @@ function cloneConfiguration(): HostConfiguration {
   ) as HostConfiguration;
 }
 
+// A ControlledClock drives the daemon, but Attempt supervisors stamp terminal
+// packets with the real time, and appending that event prunes by age. Keep
+// events from a fixed historical clock regardless of the wall date.
+function controlledClockConfiguration(): HostConfiguration {
+  const configuration = cloneConfiguration();
+  return {
+    ...configuration,
+    retention: { ...configuration.retention, eventMs: Number.MAX_SAFE_INTEGER },
+  };
+}
+
 function definitionDocument(
   overrides: {
     readonly definitionId?: string;
@@ -6285,7 +6296,7 @@ test("Schedule Labels validate and round-trip through production protocol and re
 });
 
 test("controlled daemon Scheduler completion is observable through protocol, CLI, events, and restart", async (t) => {
-  const installation = await createInstallation();
+  const installation = await createInstallation(controlledClockConfiguration());
   const clock = new ControlledClock(new Date("2026-08-01T12:29:00.000Z"));
   let controller = new AbortController();
   let releaseRecovery: (() => void) | undefined;
@@ -7031,7 +7042,7 @@ test("production protocol exposes overlap-skipped evidence while an unrelated Sc
 });
 
 test("recurring DST Occurrences remain observable, unique across restart, and on calendar cadence", async (t) => {
-  const installation = await createInstallation();
+  const installation = await createInstallation(controlledClockConfiguration());
   const clock = new ControlledClock(new Date("2026-11-01T05:29:00.000Z"));
   let controller = new AbortController();
   let daemon = runForegroundDaemon({

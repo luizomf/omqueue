@@ -874,10 +874,13 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   await mkdir(stateRoot, { mode: 0o700 });
   const migration = await runQueueMigrationGate(stateRoot);
   const hostConfiguration = cloneConfiguration();
-  const state = openQueueState(migration.databasePath, {
-    hostConfiguration,
-    hostConfigurationFile: join(root, "host.json"),
-  });
+  // The packet timestamps are fixed, so the Queue clock is too: event
+  // retention must not depend on the wall date the suite runs on.
+  const state = openQueueState(
+    migration.databasePath,
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+    { clock: { now: () => new Date("2026-07-26T11:59:00.000Z") } },
+  );
   t.after(async () => {
     state.close();
     await rm(root, { recursive: true, force: true });
@@ -1141,6 +1144,8 @@ test("Attempt runtime recovery rejects symlinks without repairing their targets"
     mkdir(stateRoot, { mode: 0o700 }),
     mkdir(outside, { mode: 0o755 }),
   ]);
+  // mkdir modes are masked by the inherited umask; set the fixture exactly.
+  await chmod(outside, 0o755);
   await symlink(outside, attemptRuntimeDirectory(stateRoot));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
