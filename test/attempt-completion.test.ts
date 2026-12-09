@@ -2462,9 +2462,14 @@ test("an active supervisor reconnects across daemon restart without relaunch or 
     attemptLeaseHeartbeat(installation.databasePath, attemptId),
     firstLeaseHeartbeat,
   );
-  const currentSupervisor = await readAttemptSupervisorRecord(supervisorPath);
-  assert.ok(currentSupervisor !== undefined);
-  assert.ok(currentSupervisor.heartbeatSequence > firstSupervisorSequence);
+  // A Dispatcher claim briefly moves the canonical record aside before it is
+  // restored or superseded, so wait for a readable advanced record.
+  await waitUntil("advanced supervisor heartbeat after restart", async () => {
+    const record = await readAttemptSupervisorRecord(supervisorPath);
+    return (
+      record !== undefined && record.heartbeatSequence > firstSupervisorSequence
+    );
+  });
 
   await writeFile(releasePath, "release", "utf8");
   const terminal = await waitForTerminalJob(installation.env, submitted.jobId);
