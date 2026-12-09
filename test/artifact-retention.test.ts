@@ -6,8 +6,10 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   rename,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -16,7 +18,11 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import type { TerminalAttemptPacket } from "../src/attempt-protocol.js";
+import {
+  attemptRuntimeDirectory,
+  ensureAttemptRuntimeDirectory,
+  type TerminalAttemptPacket,
+} from "../src/attempt-protocol.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { openQueueState, type QueueClock } from "../src/definition-store.js";
@@ -486,6 +492,80 @@ function createClaimedAttempt(
   assert.ok(claimed !== undefined);
   return { admitted, claimed };
 }
+
+test("expired per-Attempt temporary directories are removed only for terminal Attempts without an unresolved hold", async (t) => {
+  const clock = new ControlledClock("2026-08-01T00:00:00.000Z");
+  const domain = await createDomain(clock);
+  t.after(async () => {
+    domain.state.close();
+    await rm(domain.root, { recursive: true, force: true });
+  });
+  const runtime = await ensureAttemptRuntimeDirectory(domain.stateRoot);
+  assert.equal(runtime, attemptRuntimeDirectory(domain.stateRoot));
+  const outside = join(domain.root, "outside");
+  await mkdir(outside, { mode: 0o700 });
+  const outsideFile = join(outside, "keep.txt");
+  await writeFile(outsideFile, "outside bytes", { mode: 0o600 });
+  const temporaryDirectory = async (attemptId: string): Promise<string> => {
+    const path = join(runtime, `${attemptId}.tmp`);
+    await mkdir(join(path, "nested"), { recursive: true, mode: 0o700 });
+    await chmod(path, 0o700);
+    await writeFile(join(path, "nested", "scratch"), "command bytes");
+    await symlink(outside, join(path, "link-out"));
+    return path;
+  };
+
+  const finished = createClaimedAttempt(domain, "finished-temp");
+  const finishedTemp = await temporaryDirectory(finished.claimed.attemptId);
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      finished.claimed.attemptId,
+      finished.claimed.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+  const held = createClaimedAttempt(domain, "held-temp");
+  const heldTemp = await temporaryDirectory(held.claimed.attemptId);
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      held.claimed.attemptId,
+      held.claimed.ownershipFence,
+    ),
+    true,
+  );
+  const unsafe = createClaimedAttempt(domain, "unsafe-temp");
+  const unsafeTemp = join(runtime, `${unsafe.claimed.attemptId}.tmp`);
+  await symlink(outside, unsafeTemp);
+  assert.equal(
+    domain.state.reconcileAttemptUnknown(
+      unsafe.claimed.attemptId,
+      unsafe.claimed.ownershipFence,
+      "host_reboot",
+    ),
+    true,
+  );
+  const running = createClaimedAttempt(domain, "running-temp");
+  const runningTemp = await temporaryDirectory(running.claimed.attemptId);
+
+  clock.set("2026-08-01T00:00:00.999Z");
+  await domain.state.collectExpiredArtifacts();
+  assert.equal(await pathExists(finishedTemp), true);
+
+  clock.set("2026-08-01T00:00:01.000Z");
+  const collected = await domain.state.collectExpiredArtifacts();
+  assert.equal(collected.failed, 1);
+  assert.equal(await pathExists(finishedTemp), false);
+  assert.equal(await pathExists(heldTemp), true);
+  assert.equal(await pathExists(runningTemp), true);
+  assert.equal((await lstat(unsafeTemp)).isSymbolicLink(), true);
+  assert.equal(await readFile(outsideFile, "utf8"), "outside bytes");
+
+  // Terminal history is kept: the Job and its Attempt stay inspectable.
+  const inspection = domain.state.inspectJob(finished.claimed.jobId);
+  assert.equal(inspection.attempts.length, 1);
+  assert.equal(inspection.attempts[0]?.attemptId, finished.claimed.attemptId);
+});
 
 test("active Attempts and unresolved holds are excluded, and hold release starts the retention clock", async (t) => {
   const clock = new ControlledClock("2026-08-01T00:00:00.000Z");

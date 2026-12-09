@@ -2044,8 +2044,11 @@ created. A valid Result publication left unattached by the reboot is registered
 for the same retention deadline without claiming a Result outcome. At that
 deadline, Queue-owned exact-name Result files are also removed when publication
 was interrupted or exceeded its limit; unsafe directory shapes remain untouched
-and retryable rather than authorizing broad deletion. Collection runs after
-startup recovery and every hour while the daemon remains running. Active
+and retryable rather than authorizing broad deletion. At the same deadline the
+Attempt's private temporary directory (its Command's `TMPDIR`) is removed
+recursively without following links; a symlink or foreign-owned entry is left
+untouched and retried. Job and Attempt history is never pruned. Collection runs
+after startup recovery and every hour while the daemon remains running. Active
 Attempts and unresolved Execution holds are excluded.
 
 Each eligible stdout, stderr, and present Result is deleted independently. A

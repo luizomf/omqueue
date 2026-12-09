@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import {
   parseTerminalAttemptPacket,
+  removeAttemptTemporaryDirectory,
   type AttemptCancellationControlAcknowledgement,
   type AttemptExecutionTimeoutControlAcknowledgement,
   type TerminalAttemptPacket,
@@ -9481,6 +9482,17 @@ export function openQueueState(
             // Unsafe, missing, or changing bytes remain unexpired and retryable.
           }
         };
+        // The Command's private temporary directory shares the artifact
+        // retention deadline; terminal history itself is never pruned.
+        if (
+          expiresAt <= now &&
+          !(await removeAttemptTemporaryDirectory(
+            stateRoot,
+            attempt.attempt_id,
+          ))
+        ) {
+          failed += 1;
+        }
         prepareOutput(
           attempt.stdout_artifact_id,
           "stdout",
