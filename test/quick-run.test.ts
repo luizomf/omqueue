@@ -236,8 +236,15 @@ test("packaged Quick Run launcher keeps a fast non-reading Command's exit outcom
   };
   // Input far larger than any pipe buffer guarantees the Command exits before
   // the launcher can finish writing it, so the write observes EPIPE.
-  const input = "x".repeat(4 * 1024 * 1024);
-  for (const expectedCode of [0, 3]) {
+  const largeInput = "x".repeat(4 * 1024 * 1024);
+  const cases = [
+    { expectedCode: 0, stdin: largeInput },
+    { expectedCode: 3, stdin: largeInput },
+    // The observed Linux incident: no --stdin, so the launcher only ends the
+    // pipe while a fast Command exits.
+    { expectedCode: 0, stdin: undefined },
+  ];
+  for (const { expectedCode, stdin } of cases) {
     const child = spawn(
       process.execPath,
       [launcher, QUICK_RUN_PACKAGE_MARKER],
@@ -255,7 +262,7 @@ test("packaged Quick Run launcher keeps a fast non-reading Command's exit outcom
           `process.stdout.write("fast-ok\\n"); process.exit(${expectedCode});`,
         ],
         cwd: root,
-        stdin: input,
+        ...(stdin === undefined ? {} : { stdin }),
       }),
     );
     const code = await new Promise<number | null>((resolve) =>
