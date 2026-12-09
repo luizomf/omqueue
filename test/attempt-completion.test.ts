@@ -1962,7 +1962,14 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
   t.after(async () => {
     if (stateOpen) state.close();
     for (const daemon of daemons) await stopDaemon(daemon);
-    await rm(root, { recursive: true, force: true });
+    // Detached supervisors may still publish into the runtime directory
+    // after the daemon stops; retry instead of failing on ENOTEMPTY.
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 50,
+    });
   });
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
