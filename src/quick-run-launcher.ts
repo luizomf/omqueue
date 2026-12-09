@@ -99,8 +99,14 @@ export async function runQuickRunLauncher(
     env: quickRunCommandEnvironment(environment),
     stdio: ["pipe", "inherit", "inherit"],
   });
-  child.stdin.end(input.stdin ?? "", "utf8");
   return new Promise<number>((resolve, reject) => {
+    // A Command may exit or close stdin without reading its input; that is
+    // its choice, and its exit status stays the outcome. Other stdin
+    // failures remain launcher errors.
+    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE") reject(error);
+    });
+    child.stdin.end(input.stdin ?? "", "utf8");
     child.once("error", reject);
     child.once("exit", (code, signal) => {
       if (signal !== null) {
