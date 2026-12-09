@@ -13,7 +13,14 @@ import {
 import { constants as fsConstants } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { TextDecoder } from "node:util";
-import { isQueueDiagnosticError, QueueDiagnosticError } from "./diagnostic.js";
+import {
+  entryType,
+  isQueueDiagnosticError,
+  ownershipMismatchAction,
+  QueueDiagnosticError,
+  type PrivateEntryFacts,
+  type QueueDiagnostic,
+} from "./diagnostic.js";
 
 export const HOST_CONFIG_VERSION = 1 as const;
 
@@ -441,35 +448,32 @@ function permissionAction(path: string, kind: "directory" | "file"): string {
   return `Run chmod ${mode} ${shellQuote(path)} as the installation owner, then retry.`;
 }
 
-async function inspectOwnedEntry(
+export function ownedEntryDiagnostic(
   path: string,
   kind: "directory" | "file",
-): Promise<void> {
-  const stat = await lstat(path);
+  entry: PrivateEntryFacts,
+  uid: number,
+): QueueDiagnostic | undefined {
   const expectedMode = kind === "directory" ? 0o700 : 0o600;
-  const actualMode = stat.mode & 0o7777;
-  const expectedType =
-    kind === "directory" ? stat.isDirectory() : stat.isFile();
-  const uid = currentUid();
-
-  if (!expectedType || stat.isSymbolicLink()) {
-    throw new QueueDiagnosticError({
+  const actualMode = entry.mode & 0o7777;
+  if (entry.type !== kind) {
+    return {
       code: "PRIVATE_PATH_UNSAFE",
       message: `OMQueue-owned ${kind} has an unsafe filesystem type.`,
       evidence: { path, expectedType: kind },
       nextAction: `Move or remove ${JSON.stringify(path)}, then retry so OMQueue can create a private ${kind}.`,
-    });
+    };
   }
-  if (stat.uid !== uid) {
-    throw new QueueDiagnosticError({
+  if (entry.uid !== uid) {
+    return {
       code: "PRIVATE_PATH_UNSAFE",
       message: `OMQueue-owned ${kind} has an unsafe owner.`,
-      evidence: { path, expectedUid: uid, actualUid: stat.uid },
-      nextAction: `Run chown ${uid} ${shellQuote(path)} && chmod ${expectedMode.toString(8)} ${shellQuote(path)} as an authorized administrator, then retry.`,
-    });
+      evidence: { path, expectedUid: uid, actualUid: entry.uid },
+      nextAction: ownershipMismatchAction(path, entry.uid, uid),
+    };
   }
   if (actualMode !== expectedMode) {
-    throw new QueueDiagnosticError({
+    return {
       code: "PRIVATE_PATH_UNSAFE",
       message: `OMQueue-owned ${kind} has unsafe permissions.`,
       evidence: {
@@ -478,8 +482,23 @@ async function inspectOwnedEntry(
         actualMode: actualMode.toString(8).padStart(4, "0"),
       },
       nextAction: permissionAction(path, kind),
-    });
+    };
   }
+  return undefined;
+}
+
+async function inspectOwnedEntry(
+  path: string,
+  kind: "directory" | "file",
+): Promise<void> {
+  const stat = await lstat(path);
+  const diagnostic = ownedEntryDiagnostic(
+    path,
+    kind,
+    { type: entryType(stat), uid: stat.uid, mode: stat.mode },
+    currentUid(),
+  );
+  if (diagnostic !== undefined) throw new QueueDiagnosticError(diagnostic);
 }
 
 function privateDirectoryPreparationError(

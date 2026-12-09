@@ -152,8 +152,10 @@ It never changes the permissions of an arbitrary XDG parent directory.
 OMQueue-owned configuration, state, and runtime directories have mode `0700`.
 The Host configuration and temporary replacement files have mode `0600`.
 Existing owned entries with a different owner, type, or mode fail with
-`PRIVATE_PATH_UNSAFE`; the diagnostic includes the path, evidence, and an exact
-repair action. Ordinary Queue/configuration commands do not repair an unsafe
+`PRIVATE_PATH_UNSAFE`; the diagnostic includes the path, evidence, and a repair
+action. A mode-only failure names the owner's `chmod`; an owner mismatch first
+asks to verify which account should run the Queue, since a wrong caller such as
+root is the usual cause and `chmod` cannot change ownership. Ordinary Queue/configuration commands do not repair an unsafe
 existing entry automatically. Explicit Linux setup can tighten modes on its fixed
 set of real current-user-owned entries, but refuses foreign owners and unsafe
 links rather than taking ownership or deleting state.
