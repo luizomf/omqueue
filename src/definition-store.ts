@@ -9445,6 +9445,7 @@ export function openQueueState(
     },
     async collectExpiredArtifacts() {
       const now = nowIsoString(clock);
+      let failed = 0;
       const preparationRows =
         artifactPreparationSql.all() as unknown as AttemptRow[];
       for (const attempt of preparationRows) {
@@ -9525,11 +9526,14 @@ export function openQueueState(
                 sha256: publication.result.sha256,
                 expiresAt,
               });
-            } else if (expiresAt <= now) {
-              await removeUnattachedResultPublicationIfSafe(
+            } else if (
+              expiresAt <= now &&
+              !(await removeUnattachedResultPublicationIfSafe(
                 stateRoot,
                 attempt.result_artifact_id,
-              );
+              ))
+            ) {
+              failed += 1;
             }
           }
         }
@@ -9539,7 +9543,6 @@ export function openQueueState(
         now,
       ) as unknown as CollectableArtifact[];
       let expired = 0;
-      let failed = 0;
       for (const artifact of eligible) {
         if (
           beginArtifactCollectionSql.run({
