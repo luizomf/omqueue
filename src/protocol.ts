@@ -103,6 +103,12 @@ const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
 const WATCH_HEARTBEAT_MS = 5_000;
 const WATCH_POLL_INTERVAL_MS = 25;
+const WAKES_ATTEMPT_RUNNER: ReadonlySet<string> = new Set([
+  "trigger",
+  "job cancel",
+  "job retry",
+  "job execution-hold release",
+]);
 
 export type QueueStatusDimensionHealth =
   "healthy" | "recovering" | "degraded" | "unavailable";
@@ -5139,6 +5145,8 @@ export function createQueueProtocolServer(
     readonly prepareStartupRemoval?: () => void;
     readonly cancelStartupRemoval?: () => void;
     readonly requestScheduleAccounting?: () => void;
+    /** Called after a request that may make an Attempt runnable or cancelled. */
+    readonly wakeAttemptRunner?: () => void;
   } = {},
 ): Server {
   const clock: QueueClock = options.clock ?? { now: () => new Date() };
@@ -5388,6 +5396,9 @@ export function createQueueProtocolServer(
           options.cancelStartupRemoval,
           options.requestScheduleAccounting,
         );
+        if (WAKES_ATTEMPT_RUNNER.has(ordinaryRequest.operation)) {
+          options.wakeAttemptRunner?.();
+        }
         finish({
           ok: true,
           protocolVersion: PROTOCOL_MAJOR,

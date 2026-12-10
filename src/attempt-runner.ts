@@ -57,9 +57,14 @@ const SUPERVISOR_PATH = fileURLToPath(
   new URL("./attempt-supervisor.js", import.meta.url),
 );
 const POLL_INTERVAL_MS = 100;
+// With no active Attempt and nothing to claim, poll slowly; submit and cancel
+// requests call wake() so admission stays immediate.
+const IDLE_POLL_INTERVAL_MS = 1_000;
 const RUNTIME_DIRECTORY_RESCAN_MS = 1_000;
 
 export interface AttemptRunner {
+  /** Run the next tick now instead of waiting out an idle poll. */
+  wake(): void;
   pauseAdmission(): void;
   resumeAdmission(): void;
   stop(): void;
@@ -754,9 +759,9 @@ export function startAttemptRunner(
     }
   };
 
-  const launchOne = async (): Promise<void> => {
+  const launchOne = async (): Promise<boolean> => {
     const claimed = state.claimNextQueuedJob();
-    if (claimed === undefined) return;
+    if (claimed === undefined) return false;
     await options.afterClaim?.(claimed);
     if (typeof claimed.executionTimeoutMs === "number") {
       executionTimeoutDeadlines.set(
@@ -795,11 +800,15 @@ export function startAttemptRunner(
         resolve();
       });
     });
+    return true;
   };
 
-  const tick = async (): Promise<void> => {
-    if (stopped || ticking) return;
+  // Returns whether the runner had work: an active Attempt, a launch, or an
+  // error (retry quickly). Idle ticks back off to IDLE_POLL_INTERVAL_MS.
+  const tick = async (): Promise<boolean> => {
+    if (stopped || ticking) return true;
     ticking = true;
+    let busy = true;
     try {
       const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
       const names = await readRuntimeEvidenceNames(runtimeDirectory);
@@ -823,29 +832,52 @@ export function startAttemptRunner(
       requestElapsedExecutionTimeouts();
       await signalActiveCancellations(state, runtimeDirectory, records);
       await signalActiveExecutionTimeouts(state, runtimeDirectory, records);
-      if (!stopped && !admissionPaused) await launchOne();
+      const launched = !stopped && !admissionPaused && (await launchOne());
+      busy = launched || active.length > 0;
     } catch {
       // A claimed Job remains running and fenced. A later tick or daemon
       // restart retries evidence collection without launching it again.
     } finally {
       ticking = false;
     }
+    return busy;
   };
 
-  void tick();
-  const timer = setInterval(() => void tick(), POLL_INTERVAL_MS);
-  timer.unref();
+  let timer: NodeJS.Timeout | undefined;
+  let wakeRequested = false;
+  const schedule = (delayMs: number): void => {
+    if (stopped) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      void tick().then((busy) =>
+        schedule(
+          wakeRequested ? 0 : busy ? POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS,
+        ),
+      );
+      wakeRequested = false;
+    }, delayMs);
+    timer.unref();
+  };
+  schedule(0);
+
+  const wake = (): void => {
+    // A tick in flight may already have read state before this request.
+    if (ticking) wakeRequested = true;
+    else schedule(0);
+  };
 
   return {
+    wake,
     pauseAdmission(): void {
       admissionPaused = true;
     },
     resumeAdmission(): void {
       admissionPaused = false;
+      wake();
     },
     stop(): void {
       stopped = true;
-      clearInterval(timer);
+      clearTimeout(timer);
     },
   };
 }

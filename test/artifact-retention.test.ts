@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   attemptRuntimeDirectory,
+  attemptTemporaryDirectory,
   ensureAttemptRuntimeDirectory,
   type TerminalAttemptPacket,
 } from "../src/attempt-protocol.js";
@@ -507,7 +508,7 @@ test("expired per-Attempt temporary directories are removed only for terminal At
   const outsideFile = join(outside, "keep.txt");
   await writeFile(outsideFile, "outside bytes", { mode: 0o600 });
   const temporaryDirectory = async (attemptId: string): Promise<string> => {
-    const path = join(runtime, `${attemptId}.tmp`);
+    const path = attemptTemporaryDirectory(attemptId);
     await mkdir(join(path, "nested"), { recursive: true, mode: 0o700 });
     await chmod(path, 0o700);
     await writeFile(join(path, "nested", "scratch"), "command bytes");
@@ -535,7 +536,7 @@ test("expired per-Attempt temporary directories are removed only for terminal At
     true,
   );
   const unsafe = createClaimedAttempt(domain, "unsafe-temp");
-  const unsafeTemp = join(runtime, `${unsafe.claimed.attemptId}.tmp`);
+  const unsafeTemp = attemptTemporaryDirectory(unsafe.claimed.attemptId);
   await symlink(outside, unsafeTemp);
   assert.equal(
     domain.state.reconcileAttemptUnknown(

@@ -1602,7 +1602,8 @@ The command receives the complete canonical Trigger input once on standard input
 followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
 `PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities,
 `OMQUEUE_RESULT_PATH`, and `TMPDIR`, `TMP`, and `TEMP` pointing to the private
-per-Attempt temporary directory. At execution, the supervisor enforces the lower
+per-Attempt temporary directory (`/tmp/omq-<12 hex of the Attempt id>`, mode
+0700, short enough for macOS Unix socket paths). At execution, the supervisor enforces the lower
 of each immutable Job-snapshot limit and the loaded Host `attemptOutputBytes` or
 `resultArtifactBytes` ceiling.
 Later Host drift therefore may lower a queued Job's effective limit but cannot
@@ -2046,7 +2047,8 @@ deadline, Queue-owned exact-name Result files are also removed when publication
 was interrupted or exceeded its limit; unsafe directory shapes remain untouched
 and retryable rather than authorizing broad deletion. At the same deadline the
 Attempt's private temporary directory (its Command's `TMPDIR`) is removed
-recursively without following links; a symlink or foreign-owned entry is left
+recursively without following links (the legacy location inside the runtime
+directory too); a symlink or foreign-owned entry is left
 untouched and retried. Job and Attempt history is never pruned. Collection runs
 after startup recovery and every hour while the daemon remains running. Active
 Attempts and unresolved Execution holds are excluded.

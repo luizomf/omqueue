@@ -482,17 +482,15 @@ const ATTEMPT_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /**
- * Remove a terminal Attempt's private temporary directory (its Command's
- * TMPDIR). Returns true when nothing remains. A symlink, foreign owner or
- * non-directory is left untouched and reported as false. Recursive removal
- * unlinks links inside the tree without following them.
+ * A Command's TMPDIR must stay short: macOS limits Unix socket paths to 104
+ * bytes, and the Queue state root is far too deep for that. The name derives
+ * from the Attempt id; mkdir fails rather than reuse an existing entry.
  */
-export async function removeAttemptTemporaryDirectory(
-  stateRoot: string,
-  attemptId: string,
-): Promise<boolean> {
-  if (!ATTEMPT_ID_PATTERN.test(attemptId)) return false;
-  const path = join(attemptRuntimeDirectory(stateRoot), `${attemptId}.tmp`);
+export function attemptTemporaryDirectory(attemptId: string): string {
+  return join("/tmp", `omq-${attemptId.replaceAll("-", "").slice(0, 12)}`);
+}
+
+async function removeOwnedDirectory(path: string): Promise<boolean> {
   try {
     const metadata = await lstat(path);
     if (
@@ -506,6 +504,27 @@ export async function removeAttemptTemporaryDirectory(
   } catch (error) {
     return errorCode(error) === "ENOENT";
   }
+}
+
+/**
+ * Remove a terminal Attempt's private temporary directory (its Command's
+ * TMPDIR), including the legacy location inside the runtime directory used
+ * before the short path. Returns true when nothing remains. A symlink, foreign
+ * owner or non-directory is left untouched and reported as false. Recursive
+ * removal unlinks links inside the tree without following them.
+ */
+export async function removeAttemptTemporaryDirectory(
+  stateRoot: string,
+  attemptId: string,
+): Promise<boolean> {
+  if (!ATTEMPT_ID_PATTERN.test(attemptId)) return false;
+  const legacy = await removeOwnedDirectory(
+    join(attemptRuntimeDirectory(stateRoot), `${attemptId}.tmp`),
+  );
+  const current = await removeOwnedDirectory(
+    attemptTemporaryDirectory(attemptId),
+  );
+  return legacy && current;
 }
 
 export async function ensureAttemptRuntimeDirectory(
@@ -744,7 +763,7 @@ export async function writeAttemptLaunch(
   identity: AttemptCommandIdentity,
 ): Promise<{ readonly launchPath: string; readonly terminalPath: string }> {
   const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
-  const temporaryDirectory = join(runtimeDirectory, `${attempt.attemptId}.tmp`);
+  const temporaryDirectory = attemptTemporaryDirectory(attempt.attemptId);
   await mkdir(temporaryDirectory, { mode: 0o700 });
   await chmod(temporaryDirectory, 0o700);
   const terminalPath = terminalPacketPath(runtimeDirectory, attempt.attemptId);

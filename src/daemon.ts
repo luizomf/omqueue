@@ -669,6 +669,7 @@ async function listenOnPrivateSocket(
   prepareStartupRemoval: () => void,
   cancelStartupRemoval: () => void,
   requestScheduleAccounting: () => void,
+  wakeAttemptRunner: () => void,
   clock?: QueueClock,
 ): Promise<PrivateSocketListener> {
   const server = createQueueProtocolServer(
@@ -681,6 +682,7 @@ async function listenOnPrivateSocket(
       prepareStartupRemoval,
       cancelStartupRemoval,
       requestScheduleAccounting,
+      wakeAttemptRunner,
     },
   );
   const connections = new Set<Socket>();
@@ -1430,6 +1432,7 @@ export async function runForegroundDaemon(
       prepareStartupRemoval,
       cancelStartupRemoval,
       () => scheduler?.requestAccounting(),
+      () => attemptRunner?.wake(),
       options.clock,
     );
     const recoveryMonotonicNow = options.clock?.monotonicNow?.bind(
