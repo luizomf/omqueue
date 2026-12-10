@@ -21,7 +21,11 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { commandEnvironment } from "../src/attempt-protocol.js";
+import {
+  attemptTemporaryDirectory,
+  commandEnvironment,
+  removeAttemptTemporaryDirectory,
+} from "../src/attempt-protocol.js";
 import { DEFAULT_HOST_CONFIGURATION } from "../src/host-config.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
@@ -387,6 +391,23 @@ test("the Command Runner supervises no-output success and ordinary failure throu
   const resultPath = successRecord.environment.OMQUEUE_RESULT_PATH;
   assert.ok(temporaryDirectory !== undefined);
   assert.ok(resultPath !== undefined);
+  // Short enough for a Unix socket (104-byte limit on macOS), private, and
+  // not inside the deep Queue state root.
+  assert.equal(
+    temporaryDirectory,
+    attemptTemporaryDirectory(successAttempt.attemptId),
+  );
+  assert.ok(
+    Buffer.byteLength(join(temporaryDirectory, "agent.sock")) <= 104,
+    temporaryDirectory,
+  );
+  assert.equal((await lstat(temporaryDirectory)).mode & 0o777, 0o700);
+  t.after(async () => {
+    await removeAttemptTemporaryDirectory(
+      dirname(installation.databasePath),
+      successAttempt.attemptId,
+    );
+  });
   const expectedEnvironment = {
     HOME: installation.env.HOME ?? "",
     USER: installation.env.USER ?? "",

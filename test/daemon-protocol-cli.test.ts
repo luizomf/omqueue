@@ -3239,8 +3239,10 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
     readonly jobs: number;
     readonly events: number;
   } => {
+    // The daemon may be claiming the just-triggered Job; wait out its write.
     const database = new DatabaseSync(installation.databasePath, {
       readOnly: true,
+      timeout: 5_000,
     });
     try {
       return {

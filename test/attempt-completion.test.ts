@@ -27,6 +27,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   attemptRuntimeDirectory,
+  removeAttemptTemporaryDirectory,
   attemptSupervisorPath,
   ensureAttemptRuntimeDirectory,
   parseTerminalAttemptPacket,
@@ -1257,6 +1258,92 @@ test("production Dispatcher quarantines malformed, oversized, and unsafe private
   await stopDaemon(restarted);
   const namesAfterRestart = await readdir(runtimeDirectory);
   assert.ok(quarantinedNames.every((name) => namesAfterRestart.includes(name)));
+});
+
+test("Attempt runner polls slowly while idle and wakes immediately for new work", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "omq-attempt-idle-poll-"));
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  const migration = await runQueueMigrationGate(stateRoot);
+  const hostConfiguration = cloneConfiguration();
+  const state = openQueueState(migration.databasePath, {
+    hostConfiguration,
+    hostConfigurationFile: join(root, "host.json"),
+  });
+  let ticks = 0;
+  const counted = new Proxy(state, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target) as unknown;
+      if (property === "listActiveAttemptLeases") {
+        return (...args: unknown[]) => {
+          ticks += 1;
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  let runner: ReturnType<typeof startAttemptRunner> | undefined;
+  let attemptId: string | undefined;
+  t.after(async () => {
+    runner?.stop();
+    state.close();
+    if (attemptId !== undefined) {
+      await removeAttemptTemporaryDirectory(stateRoot, attemptId);
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const definition = state.applyDefinition(
+    parseDefinitionApplyPayload({
+      command: {
+        executable: process.execPath,
+        arguments: ["-e", "process.exit(0)"],
+        workingDirectory: root,
+      },
+      triggerInputSchema: true,
+      resourceLimits: {
+        triggerInputBytes: 1024,
+        attemptOutputBytes: 1024,
+        resultArtifactBytes: 1024,
+      },
+      retryPolicy: { maxAttempts: 1 },
+    }),
+  );
+  state.enableDefinition(definition.definitionId);
+
+  runner = startAttemptRunner(
+    counted,
+    stateRoot,
+    { home: root, user: "omqueue-test", logname: "omqueue-test" },
+    { hostConfiguration, hostConfigurationFile: join(root, "host.json") },
+  );
+  await waitUntil("first idle tick", () => ticks >= 1);
+  const before = ticks;
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  // At the old 100 ms poll this would be about 25 ticks.
+  assert.ok(ticks - before <= 4, `idle ticks: ${ticks - before}`);
+
+  // Submit right after a tick, so only wake() can beat the idle poll.
+  const seen = ticks;
+  await waitUntil("an idle tick", () => ticks > seen);
+  const admission = state.triggerJob(
+    definition.definitionId,
+    "idle-wake",
+    null,
+  );
+  assert.ok(admission.kind === "accepted");
+  const submittedAt = performance.now();
+  runner.wake();
+  await waitUntil(
+    "job leaves the queue",
+    () => state.inspectJob(admission.job.jobId).job.state !== "queued",
+  );
+  assert.ok(performance.now() - submittedAt < 400);
+  await waitUntil(
+    "job succeeds",
+    () => state.inspectJob(admission.job.jobId).job.state === "succeeded",
+  );
+  attemptId = state.inspectJob(admission.job.jobId).attempts[0]?.attemptId;
 });
 
 test("production Dispatcher quarantines stale and malformed records before later valid terminal evidence", async (t) => {
