@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   attemptTemporaryDirectory,
   commandEnvironment,
@@ -69,6 +70,7 @@ interface FixtureRecord {
   readonly environment: Readonly<Record<string, string>>;
   readonly workingDirectory: string;
   readonly processGroupId: number;
+  readonly temporaryDirectoryMode: number;
 }
 
 function cloneConfiguration() {
@@ -218,7 +220,7 @@ async function writeFixture(path: string): Promise<void> {
     path,
     `
       import { execFileSync } from "node:child_process";
-      import { chmod, rename, symlink, unlink, writeFile } from "node:fs/promises";
+      import { chmod, lstat, rename, symlink, unlink, writeFile } from "node:fs/promises";
 
       const [first, second, recordPath, exitCode] = process.argv.slice(2);
       process.stdin.setEncoding("utf8");
@@ -234,6 +236,9 @@ async function writeFixture(path: string): Promise<void> {
           encoding: "utf8",
         }).trim(),
       );
+      const temporaryDirectoryMode =
+        (await lstat(process.env.TMPDIR)).mode & 0o7777;
+      await writeFile(process.env.TMPDIR + "/scratch", "left behind", "utf8");
       await writeFile(
         recordPath,
         JSON.stringify({
@@ -242,6 +247,7 @@ async function writeFixture(path: string): Promise<void> {
           environment,
           workingDirectory: process.cwd(),
           processGroupId,
+          temporaryDirectoryMode,
         }),
         "utf8",
       );
@@ -280,6 +286,7 @@ test("the Command Runner supervises no-output success and ordinary failure throu
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -401,7 +408,10 @@ test("the Command Runner supervises no-output success and ordinary failure throu
     Buffer.byteLength(join(temporaryDirectory, "agent.sock")) <= 104,
     temporaryDirectory,
   );
-  assert.equal((await lstat(temporaryDirectory)).mode & 0o777, 0o700);
+  // Private while the Command runs, removed with its contents once the
+  // Attempt is terminal (#209).
+  assert.equal(successRecord.temporaryDirectoryMode, 0o700);
+  await assert.rejects(lstat(temporaryDirectory), { code: "ENOENT" });
   t.after(async () => {
     await removeAttemptTemporaryDirectory(
       dirname(installation.databasePath),
@@ -446,8 +456,6 @@ test("the Command Runner supervises no-output success and ordinary failure throu
   }
   assert.equal(successRecord.environment.LEAKED_SUBMITTER_ENV, undefined);
   assert.equal(successRecord.environment.SUBMITTER_ONLY, undefined);
-  assert.equal((await lstat(temporaryDirectory)).isDirectory(), true);
-  assert.equal((await lstat(temporaryDirectory)).mode & 0o7777, 0o700);
 
   const failureDefinition = await requestQueueDefinitionApply(
     installation.env,
@@ -516,6 +524,11 @@ test("the Command Runner supervises no-output success and ordinary failure throu
   assert.notEqual(successRecord.processGroupId, daemonGroupId);
   assert.notEqual(failureRecord.processGroupId, daemonGroupId);
   assert.notEqual(successRecord.processGroupId, failureRecord.processGroupId);
+  assert.equal(failureRecord.temporaryDirectoryMode, 0o700);
+  await assert.rejects(
+    lstat(attemptTemporaryDirectory(failureAttempt.attemptId)),
+    { code: "ENOENT" },
+  );
 
   const invalidPublications = [
     {

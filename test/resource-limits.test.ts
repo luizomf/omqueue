@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { openQueueState } from "../src/definition-store.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import {
@@ -458,6 +459,7 @@ test("combined Output succeeds at the exact boundary and the first byte beyond f
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -548,6 +550,7 @@ test("concurrent stdout and stderr crossing retains exactly the combined limit w
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -603,6 +606,7 @@ test("backpressured finite streams flush every retained byte before terminal lim
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -659,6 +663,7 @@ test("an infinite writer is drained while graceful publication is preserved befo
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -748,6 +753,7 @@ test("Result exact-boundary publication succeeds while overflow fails mechanical
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -825,6 +831,7 @@ test("large sparse Result under a small effective limit fails without body-sized
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -892,6 +899,7 @@ test("Output breach remains authoritative when a graceful Result publication als
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -1018,6 +1026,7 @@ test("execution uses the lower loaded-Host and immutable Job-snapshot limits aft
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);

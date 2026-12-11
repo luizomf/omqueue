@@ -20,6 +20,7 @@ import {
   readAttemptCancellationControlRequest,
   readAttemptControlRequest,
   readAttemptExecutionTimeoutControlRequest,
+  removeAttemptTemporaryDirectory,
   type AttemptCancellationControlRequest,
   type AttemptExecutionTimeoutControlRequest,
   type AttemptOutcomeCode,
@@ -820,6 +821,10 @@ async function main(): Promise<void> {
         ? {}
         : { executionTimeout: packetExecutionTimeout }),
     };
+    // The process group is confirmed terminated, so nothing can use the
+    // Command's TMPDIR anymore. Remove it before publishing, while the lease
+    // heartbeat still runs, so a terminal Attempt never leaves it behind.
+    await removeAttemptTemporaryDirectory(stateRoot, launch.attemptId);
     clearInterval(controlTimer);
     clearInterval(heartbeatTimer);
     await Promise.all([heartbeatWork, controlWork]);

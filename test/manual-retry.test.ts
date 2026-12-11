@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import type { TerminalAttemptPacket } from "../src/attempt-protocol.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import {
@@ -862,6 +863,7 @@ test("production protocol and CLI make concurrent Manual Retry idempotent and re
   t.after(async () => {
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -1029,6 +1031,7 @@ test("production protocol and CLI expose Schedule-origin recovery blockers witho
   t.after(async () => {
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

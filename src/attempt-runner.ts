@@ -29,6 +29,7 @@ import {
   readAttemptExecutionTimeoutControlAcknowledgement,
   readAttemptExecutionTimeoutControlRequest,
   quarantineClaimedAttemptRuntimeEvidence,
+  removeAttemptTemporaryDirectory,
   restoreClaimedAttemptRuntimeEvidence,
   writeAttemptLaunch,
   type AttemptCommandIdentity,
@@ -102,6 +103,7 @@ function terminalPacketPath(
 
 async function collectTerminalPackets(
   state: QueueState,
+  stateRoot: string,
   runtimeDirectory: string,
   names: readonly string[],
   afterClaim?: (
@@ -147,6 +149,10 @@ async function collectTerminalPackets(
       await quarantineClaimedAttemptRuntimeEvidence(observationPath);
       continue;
     }
+    // Terminal evidence proves the process group ended, so its TMPDIR goes
+    // now. The supervisor normally removed it already; this covers older
+    // supervisors, and a crash before the unlinks replays as already-finalized.
+    await removeAttemptTemporaryDirectory(stateRoot, packet.attemptId);
     await Promise.all([
       unlink(observationPath).catch(() => undefined),
       unlink(attemptSupervisorPath(runtimeDirectory, packet.attemptId)).catch(
@@ -493,7 +499,12 @@ export async function recoverAttemptSupervisors(
     // Missing host-boot evidence must preserve uncertain execution fencing.
   }
   const initialNames = await readdir(runtimeDirectory);
-  await collectTerminalPackets(state, runtimeDirectory, initialNames);
+  await collectTerminalPackets(
+    state,
+    stateRoot,
+    runtimeDirectory,
+    initialNames,
+  );
   await collectCancellationAcknowledgements(state, runtimeDirectory);
   await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
   const deadline = monotonicNow() + supervision.reconciliationWindowMs;
@@ -502,7 +513,7 @@ export async function recoverAttemptSupervisors(
 
   for (;;) {
     const names = await readdir(runtimeDirectory);
-    await collectTerminalPackets(state, runtimeDirectory, names);
+    await collectTerminalPackets(state, stateRoot, runtimeDirectory, names);
     await collectCancellationAcknowledgements(state, runtimeDirectory);
     await collectExecutionTimeoutAcknowledgements(state, runtimeDirectory);
     const active = state.listActiveAttemptLeases();
@@ -553,11 +564,16 @@ export async function recoverAttemptSupervisors(
           currentHostBootIdentity,
         )
       ) {
-        state.reconcileAttemptUnknown(
-          attempt.attemptId,
-          attempt.ownershipFence,
-          "host_reboot",
-        );
+        if (
+          state.reconcileAttemptUnknown(
+            attempt.attemptId,
+            attempt.ownershipFence,
+            "host_reboot",
+          )
+        ) {
+          // The reboot proves the process tree ended; no Execution hold.
+          await removeAttemptTemporaryDirectory(stateRoot, attempt.attemptId);
+        }
         activeIds.delete(attempt.attemptId);
         continue;
       }
@@ -578,6 +594,7 @@ export async function recoverAttemptSupervisors(
     if (remaining === 0) {
       await collectTerminalPackets(
         state,
+        stateRoot,
         runtimeDirectory,
         await readdir(runtimeDirectory),
       );
@@ -814,6 +831,7 @@ export function startAttemptRunner(
       const names = await readRuntimeEvidenceNames(runtimeDirectory);
       await collectTerminalPackets(
         state,
+        stateRoot,
         runtimeDirectory,
         names,
         options.afterRuntimeEvidenceClaim,

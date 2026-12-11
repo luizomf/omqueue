@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
@@ -581,6 +582,7 @@ test("watch uses a dedicated stream connection before client EOF and accepts ack
   t.after(async () => {
     await raw.close().catch(() => undefined);
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -636,6 +638,7 @@ test("watch daemon ingress preserves near-limit fragmented request and acknowled
     await unfragmented.close().catch(() => undefined);
     await fragmented.close().catch(() => undefined);
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -719,6 +722,7 @@ test("production watch client preserves near-limit fragmented response outcomes"
   t.after(async () => {
     for (const socket of fixtureSockets) socket.destroy();
     await new Promise<void>((resolve) => fixture.close(() => resolve()));
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -745,6 +749,7 @@ test("watch resumes only from acknowledged progress and preserves ordered catch-
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -810,6 +815,7 @@ test("watch heartbeats are deterministic under the controlled clock and accept c
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -856,6 +862,7 @@ test("watch reports expired starting positions and invalid acknowledgements with
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -943,6 +950,7 @@ test("watch CLI exits quietly when its stdout consumer disconnects", async (t) =
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -967,6 +975,7 @@ test("watch CLI pauses acknowledged JSON replay until stdout drains", async (t) 
   t.after(async () => {
     await cli?.stop().catch(() => undefined);
     await stopDaemon();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -1017,6 +1026,7 @@ test("watch CLI treats each human event as one backpressured acknowledgement uni
   t.after(async () => {
     await cli?.stop().catch(() => undefined);
     await stopDaemon();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -1056,6 +1066,7 @@ test("watch CLI waits for backpressured heartbeat output before reading the next
   t.after(async () => {
     await cli?.stop().catch(() => undefined);
     await stopDaemon();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -1100,6 +1111,7 @@ test("watch CLI exposes matching event evidence in JSON and human modes without 
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

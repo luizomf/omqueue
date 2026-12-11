@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { Script } from "node:vm";
 import { test, type TestContext } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   observeStartupStatus,
   removeInstalledQueue,
@@ -1377,6 +1378,7 @@ test("omqueue web serves the accessible task-first Dashboard through one attache
     if (stream !== undefined) await stream.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -2072,6 +2074,7 @@ test("Dashboard preserves independent loading, recovering, degraded, partial, an
     await daemon?.catch(() => undefined);
     await chmod(installation.databasePath, 0o600).catch(() => undefined);
     await stopCommand(web);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -2183,6 +2186,7 @@ test("live Dashboard acknowledges updates, reconnects, exposes cursor expiry and
     if (stream !== undefined) await stream.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -2446,6 +2450,7 @@ test("Schedules browser preserves bounded filters, continuation, canonical summa
     if (web !== undefined) await stopCommand(web);
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await daemonReady;
@@ -2677,6 +2682,7 @@ test("Job direct links inspect without a source row and fence unavailable and la
   const authorized = await startAuthorizedWeb(installation.env);
   t.after(async () => {
     await stopCommand(authorized.web);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
@@ -2764,6 +2770,7 @@ test("Job mutation responses cannot restore a previous selection or superseded O
   const authorized = await startAuthorizedWeb(installation.env);
   t.after(async () => {
     await stopCommand(authorized.web);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
@@ -2958,6 +2965,7 @@ test("Quick Run freezes the previewed form and explicitly edits a new request", 
   const authorized = await startAuthorizedWeb(installation.env);
   t.after(async () => {
     await stopCommand(authorized.web);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
@@ -3050,6 +3058,7 @@ test("Quick Run links known acceptance to real Job and Schedule evidence without
   t.after(async () => {
     if (web) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -3163,6 +3172,7 @@ test("Job and Schedule Next keep applied filters while draft changes wait for Ap
   const authorized = await startAuthorizedWeb(installation.env);
   t.after(async () => {
     await stopCommand(authorized.web);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const script = await httpRequest(new URL("app.js", authorized.pageUrl), {
@@ -3244,6 +3254,7 @@ async function scheduledCommandBrowser(t: TestContext, recurring = false) {
     if (web) await stopCommand(web);
     controller.abort();
     await daemon;
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await readyPromise;
@@ -3876,6 +3887,7 @@ test("Selected Schedule retains opaque editing when its related Definition evide
   t.after(async () => {
     if (web) await stopCommand(web);
     await new Promise<void>((resolve) => queue.close(() => resolve()));
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorized = await startAuthorizedWeb(installation.env);
@@ -3932,6 +3944,7 @@ test("Schedule editor creates then saves consecutive edits on the same identity 
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -4204,6 +4217,7 @@ test("Schedule editor accepts corrected input after explicit Queue frame rejecti
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -4296,6 +4310,7 @@ test("Schedule editor applies exact, relative, and cron timing with convergence,
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -4679,6 +4694,7 @@ test("Schedule lifecycle preserves compatibility, completed and existing Job evi
     if (web !== undefined) await stopCommand(web);
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await daemonReady;
@@ -5097,6 +5113,7 @@ test("Schedules Dashboard discovery uses exactly one bounded Queue list request"
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await new Promise<void>((resolve) => queue.close(() => resolve()));
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -5121,6 +5138,7 @@ test("Jobs browser preserves bounded filters and continuation and inspects compl
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -5403,6 +5421,7 @@ test("web Manual Retry preserves one Recovery identity, immutable Job evidence, 
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -5659,6 +5678,7 @@ test("web guards unknown retry and hold release with exact acknowledgement and r
     if (web !== undefined) await stopCommand(web);
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await readyPromise;
@@ -5814,6 +5834,7 @@ test("web preserves exact Schedule overlap recovery blockers and accepts the sam
     if (web !== undefined) await stopCommand(web);
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await daemonReady;
@@ -5915,6 +5936,7 @@ test("web cancels one waiting Job by stable identity and refreshes exact selecte
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -6044,6 +6066,7 @@ test("web requests active Cancellation and preserves confirmed terminal Queue ev
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -6133,6 +6156,7 @@ test("web preserves terminal-race diagnostics and selected evidence without anot
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -6200,6 +6224,7 @@ test("web Output observation waits before claim, follows Attempts in order, and 
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -6460,6 +6485,7 @@ test("web Output observation stops cursor progress under browser sink backpressu
     if (stream !== undefined) await stream.close();
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -6578,6 +6604,7 @@ test("web Output observation drains unknown snapshots and reports explicit incom
     if (web !== undefined) await stopCommand(web);
     daemonController.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await readyPromise;
@@ -6659,6 +6686,7 @@ test("web Output observation reports daemon loss without reconnecting and releas
     await Promise.all(concurrentStreams.map(async (stream) => stream.close()));
     if (web !== undefined) await stopCommand(web);
     if (daemonRunning) await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -6758,6 +6786,7 @@ test("Advanced Definitions browses current and historical revisions, readiness, 
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -7228,6 +7257,7 @@ test("Advanced Definition editor preserves apply convergence, immutable conflict
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     if (daemonRunning) await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -7535,6 +7565,7 @@ test("Advanced Definition lifecycle preserves readiness, Schedule references, ac
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -7906,6 +7937,7 @@ test("Run Trigger Definition preserves exact input, Labels, validation pages, Id
   t.after(async () => {
     if (web !== undefined) await stopCommand(web);
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForOutput(daemon, /Queue daemon ready:/u, "Queue daemon");
@@ -8852,6 +8884,7 @@ test("Run Trigger Definition preserves its interaction while Queue Startup recov
     if (web !== undefined) await stopCommand(web);
     daemonController.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -8985,6 +9018,7 @@ test("read-only System composes real Queue health and controlled daemon-independ
     controller.abort();
     await web;
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -9292,6 +9326,7 @@ test("System loopback boundary preserves every Startup state and one Queue snaps
     controller.abort();
     await web;
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -9509,6 +9544,7 @@ test("System Start and Restart are lifecycle-valid, verified, interaction-stable
     controller.abort();
     await web;
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -9841,6 +9877,7 @@ test("System Remove integration continues bounded blockers and replays settled p
     controller.abort();
     await web;
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -10071,6 +10108,7 @@ test("browser Remove crosses the production adapter and Queue boundaries, preser
     controller.abort();
     await web;
     if (daemon !== undefined) await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -10238,6 +10276,7 @@ test("browser Stop crosses the production Queue and adapter boundaries, persists
     controller.abort();
     await web;
     if (daemon !== undefined) await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -10433,6 +10472,7 @@ test("browser Restart crosses the production adapter boundary while the console 
     controller.abort();
     await web;
     if (daemon !== undefined) await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -10557,6 +10597,7 @@ test("Startup browser intent rejects changed ownership and unauthorized or open 
     controller.abort();
     await web;
     await stopCommand(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const authorizedUrl = await ready;
@@ -10634,6 +10675,7 @@ test("concurrent web commands choose distinct ephemeral ports with bounded JSON 
   t.after(async () => {
     await stopCommand(first);
     await stopCommand(second);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -10672,6 +10714,7 @@ test("web security rejects independent and cross-origin requests before daemon-d
   const web = startCommand(["web"], installation.env);
   t.after(async () => {
     await stopCommand(web);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const ready = await waitForOutput(

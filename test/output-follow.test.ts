@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { runCli, type CliContext } from "../src/cli.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { followJobOutput } from "../src/output-follow.js";
@@ -412,6 +413,7 @@ test("embedded Output observations avoid process-global signal listeners", async
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const blockerDefinition = await createDefinition(installation, "hold", 1);
@@ -461,6 +463,7 @@ test("output follow waits before claim and drains arbitrary binary automatic-Ret
   const daemon = await startDaemon(installation, { clock });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -517,6 +520,7 @@ test("terminal JSON follow skips older Attempts and freezes before a later Manua
   const daemon = await startDaemon(installation, { clock });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -639,6 +643,7 @@ test("raw follow honors both sink backpressure before observing a Manual Retry",
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -706,6 +711,7 @@ test("follow handles Cancellation, signals, disconnected sinks, and daemon loss 
   let daemonRunning = true;
   t.after(async () => {
     if (daemonRunning) await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -907,6 +913,7 @@ test("unknown follow drains current raw snapshots then reports stable incomplete
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

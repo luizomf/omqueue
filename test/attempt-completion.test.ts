@@ -25,8 +25,10 @@ import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   attemptRuntimeDirectory,
+  attemptTemporaryDirectory,
   removeAttemptTemporaryDirectory,
   attemptSupervisorPath,
   ensureAttemptRuntimeDirectory,
@@ -747,6 +749,7 @@ test("Attempt completion waits for verified in-group descendants but leaves esca
     }
     await stopDaemon(daemon);
     await delay(100);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -1166,6 +1169,7 @@ test("production Dispatcher quarantines malformed, oversized, and unsafe private
   const daemons = [daemon];
   t.after(async () => {
     for (const running of daemons) await stopDaemon(running);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -2297,6 +2301,7 @@ test("a claim crash becomes durable unknown and late packets attach through daem
   t.after(async () => {
     if (stateOpen) state.close();
     for (const daemon of daemons) await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const definition = state.applyDefinition(
@@ -2492,6 +2497,7 @@ test("an active supervisor reconnects across daemon restart without relaunch or 
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     for (const daemon of daemons) await stopDaemon(daemon);
     await delay(100);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -2612,6 +2618,7 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
   await writeProcessFixture(fixturePath);
   const daemon = startDaemon(installation);
   let runnerIdentity: ProcessIdentity | undefined;
+  let heldAttemptId: string | undefined;
   t.after(async () => {
     if (runnerIdentity !== undefined) {
       const inspection = await inspectProcessIdentity(runnerIdentity);
@@ -2621,6 +2628,13 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
     await delay(100);
+    if (heldAttemptId !== undefined) {
+      await removeAttemptTemporaryDirectory(
+        installation.stateRoot,
+        heldAttemptId,
+      );
+    }
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -2643,6 +2657,7 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
   );
   const attemptId = running.attempts[0]?.attemptId;
   assert.ok(attemptId !== undefined);
+  heldAttemptId = attemptId;
   const supervisorPath = attemptSupervisorPath(
     attemptRuntimeDirectory(installation.stateRoot),
     attemptId,
@@ -2677,6 +2692,11 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
   assert.equal(stale.attempts.length, 1);
   assert.equal(stale.attempts[0]?.state, "unknown");
   assert.equal(stale.executionHold?.status, "active");
+  // The Command may still be running, so the hold keeps its TMPDIR (#209).
+  assert.equal(
+    (await lstat(attemptTemporaryDirectory(attemptId))).isDirectory(),
+    true,
+  );
   assert.deepEqual(
     (await readFile(`${recordPath}.launches`, "utf8")).trim().split("\n"),
     [String(processes.initialPid)],
@@ -2714,6 +2734,7 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
     }
     for (const daemon of daemons) await stopDaemon(daemon);
     await delay(100);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -2951,6 +2972,7 @@ test("terminal packets survive daemon downtime and exact duplicate replay is col
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     for (const daemon of daemons) await stopDaemon(daemon);
     await delay(100);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

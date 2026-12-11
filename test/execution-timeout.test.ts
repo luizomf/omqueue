@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   attemptRuntimeDirectory,
   attemptSupervisorPath,
@@ -386,6 +387,7 @@ test("elapsed monotonic Execution timeouts confirm graceful, forced, descendant,
   const daemon = await startDaemon(installation, clock);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -492,6 +494,7 @@ test("live Execution timeout elapsed duration follows monotonic rather than UTC 
   const daemon = await startDaemon(installation, clock);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -521,6 +524,7 @@ test("omitted timeout runs without a default and deterministic Output failure su
   const daemon = await startDaemon(installation, clock);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -594,6 +598,7 @@ test("daemon restart preserves the remaining Execution timeout and natural compl
   let daemon = await startDaemon(installation, clock);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -647,6 +652,7 @@ test("unconfirmed elapsed timeout becomes immutable unknown with an Execution ho
   t.after(async () => {
     if (processGroupId !== undefined) killGroup(processGroupId);
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
