@@ -2053,6 +2053,7 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
   t.after(async () => {
     if (stateOpen) state.close();
     for (const daemon of daemons) await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(root);
     // Detached supervisors may still publish into the runtime directory
     // after the daemon stops; retry instead of failing on ENOTEMPTY.
     await rm(root, {
@@ -2145,6 +2146,11 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
     currentHostBootIdentity: async () =>
       "linux:22222222-2222-2222-2222-222222222222",
   };
+  // A reboot proves the process tree ended, so its TMPDIR goes at once (#209).
+  const priorBootTemporaryDirectory = attemptTemporaryDirectory(
+    claimed.attemptId,
+  );
+  await mkdir(priorBootTemporaryDirectory, { mode: 0o700 });
 
   await recoverAttemptSupervisors(
     state,
@@ -2152,6 +2158,7 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
     hostConfiguration.supervision,
     recoveryOptions,
   );
+  assert.equal(await pathExists(priorBootTemporaryDirectory), false);
 
   const inspection = state.inspectJob(claimedAdmission.job.jobId);
   assert.equal(inspection.job.state, "unknown");
@@ -2225,6 +2232,10 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
     }),
     { mode: 0o600 },
   );
+  const fencedTemporaryDirectory = attemptTemporaryDirectory(
+    secondClaimed.attemptId,
+  );
+  await mkdir(fencedTemporaryDirectory, { mode: 0o700 });
   await recoverAttemptSupervisors(
     state,
     stateRoot,
@@ -2239,10 +2250,13 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
   );
   assert.equal(conservativelyFenced.executionHold?.status, "active");
   assert.equal(state.listActiveExecutionHolds().length, 1);
+  assert.equal(await pathExists(fencedTemporaryDirectory), true);
   assert.equal(
     state.releaseExecutionHold(waitingAdmission.job.jobId).executionHold.status,
     "released",
   );
+  // Acknowledged release can't prove the Command stopped: retention removes it.
+  assert.equal(await pathExists(fencedTemporaryDirectory), true);
 
   const retried = state.retryJob(
     claimedAdmission.job.jobId,
@@ -2392,6 +2406,11 @@ test("a claim crash becomes durable unknown and late packets attach through daem
   assert.equal(state.inspectJob(claimed.jobId).executionHold?.status, "active");
   state.close();
   stateOpen = false;
+  // No supervisor ran, so terminal collection alone must remove the TMPDIR
+  // once late evidence releases the hold (#209).
+  const temporaryDirectory = attemptTemporaryDirectory(claimed.attemptId);
+  await mkdir(temporaryDirectory, { mode: 0o700 });
+  await writeFile(join(temporaryDirectory, "scratch"), "command bytes");
 
   const firstDaemon = startDaemon(installation);
   daemons.push(firstDaemon);
@@ -2404,6 +2423,7 @@ test("a claim crash becomes durable unknown and late packets attach through daem
   assert.equal(persistedUnknown.attempts.length, 1);
   assert.equal(persistedUnknown.attempts[0]?.state, "unknown");
   assert.equal(persistedUnknown.executionHold?.status, "active");
+  assert.equal(await pathExists(temporaryDirectory), true);
   await stopDaemon(firstDaemon);
 
   const terminalPath = join(
@@ -2437,6 +2457,10 @@ test("a claim crash becomes durable unknown and late packets attach through daem
   await waitUntil(
     "late terminal packet collection",
     async () => !(await pathExists(terminalPath)),
+  );
+  await waitUntil(
+    "late terminal evidence removes the TMPDIR",
+    async () => !(await pathExists(temporaryDirectory)),
   );
   await stopDaemon(secondDaemon);
 
@@ -2618,7 +2642,6 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
   await writeProcessFixture(fixturePath);
   const daemon = startDaemon(installation);
   let runnerIdentity: ProcessIdentity | undefined;
-  let heldAttemptId: string | undefined;
   t.after(async () => {
     if (runnerIdentity !== undefined) {
       const inspection = await inspectProcessIdentity(runnerIdentity);
@@ -2628,12 +2651,6 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
     await delay(100);
-    if (heldAttemptId !== undefined) {
-      await removeAttemptTemporaryDirectory(
-        installation.stateRoot,
-        heldAttemptId,
-      );
-    }
     await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
@@ -2657,7 +2674,6 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
   );
   const attemptId = running.attempts[0]?.attemptId;
   assert.ok(attemptId !== undefined);
-  heldAttemptId = attemptId;
   const supervisorPath = attemptSupervisorPath(
     attemptRuntimeDirectory(installation.stateRoot),
     attemptId,

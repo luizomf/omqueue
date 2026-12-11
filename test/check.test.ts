@@ -14,7 +14,6 @@ import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { DatabaseSync } from "node:sqlite";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
@@ -339,7 +338,6 @@ test("healthy Queue check evaluates every source through the real daemon and CLI
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -398,7 +396,6 @@ test("archived Definition readiness findings are informational and keep the Queu
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -444,7 +441,6 @@ test("an unready disabled Definition stays an error alongside informational arch
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -477,7 +473,6 @@ test("Queue check remains available while Startup recovery is in progress", asyn
     releaseRecovery();
     controller.abort();
     await stopped;
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -546,7 +541,6 @@ test("large multi-source findings continue deterministically and changed source 
   });
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
     await rm(missingRoot, { recursive: true, force: true });
   });
@@ -618,7 +612,6 @@ test("Queue check fingerprints the private runtime root through the production p
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -664,7 +657,6 @@ test("systemd check reports disabled and pending-reload integration without cont
   });
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -687,7 +679,6 @@ test("Path-root findings use locale-independent code-unit order through the real
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -739,7 +730,6 @@ test("independent Startup probe failure does not hide Path-root or Definition fi
   });
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -814,7 +804,6 @@ test("finding and byte limits honor default and absolute Diagnostic page caps", 
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -874,7 +863,6 @@ test("human and JSON CLI modes expose equivalent finding evidence deterministica
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
-    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

@@ -65,8 +65,13 @@ function readAttempts(databasePath: string): readonly AttemptRow[] {
     } finally {
       database.close();
     }
-  } catch {
-    return []; // Not a Queue database, or one from before Attempts existed.
+  } catch (error) {
+    // A fixture from before Attempts existed has nothing to settle; any other
+    // failure must not silently switch the check off.
+    if (error instanceof Error && /no such table/u.test(error.message)) {
+      return [];
+    }
+    throw error;
   }
 }
 

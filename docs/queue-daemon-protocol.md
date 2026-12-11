@@ -1607,6 +1607,8 @@ per-Attempt temporary directory (`/tmp/omq-<12 hex of the Attempt id>`, mode
 directory once the Attempt's process group is confirmed terminated, before it
 publishes terminal evidence, and terminal collection removes it again if it
 remains (see [artifact retention](#artifact-retention-and-garbage-collection)).
+A process that escapes the Attempt process group must not rely on it, for a
+Unix socket or anything else, after the Attempt ends.
 At execution, the supervisor enforces the lower of each immutable Job-snapshot
 limit and the loaded Host `attemptOutputBytes` or `resultArtifactBytes` ceiling.
 Later Host drift therefore may lower a queued Job's effective limit but cannot
@@ -2056,9 +2058,10 @@ Execution hold keeps it, since its Command may still run; one whose hold is
 released by acknowledgement keeps it until the artifact deadline, which also
 removes any directory an earlier step missed (a crash, say). Every removal is
 recursive without following links (the legacy location inside the runtime
-directory too); a symlink or foreign-owned entry is left untouched and retried. Job and Attempt history is never pruned. Collection runs
-after startup recovery and every hour while the daemon remains running. Active
-Attempts and unresolved Execution holds are excluded.
+directory too); a symlink or foreign-owned entry is left untouched and retried.
+Job and Attempt history is never pruned. Collection runs after startup recovery
+and every hour while the daemon remains running. Active Attempts and unresolved
+Execution holds are excluded.
 
 Each eligible stdout, stderr, and present Result is deleted independently. A
 filesystem failure leaves that artifact available and retryable without blocking
