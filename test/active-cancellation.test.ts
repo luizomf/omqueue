@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   attemptRuntimeDirectory,
   attemptSupervisorPath,
@@ -393,6 +394,7 @@ test("active Cancellation confirms cooperative, forced, and descendant process-g
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForDaemon(installation, daemon);
@@ -485,6 +487,7 @@ test("resource and Result failures stay authoritative without rewriting a delive
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForDaemon(installation, daemon);
@@ -539,6 +542,7 @@ test("a queued Job cancels directly without creating an Attempt", async (t) => {
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForDaemon(installation, daemon);
@@ -595,6 +599,7 @@ test("natural terminal evidence wins the signal-delivery race and records active
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForDaemon(installation, daemon);
@@ -657,6 +662,7 @@ test("unconfirmed active Cancellation becomes immutable unknown with a non-expir
       }
     }
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForDaemon(installation, daemon);

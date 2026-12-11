@@ -1603,9 +1603,14 @@ followed by EOF. OMQueue supplies only `HOME`, `USER`, `LOGNAME`, the fixed
 `PATH`, protected Job, Definition, and Attempt `OMQUEUE_*` identities,
 `OMQUEUE_RESULT_PATH`, and `TMPDIR`, `TMP`, and `TEMP` pointing to the private
 per-Attempt temporary directory (`/tmp/omq-<12 hex of the Attempt id>`, mode
-0700, short enough for macOS Unix socket paths). At execution, the supervisor enforces the lower
-of each immutable Job-snapshot limit and the loaded Host `attemptOutputBytes` or
-`resultArtifactBytes` ceiling.
+0700, short enough for macOS Unix socket paths). The supervisor removes that
+directory once the Attempt's process group is confirmed terminated, before it
+publishes terminal evidence, and terminal collection removes it again if it
+remains (see [artifact retention](#artifact-retention-and-garbage-collection)).
+A process that escapes the Attempt process group must not rely on it, for a
+Unix socket or anything else, after the Attempt ends.
+At execution, the supervisor enforces the lower of each immutable Job-snapshot
+limit and the loaded Host `attemptOutputBytes` or `resultArtifactBytes` ceiling.
 Later Host drift therefore may lower a queued Job's effective limit but cannot
 raise the limit captured by its Definition snapshot.
 
@@ -2045,13 +2050,18 @@ created. A valid Result publication left unattached by the reboot is registered
 for the same retention deadline without claiming a Result outcome. At that
 deadline, Queue-owned exact-name Result files are also removed when publication
 was interrupted or exceeded its limit; unsafe directory shapes remain untouched
-and retryable rather than authorizing broad deletion. At the same deadline the
-Attempt's private temporary directory (its Command's `TMPDIR`) is removed
-recursively without following links (the legacy location inside the runtime
-directory too); a symlink or foreign-owned entry is left
-untouched and retried. Job and Attempt history is never pruned. Collection runs
-after startup recovery and every hour while the daemon remains running. Active
-Attempts and unresolved Execution holds are excluded.
+and retryable rather than authorizing broad deletion. The Attempt's private
+temporary directory (its Command's `TMPDIR`) does not wait for this deadline:
+it is removed when the Attempt ends with confirmed termination (terminal
+evidence, or a prior-boot `unknown`). An `unknown` Attempt under an unresolved
+Execution hold keeps it, since its Command may still run; one whose hold is
+released by acknowledgement keeps it until the artifact deadline, which also
+removes any directory an earlier step missed (a crash, say). Every removal is
+recursive without following links (the legacy location inside the runtime
+directory too); a symlink or foreign-owned entry is left untouched and retried.
+Job and Attempt history is never pruned. Collection runs after startup recovery
+and every hour while the daemon remains running. Active Attempts and unresolved
+Execution holds are excluded.
 
 Each eligible stdout, stderr, and present Result is deleted independently. A
 filesystem failure leaves that artifact available and retryable without blocking

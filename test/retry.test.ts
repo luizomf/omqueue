@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import type {
   AttemptOutcomeCode,
   TerminalAttemptPacket,
@@ -664,6 +665,7 @@ test("production Queue protocol and CLI expose Retry wait, immutable history, ev
   t.after(async () => {
     controller.abort();
     await daemon.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

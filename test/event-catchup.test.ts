@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { isQueueDiagnosticError } from "../src/diagnostic.js";
@@ -205,6 +206,7 @@ test("event catch-up freezes a deterministic high-water mark while concurrent in
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -321,6 +323,7 @@ test("event count retention expires old cursors without pruning structured Job h
       }
     }
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -397,6 +400,7 @@ test("controlled-clock age retention uses the loaded bound and reports the lost 
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -454,6 +458,7 @@ test("age retention rejects a cursor when a backward clock correction creates an
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -508,6 +513,7 @@ test("first catch-up applies a lower loaded event-count bound after restart", as
   );
   t.after(async () => {
     await stop?.();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -552,6 +558,7 @@ test("count retention deletes only the oldest excess after age retention creates
   const stop = await startControlledDaemon(installation, clock);
   t.after(async () => {
     await stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

@@ -20,6 +20,7 @@ import {
   readAttemptCancellationControlRequest,
   readAttemptControlRequest,
   readAttemptExecutionTimeoutControlRequest,
+  removeAttemptTemporaryDirectory,
   type AttemptCancellationControlRequest,
   type AttemptExecutionTimeoutControlRequest,
   type AttemptOutcomeCode,
@@ -820,6 +821,11 @@ async function main(): Promise<void> {
         ? {}
         : { executionTimeout: packetExecutionTimeout }),
     };
+    // The process group is confirmed terminated, so the Command's TMPDIR goes
+    // now (a process that escaped the group loses it too; that is the
+    // wrapper's problem). Remove it before publishing, while the lease
+    // heartbeat still runs, so no client sees a terminal Attempt with it.
+    await removeAttemptTemporaryDirectory(stateRoot, launch.attemptId);
     clearInterval(controlTimer);
     clearInterval(heartbeatTimer);
     await Promise.all([heartbeatWork, controlWork]);

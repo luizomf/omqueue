@@ -9482,8 +9482,10 @@ export function openQueueState(
             // Unsafe, missing, or changing bytes remain unexpired and retryable.
           }
         };
-        // The Command's private temporary directory shares the artifact
-        // retention deadline; terminal history itself is never pruned.
+        // The supervisor and terminal collection remove the Command's private
+        // temporary directory when the Attempt ends; this retention-deadline
+        // pass is the backstop for anything they missed (a crash, a hold
+        // released by acknowledgement). Terminal history is never pruned.
         if (
           expiresAt <= now &&
           !(await removeAttemptTemporaryDirectory(

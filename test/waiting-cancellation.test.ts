@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import type { ClaimedAttempt } from "../src/definition-store.js";
@@ -277,6 +278,7 @@ test("concurrent queued Cancellation is direct, idempotent, and restart-safe wit
   let daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -351,6 +353,7 @@ test("concurrent retry_wait Cancellation preserves Retry history and prevents an
   let daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -417,6 +420,7 @@ test("Cancellation at the atomic claim boundary follows the active path before l
   t.after(async () => {
     continueClaim();
     await daemon.stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -482,6 +486,7 @@ test("a claim-winning Job follows active Cancellation durably through immediate 
   let daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

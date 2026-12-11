@@ -18,9 +18,11 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   attemptRuntimeDirectory,
   attemptTemporaryDirectory,
+  removeAttemptTemporaryDirectory,
   ensureAttemptRuntimeDirectory,
   type TerminalAttemptPacket,
 } from "../src/attempt-protocol.js";
@@ -232,6 +234,7 @@ test("startup and hourly collection expose expiry through production protocol an
   let stop = await startControlledDaemon(installation, clock, 20);
   t.after(async () => {
     await stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -548,6 +551,17 @@ test("expired per-Attempt temporary directories are removed only for terminal At
   );
   const running = createClaimedAttempt(domain, "running-temp");
   const runningTemp = await temporaryDirectory(running.claimed.attemptId);
+  t.after(async () => {
+    // Held and running Attempts keep their directories by design; the unsafe
+    // entry is a symlink the production helper refuses to touch.
+    await unlink(unsafeTemp).catch(() => undefined);
+    for (const { claimed } of [held, running]) {
+      await removeAttemptTemporaryDirectory(
+        domain.stateRoot,
+        claimed.attemptId,
+      );
+    }
+  });
 
   clock.set("2026-08-01T00:00:00.999Z");
   await domain.state.collectExpiredArtifacts();

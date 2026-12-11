@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import type { TerminalAttemptPacket } from "../src/attempt-protocol.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
@@ -369,6 +370,7 @@ test("startup removal blocker inspection returns every active Attempt and Job th
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -439,6 +441,7 @@ test("successful startup removal preflight pauses new Attempt admission before s
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const applied = await requestQueueDefinitionApply(
@@ -490,6 +493,7 @@ test("startup removal preparation binds daemon ownership and automatically resum
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   const applied = await requestQueueDefinitionApply(
@@ -573,6 +577,7 @@ test("successful same-minute Scheduler heartbeats account once and stay healthy"
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -604,6 +609,7 @@ test("enabling a Schedule reopens accounting for the current minute once", async
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -669,6 +675,7 @@ test("Scheduler accounts every distinct UTC minute including rollback and revisi
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -706,6 +713,7 @@ test("failed Scheduler accounting retries before suppressing the successful minu
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -748,6 +756,7 @@ test("daemon restart accounts immediately without remembering the prior successf
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   t.after(async () => {
     await daemon?.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -781,6 +790,7 @@ test("complete fast status exposes healthy zero-valued dimensions through protoc
   });
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -864,6 +874,7 @@ test("status exits quietly when its stdout consumer disconnects", async (t) => {
   const daemon = await startDaemon(installation);
   t.after(async () => {
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -902,6 +913,7 @@ test("status reports every Job state, Dead Letters, active Attempts, and Executi
     releaseRecovery();
     controller.abort();
     await stopped.catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -977,6 +989,7 @@ test("status client accepts additive fields from the same protocol major", async
   const status = await requestQueueStatus(installation.env);
   await daemon.stop();
   t.after(async () => {
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -1042,6 +1055,7 @@ test("status keeps drift and partial or degraded dimensions present with actiona
     const daemon = await startDaemon(installation);
     t.after(async () => {
       await daemon.stop();
+      await settleAttemptTemporaryDirectories(installation.root);
       await rm(installation.root, { recursive: true, force: true });
     });
     const changed = structuredClone(installation.configuration);
@@ -1071,6 +1085,7 @@ test("status keeps drift and partial or degraded dimensions present with actiona
       });
       t.after(async () => {
         await daemon.stop();
+        await settleAttemptTemporaryDirectories(installation.root);
         await rm(installation.root, { recursive: true, force: true });
       });
       const changed = structuredClone(installation.configuration);
@@ -1104,6 +1119,7 @@ test("status keeps drift and partial or degraded dimensions present with actiona
     });
     t.after(async () => {
       await daemon.stop();
+      await settleAttemptTemporaryDirectories(installation.root);
       await rm(installation.root, { recursive: true, force: true });
     });
 
@@ -1130,6 +1146,7 @@ test("status keeps drift and partial or degraded dimensions present with actiona
       });
       t.after(async () => {
         await daemon.stop();
+        await settleAttemptTemporaryDirectories(installation.root);
         await rm(installation.root, { recursive: true, force: true });
       });
 

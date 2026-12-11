@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import {
   attemptRuntimeDirectory,
   attemptSupervisorPath,
@@ -322,6 +323,7 @@ test("Output preserves separate arbitrary bytes through summaries, protocol curs
   const daemon = startDaemon(installation);
   t.after(async () => {
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -654,6 +656,7 @@ test("running Output views grow and keep capturing inherited descendant streams 
   t.after(async () => {
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -778,6 +781,7 @@ test("production supervisor streams a large fixture with bounded resident-memory
   t.after(async () => {
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
   await waitForSocket(installation, daemon);
@@ -955,6 +959,7 @@ test("production supervisor terminates its Runner group after a post-spawn Outpu
     killProcessGroup(runnerProcessGroupId);
     killProcess(supervisor);
     state.close();
+    await settleAttemptTemporaryDirectories(root);
     await rm(root, { recursive: true, force: true });
   });
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { settleAttemptTemporaryDirectories } from "./attempt-temporary-directories.js";
 import { runForegroundDaemon } from "../src/daemon.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { openQueueState } from "../src/definition-store.js";
@@ -253,6 +254,7 @@ test("Dispatcher enforces lower capacity without preemption and uses Job identit
   t.after(async () => {
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -302,6 +304,7 @@ test("Dispatcher orders eligible Jobs by queuedAt before using the identity tie-
   t.after(async () => {
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -329,6 +332,7 @@ test("Dispatcher keeps loaded capacity until restart and bounds concurrent submi
   t.after(async () => {
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -391,6 +395,7 @@ test("Dispatcher atomically fills default capacity, serializes a Concurrency key
   t.after(async () => {
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -441,6 +446,7 @@ test("a startup-loaded capacity reduction blocks future admission without preemp
   t.after(async () => {
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop().catch(() => undefined);
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -583,6 +589,7 @@ test("an unresolved Execution hold consumes capacity and fences its captured Con
     ).catch(() => undefined);
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 
@@ -641,6 +648,7 @@ test("Retry re-eligibility preserves FIFO while capacity and Concurrency keys sk
   t.after(async () => {
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
+    await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
   });
 

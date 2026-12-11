@@ -734,7 +734,7 @@ control cannot display them; editing the name deliberately replaces that value.
 - Measure Trigger input limits from canonical UTF-8 JSON bytes and retain the complete input in the immutable Job snapshot.
 - Require Queue-installation-wide Idempotency keys for external Triggers and a separate Recovery-idempotency namespace for Manual Retry.
 - Execute only a structured executable, argument vector, and working directory. Never construct or evaluate shell text or map Trigger fields into arguments.
-- Supply only the canonical Command environment: `HOME`, `USER`, `LOGNAME`, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, protected `OMQUEUE_*` values, and isolated Attempt temporary-directory variables.
+- Supply only the canonical Command environment: `HOME`, `USER`, `LOGNAME`, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, protected `OMQUEUE_*` values, and isolated Attempt temporary-directory variables. Remove the Attempt temporary directory as soon as the Attempt is terminal with confirmed termination; keep it while an unresolved Execution hold says the Command may still run, and remove any leftover at the artifact retention deadline.
 - Treat Path roots as deterministic portability aliases, not containment or authorization boundaries. Report declared and resolved paths.
 - Keep application configuration, Secrets, model/provider behavior, remote resources, and internal Workflow opaque to OMQueue.
 - Stream stdout and stderr as separate raw-byte artifacts outside process memory and enforce the host's combined Output ceiling.
