@@ -726,7 +726,7 @@ test("readiness deadline bounds hanging preflight and protocol observations", as
   const bootstrap = readinessService.bootstrap.bind(readinessService);
   readinessService.bootstrap = async (manifestPath: string) => {
     await bootstrap(manifestPath);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => setTimeout(resolve, 25));
   };
   let statusCalls = 0;
   const readinessStarted = performance.now();
@@ -745,7 +745,7 @@ test("readiness deadline bounds hanging preflight and protocol observations", as
         if (statusCalls === 1) throw unavailable();
         return await never;
       },
-      readinessTimeoutMs: 50,
+      readinessTimeoutMs: 20,
       readinessPollMs: 1,
       monotonicNow: () => 0,
     }),
