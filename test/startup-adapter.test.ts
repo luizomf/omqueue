@@ -703,6 +703,9 @@ test("readiness deadline bounds hanging preflight and protocol observations", as
       status: async () => await never,
       readinessTimeoutMs: 5,
       readinessPollMs: 1,
+      // A frozen clock keeps slow I/O from spending the budget before the
+      // observation under test starts; the timer still bounds the hang.
+      monotonicNow: () => 0,
     }),
     (error: unknown) => {
       assert.ok(error instanceof QueueDiagnosticError);
@@ -718,6 +721,13 @@ test("readiness deadline bounds hanging preflight and protocol observations", as
 
   const readinessInstall = await installation();
   const readinessService = new ControlledLaunchdService();
+  // Unbounded setup work slower than the whole budget (a loaded host) must not
+  // change which observation the deadline reports (#211).
+  const bootstrap = readinessService.bootstrap.bind(readinessService);
+  readinessService.bootstrap = async (manifestPath: string) => {
+    await bootstrap(manifestPath);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  };
   let statusCalls = 0;
   const readinessStarted = performance.now();
   await assert.rejects(
@@ -737,6 +747,7 @@ test("readiness deadline bounds hanging preflight and protocol observations", as
       },
       readinessTimeoutMs: 50,
       readinessPollMs: 1,
+      monotonicNow: () => 0,
     }),
     (error: unknown) => {
       assert.ok(error instanceof QueueDiagnosticError);

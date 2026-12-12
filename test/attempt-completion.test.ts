@@ -114,6 +114,16 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+// A process can exit between an identity check and the signal; ESRCH then
+// means the goal (a dead process) is already met (#211).
+function killIfPresent(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
 async function waitUntil(
   description: string,
   condition: () => boolean | Promise<boolean>,
@@ -2645,8 +2655,7 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
   t.after(async () => {
     if (runnerIdentity !== undefined) {
       const inspection = await inspectProcessIdentity(runnerIdentity);
-      if (inspection.state === "alive")
-        process.kill(runnerIdentity.pid, "SIGKILL");
+      if (inspection.state === "alive") killIfPresent(runnerIdentity.pid);
     }
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
@@ -2742,13 +2751,15 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
   const daemons: RunningDaemon[] = [];
   let runnerIdentity: ProcessIdentity | undefined;
   t.after(async () => {
-    await writeFile(releasePath, "release", "utf8").catch(() => undefined);
-    if (runnerIdentity !== undefined) {
-      const inspection = await inspectProcessIdentity(runnerIdentity);
-      if (inspection.state === "alive")
-        process.kill(runnerIdentity.pid, "SIGKILL");
+    try {
+      if (runnerIdentity !== undefined) {
+        const inspection = await inspectProcessIdentity(runnerIdentity);
+        if (inspection.state === "alive") killIfPresent(runnerIdentity.pid);
+      }
+      await writeFile(releasePath, "release", "utf8").catch(() => undefined);
+    } finally {
+      for (const daemon of daemons) await stopDaemon(daemon);
     }
-    for (const daemon of daemons) await stopDaemon(daemon);
     await delay(100);
     await settleAttemptTemporaryDirectories(installation.root);
     await rm(installation.root, { recursive: true, force: true });
@@ -2791,7 +2802,7 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
   assert.ok(supervisorIdentity !== undefined);
 
   await stopDaemon(firstDaemon);
-  process.kill(supervisorIdentity.pid, "SIGKILL");
+  killIfPresent(supervisorIdentity.pid);
   await waitForIdentityState(supervisorIdentity, "dead");
   const terminalPath = join(runtimeDirectory, `${attemptId}.terminal.json`);
   await writeFile(terminalPath, "{corrupt terminal packet", { mode: 0o600 });
