@@ -52,6 +52,7 @@ import {
   validateResultPublication,
 } from "../src/result.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -235,7 +236,7 @@ test("startup and hourly collection expose expiry through production protocol an
   t.after(async () => {
     await stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const fixturePath = join(installation.root, "retention-fixture.mjs");
@@ -502,7 +503,7 @@ test("expired per-Attempt temporary directories are removed only for terminal At
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const runtime = await ensureAttemptRuntimeDirectory(domain.stateRoot);
   assert.equal(runtime, attemptRuntimeDirectory(domain.stateRoot));
@@ -587,7 +588,7 @@ test("active Attempts and unresolved holds are excluded, and hold release starts
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const { claimed } = createClaimedAttempt(domain, "hold-retention");
   await ensureOutputArtifactDirectory(domain.stateRoot);
@@ -785,7 +786,7 @@ test("prior-boot retention removes interrupted and oversized unattached Result p
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const interrupted = createClaimedAttempt(domain, "interrupted-result");
@@ -868,7 +869,7 @@ test("prior-boot retention reports an unattached Result publication it cannot sa
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const unexpected = createClaimedAttempt(domain, "unexpected-result-entry");
@@ -903,7 +904,7 @@ test("schema v16 late evidence gains readable retained metadata and later collec
   let migratedState: ReturnType<typeof openQueueState> | undefined;
   t.after(async () => {
     migratedState?.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const { claimed } = createClaimedAttempt(domain, "migrated-late-evidence");
@@ -1090,7 +1091,7 @@ test("partial cleanup failures preserve retryable metadata and do not block inde
   stateRoot = domain.stateRoot;
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const { admitted, claimed } = createClaimedAttempt(domain, "partial-cleanup");
   failedArtifactId = claimed.outputArtifacts.stdout;

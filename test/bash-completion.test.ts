@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -480,6 +481,6 @@ test("loaded Bash completion stays static while completing grammar, values, and 
       await assert.rejects(stat(root), { code: "ENOENT" });
     }
   } finally {
-    await rm(parent, { recursive: true, force: true });
+    await rm(parent, REMOVE_TREE);
   }
 });

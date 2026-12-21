@@ -53,6 +53,7 @@ import {
 } from "../src/protocol.js";
 import { parseDefinitionApplyPayload } from "../src/definition.js";
 import { hashScheduleApplyPayload } from "../src/schedule.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -500,7 +501,7 @@ test("protocol returns stable diagnostics for malformed frames, shapes, and oper
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   const cases: ReadonlyArray<{
@@ -769,7 +770,7 @@ test("definition protocol supports immutable revisions, pagination, and export",
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -1025,7 +1026,7 @@ test("Definition lifecycle converges through protocol and both CLI surfaces with
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -1215,7 +1216,7 @@ test("definition list defaults to 50 records and caps pages at 200", async (t) =
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -1258,7 +1259,7 @@ test("Job list exposes compact current state through protocol and real CLI with 
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -1599,7 +1600,7 @@ test("Job list filters exact immutable Labels through protocol and real CLI", as
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -1878,7 +1879,7 @@ test("Job list exposes Labels and latest Attempt artifact identities through pro
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2063,7 +2064,7 @@ test("Job list answers the 117-Job serialized playback benchmark through protoco
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2226,7 +2227,7 @@ test("Job list keeps large captured Concurrency-key pages within the protocol fr
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2284,7 +2285,7 @@ test("definition CLI supports apply, inspect, list, revisions, and export operat
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2440,7 +2441,7 @@ test("definition readiness paginates diagnostics and stale cursors reject after 
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2589,7 +2590,7 @@ test("Definition applies never raise loaded Host configuration ceilings", async 
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2662,7 +2663,7 @@ test("readiness rejects missing working directories and keeps pages within 64 Ki
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2734,7 +2735,7 @@ test("definition enable requires readiness and preserves disabled durable state"
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2816,7 +2817,7 @@ test("enabled Definition updates roll back atomically when the candidate revisio
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2944,7 +2945,7 @@ test("path-root parent components and symlink targets remain valid, and later dr
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -2998,7 +2999,7 @@ test("manual Trigger is concurrent-idempotent and snapshots input plus Definitio
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -3415,7 +3416,7 @@ test("Trigger schema failures paginate every path and reject stale or mismatched
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -3622,7 +3623,7 @@ test("ordinary protocol reads a near-limit fragmented request while an independe
     controller.abort();
     await daemon;
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await ready;
   await waitForInProcessSocket(installation.socketPath);
@@ -3699,7 +3700,7 @@ test("ordinary protocol dispatch waits for the client write-side EOF", async (t)
     pending?.destroy();
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   pending = connect(installation.socketPath);
@@ -3734,7 +3735,7 @@ test("ordinary protocol connection rejects an extra request before status dispat
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   const first = JSON.stringify({
@@ -3773,7 +3774,7 @@ test("protocol rejects unsupported majors and echoes the request identity", asyn
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -3811,7 +3812,7 @@ test("protocol rejects a frame over 2 MiB with one bounded response", async (t) 
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   const oversized = Buffer.alloc(2 * 1024 * 1024 + 1, 0x20);
@@ -3889,7 +3890,7 @@ test("unavailable status remains read-only and does not create Queue roots", asy
   ]);
   await chmod(runtimeHome, 0o700);
   t.after(async () => {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
 
   const result = await runCommand(["status", "--json"], {
@@ -3917,7 +3918,7 @@ test("daemon rejects invalid Host configuration without retaining ownership", as
   const installation = await createInstallation();
   t.after(async () => {
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const configFile = join(
     installation.root,
@@ -3946,7 +3947,7 @@ test("daemon refuses to replace malformed unverified installation ownership", as
   const installation = await createInstallation();
   t.after(async () => {
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const lockPath = installation.ownershipPath;
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -3981,7 +3982,7 @@ test("daemon refuses to remove an unverified socket", async (t) => {
   t.after(async () => {
     await stopSocket();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const before = await lstat(installation.socketPath);
 
@@ -4020,7 +4021,7 @@ test("daemon recovers a stale socket only after proving the recorded owner dead"
   t.after(async () => {
     await stopDaemon(recovered);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, recovered);
 
@@ -4039,7 +4040,7 @@ test("second foreground daemon reports the live owner's identity and recovery ac
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -4127,7 +4128,7 @@ test("real CLI reports the foreground daemon status with private socket evidence
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -4227,7 +4228,7 @@ test("Schedule edit CLI changes timing on the same identity without changing opa
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   const definition = await requestQueueDefinitionApply(
@@ -4306,7 +4307,7 @@ test("Schedule edit CLI preserves enabled state across mode, zone, Label and no-
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   const definition = await requestQueueDefinitionApply(
@@ -4425,7 +4426,7 @@ test("Schedule edit CLI rejects malformed options and archived work without muta
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   const definition = await requestQueueDefinitionApply(
@@ -4549,7 +4550,7 @@ test("Schedule edit CLI preserves concurrent edits and Queue-authoritative compl
     controller.abort();
     await daemon;
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const definition = await requestQueueDefinitionApply(
     installation.env,
@@ -4643,7 +4644,7 @@ test("Schedule protocol and CLI administer inert immutable revisions with human 
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -5033,7 +5034,7 @@ test("Schedule list CLI uses one aggregate request per page and accepts additive
   t.after(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -5083,7 +5084,7 @@ test("Schedule list status filters normalize across live protocol and CLI pages"
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
 
@@ -5405,7 +5406,7 @@ test("Schedule list filters exact current Labels through protocol and real CLI",
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
 
@@ -5884,7 +5885,7 @@ test("Schedule list shortens rich pages at the protocol frame and continues from
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
   await stopDaemon(daemon);
@@ -6031,7 +6032,7 @@ test("Schedule Labels validate and round-trip through production protocol and re
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -6352,7 +6353,7 @@ test("controlled daemon Scheduler completion is observable through protocol, CLI
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
 
@@ -6752,7 +6753,7 @@ test("startup catch-up finds sparse annual and IANA DST Occurrences before readi
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
 
@@ -6920,7 +6921,7 @@ test("production protocol exposes overlap-skipped evidence while an unrelated Sc
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
 
@@ -7099,7 +7100,7 @@ test("recurring DST Occurrences remain observable, unique across restart, and on
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
 
@@ -7270,7 +7271,7 @@ test("startup catch-up stays behind recovery and fire_once exposes one late Job 
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForInProcessSocket(installation.socketPath);
   const definition = await requestQueueDefinitionApply(
@@ -7490,7 +7491,7 @@ test("Definition protection Diagnostic pages enforce count and byte bounds", asy
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 
@@ -7603,7 +7604,7 @@ test("Definition protection diagnostics paginate through protocol and CLI withou
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation.socketPath, daemon);
 

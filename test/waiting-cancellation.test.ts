@@ -31,6 +31,7 @@ import type {
   DurableJob,
   JobInspection,
 } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const POLL_MS = 20;
 const WAIT_MS = 15_000;
@@ -279,7 +280,7 @@ test("concurrent queued Cancellation is direct, idempotent, and restart-safe wit
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation, "wait");
@@ -354,7 +355,7 @@ test("concurrent retry_wait Cancellation preserves Retry history and prevents an
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation, "fail-once", 2);
@@ -421,7 +422,7 @@ test("Cancellation at the atomic claim boundary follows the active path before l
     continueClaim();
     await daemon.stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation, "wait");
@@ -487,7 +488,7 @@ test("a claim-winning Job follows active Cancellation durably through immediate 
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation, "wait");

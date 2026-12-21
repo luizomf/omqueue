@@ -20,6 +20,7 @@ import {
   applyHostConfiguration,
   parseHostConfiguration,
 } from "../src/host-config.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 async function checkResponse(healthy: boolean): Promise<string> {
   let stdout = "";
@@ -50,7 +51,7 @@ async function checkResponse(healthy: boolean): Promise<string> {
 
 async function fixture(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), "omqueue-setup-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  t.after(() => rm(home, REMOVE_TREE));
   const calls: string[][] = [];
   const healthyCheck = await checkResponse(true);
   const context: LinuxSetupContext = {

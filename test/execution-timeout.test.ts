@@ -39,6 +39,7 @@ import {
   requestQueueTrigger,
 } from "../src/protocol.js";
 import type { DurableJob, JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -83,6 +84,8 @@ interface Installation {
   readonly stateRoot: string;
   readonly env: NodeJS.ProcessEnv;
   readonly fixturePath: string;
+  /** Every fixture process a test started, reaped in its teardown. */
+  readonly fixtures: ProcessIdentity[];
 }
 
 interface RunningDaemon {
@@ -219,6 +222,7 @@ if (mode === "member") {
     stateRoot: join(stateHome, "omqueue"),
     env,
     fixturePath,
+    fixtures: [],
   };
 }
 
@@ -325,6 +329,14 @@ async function submitFixture(
       return false;
     }
   });
+  for (const pid of [record?.pid, record?.memberPid]) {
+    if (pid === undefined) continue;
+    try {
+      installation.fixtures.push(await captureProcessIdentity(pid));
+    } catch {
+      // Already gone: nothing to reap.
+    }
+  }
   return { job, record: record as FixtureRecord, releasePath, markerPath };
 }
 
@@ -381,14 +393,35 @@ function killGroup(processGroupId: number): void {
   }
 }
 
+/**
+ * SIGKILL every fixture the test started that is still alive, with its
+ * process group, and wait until it is gone. Uncooperative fixtures ignore
+ * SIGTERM, so a test that fails before the Queue kills them would otherwise
+ * leave them running under PID 1 after the daemon stops (#215).
+ */
+async function reapFixtures(installation: Installation): Promise<void> {
+  for (const identity of installation.fixtures) {
+    const inspection = await inspectProcessIdentity(identity);
+    if (inspection.state !== "alive") continue;
+    killGroup(inspection.snapshot.processGroupId);
+    try {
+      process.kill(identity.pid, "SIGKILL");
+    } catch {
+      // Gone with its group.
+    }
+    await waitForDead(identity);
+  }
+}
+
 test("elapsed monotonic Execution timeouts confirm graceful, forced, descendant, retry-eligible, protocol, CLI, and event evidence", async (t) => {
   const installation = await createInstallation();
   const clock = new ControlledClock();
   const daemon = await startDaemon(installation, clock);
   t.after(async () => {
+    await reapFixtures(installation);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   for (const mode of ["cooperative", "uncooperative", "descendant"] as const) {
@@ -493,9 +526,10 @@ test("live Execution timeout elapsed duration follows monotonic rather than UTC 
   const clock = new ControlledClock();
   const daemon = await startDaemon(installation, clock);
   t.after(async () => {
+    await reapFixtures(installation);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const fixture = await submitFixture(installation, "cooperative", 1_000);
@@ -523,9 +557,10 @@ test("omitted timeout runs without a default and deterministic Output failure su
   const clock = new ControlledClock();
   const daemon = await startDaemon(installation, clock);
   t.after(async () => {
+    await reapFixtures(installation);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const unbounded = await submitFixture(
@@ -597,9 +632,10 @@ test("daemon restart preserves the remaining Execution timeout and natural compl
   const clock = new ControlledClock();
   let daemon = await startDaemon(installation, clock);
   t.after(async () => {
+    await reapFixtures(installation);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const restarted = await submitFixture(installation, "uncooperative", 1_000);
@@ -648,12 +684,11 @@ test("unconfirmed elapsed timeout becomes immutable unknown with an Execution ho
   const installation = await createInstallation();
   const clock = new ControlledClock();
   let daemon = await startDaemon(installation, clock);
-  let processGroupId: number | undefined;
   t.after(async () => {
-    if (processGroupId !== undefined) killGroup(processGroupId);
+    await reapFixtures(installation);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const fixture = await submitFixture(installation, "uncooperative", 1_000);
@@ -661,7 +696,6 @@ test("unconfirmed elapsed timeout becomes immutable unknown with an Execution ho
   const runnerInspection = await inspectProcessIdentity(runner);
   assert.equal(runnerInspection.state, "alive");
   assert.ok(runnerInspection.state === "alive");
-  processGroupId = runnerInspection.snapshot.processGroupId;
   const supervisor = await supervisorIdentity(installation, fixture.job.jobId);
   process.kill(supervisor.pid, "SIGSTOP");
   clock.advance(1_001);

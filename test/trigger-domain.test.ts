@@ -14,6 +14,7 @@ import {
 } from "../src/host-config.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import { evaluateTriggerInput } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 function cloneHostConfiguration(): HostConfiguration {
   return JSON.parse(
@@ -200,7 +201,7 @@ test("SQLite Trigger admission binds one immutable Job and replays it across Def
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const created = domain.state.applyDefinition(definitionDocument());
@@ -342,7 +343,7 @@ test("manual Job Labels validate before mutation, bind exact replay, and survive
   let state = domain.state;
   t.after(async () => {
     state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const created = state.applyDefinition(definitionDocument());
@@ -519,7 +520,7 @@ test("disabling a Definition preserves accepted Jobs and appends one convergent 
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const created = domain.state.applyDefinition(definitionDocument());
@@ -624,7 +625,7 @@ test("archive removes normal discovery and restore requires a separate ready ena
   await chmod(executable, 0o755);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const created = domain.state.applyDefinition(
@@ -750,7 +751,7 @@ test("Trigger validation is non-mutating, exhaustive, and does not apply default
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const schema = {
     $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -792,7 +793,7 @@ test("the effective loaded Host ceiling can lower a previously enabled Definitio
   let state = domain.state;
   t.after(async () => {
     state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const created = state.applyDefinition(
     definitionDocument({
@@ -834,7 +835,7 @@ test("oversized and disabled Triggers fail before Job or Idempotency creation", 
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const created = domain.state.applyDefinition(
     definitionDocument({

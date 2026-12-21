@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -395,6 +396,6 @@ exit 93
       await assert.rejects(stat(root), { code: "ENOENT" });
     }
   } finally {
-    await rm(parent, { recursive: true, force: true });
+    await rm(parent, REMOVE_TREE);
   }
 });

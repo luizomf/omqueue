@@ -53,6 +53,7 @@ import {
   type StartupStatusResult,
   type SystemdStartupService,
 } from "../src/startup.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 interface TestStatus {
   readonly queue: {
@@ -72,9 +73,7 @@ const temporaryInstallations: string[] = [];
 
 after(async () => {
   await Promise.all(
-    temporaryInstallations.map((path) =>
-      rm(path, { recursive: true, force: true }),
-    ),
+    temporaryInstallations.map((path) => rm(path, REMOVE_TREE)),
   );
 });
 

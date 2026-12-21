@@ -22,6 +22,7 @@ import {
   parseHostConfiguration,
   type HostConfiguration,
 } from "../src/host-config.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -45,9 +46,7 @@ function cloneConfiguration(): HostConfiguration {
 const temporaryHomes: string[] = [];
 
 after(async () => {
-  await Promise.all(
-    temporaryHomes.map((path) => rm(path, { recursive: true, force: true })),
-  );
+  await Promise.all(temporaryHomes.map((path) => rm(path, REMOVE_TREE)));
 });
 
 async function temporaryHome(): Promise<string> {

@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -931,7 +932,7 @@ test("covered help does not create unavailable Queue roots", async () => {
       await assert.rejects(stat(path), { code: "ENOENT" });
     }
   } finally {
-    await rm(parent, { recursive: true, force: true });
+    await rm(parent, REMOVE_TREE);
   }
 });
 
@@ -971,7 +972,7 @@ test("covered help does not contact an available Queue socket", async () => {
     assert.equal(connectionCount, 0);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(parent, { recursive: true, force: true });
+    await rm(parent, REMOVE_TREE);
   }
 });
 

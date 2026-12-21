@@ -46,6 +46,7 @@ import type {
   DurableJob,
   JobInspection,
 } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -414,7 +415,7 @@ test("embedded Output observations avoid process-global signal listeners", async
   t.after(async () => {
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const blockerDefinition = await createDefinition(installation, "hold", 1);
   const blocker = await requestQueueTrigger(
@@ -464,7 +465,7 @@ test("output follow waits before claim and drains arbitrary binary automatic-Ret
   t.after(async () => {
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const blockerDefinition = await createDefinition(installation, "hold", 1);
@@ -521,7 +522,7 @@ test("terminal JSON follow skips older Attempts and freezes before a later Manua
   t.after(async () => {
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await createDefinition(installation, "always-fail", 2);
@@ -644,7 +645,7 @@ test("raw follow honors both sink backpressure before observing a Manual Retry",
   t.after(async () => {
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await createDefinition(
@@ -712,7 +713,7 @@ test("follow handles Cancellation, signals, disconnected sinks, and daemon loss 
   t.after(async () => {
     if (daemonRunning) await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const status = await requestQueueStatus(installation.env);
@@ -914,7 +915,7 @@ test("unknown follow drains current raw snapshots then reports stable incomplete
   t.after(async () => {
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await createDefinition(installation, "hold", 1);

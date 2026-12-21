@@ -77,6 +77,7 @@ import {
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -548,7 +549,7 @@ test("process and host-boot identity evidence is stable and rejects stale proces
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     if (child.exitCode === null && child.signalCode === null)
       child.kill("SIGTERM");
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   assert.ok(child.pid !== undefined);
   const identity = await captureProcessIdentity(child.pid);
@@ -678,7 +679,7 @@ test("Attempt process-group waiting bounds process-table probes while an in-grou
     } catch {
       // The fixture group may already be gone.
     }
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
 
   const processes = await readFixtureProcesses(recordPath);
@@ -760,7 +761,7 @@ test("Attempt completion waits for verified in-group descendants but leaves esca
     await stopDaemon(daemon);
     await delay(100);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 
@@ -897,7 +898,7 @@ test("SQLite finalization rejects stale ownership and makes exact terminal-packe
   );
   t.after(async () => {
     state.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
@@ -1161,7 +1162,7 @@ test("Attempt runtime recovery rejects symlinks without repairing their targets"
   // mkdir modes are masked by the inherited umask; set the fixture exactly.
   await chmod(outside, 0o755);
   await symlink(outside, attemptRuntimeDirectory(stateRoot));
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  t.after(async () => rm(root, REMOVE_TREE));
 
   await assert.rejects(
     ensureAttemptRuntimeDirectory(stateRoot),
@@ -1180,7 +1181,7 @@ test("production Dispatcher quarantines malformed, oversized, and unsafe private
   t.after(async () => {
     for (const running of daemons) await stopDaemon(running);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 
@@ -1305,7 +1306,7 @@ test("Attempt runner polls slowly while idle and wakes immediately for new work"
     if (attemptId !== undefined) {
       await removeAttemptTemporaryDirectory(stateRoot, attemptId);
     }
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
@@ -1371,7 +1372,7 @@ test("production Dispatcher quarantines stale and malformed records before later
   t.after(async () => {
     runner?.stop();
     state.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   await ensureOutputArtifactDirectory(stateRoot);
   await Promise.all([
@@ -1468,7 +1469,7 @@ test("production Dispatcher preserves a valid terminal replacement published aft
   t.after(async () => {
     runner?.stop();
     state.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   await ensureOutputArtifactDirectory(stateRoot);
   await Promise.all([
@@ -1642,7 +1643,7 @@ test("production Dispatcher quarantines terminal evidence with permanently unsaf
     } finally {
       runner?.stop();
       state.close();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, REMOVE_TREE);
     }
   }
 });
@@ -1655,7 +1656,7 @@ test("production Dispatcher retries partial artifacts before finalizing terminal
   t.after(async () => {
     runner?.stop();
     state.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   await ensureOutputArtifactDirectory(stateRoot);
   await Promise.all([
@@ -1748,7 +1749,7 @@ test("idle Dispatcher bounds enumeration of unchanged retained Attempt directori
   t.after(async () => {
     runner?.stop();
     state.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   const directory = await ensureAttemptRuntimeDirectory(stateRoot);
   for (let index = 0; index < 64; index += 1) {
@@ -1822,7 +1823,7 @@ test("production Dispatcher reads one supervisor record at most once per tick", 
   t.after(async () => {
     runner?.stop();
     state.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
   const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
   const identity = await captureProcessIdentity(process.pid);
@@ -1873,7 +1874,7 @@ test("terminal collection completes before the full controlled reconciliation wi
   const root = await mkdtemp(join(tmpdir(), "omq-recovery-window-"));
   const stateRoot = join(root, "state");
   const runtimeDirectory = await ensureAttemptRuntimeDirectory(stateRoot);
-  t.after(async () => rm(root, { recursive: true, force: true }));
+  t.after(async () => rm(root, REMOVE_TREE));
   const terminalAttemptId = randomUUID();
   const activeAttemptId = randomUUID();
   const activeJobId = randomUUID();
@@ -2017,7 +2018,7 @@ test("runtime reconciliation closes after an unacknowledged reconnect request", 
   );
   t.after(async () => {
     runner.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
 
   await waitUntil("unacknowledged runtime reconciliation", () =>
@@ -2064,14 +2065,7 @@ test("startup recovery releases prior-boot Schedule work but fences a same-boot 
     if (stateOpen) state.close();
     for (const daemon of daemons) await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(root);
-    // Detached supervisors may still publish into the runtime directory
-    // after the daemon stops; retry instead of failing on ENOTEMPTY.
-    await rm(root, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 50,
-    });
+    await rm(root, REMOVE_TREE);
   });
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
@@ -2326,7 +2320,7 @@ test("a claim crash becomes durable unknown and late packets attach through daem
     if (stateOpen) state.close();
     for (const daemon of daemons) await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const definition = state.applyDefinition(
     parseDefinitionApplyPayload({
@@ -2532,7 +2526,7 @@ test("an active supervisor reconnects across daemon restart without relaunch or 
     for (const daemon of daemons) await stopDaemon(daemon);
     await delay(100);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const firstDaemon = startDaemon(installation);
@@ -2661,7 +2655,7 @@ test("a stopped supervisor heartbeat becomes stale without renewing or redeliver
     await stopDaemon(daemon);
     await delay(100);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   const definitionId = await createEnabledDefinition(
@@ -2762,7 +2756,7 @@ test("startup exposes the recovery barrier and reconciles corrupt or stale evide
     }
     await delay(100);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const firstDaemon = startDaemon(installation);
@@ -3000,7 +2994,7 @@ test("terminal packets survive daemon downtime and exact duplicate replay is col
     for (const daemon of daemons) await stopDaemon(daemon);
     await delay(100);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const firstDaemon = startDaemon(installation);

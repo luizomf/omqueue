@@ -41,6 +41,7 @@ import {
   type QuickRunResult,
   type QuickRunScheduleResult,
 } from "../src/quick-run.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
@@ -93,7 +94,7 @@ async function installation() {
       }
       controller.abort();
       await daemon;
-      await rm(root, { recursive: true, force: true });
+      await rm(root, REMOVE_TREE);
     },
   };
 }
