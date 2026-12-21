@@ -50,6 +50,7 @@ import {
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const compiledSourceDirectory = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -324,7 +325,7 @@ test("Output preserves separate arbitrary bytes through summaries, protocol curs
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 
@@ -657,7 +658,7 @@ test("running Output views grow and keep capturing inherited descendant streams 
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   await writeDescendantFixture(fixturePath);
@@ -782,7 +783,7 @@ test("production supervisor streams a large fixture with bounded resident-memory
     await writeFile(releasePath, "release", "utf8").catch(() => undefined);
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   await writeBoundedMemoryFixture(fixturePath);
@@ -960,7 +961,7 @@ test("production supervisor terminates its Runner group after a post-spawn Outpu
     killProcess(supervisor);
     state.close();
     await settleAttemptTemporaryDirectories(root);
-    await rm(root, { recursive: true, force: true });
+    await rm(root, REMOVE_TREE);
   });
 
   const fixturePath = join(root, "output-failure-fixture.mjs");

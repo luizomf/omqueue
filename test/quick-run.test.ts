@@ -34,6 +34,7 @@ import {
   requestQueueScheduleInspect,
 } from "../src/protocol.js";
 import { QueueDiagnosticError } from "../src/diagnostic.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 type Installation = {
   readonly root: string;
@@ -95,7 +96,7 @@ async function installation(
     pause,
     stop: async () => {
       await pause();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, REMOVE_TREE);
     },
   };
 }
@@ -150,7 +151,7 @@ test("packaged Quick Run launcher rejects unsupported fields and forwards direct
       error.diagnostic.code === "WEB_QUICK_RUN_INTENT_INVALID",
   );
   const root = await mkdtemp(join(tmpdir(), "omqueue-quick-run-launcher-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(root, REMOVE_TREE));
   const target = join(root, "target.mjs");
   await writeFile(
     target,
@@ -215,7 +216,7 @@ test("packaged Quick Run launcher rejects unsupported fields and forwards direct
 
 test("packaged Quick Run launcher keeps a fast non-reading Command's exit outcome when it closes stdin early", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "omqueue-quick-run-epipe-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(root, REMOVE_TREE));
   const launcher = fileURLToPath(
     new URL("../src/quick-run-launcher.js", import.meta.url),
   );

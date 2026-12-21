@@ -23,6 +23,7 @@ import {
   type ScheduleCalendarMinute,
 } from "../src/schedule.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 function definitionDocument() {
   return parseDefinitionApplyPayload({
@@ -466,7 +467,7 @@ test("Schedule revisions converge, validate enabled candidates, remain inert, an
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   assert.throws(
@@ -638,7 +639,7 @@ test("Schedule list exposes bounded current revision evidence across live keyset
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -785,7 +786,7 @@ test("Schedule list filters current normally discoverable statuses before keyset
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -867,7 +868,7 @@ test("Schedule list filters exact current Labels across live status keyset pages
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -1062,7 +1063,7 @@ test("Schedule Labels use immutable revision semantics without entering Queue me
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -1225,7 +1226,7 @@ test("Schedule enable rejects Trigger input above the effective byte ceiling wit
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -1258,7 +1259,7 @@ test("Definition edits protect every enabled Schedule reference atomically and p
   const domain = await createDomain();
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const created = domain.state.applyDefinition(definitionDocument());
@@ -1437,7 +1438,7 @@ test("one-time Scheduler fires once in the due minute, snapshots the current Def
   let state = domain.state;
   t.after(async () => {
     state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = state.applyDefinition(definitionDocument());
@@ -1569,7 +1570,7 @@ test("one-time Scheduler applies disabled precedence and the exact next-minute L
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const createEnabledDefinition = (): string => {
@@ -1645,7 +1646,7 @@ test("recurring Scheduler uses current Schedule and Definition revisions while p
   let state = domain.state;
   t.after(async () => {
     state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = state.applyDefinition(definitionDocument());
@@ -1741,7 +1742,7 @@ test("recurring day-field OR matches both calendar lanes against durable state",
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = domain.state.applyDefinition(definitionDocument());
   domain.state.enableDefinition(definition.definitionId);
@@ -1769,7 +1770,7 @@ test("recurring DST accounting skips spring gaps and deduplicates the autumn min
   let state = domain.state;
   t.after(async () => {
     state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = state.applyDefinition(definitionDocument());
   state.enableDefinition(definition.definitionId);
@@ -1846,7 +1847,7 @@ test("recurring Scheduler revalidates disabled, schema-invalid, and oversized De
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const prepare = () => {
@@ -1925,7 +1926,7 @@ test("one-time Scheduler durably misses schema-invalid and oversized stored inpu
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const prepare = () => {
@@ -1990,7 +1991,7 @@ test("Schedule catch-up accounts every due instant and fire_once creates only th
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = domain.state.applyDefinition(definitionDocument());
   domain.state.enableDefinition(definition.definitionId);
@@ -2078,7 +2079,7 @@ test("catch-up applies Late policy before validating only the fire_once firing c
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = domain.state.applyDefinition(definitionDocument());
   domain.state.enableDefinition(definition.definitionId);
@@ -2133,7 +2134,7 @@ test("Schedule enablement frontier excludes disabled minutes but admits the matc
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = domain.state.applyDefinition(definitionDocument());
   domain.state.enableDefinition(definition.definitionId);
@@ -2165,7 +2166,7 @@ test("a catch-up failure rolls back Occurrences, events, Jobs, and the accountin
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = domain.state.applyDefinition(definitionDocument());
   domain.state.enableDefinition(definition.definitionId);
@@ -2210,7 +2211,7 @@ test("populated schema-v22 migration baselines recurring catch-up and preserves 
   let state = domain.state;
   t.after(async () => {
     state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
   const definition = state.applyDefinition(definitionDocument());
   state.enableDefinition(definition.definitionId);

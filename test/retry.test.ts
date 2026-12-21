@@ -36,6 +36,7 @@ import {
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { DurableJob, JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -244,7 +245,7 @@ test("automatic Retry uses immutable Attempts and deterministic monotonic expone
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
 
   const defaultDefinition = applyDefinition(fixture, 1);
@@ -334,7 +335,7 @@ test("daemon restart reconstructs remaining Retry wait from UTC evidence and imm
   const fixture = await createDomain(clock);
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
 
   const definitionId = applyDefinition(fixture, 2);
@@ -399,7 +400,7 @@ test("automatic Retry classification includes ordinary failures and confirmed ti
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 3);
 
@@ -666,7 +667,7 @@ test("production Queue protocol and CLI expose Retry wait, immutable history, ev
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const retryDefinition = await applyProtocolDefinition(

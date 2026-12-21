@@ -21,6 +21,7 @@ import {
 } from "../src/result.js";
 import { parseScheduleApplyPayload } from "../src/schedule.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 class ControlledClock implements QueueClock {
   constructor(private instant: Date) {}
@@ -144,7 +145,7 @@ test("SQLite Job list filters current state with OR semantics", async (t) => {
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -178,7 +179,7 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const playback = domain.state.applyDefinition(
@@ -282,7 +283,7 @@ test("SQLite Job list filters exact immutable Labels and composes with state and
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const shared = domain.state.applyDefinition(
@@ -467,7 +468,7 @@ test("SQLite Job list covers every public state and reevaluates membership betwe
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const ordinary = domain.state.applyDefinition(definitionDocument());
@@ -613,7 +614,7 @@ test("SQLite Job list exposes only the highest persisted Attempt and compact art
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const definition = domain.state.applyDefinition(definitionDocument());
@@ -749,7 +750,7 @@ test("SQLite Job list is compact, newest-first, capped, and keyset-stable across
   const domain = await createDomain(clock);
   t.after(async () => {
     domain.state.close();
-    await rm(domain.root, { recursive: true, force: true });
+    await rm(domain.root, REMOVE_TREE);
   });
 
   const withoutKey = domain.state.applyDefinition(definitionDocument());

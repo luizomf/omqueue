@@ -38,6 +38,7 @@ import {
 } from "../src/protocol.js";
 import { resultArtifactPath } from "../src/result.js";
 import type { JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -287,7 +288,7 @@ test("the Command Runner supervises no-output success and ordinary failure throu
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 

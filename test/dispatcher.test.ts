@@ -20,6 +20,7 @@ import {
 } from "../src/protocol.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { DurableJob, JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const POLL_MS = 20;
 const WAIT_MS = 10_000;
@@ -255,7 +256,7 @@ test("Dispatcher enforces lower capacity without preemption and uses Job identit
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation);
@@ -305,7 +306,7 @@ test("Dispatcher orders eligible Jobs by queuedAt before using the identity tie-
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation);
@@ -333,7 +334,7 @@ test("Dispatcher keeps loaded capacity until restart and bounds concurrent submi
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation);
@@ -396,7 +397,7 @@ test("Dispatcher atomically fills default capacity, serializes a Concurrency key
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const keyedDefinition = await applyDefinition(
@@ -447,7 +448,7 @@ test("a startup-loaded capacity reduction blocks future admission without preemp
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop().catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definitionId = await applyDefinition(installation);
@@ -590,7 +591,7 @@ test("an unresolved Execution hold consumes capacity and fences its captured Con
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const heldInspection = await inspect(installation, uncertain.job.jobId);
@@ -649,7 +650,7 @@ test("Retry re-eligibility preserves FIFO while capacity and Concurrency keys sk
     await cleanupJobs(installation, jobs).catch(() => undefined);
     await daemon.stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const retryDefinition = await applyDefinition(

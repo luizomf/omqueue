@@ -36,6 +36,7 @@ import {
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { LosslessOutputPayload } from "../src/output.js";
 import type { JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -460,7 +461,7 @@ test("combined Output succeeds at the exact boundary and the first byte beyond f
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 
@@ -551,7 +552,7 @@ test("concurrent stdout and stderr crossing retains exactly the combined limit w
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 
@@ -607,7 +608,7 @@ test("backpressured finite streams flush every retained byte before terminal lim
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 
@@ -664,7 +665,7 @@ test("an infinite writer is drained while graceful publication is preserved befo
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   const definitionId = await createEnabledDefinition(
@@ -754,7 +755,7 @@ test("Result exact-boundary publication succeeds while overflow fails mechanical
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   const output = Buffer.from("kept-output");
@@ -832,7 +833,7 @@ test("large sparse Result under a small effective limit fails without body-sized
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   const output = Buffer.from("sparse-output");
@@ -900,7 +901,7 @@ test("Output breach remains authoritative when a graceful Result publication als
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
   const definitionId = await createEnabledDefinition(
@@ -1027,7 +1028,7 @@ test("execution uses the lower loaded-Host and immutable Job-snapshot limits aft
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForSocket(installation, daemon);
 

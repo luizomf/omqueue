@@ -38,6 +38,7 @@ import {
   requestQueueTrigger,
 } from "../src/protocol.js";
 import type { DurableJob, JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -395,7 +396,7 @@ test("active Cancellation confirms cooperative, forced, and descendant process-g
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForDaemon(installation, daemon);
 
@@ -488,7 +489,7 @@ test("resource and Result failures stay authoritative without rewriting a delive
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForDaemon(installation, daemon);
 
@@ -543,7 +544,7 @@ test("a queued Job cancels directly without creating an Attempt", async (t) => {
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForDaemon(installation, daemon);
 
@@ -600,7 +601,7 @@ test("natural terminal evidence wins the signal-delivery race and records active
   t.after(async () => {
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForDaemon(installation, daemon);
   const fixture = await submitFixture(installation, "late");
@@ -663,7 +664,7 @@ test("unconfirmed active Cancellation becomes immutable unknown with a non-expir
     }
     await stopDaemon(daemon);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   await waitForDaemon(installation, daemon);
   const fixture = await submitFixture(installation, "uncooperative");

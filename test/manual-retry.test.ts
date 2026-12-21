@@ -41,6 +41,7 @@ import {
   runQueueMigrationGate,
 } from "../src/sqlite-state.js";
 import type { DurableJob, JobInspection } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -211,7 +212,7 @@ test("Schedule-produced Job Label survives automatic Retry, Manual Retry, and la
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
 
   const definitionId = applyDefinition(fixture, 2);
@@ -283,7 +284,7 @@ test("Manual Retry preserves exhausted automatic history and grants one explicit
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
 
   const definitionId = applyDefinition(fixture, 2);
@@ -378,7 +379,7 @@ test("Recovery keys conflict across Jobs, rejected requests do not consume keys,
   const fixture = await createDomain(1);
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 2);
 
@@ -526,7 +527,7 @@ test("Manual Retry remains under Dispatcher capacity and captured Concurrency-ke
   const fixture = await createDomain(2);
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const sharedDefinitionId = applyDefinition(fixture, 1, "shared-recovery");
   const recoverable = submit(fixture, sharedDefinitionId, "recoverable");
@@ -571,7 +572,7 @@ test("Manual Retry follows the latest prior-boot unknown instead of an older rel
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture);
   const job = submit(fixture, definitionId, "prior-boot-after-retry");
@@ -615,7 +616,7 @@ test("unknown recovery requires acknowledgement and atomically releases only an 
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture);
 
@@ -701,7 +702,7 @@ test("unknown recovery rolls back hold release, binding, state, and events when 
   const fixture = await createDomain();
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture);
   const job = submit(fixture, definitionId, "unknown-rollback");
@@ -864,7 +865,7 @@ test("production protocol and CLI make concurrent Manual Retry idempotent and re
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definition = await requestQueueDefinitionApply(
@@ -1032,7 +1033,7 @@ test("production protocol and CLI expose Schedule-origin recovery blockers witho
     controller.abort();
     await daemon.catch(() => undefined);
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const definition = await requestQueueDefinitionApply(
@@ -1157,7 +1158,7 @@ test("schema 21 migration preserves populated current history and adds empty dur
   const definitionId = applyDefinition(fixture);
   const job = submit(fixture, definitionId, "migration-populated-job");
   fixture.state.close();
-  t.after(async () => rm(fixture.root, { recursive: true, force: true }));
+  t.after(async () => rm(fixture.root, REMOVE_TREE));
 
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
@@ -1222,7 +1223,7 @@ test("schema 21 migration preserves populated current history and adds empty dur
 test("failed schema 21 Manual Retry migration rolls back its complete binding schema", async (t) => {
   const fixture = await createDomain();
   fixture.state.close();
-  t.after(async () => rm(fixture.root, { recursive: true, force: true }));
+  t.after(async () => rm(fixture.root, REMOVE_TREE));
   const database = new DatabaseSync(fixture.databasePath);
   database.exec(`
     ALTER TABLE attempt_unknown_outcomes DROP COLUMN termination_evidence;

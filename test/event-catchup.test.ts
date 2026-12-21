@@ -21,6 +21,7 @@ import {
   requestQueueJobInspect,
   requestQueueTrigger,
 } from "../src/protocol.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const cliPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -207,7 +208,7 @@ test("event catch-up freezes a deterministic high-water mark while concurrent in
   t.after(async () => {
     await stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await requestQueueDefinitionApply(
@@ -324,7 +325,7 @@ test("event count retention expires old cursors without pruning structured Job h
     }
     await stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const emptyCli = await runCommand(
@@ -401,7 +402,7 @@ test("controlled-clock age retention uses the loaded bound and reports the lost 
   t.after(async () => {
     await stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const empty = await requestQueueEventCatchUp(installation.env);
@@ -459,7 +460,7 @@ test("age retention rejects a cursor when a backward clock correction creates an
   t.after(async () => {
     await stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await requestQueueDefinitionApply(
@@ -514,7 +515,7 @@ test("first catch-up applies a lower loaded event-count bound after restart", as
   t.after(async () => {
     await stop?.();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   for (let index = 1; index <= 5; index += 1) {
@@ -559,7 +560,7 @@ test("count retention deletes only the oldest excess after age retention creates
   t.after(async () => {
     await stop();
     await settleAttemptTemporaryDirectories(installation.root);
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await requestQueueDefinitionApply(

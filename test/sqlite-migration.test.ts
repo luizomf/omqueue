@@ -36,6 +36,7 @@ import {
   QUEUE_SCHEMA_MIGRATIONS,
   runQueueMigrationGate,
 } from "../src/sqlite-state.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 const compiledSourceRoot = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -1712,7 +1713,7 @@ test("Job and Schedule Label schema migrates from every supported existing origi
     await t.test(`schema version ${origin}`, async (t) => {
       const installation = await createInstallation();
       t.after(async () => {
-        await rm(installation.root, { recursive: true, force: true });
+        await rm(installation.root, REMOVE_TREE);
       });
       await createFixture(installation.databasePath);
 
@@ -1742,7 +1743,7 @@ test("Job and Schedule Label schema migrates from every supported existing origi
 test("fresh initialization and repeated attached startup are idempotent", async (t) => {
   const installation = await createInstallation();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   assert.deepEqual(
     QUEUE_SCHEMA_MIGRATIONS.map(({ fromVersion, toVersion }) => ({
@@ -1951,7 +1952,7 @@ test("the supported older schema upgrades with one newest private consistent bac
   await chmod(installation.backupPath, 0o600);
   t.after(async () => {
     walWriter?.close();
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2001,7 +2002,7 @@ test("schema version 2 databases upgrade to immutable Definition and Job state s
   const installation = await createInstallation();
   await createVersion2Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2029,7 +2030,7 @@ test("schema version 3 databases upgrade to durable Definition status", async (t
   const installation = await createInstallation();
   await createVersion3Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2076,7 +2077,7 @@ test("populated schema version 4 upgrades to Trigger state without rewriting dur
   const installation = await createInstallation();
   await createVersion4Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2113,7 +2114,7 @@ test("populated schema version 5 gains archived lifecycle without changing Defin
   const installation = await createInstallation();
   await createVersion5Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2205,7 +2206,7 @@ test("populated schema version 6 gains Queue event catch-up indexes without chan
   const installation = await createInstallation();
   await createVersion6Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2238,7 +2239,7 @@ test("populated schema version 7 gains immutable Attempt history without changin
   const installation = await createInstallation();
   await createVersion7Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2268,7 +2269,7 @@ test("populated schema version 8 gains fenced Output metadata without rewriting 
   const installation = await createInstallation();
   await createVersion8Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2345,7 +2346,7 @@ test("populated schema version 9 gains optional Result metadata without rewritin
   const installation = await createInstallation();
   await createVersion9Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const daemon = startDaemon(installation);
@@ -2408,7 +2409,7 @@ test("populated schema version 10 gains immutable resource-limit outcomes withou
   const installation = await createInstallation();
   await createVersion10Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -2498,7 +2499,7 @@ test("populated schema version 11 gains durable Attempt leases without rewriting
   const installation = await createInstallation();
   await createVersion11Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const before = new DatabaseSync(installation.databasePath, {
@@ -2568,7 +2569,7 @@ test("populated schema version 12 gains immutable unknown outcomes and Execution
   const installation = await createInstallation();
   await createVersion12Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const before = new DatabaseSync(installation.databasePath, {
@@ -2638,7 +2639,7 @@ test("populated schema version 15 gains immutable local-minute and DST identity 
     version15.close();
   }
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -2693,7 +2694,7 @@ test("schema version 16 gains durable artifact retention metadata without rewrit
   const installation = await createInstallation();
   await createVersion16Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -2728,7 +2729,7 @@ test("schema version 17 gains durable active Cancellation requests without rewri
   const installation = await createInstallation();
   await createVersion17Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -2764,7 +2765,7 @@ test("populated schema version 18 gains durable Execution-timeout intent without
   const installation = await createInstallation();
   await createVersion18Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -2819,7 +2820,7 @@ test("populated schema version 19 gains durable automatic Retry evidence without
   const installation = await createInstallation();
   await createVersion19Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const before = new DatabaseSync(installation.databasePath, {
@@ -2898,7 +2899,7 @@ test("populated schema version 20 gains waiting-Job Cancellation evidence withou
   const installation = await createInstallation();
   await createVersion20Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const before = new DatabaseSync(installation.databasePath, {
@@ -2970,7 +2971,7 @@ test("a failed schema version 20 waiting-Job Cancellation migration rolls back i
   const installation = await createInstallation();
   await createVersion20Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3003,7 +3004,7 @@ test("a failed schema version 19 automatic Retry migration rolls back its comple
   const installation = await createInstallation();
   await createVersion19Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3034,7 +3035,7 @@ test("a failed schema version 18 Execution-timeout migration rolls back its comp
   const installation = await createInstallation();
   await createVersion18Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3065,7 +3066,7 @@ test("a failed schema version 17 Cancellation migration rolls back its complete 
   const installation = await createInstallation();
   await createVersion17Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3097,7 +3098,7 @@ test("a failed schema version 16 artifact-retention migration rolls back its com
   const installation = await createInstallation();
   await createVersion16Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3133,7 +3134,7 @@ test("a failed schema version 15 recurring-Occurrence migration rolls back the l
   const installation = await createInstallation();
   await createVersion15Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3194,7 +3195,7 @@ test("schema version 14 gains immutable Occurrences, completed Schedules, and or
     version14.close();
   }
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -3266,7 +3267,7 @@ test("a failed schema version 14 Occurrence migration rolls back every added ref
   const installation = await createInstallation();
   await createVersion14Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3309,7 +3310,7 @@ test("schema version 13 gains empty immutable Schedule state and Queue-event ref
   const installation = await createInstallation();
   await createVersion13Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -3353,7 +3354,7 @@ test("a failed schema version 13 Schedule migration rolls back without changing 
   const installation = await createInstallation();
   await createVersion13Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3395,7 +3396,7 @@ test("a failed schema version 12 unknown-outcome migration rolls back without ch
   const installation = await createInstallation();
   await createVersion12Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3444,7 +3445,7 @@ test("a failed schema version 11 lease migration rolls back without changing Att
   const installation = await createInstallation();
   await createVersion11Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3494,7 +3495,7 @@ test("a failed schema version 10 resource-outcome migration rolls back the compl
   const installation = await createInstallation();
   await createVersion10Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3540,7 +3541,7 @@ test("a failed schema version 9 Result migration rolls back the complete Attempt
   const installation = await createInstallation();
   await createVersion9Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3596,7 +3597,7 @@ test("a failed schema version 8 Output migration rolls back the complete Attempt
   const installation = await createInstallation();
   await createVersion8Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3647,7 +3648,7 @@ test("a failed schema version 6 Queue event migration rolls back indexes and pre
   const installation = await createInstallation();
   await createVersion6Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3682,7 +3683,7 @@ test("a failed schema version 5 lifecycle migration rolls back without changing 
   const installation = await createInstallation();
   await createVersion5Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3737,7 +3738,7 @@ test("a failed schema version 4 Trigger migration rolls back tables and history"
   const installation = await createInstallation();
   await createVersion4Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3776,7 +3777,7 @@ test("a failed version 2 Definition migration rolls back its schema and history 
   const installation = await createInstallation();
   await createVersion2Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3819,7 +3820,7 @@ test("a failed version 3 Definition status migration rolls back its schema and h
   const installation = await createInstallation();
   await createVersion3Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -3925,7 +3926,7 @@ test("schema version 24 retains legacy Schedule revision hashes and adds absent 
     version24.close();
   }
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -4061,7 +4062,7 @@ test("schema version 26 gains nullable immutable unknown termination evidence", 
   removeVersion27TerminationEvidenceSchema(version26);
   version26.close();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -4105,7 +4106,7 @@ test("a failed schema version 26 termination-evidence migration rolls back", asy
   const installation = await createInstallation();
   await createVersion26Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -4177,7 +4178,7 @@ test("schema version 25 preserves legacy unlabeled Jobs and Idempotency replay",
   version25.close();
   t.after(async () => {
     state.close();
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -4260,7 +4261,7 @@ test("a failed schema version 25 Job Label migration rolls back the nullable col
   removeVersion26JobLabelSchema(version25);
   version25.close();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -4307,7 +4308,7 @@ test("a failed schema version 24 Label migration rolls back the nullable column"
   removeVersion25ScheduleLabelSchema(version24);
   version24.close();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -4437,7 +4438,7 @@ test("schema version 23 preserves populated history and admits constrained overl
   );
   version23.close();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const migration = await runQueueMigrationGate(installation.stateRoot);
@@ -4513,7 +4514,7 @@ test("a failed schema-v23 overlap migration rolls back the complete Occurrence r
   removeVersion24ScheduleOverlapSchema(version23);
   version23.close();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -4553,7 +4554,7 @@ test("a failed schema-v22 Schedule-frontier migration rolls back the added colum
   removeVersion23ScheduleFrontierSchema(version22);
   version22.close();
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   await assert.rejects(
@@ -4595,7 +4596,7 @@ test("a failed migration rolls back, keeps prior data usable, and never opens th
   const installation = await createInstallation();
   await createVersion1Database(installation.databasePath);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   let stdout = "";
   let stderr = "";
@@ -4688,7 +4689,7 @@ test("startup recovers a hot journal left by an interrupted migration", async (t
   createRollbackJournalVersion1Database(installation.databasePath);
   await chmod(installation.databasePath, 0o600);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const interrupted = await runKilledNode(`
@@ -4759,7 +4760,7 @@ test("startup removes private partial backups left by an interrupted backup", as
   database.close();
   await chmod(installation.databasePath, 0o600);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
 
   const interrupted = await runKilledNode(`
@@ -4801,7 +4802,7 @@ test("a newer schema is refused without database or backup mutation and without 
   });
   await chmod(installation.backupPath, 0o600);
   t.after(async () => {
-    await rm(installation.root, { recursive: true, force: true });
+    await rm(installation.root, REMOVE_TREE);
   });
   const databaseBefore = await readFile(installation.databasePath);
   const databaseStatBefore = await lstat(installation.databasePath);

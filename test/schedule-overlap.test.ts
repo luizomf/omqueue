@@ -24,6 +24,7 @@ import {
 } from "../src/output.js";
 import { runQueueMigrationGate } from "../src/sqlite-state.js";
 import type { DurableJob } from "../src/trigger.js";
+import { REMOVE_TREE } from "./remove-tree.js";
 
 class ControlledClock {
   constructor(private instant: Date) {}
@@ -211,7 +212,7 @@ test("Schedule overlap atomically fences every blocking state while unrelated Sc
   const fixture = await createDomain("2026-08-01T12:00:30.000Z");
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture);
 
@@ -337,7 +338,7 @@ test("disabled and Late decisions keep precedence while overlap precedes firing 
   const fixture = await createDomain("2026-08-01T12:20:30.000Z");
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 1);
   const first = createCurrentSchedule(fixture, definitionId, 1);
@@ -429,7 +430,7 @@ test("Schedule-origin Manual Retry excludes its own hold, rejects another blocke
   const ownHoldFixture = await createDomain("2026-08-01T13:00:30.000Z");
   t.after(async () => {
     ownHoldFixture.state.close();
-    await rm(ownHoldFixture.root, { recursive: true, force: true });
+    await rm(ownHoldFixture.root, REMOVE_TREE);
   });
   const ownDefinition = applyDefinition(ownHoldFixture, 1);
   const unknown = createCurrentSchedule(ownHoldFixture, ownDefinition, 1);
@@ -473,7 +474,7 @@ test("Schedule-origin Manual Retry excludes its own hold, rejects another blocke
   const fixture = await createDomain("2026-08-01T14:00:30.000Z");
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 1);
   const schedule = createCurrentSchedule(fixture, definitionId, 2);
@@ -543,7 +544,7 @@ test("Schedule-origin Manual Retry excludes its own hold, rejects another blocke
   const historical = await createDomain("2026-08-01T14:10:30.000Z");
   t.after(async () => {
     historical.state.close();
-    await rm(historical.root, { recursive: true, force: true });
+    await rm(historical.root, REMOVE_TREE);
   });
   const historicalDefinition = applyDefinition(historical, 1);
   const historicalTarget = createCurrentSchedule(
@@ -770,7 +771,7 @@ test("concurrent duplicate-effect release and Schedule firing preserve one atomi
   const fixture = await createDomain("2026-08-01T14:30:30.000Z");
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 1);
   const first = createCurrentSchedule(fixture, definitionId, 1);
@@ -810,7 +811,7 @@ test("concurrent Schedule firing and fresh recovery serialize to exactly one Sch
   const fixture = await createDomain("2026-08-01T15:00:30.000Z");
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 1);
   const first = createCurrentSchedule(fixture, definitionId, 1);
@@ -870,7 +871,7 @@ test("concurrent fresh Schedule recoveries admit exactly one effect and preserve
   const fixture = await createDomain("2026-08-01T15:10:30.000Z");
   t.after(async () => {
     fixture.state.close();
-    await rm(fixture.root, { recursive: true, force: true });
+    await rm(fixture.root, REMOVE_TREE);
   });
   const definitionId = applyDefinition(fixture, 1);
   const first = createCurrentSchedule(fixture, definitionId, 1);
