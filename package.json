@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Durable per-user, per-host local Job queue and Scheduler",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "bin": {
     "omqueue": "dist/src/bin.js"
