@@ -182,10 +182,10 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
   });
 
   const playback = domain.state.applyDefinition(
-    definitionDocument("omnews-tts-playback"),
+    definitionDocument("tts-playback"),
   );
   const similar = domain.state.applyDefinition(
-    definitionDocument("omnews-tts-playback-other"),
+    definitionDocument("tts-playback-other"),
   );
   domain.state.enableDefinition(playback.definitionId);
   domain.state.enableDefinition(similar.definitionId);
@@ -207,7 +207,7 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
 
   assert.deepEqual(
     domain.state
-      .listJobs(200, undefined, ["running"], "omnews-tts-playback")
+      .listJobs(200, undefined, ["running"], "tts-playback")
       .jobs.map((job) => job.jobId),
     [running.jobId],
   );
@@ -215,7 +215,7 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
     200,
     undefined,
     ["queued", "running"],
-    "omnews-tts-playback",
+    "tts-playback",
   );
   assert.equal(active.jobs.length, 117);
   assert.deepEqual(
@@ -228,7 +228,7 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
   assert.ok(domain.state.claimNextQueuedJob() !== undefined);
   assert.equal(
     domain.state
-      .listJobs(200, undefined, undefined, "omnews-tts-playback")
+      .listJobs(200, undefined, undefined, "tts-playback")
       .jobs.some((job) => job.jobId === similarId),
     false,
   );
@@ -260,12 +260,12 @@ test("SQLite Job list filters the exact captured Concurrency key with state AND 
   );
   assert.equal(
     domain.state
-      .listJobs(200, undefined, undefined, "omnews-tts-playback")
+      .listJobs(200, undefined, undefined, "tts-playback")
       .jobs.some((job) => job.jobId === revisedJob),
     false,
   );
   assert.equal(
-    domain.state.listJobs(200, undefined, undefined, "omnews-tts-playback").jobs
+    domain.state.listJobs(200, undefined, undefined, "tts-playback").jobs
       .length,
     117,
   );

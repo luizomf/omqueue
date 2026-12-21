@@ -1,5 +1,8 @@
 # Working on OMQueue
 
+This repository is public: never write private names, hosts, users, domains or
+local paths into code, docs, commits, issues or PRs.
+
 OMQueue is a durable per-user, per-host Job queue and Scheduler for macOS and
 Linux: strict ESM TypeScript, Node.js 24, built-in `node:sqlite` and `node:test`,
 and npm with `package-lock.json`.
@@ -27,9 +30,8 @@ squash-merged; docs, workflow, and quick fixes can go straight to `main`.
 - Validate untrusted inputs at their entry point. Keep diagnostics bounded,
   actionable and free of environment values or file contents. Treat command
   Output as opaque bytes and preserve Queue-owned private filesystem modes.
-- Keep the repository private. Never commit Secrets, user data, sessions,
-  runtime databases, logs or artifacts. Releases, tags and publication need an
-  explicit request.
+- Never commit Secrets, user data, sessions, runtime databases, logs or
+  artifacts. Releases, tags and publication need an explicit request.
 
 ## Verification
 

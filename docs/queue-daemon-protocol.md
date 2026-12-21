@@ -1378,7 +1378,7 @@ event catch-up remains ascending lifecycle replay.
   "requestId": "job-list-1",
   "operation": "job list",
   "state": "queued,running",
-  "concurrencyKey": "omnews-tts-playback",
+  "concurrencyKey": "tts-playback",
   "label": "Morning playback",
   "limit": 50,
   "cursor": "server-issued-opaque-cursor"
