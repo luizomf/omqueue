@@ -608,7 +608,7 @@ successful observation is not business success. Leave `output follow` unchanged.
 Static completion honors token/value boundaries and stops OMQueue completion after
 `run`'s delimiter, retaining the Schedule-edit Label collision regression coverage.
 
-`bq`, Daily Paper, Omnews, existing wrappers, protocol operations, schema, domain
+`bq`, other existing wrappers, protocol operations, schema, domain
 transitions, Scheduler and Runner mechanics remain unchanged. Native run is not a
 transparent substitute for bq's environment forwarding, wider PATH, fallback,
 finite batches or timing defaults. No Definition migration, opaque-input
@@ -879,7 +879,7 @@ control cannot display them; editing the name deliberately replaces that value.
 - **Concurrency:** verify global capacity, FIFO eligibility, Concurrency-key skipping, Schedule overlap, Execution holds, Cancellation-versus-claim races, and manual-recovery idempotency under concurrent requests.
 - **Protocol:** verify 2 MiB frame enforcement, protocol-major rejection before effects, NDJSON framing, dedicated watch streams, cursor stability/staleness, Diagnostic-page byte bounds, expired event cursors, human/JSON parity, and raw binary Output reads.
 - **Platform tests:** keep normal tests hermetic and verify generated launchd/systemd behavior through the controlled platform seam; reserve real launchd/systemd, SSH, model, TTS, and external-service checks for opt-in platform smoke tests.
-- **Prior art:** no OMQueue runtime tests exist yet. Historical `luizomf/ompi-old` tests may supply individual scenarios for atomic claim, fencing, Cancellation races, migrations, and daemon-finalization crashes only after each scenario is aligned with this spec.
+- **Prior art:** no OMQueue runtime tests exist yet. Tests from an earlier private prototype may supply individual scenarios for atomic claim, fencing, Cancellation races, migrations, and daemon-finalization crashes only after each scenario is aligned with this spec.
 - **Label compatibility:** cover legacy Schedule documents, Trigger requests, schema origins, Jobs, and Idempotency bindings that omit Labels; verify Label-only Schedule convergence/conflicts, immutable propagation, exact Idempotency replay, duplicate Labels, absent structured fields, and mechanical neutrality.
 - **Operational reads:** verify enriched Job and Schedule rows through temporary SQLite, production protocol, and real CLI; cover no-Attempt Jobs, latest-Attempt selection, exact artifact references, status and Label filter composition, cursor binding, insert/state changes between pages, deterministic ordering, and frame-bounded continuation without client N+1 inspection.
 - **Output follow:** use deterministic binary-producing fixtures and the real protocol/CLI to cover pre-claim waiting, chunks larger than 64 KiB, independent streams, backpressure, automatic and Manual Retry timing, terminal drain, no-Attempt Cancellation, incomplete `unknown`, signal/disconnected-sink handling, and exact successful raw bytes.
@@ -930,7 +930,7 @@ control cannot display them; editing the name deliberately replaces that value.
   transitions.
 - **Browser Schedules:** through the same attached console and real temporary Queue, cover exact status and Label filters, duplicate Labels, bounded continuation and mismatch, recurring and completed one-time canonical summaries, archived direct inspection, selected immutable revision, Trigger input, Occurrence completion evidence, fixed Definition command loading, unavailable and empty states, race-fenced selection, and absence of per-row inspection or next-fire prediction. Also cover exact one-time, strict relative upward conversion, cron and IANA/DST validation, exact raw Trigger incompatibility and limits, convergence, stale bases, apply-success/enable-failure durable partial success, interaction replay, closed intent shape, authorization rejection, preserved form state, field-local diagnostics, semantic controls, and desktop and narrow layouts. Cover selected Schedule enable, disable, archive, and restore through the same boundary, including Definition status drift, Trigger incompatibility, completed one-time evidence, repeated action and transport replay, disabled restoration, accepted Jobs and Execution holds remaining unchanged, stale refreshed status, unauthorized requests, lifecycle-valid controls, confirmation warnings, and progressive exact evidence.
 - **Browser Job Definitions:** through the same attached console and real temporary Queue, cover bounded current discovery and continuation, current and historical revision inspection, direct archived identity access, bounded readiness and revision pages, changed readiness sources, portable export, untrusted document rendering, daemon unavailability, complete apply shape, disabled creation, ambiguous creation replay, identified convergence, current-base immutable revision, stale rejection, disabled host-unready staging, enabled readiness rejection, resource ceilings, complete bounded enabled-Schedule incompatibility, preserved input and interaction identity, fresh enablement under readiness drift, future-only disablement with accepted Jobs unchanged, bounded enabled-Schedule archive rejection, archived restoration to disabled, lifecycle no-ops, authorization rejection, and concurrent status races through the real Queue and HTTP boundary.
-- **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, Omnews, Pi Scheduler, the live 05:15 Schedule, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
+- **External evidence:** keep `omqueue_top`, `omqueue_schedule`, `omqueue_follow`, `bq`, other wrapper scripts, live Schedules, and real user Queue state as compatibility-audit evidence rather than hermetic test dependencies.
 
 ## Out of Scope
 
@@ -956,7 +956,7 @@ control cannot display them; editing the name deliberately replaces that value.
 
 ## Further Notes
 
-The spec preserves the Queue boundary: OMQueue knows the accepted input, immutable execution snapshot, lifecycle, Attempts, Output, optional Result reference, and mechanical outcome. It does not know whether a Daily Paper, agent orchestration, remote upload, Git publication, or another internal Workflow achieved its business goal.
+The spec preserves the Queue boundary: OMQueue knows the accepted input, immutable execution snapshot, lifecycle, Attempts, Output, optional Result reference, and mechanical outcome. It does not know whether a report, agent orchestration, remote upload, Git publication, or another internal Workflow achieved its business goal.
 
 A future live-session Pi bridge is feasible as an external Pi extension plus injector command and requires no OMQueue-specific runtime behavior. It is not part of this delivery.
 

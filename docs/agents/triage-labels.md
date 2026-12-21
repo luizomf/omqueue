@@ -1,6 +1,6 @@
 # Triage Labels
 
-The omskills category and state roles map directly to these GitHub labels.
+The triage category and state roles map directly to these GitHub labels.
 
 | Kind | Canonical role | GitHub label | Meaning |
 | --- | --- | --- | --- |

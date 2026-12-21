@@ -2075,7 +2075,7 @@ test("Job list answers the 117-Job serialized playback benchmark through protoco
     { mode: 0o755 },
   );
   await chmod(executable, 0o755);
-  const concurrencyKey = "omnews-tts-playback";
+  const concurrencyKey = "tts-playback";
   const definition = await requestQueueDefinitionApply(
     installation.env,
     definitionDocument({

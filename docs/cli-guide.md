@@ -153,7 +153,7 @@ successful observation is not business success. `output follow` stays unchanged.
 
 ### Existing automation
 
-`bq`, Daily Paper, Omnews and installed consumers stay unchanged. Native `run` is
+`bq`, other wrapper scripts and installed consumers stay unchanged. Native `run` is
 not a transparent replacement for `bq`'s application environment, broader PATH,
 fallback mode, finite batches or timing defaults. Do not migrate its Definitions
 or reinterpret its opaque input merely to adopt these task-first commands.
